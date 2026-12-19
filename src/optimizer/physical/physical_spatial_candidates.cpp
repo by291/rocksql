@@ -39,6 +39,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/index_am.hpp"
+#include "common/base/index_enums.hpp"
 #include "common/types/geometry_codec.hpp"
 #include "common/types/geometry_types.hpp"
 #include "function/scalar_function.hpp"
@@ -60,41 +61,6 @@ using planner_detail::LookupLogicalProps;
 using planner_detail::LowerContext;
 using planner_detail::SlotMap;
 using ::rocksql::LowerBoundExprToPhysical;
-
-struct SpatialPredSpec {
-  std::string_view func_name;
-  size_t arity = 2;
-  SpatialPredKind fwd_kind = SpatialPredKind::BBOX_OVERLAPS;
-  SpatialPredKind rev_kind = SpatialPredKind::BBOX_OVERLAPS;
-};
-
-constexpr std::array<SpatialPredSpec, 12> kSpatialPredTable = {{
-    {"st_bbox_overlaps", 2, SpatialPredKind::BBOX_OVERLAPS,
-     SpatialPredKind::BBOX_OVERLAPS},
-    {"st_intersects", 2, SpatialPredKind::INTERSECTS,
-     SpatialPredKind::INTERSECTS},
-    {"st_contains", 2, SpatialPredKind::CONTAINS, SpatialPredKind::WITHIN},
-    {"st_within", 2, SpatialPredKind::WITHIN, SpatialPredKind::CONTAINS},
-    {"st_covers", 2, SpatialPredKind::COVERS, SpatialPredKind::COVERED_BY},
-    {"st_coveredby", 2, SpatialPredKind::COVERED_BY, SpatialPredKind::COVERS},
-    {"st_touches", 2, SpatialPredKind::TOUCHES, SpatialPredKind::TOUCHES},
-    {"st_crosses", 2, SpatialPredKind::CROSSES, SpatialPredKind::CROSSES},
-    {"st_overlaps", 2, SpatialPredKind::OVERLAPS, SpatialPredKind::OVERLAPS},
-    {"st_equals", 2, SpatialPredKind::EQUALS, SpatialPredKind::EQUALS},
-    {"st_dwithin", 3, SpatialPredKind::DWITHIN, SpatialPredKind::DWITHIN},
-    {"st_dwithinsphere", 3, SpatialPredKind::DWITHIN_SPHERE,
-     SpatialPredKind::DWITHIN_SPHERE},
-}};
-
-[[nodiscard]] const SpatialPredSpec* LookupSpatialPredSpec(
-    std::string_view func_name) noexcept {
-  for (const SpatialPredSpec& spec : kSpatialPredTable) {
-    if (spec.func_name == func_name) {
-      return &spec;
-    }
-  }
-  return nullptr;
-}
 
 void CollectAndConjuncts(const BoundExpr* expr,
                          std::vector<const BoundExpr*>* out) {
@@ -195,8 +161,9 @@ struct MatchedSpatialAtom {
     return std::nullopt;
   }
 
-  const SpatialPredSpec* spec = LookupSpatialPredSpec(fn.func->name);
-  if (spec == nullptr || fn.args.size() != spec->arity) {
+  const SpatialPredSpec* spec =
+      LookupSpatialPredSpec(fn.func->name, fn.args.size());
+  if (spec == nullptr) {
     return std::nullopt;
   }
   for (const auto& arg : fn.args) {
@@ -1120,8 +1087,9 @@ bool IsPushableSpatialZoneMapPredicate(const BoundExpr* expr) noexcept {
     return false;
   }
 
-  const SpatialPredSpec* spec = LookupSpatialPredSpec(fn.func->name);
-  if (spec == nullptr || fn.args.size() != spec->arity) {
+  const SpatialPredSpec* spec =
+      LookupSpatialPredSpec(fn.func->name, fn.args.size());
+  if (spec == nullptr) {
     return false;
   }
   for (const auto& arg : fn.args) {

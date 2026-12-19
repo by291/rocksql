@@ -1000,6 +1000,8 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   d.push_back(
       MakeOptToggleBoolGuc("spatial.enable_indexscan",
                            &OptimizerToggles::enable_spatial_indexscan));
+  d.push_back(MakeOptToggleBoolGuc("spatial.enable_join",
+                                   &OptimizerToggles::enable_spatial_join));
 
   d.push_back(MakeOptConfigBoolGuc("enable_extended_stats",
                                    &OptimizerConfig::enable_extended_stats));

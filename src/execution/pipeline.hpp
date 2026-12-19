@@ -112,6 +112,10 @@ struct PipelineTelemetryTable {
                             uint64_t bbox_candidates, uint64_t delta_scanned,
                             uint64_t mvcc_filtered, uint64_t refine_rejected,
                             bool fallback_exact);
+  void AddSpatialJoinStats(const PhysicalPlanNode* node,
+                           uint64_t rtree_nodes_visited,
+                           uint64_t bbox_candidates, uint64_t refine_rejected,
+                           uint64_t prepared_hits);
   void SetCustomNote(const PhysicalPlanNode* node, std::string note);
 
  private:

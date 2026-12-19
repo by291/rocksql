@@ -23,6 +23,7 @@
 //   (zero internal includes).
 // =============================================================================
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string_view>
@@ -403,6 +404,125 @@ enum class GraphDirection : uint8_t {
   }
 
   return false;
+}
+
+// -----------------------------------------------------------------------------
+// Shared 2D Spatial Predicate Metadata (Optimizer, Execution & EXPLAIN)
+// -----------------------------------------------------------------------------
+
+// Pushed 2D spatial predicate kind normalized with the primary operand (indexed
+// column or Build geometry) on the left-hand side (`lhs <pred> rhs`).
+enum class SpatialPredKind : uint8_t {
+  BBOX_OVERLAPS = 0,    // && / st_bbox_overlaps
+  INTERSECTS = 1,       // st_intersects
+  CONTAINS = 2,         // st_contains(lhs, rhs)  -> leaf BBoxContains(lhs, rhs)
+  WITHIN = 3,           // st_within(lhs, rhs)    -> leaf BBoxContains(rhs, lhs)
+  COVERS = 4,           // st_covers(lhs, rhs)    -> leaf BBoxContains(lhs, rhs)
+  COVERED_BY = 5,       // st_coveredby(lhs, rhs) -> leaf BBoxContains(rhs, lhs)
+  TOUCHES = 6,          // st_touches
+  CROSSES = 7,          // st_crosses
+  OVERLAPS = 8,         // st_overlaps
+  EQUALS = 9,           // st_equals              -> leaf BBoxEquals(lhs, rhs)
+  DWITHIN = 10,         // st_dwithin(lhs, rhs, r)
+  DWITHIN_SPHERE = 11,  // st_dwithinsphere(lhs, rhs, meters)
+};
+
+// Canonical metadata row describing one pushable/joinable spatial predicate.
+struct SpatialPredSpec {
+  std::string_view func_name;  // lowercase canonical SQL name
+  uint8_t arity = 2;           // 2 or 3
+  SpatialPredKind fwd_kind = SpatialPredKind::BBOX_OVERLAPS;
+  SpatialPredKind rev_kind = SpatialPredKind::BBOX_OVERLAPS;
+};
+
+// Shared table of all 12 spatial predicates recognized by spatial selectivity,
+// GiST index scans, PAX ZoneMaps, and native `SPATIAL_JOIN`.
+inline constexpr std::array<SpatialPredSpec, 12> kSpatialPredTable = {{
+    {"st_bbox_overlaps", 2, SpatialPredKind::BBOX_OVERLAPS,
+     SpatialPredKind::BBOX_OVERLAPS},
+    {"st_intersects", 2, SpatialPredKind::INTERSECTS,
+     SpatialPredKind::INTERSECTS},
+    {"st_contains", 2, SpatialPredKind::CONTAINS, SpatialPredKind::WITHIN},
+    {"st_within", 2, SpatialPredKind::WITHIN, SpatialPredKind::CONTAINS},
+    {"st_covers", 2, SpatialPredKind::COVERS, SpatialPredKind::COVERED_BY},
+    {"st_coveredby", 2, SpatialPredKind::COVERED_BY, SpatialPredKind::COVERS},
+    {"st_touches", 2, SpatialPredKind::TOUCHES, SpatialPredKind::TOUCHES},
+    {"st_crosses", 2, SpatialPredKind::CROSSES, SpatialPredKind::CROSSES},
+    {"st_overlaps", 2, SpatialPredKind::OVERLAPS, SpatialPredKind::OVERLAPS},
+    {"st_equals", 2, SpatialPredKind::EQUALS, SpatialPredKind::EQUALS},
+    {"st_dwithin", 3, SpatialPredKind::DWITHIN, SpatialPredKind::DWITHIN},
+    {"st_dwithinsphere", 3, SpatialPredKind::DWITHIN_SPHERE,
+     SpatialPredKind::DWITHIN_SPHERE},
+}};
+
+// Case-insensitive lookup matching both canonical SQL function name and arity.
+[[nodiscard]] inline constexpr const SpatialPredSpec* LookupSpatialPredSpec(
+    std::string_view func_name, size_t arg_count) noexcept {
+  for (const SpatialPredSpec& spec : kSpatialPredTable) {
+    if (spec.arity == arg_count &&
+        detail::EqualsAsciiIgnoreCase(spec.func_name, func_name)) {
+      return &spec;
+    }
+  }
+  return nullptr;
+}
+
+// Reverses operand order for directional spatial predicates (`CONTAINS <->
+// WITHIN`, `COVERS <-> COVERED_BY`) and leaves symmetric predicates unchanged.
+[[nodiscard]] inline constexpr SpatialPredKind FlipSpatialPredKind(
+    SpatialPredKind kind) noexcept {
+  switch (kind) {
+    case SpatialPredKind::CONTAINS:
+      return SpatialPredKind::WITHIN;
+    case SpatialPredKind::WITHIN:
+      return SpatialPredKind::CONTAINS;
+    case SpatialPredKind::COVERS:
+      return SpatialPredKind::COVERED_BY;
+    case SpatialPredKind::COVERED_BY:
+      return SpatialPredKind::COVERS;
+    case SpatialPredKind::BBOX_OVERLAPS:
+    case SpatialPredKind::INTERSECTS:
+    case SpatialPredKind::TOUCHES:
+    case SpatialPredKind::CROSSES:
+    case SpatialPredKind::OVERLAPS:
+    case SpatialPredKind::EQUALS:
+    case SpatialPredKind::DWITHIN:
+    case SpatialPredKind::DWITHIN_SPHERE:
+      return kind;
+  }
+  return kind;
+}
+
+// Returns the SQL display name rendered in `EXPLAIN` output for `kind`.
+[[nodiscard]] inline constexpr std::string_view SpatialPredSqlName(
+    SpatialPredKind kind) noexcept {
+  switch (kind) {
+    case SpatialPredKind::BBOX_OVERLAPS:
+      return "&&";
+    case SpatialPredKind::INTERSECTS:
+      return "ST_Intersects";
+    case SpatialPredKind::CONTAINS:
+      return "ST_Contains";
+    case SpatialPredKind::WITHIN:
+      return "ST_Within";
+    case SpatialPredKind::COVERS:
+      return "ST_Covers";
+    case SpatialPredKind::COVERED_BY:
+      return "ST_CoveredBy";
+    case SpatialPredKind::TOUCHES:
+      return "ST_Touches";
+    case SpatialPredKind::CROSSES:
+      return "ST_Crosses";
+    case SpatialPredKind::OVERLAPS:
+      return "ST_Overlaps";
+    case SpatialPredKind::EQUALS:
+      return "ST_Equals";
+    case SpatialPredKind::DWITHIN:
+      return "ST_DWithin";
+    case SpatialPredKind::DWITHIN_SPHERE:
+      return "ST_DWithinSphere";
+  }
+  return "unknown";
 }
 
 }  // namespace rocksql

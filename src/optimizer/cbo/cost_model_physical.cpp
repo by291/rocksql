@@ -68,6 +68,14 @@ bool HasUnsafePhysicalRangeJoinExpr(const PhysicalRangeJoinNode& rj) {
          HasUnsafeParallelExpr(rj.residual_condition.get());
 }
 
+// Mirrors `ForEachPhysicalNodeExpr` for `PhysicalSpatialJoinNode`.
+bool HasUnsafePhysicalSpatialJoinExpr(const PhysicalSpatialJoinNode& sj) {
+  return HasUnsafeParallelExpr(sj.build_geom_expr.get()) ||
+         HasUnsafeParallelExpr(sj.probe_geom_expr.get()) ||
+         HasUnsafeParallelExpr(sj.probe_radius_expr.get()) ||
+         HasUnsafeParallelExpr(sj.residual_condition.get());
+}
+
 // Estimates per-row SIMD distance evaluation overhead across a `PhysicalExpr`
 // tree so `SeqScan/IndexScan + Projection/Sort/TopN` accurately accounts for
 // high-dimensional `VECTOR(dim)` distance computations in 3-way CBO costing.
@@ -796,6 +804,38 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       std::vector<ColumnStatSource> out;
       out.reserve(build_srcs.size() + probe_srcs.size());
       if (rj.output_build_first) {
+        out.insert(out.end(), build_srcs.begin(), build_srcs.end());
+        out.insert(out.end(), probe_srcs.begin(), probe_srcs.end());
+      } else {
+        out.insert(out.end(), probe_srcs.begin(), probe_srcs.end());
+        out.insert(out.end(), build_srcs.begin(), build_srcs.end());
+      }
+      return out;
+    }
+
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
+      if (sj.children.size() < 2 || sj.children[0] == nullptr ||
+          sj.children[1] == nullptr) {
+        return std::vector<ColumnStatSource>(sj.schema.size());
+      }
+      auto build_srcs = ResolvePhysicalColumnSourcesImpl(
+          *sj.children[0], catalog, cte_stats, next_scan_id);
+      auto probe_srcs = ResolvePhysicalColumnSourcesImpl(
+          *sj.children[1], catalog, cte_stats, next_scan_id);
+      if (sj.join_type == JoinType::SEMI || sj.join_type == JoinType::ANTI) {
+        return probe_srcs;
+      }
+      // Flipped physical `join_type` matches `PhysicalRangeJoinNode`.
+      if (sj.join_type == JoinType::LEFT || sj.join_type == JoinType::FULL) {
+        ClearPinnedConstantsPhysical(&probe_srcs);
+      }
+      if (sj.join_type == JoinType::RIGHT || sj.join_type == JoinType::FULL) {
+        ClearPinnedConstantsPhysical(&build_srcs);
+      }
+      std::vector<ColumnStatSource> out;
+      out.reserve(build_srcs.size() + probe_srcs.size());
+      if (sj.output_build_first) {
         out.insert(out.end(), build_srcs.begin(), build_srcs.end());
         out.insert(out.end(), probe_srcs.begin(), probe_srcs.end());
       } else {
@@ -1670,6 +1710,29 @@ CostEstimate CostModel::EstimatePhysicalNode(
           ctx.config.max_parallel_workers, probe_par_cand);
     }
 
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      // Placeholder upgraded to `CostModel::EstimateSpatialJoinCost` in Task 3.
+      const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
+      if (sj.children.size() < 2 || sj.children[0] == nullptr ||
+          sj.children[1] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const PhysicalPlanNode& build = *sj.children[0];
+      const PhysicalPlanNode& probe = *sj.children[1];
+      const double out_rows =
+          (logical_props != nullptr)
+              ? logical_props->estimated_rows
+              : EstimatePhysicalJoinRowsFromSelectivity(
+                    sj.join_type, build.estimated_rows, probe.estimated_rows,
+                    /*selectivity=*/0.05, /*semi_uses_right=*/true);
+      const double startup =
+          build.estimated_cost + probe.estimated_startup_cost;
+      const double total =
+          build.estimated_cost + probe.estimated_cost +
+          out_rows * params.join_output_row_cost;
+      return CostEstimate{out_rows, total, startup};
+    }
+
     case PhysicalPlanKind::ASOF_JOIN: {
       const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
       if (aj.children.size() < 2 || aj.children[0] == nullptr ||
@@ -2244,6 +2307,21 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
         }
       }
       return PhysicalSubtreeHasParallelSource(*rj.children[1], ctx);
+    }
+
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      // Placeholder refined with work_mem spill estimate in Task 3.
+      const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
+      if (sj.children.size() < 2 || sj.children[0] == nullptr ||
+          sj.children[1] == nullptr) {
+        return false;
+      }
+      const bool build_outer =
+          (sj.join_type == JoinType::LEFT || sj.join_type == JoinType::FULL);
+      if (build_outer || HasUnsafePhysicalSpatialJoinExpr(sj)) {
+        return false;
+      }
+      return PhysicalSubtreeHasParallelSource(*sj.children[1], ctx);
     }
 
     case PhysicalPlanKind::VIRTUAL_SCAN:

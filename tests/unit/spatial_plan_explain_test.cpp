@@ -426,5 +426,176 @@ TEST(SpatialPlanExplainTest, CostModelAndPhysicalWiring) {
   EXPECT_FALSE(CostModel::PhysicalSubtreeHasParallelSource(phys_knn, &opt_ctx));
 }
 
+TEST(SpatialPlanExplainTest, SpatialPredSpecSharedLookupAndFlip) {
+  ASSERT_EQ(kSpatialPredTable.size(), 12u);
+
+  struct ExpectedEntry {
+    const char* lookup_name;
+    size_t arity;
+    SpatialPredKind fwd_kind;
+    SpatialPredKind rev_kind;
+    const char* sql_name;
+  };
+
+  constexpr ExpectedEntry kExpected[12] = {
+      {"st_bbox_overlaps", 2, SpatialPredKind::BBOX_OVERLAPS,
+       SpatialPredKind::BBOX_OVERLAPS, "&&"},
+      {"ST_Intersects", 2, SpatialPredKind::INTERSECTS,
+       SpatialPredKind::INTERSECTS, "ST_Intersects"},
+      {"st_contains", 2, SpatialPredKind::CONTAINS, SpatialPredKind::WITHIN,
+       "ST_Contains"},
+      {"ST_WITHIN", 2, SpatialPredKind::WITHIN, SpatialPredKind::CONTAINS,
+       "ST_Within"},
+      {"st_covers", 2, SpatialPredKind::COVERS, SpatialPredKind::COVERED_BY,
+       "ST_Covers"},
+      {"st_coveredby", 2, SpatialPredKind::COVERED_BY, SpatialPredKind::COVERS,
+       "ST_CoveredBy"},
+      {"st_touches", 2, SpatialPredKind::TOUCHES, SpatialPredKind::TOUCHES,
+       "ST_Touches"},
+      {"st_crosses", 2, SpatialPredKind::CROSSES, SpatialPredKind::CROSSES,
+       "ST_Crosses"},
+      {"st_overlaps", 2, SpatialPredKind::OVERLAPS, SpatialPredKind::OVERLAPS,
+       "ST_Overlaps"},
+      {"st_equals", 2, SpatialPredKind::EQUALS, SpatialPredKind::EQUALS,
+       "ST_Equals"},
+      {"st_dwithin", 3, SpatialPredKind::DWITHIN, SpatialPredKind::DWITHIN,
+       "ST_DWithin"},
+      {"ST_DWithinSphere", 3, SpatialPredKind::DWITHIN_SPHERE,
+       SpatialPredKind::DWITHIN_SPHERE, "ST_DWithinSphere"},
+  };
+
+  for (const auto& entry : kExpected) {
+    const SpatialPredSpec* spec =
+        LookupSpatialPredSpec(entry.lookup_name, entry.arity);
+    ASSERT_NE(spec, nullptr) << entry.lookup_name;
+    EXPECT_EQ(spec->arity, entry.arity) << entry.lookup_name;
+    EXPECT_EQ(spec->fwd_kind, entry.fwd_kind) << entry.lookup_name;
+    EXPECT_EQ(spec->rev_kind, entry.rev_kind) << entry.lookup_name;
+    EXPECT_EQ(FlipSpatialPredKind(spec->fwd_kind), spec->rev_kind)
+        << entry.lookup_name;
+    EXPECT_EQ(FlipSpatialPredKind(spec->rev_kind), spec->fwd_kind)
+        << entry.lookup_name;
+    EXPECT_EQ(SpatialPredSqlName(spec->fwd_kind), entry.sql_name)
+        << entry.lookup_name;
+
+    // Arity mismatch must fail lookup.
+    EXPECT_EQ(LookupSpatialPredSpec(entry.lookup_name, entry.arity + 1u),
+              nullptr)
+        << entry.lookup_name;
+  }
+
+  EXPECT_EQ(LookupSpatialPredSpec("st_distance", 2u), nullptr);
+  EXPECT_EQ(LookupSpatialPredSpec("", 2u), nullptr);
+}
+
+TEST(SpatialPlanExplainTest, SpatialJoinExplainAndTelemetryFormatting) {
+  auto make_child = [](std::vector<ColumnSchema> schema) {
+    return std::make_unique<PhysicalValuesNode>(
+        std::move(schema),
+        std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
+  };
+
+  std::vector<ColumnSchema> build_schema = {
+      ColumnSchema{"id", LogicalType{TypeId::INT4}},
+      ColumnSchema{"a_geom", LogicalType{TypeId::GEOMETRY}},
+  };
+  std::vector<ColumnSchema> probe_schema = {
+      ColumnSchema{"pid", LogicalType{TypeId::INT4}},
+      ColumnSchema{"b_geom", LogicalType{TypeId::GEOMETRY}},
+  };
+  std::vector<ColumnSchema> joined_schema = {
+      ColumnSchema{"id", LogicalType{TypeId::INT4}},
+      ColumnSchema{"a_geom", LogicalType{TypeId::GEOMETRY}},
+      ColumnSchema{"pid", LogicalType{TypeId::INT4}},
+      ColumnSchema{"b_geom", LogicalType{TypeId::GEOMETRY}},
+  };
+
+  // 1. 2-arg INTERSECTS INNER join.
+  PhysicalSpatialJoinNode intersects_node(
+      JoinType::INNER, SpatialPredKind::INTERSECTS,
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "a_geom"),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "b_geom"),
+      /*probe_radius=*/nullptr, /*residual=*/nullptr,
+      /*output_build_first=*/true, joined_schema, make_child(build_schema),
+      make_child(probe_schema));
+
+  const std::string intersects_explain = FormatExplainTree(intersects_node);
+  EXPECT_NE(intersects_explain.find("SpatialJoin [INNER]"), std::string::npos)
+      << intersects_explain;
+  EXPECT_NE(intersects_explain.find("ST_Intersects(a_geom, b_geom)"),
+            std::string::npos)
+      << intersects_explain;
+
+  // 2. 2-arg BBOX_OVERLAPS INNER join.
+  PhysicalSpatialJoinNode bbox_node(
+      JoinType::INNER, SpatialPredKind::BBOX_OVERLAPS,
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "a_geom"),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "b_geom"),
+      /*probe_radius=*/nullptr, /*residual=*/nullptr,
+      /*output_build_first=*/true, joined_schema, make_child(build_schema),
+      make_child(probe_schema));
+
+  const std::string bbox_explain = FormatExplainTree(bbox_node);
+  EXPECT_NE(bbox_explain.find("SpatialJoin [INNER]"), std::string::npos)
+      << bbox_explain;
+  EXPECT_NE(bbox_explain.find("&&"), std::string::npos) << bbox_explain;
+
+  // 3. 3-arg DWITHIN LEFT join with residual condition + telemetry.
+  auto residual = std::make_unique<PhysicalBinaryExpr>(
+      BinaryOp::GT, LogicalType{TypeId::BOOLEAN},
+      std::make_unique<PhysicalColumnRefExpr>(0, LogicalType{TypeId::INT4},
+                                              "id"),
+      std::make_unique<PhysicalColumnRefExpr>(2, LogicalType{TypeId::INT4},
+                                              "pid"));
+  PhysicalSpatialJoinNode dwithin_node(
+      JoinType::LEFT, SpatialPredKind::DWITHIN,
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "a_geom"),
+      std::make_unique<PhysicalColumnRefExpr>(1, LogicalType{TypeId::GEOMETRY},
+                                              "b_geom"),
+      std::make_unique<PhysicalConstantExpr>(Value::MakeFloat8(100.0)),
+      std::move(residual), /*output_build_first=*/true, joined_schema,
+      make_child(build_schema), make_child(probe_schema));
+
+  const std::string dwithin_explain = FormatExplainTree(dwithin_node);
+  EXPECT_NE(dwithin_explain.find("SpatialJoin [LEFT]"), std::string::npos)
+      << dwithin_explain;
+  EXPECT_NE(dwithin_explain.find("ST_DWithin(a_geom, b_geom, 100"),
+            std::string::npos)
+      << dwithin_explain;
+  EXPECT_NE(dwithin_explain.find("residual="), std::string::npos)
+      << dwithin_explain;
+
+  // Verify `ForEachPhysicalNodeExpr` visits all 4 child expressions.
+  size_t visited_expr_count = 0;
+  ForEachPhysicalNodeExpr(
+      dwithin_node,
+      [&](const PhysicalExpr&) { ++visited_expr_count; },
+      /*include_epq_predicates=*/false);
+  EXPECT_EQ(visited_expr_count, 4u);
+
+  // Verify `AddSpatialJoinStats` and `prepared_hits=42` rendering.
+  detail::PipelineTelemetryTable telemetry;
+  telemetry.Register(&dwithin_node);
+  telemetry.IncrementLoops(&dwithin_node);
+  telemetry.AddStats(&dwithin_node, /*rows=*/50, /*elapsed_ms=*/2.50);
+  telemetry.AddSpatialJoinStats(&dwithin_node, /*rtree_nodes=*/11,
+                                /*bbox_candidates=*/250,
+                                /*refine_rejected=*/90,
+                                /*prepared_hits=*/42);
+
+  const std::string analyze_out = FormatExplainTree(
+      dwithin_node, &telemetry.records, /*total_elapsed_ms=*/3.00,
+      /*show_buffers=*/true);
+  EXPECT_NE(analyze_out.find("(spatial: rtree_nodes=11 bbox_candidates=250 "
+                             "refine_rejected=90 prepared_hits=42)"),
+            std::string::npos)
+      << analyze_out;
+}
+
 }  // namespace
 }  // namespace rocksql

@@ -227,7 +227,7 @@ struct PushedSpatialPredicate {
   if (sp.box_count > sp.query_boxes.size()) {
     return false;
   }
-  if (sp.require_block_contains_query) {
+  if (sp.require_block_contains_query && sp.box_count == 1u) {
     return !BBoxContains(zm.bbox, sp.query_boxes[0]);
   }
   for (uint8_t i = 0; i < sp.box_count; ++i) {

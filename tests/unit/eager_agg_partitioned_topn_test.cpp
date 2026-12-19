@@ -194,6 +194,42 @@ TEST(EagerAggPartitionedTopNTest, OlapRewriteGucTogglesSetShowResetAndLocal) {
   EXPECT_NE(a, b);
 }
 
+TEST(EagerAggPartitionedTopNTest, SpatialEnableJoinGucRoundTrip) {
+  auto db = OpenFreshDb("rocksql_spatial_enable_join_guc");
+  ASSERT_NE(db, nullptr);
+  Session sess(db.get());
+
+  EXPECT_EQ(ShowGuc(sess, "spatial.enable_join"), "on");
+  EXPECT_TRUE(sess.effective_optimizer_config().toggles.enable_spatial_join);
+
+  ExecOk(sess, "SET spatial.enable_join = off");
+  EXPECT_EQ(ShowGuc(sess, "spatial.enable_join"), "off");
+  EXPECT_FALSE(sess.effective_optimizer_config().toggles.enable_spatial_join);
+
+  ExecOk(sess, "SET spatial.enable_join = on");
+  EXPECT_EQ(ShowGuc(sess, "spatial.enable_join"), "on");
+  EXPECT_TRUE(sess.effective_optimizer_config().toggles.enable_spatial_join);
+
+  ExecOk(sess, "BEGIN");
+  ExecOk(sess, "SET LOCAL spatial.enable_join = off");
+  EXPECT_EQ(ShowGuc(sess, "spatial.enable_join"), "off");
+  EXPECT_FALSE(sess.effective_optimizer_config().toggles.enable_spatial_join);
+  ExecOk(sess, "ROLLBACK");
+  EXPECT_EQ(ShowGuc(sess, "spatial.enable_join"), "on");
+  EXPECT_TRUE(sess.effective_optimizer_config().toggles.enable_spatial_join);
+
+  ExecOk(sess, "SET spatial.enable_join = off");
+  ExecOk(sess, "RESET spatial.enable_join");
+  EXPECT_EQ(ShowGuc(sess, "spatial.enable_join"), "on");
+  EXPECT_TRUE(sess.effective_optimizer_config().toggles.enable_spatial_join);
+
+  OptimizerToggles a;
+  OptimizerToggles b;
+  EXPECT_EQ(a, b);
+  b.enable_spatial_join = false;
+  EXPECT_NE(a, b);
+}
+
 // =============================================================================
 // Task 1: Eager Aggregation — INNER JOIN, All Aggregates, 1:M, AVG(INT8)
 // =============================================================================

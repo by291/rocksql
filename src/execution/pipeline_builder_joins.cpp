@@ -203,6 +203,12 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
       return FinishStandardHashJoin(hj, node, std::move(left_res).value(), ctx);
     }
 
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "SPATIAL_JOIN lowering implemented in Task 2");
+    }
+
     case PhysicalPlanKind::RANGE_JOIN: {
       const auto& rj = static_cast<const PhysicalRangeJoinNode&>(node);
       if (rj.children.size() != 2 || rj.children[0] == nullptr ||

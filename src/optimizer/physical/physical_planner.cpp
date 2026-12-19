@@ -128,6 +128,7 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx,
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::MERGE_JOIN:
     case PhysicalPlanKind::RANGE_JOIN:
+    case PhysicalPlanKind::SPATIAL_JOIN:
     case PhysicalPlanKind::ASOF_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:
     case PhysicalPlanKind::DEPENDENT_JOIN:
@@ -146,6 +147,9 @@ void AnnotateNodeCost(PhysicalPlanNode* node, const LowerContext& lctx,
           jt = static_cast<const PhysicalMergeJoinNode*>(node)->join_type;
         } else if (node->kind == PhysicalPlanKind::RANGE_JOIN) {
           jt = static_cast<const PhysicalRangeJoinNode*>(node)->join_type;
+          semi_uses_right = true;
+        } else if (node->kind == PhysicalPlanKind::SPATIAL_JOIN) {
+          jt = static_cast<const PhysicalSpatialJoinNode*>(node)->join_type;
           semi_uses_right = true;
         } else if (node->kind == PhysicalPlanKind::ASOF_JOIN) {
           jt = static_cast<const PhysicalAsOfJoinNode*>(node)->join_type;

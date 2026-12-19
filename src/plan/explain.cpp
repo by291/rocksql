@@ -1282,6 +1282,51 @@ std::string FormatNodeLine(
       return fmt::to_string(buf);
     }
 
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
+      const std::vector<ColumnSchema>* build_schema =
+          (!sj.children.empty() && sj.children[0] != nullptr)
+              ? &sj.children[0]->schema
+              : nullptr;
+      const std::vector<ColumnSchema>* probe_schema =
+          (sj.children.size() > 1 && sj.children[1] != nullptr)
+              ? &sj.children[1]->schema
+              : nullptr;
+
+      const std::string build_str = FormatPhysicalExpr(
+          sj.build_geom_expr.get(), build_schema, false, subplan_labels);
+      const std::string probe_str = FormatPhysicalExpr(
+          sj.probe_geom_expr.get(), probe_schema, false, subplan_labels);
+
+      fmt::memory_buffer buf;
+      auto out = std::back_inserter(buf);
+      fmt::format_to(out, "SpatialJoin [{}] (", JoinTypeLabel(sj.join_type));
+      if (sj.pred_kind == SpatialPredKind::BBOX_OVERLAPS) {
+        fmt::format_to(out, "{} && {}", build_str, probe_str);
+      } else if (sj.probe_radius_expr != nullptr) {
+        const std::string radius_str = FormatPhysicalExpr(
+            sj.probe_radius_expr.get(), probe_schema, false, subplan_labels);
+        fmt::format_to(out, "{}({}, {}, {})", SpatialPredSqlName(sj.pred_kind),
+                       build_str, probe_str, radius_str);
+      } else {
+        fmt::format_to(out, "{}({}, {})", SpatialPredSqlName(sj.pred_kind),
+                       build_str, probe_str);
+      }
+
+      if (sj.residual_condition != nullptr) {
+        const std::vector<ColumnSchema> cond_schema =
+            sj.output_build_first
+                ? CombineSchemasForExplain(build_schema, probe_schema)
+                : CombineSchemasForExplain(probe_schema, build_schema);
+        fmt::format_to(out, ", residual={}",
+                       FormatPhysicalExpr(sj.residual_condition.get(),
+                                          &cond_schema, false, subplan_labels));
+      }
+
+      fmt::format_to(out, ")");
+      return fmt::to_string(buf);
+    }
+
     case PhysicalPlanKind::ASOF_JOIN: {
       const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
       const std::vector<ColumnSchema>* left_schema =
@@ -2172,14 +2217,24 @@ void AppendPlanLines(
 
       const bool is_spatial_scan =
           (node.kind == PhysicalPlanKind::SPATIAL_INDEX_SCAN);
+      const bool is_spatial_join =
+          (node.kind == PhysicalPlanKind::SPATIAL_JOIN);
       const bool has_spatial_stats =
           (tel->spatial_rtree_nodes_visited > 0 ||
            tel->spatial_bbox_candidates > 0 ||
            tel->spatial_delta_scanned > 0 ||
            tel->spatial_mvcc_filtered > 0 ||
            tel->spatial_refine_rejected > 0 ||
+           tel->spatial_prepared_hits > 0 ||
            tel->spatial_fallback_exact);
-      if (is_spatial_scan || has_spatial_stats) {
+      if (is_spatial_join) {
+        fmt::format_to(
+            out,
+            " (spatial: rtree_nodes={} bbox_candidates={} refine_rejected={} "
+            "prepared_hits={})",
+            tel->spatial_rtree_nodes_visited, tel->spatial_bbox_candidates,
+            tel->spatial_refine_rejected, tel->spatial_prepared_hits);
+      } else if (is_spatial_scan || has_spatial_stats) {
         if (tel->spatial_fallback_exact) {
           fmt::format_to(
               out,

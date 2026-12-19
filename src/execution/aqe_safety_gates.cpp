@@ -330,6 +330,17 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
       break;
     }
 
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
+      if (!PhysicalExprIsPureAndFaultFree(sj.build_geom_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(sj.probe_geom_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(sj.probe_radius_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(sj.residual_condition.get())) {
+        return false;
+      }
+      break;
+    }
+
     case PhysicalPlanKind::ASOF_JOIN: {
       const auto& aj = static_cast<const PhysicalAsOfJoinNode&>(node);
       for (const auto& e : aj.left_equi_keys) {

@@ -20,6 +20,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/expr_enums.hpp"
+#include "common/base/index_enums.hpp"
 #include "function/table_function.hpp"
 #include "plan/physical_expr.hpp"
 #include "plan/plan_types.hpp"
@@ -105,12 +106,14 @@ struct OperatorTelemetry {
   uint64_t gin_recheck_filtered = 0;
   bool gin_fallback_exact = false;
 
-  // Native STR-Tree spatial index scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
+  // Native STR-Tree spatial index scan & `SPATIAL_JOIN` telemetry
+  // (`EXPLAIN (ANALYZE, BUFFERS)`).
   uint64_t spatial_rtree_nodes_visited = 0;
   uint64_t spatial_bbox_candidates = 0;
   uint64_t spatial_delta_scanned = 0;
   uint64_t spatial_mvcc_filtered = 0;
   uint64_t spatial_refine_rejected = 0;
+  uint64_t spatial_prepared_hits = 0;
   bool spatial_fallback_exact = false;
 
   // Generic operator-specific note emitted in `EXPLAIN (ANALYZE, BUFFERS)`
@@ -143,6 +146,7 @@ enum class PhysicalPlanKind {
   HASH_JOIN,
   MERGE_JOIN,
   RANGE_JOIN,
+  SPATIAL_JOIN,
   ASOF_JOIN,
   NESTED_LOOP_JOIN,
   INDEX_NESTED_LOOP_JOIN,
@@ -616,23 +620,6 @@ enum class SpatialScanMode : uint8_t {
   KNN_TOPK = 1,          // Best-First iterative exact KNN (`<->` / ST_Distance / ST_DistanceSphere)
 };
 
-// Pushed 2D spatial predicate kind normalized with the indexed geometry column
-// on the left-hand side (`col <pred> query`).
-enum class SpatialPredKind : uint8_t {
-  BBOX_OVERLAPS = 0,   // && / st_bbox_overlaps
-  INTERSECTS = 1,      // st_intersects
-  CONTAINS = 2,        // st_contains(col, q)  -> leaf BBoxContains(item, q)
-  WITHIN = 3,          // st_within(col, q)    -> leaf BBoxContains(q, item)
-  COVERS = 4,          // st_covers(col, q)    -> leaf BBoxContains(item, q)
-  COVERED_BY = 5,      // st_coveredby(col, q) -> leaf BBoxContains(q, item)
-  TOUCHES = 6,         // st_touches
-  CROSSES = 7,         // st_crosses
-  OVERLAPS = 8,        // st_overlaps
-  EQUALS = 9,          // st_equals            -> leaf BBoxEquals(item, q)
-  DWITHIN = 10,        // st_dwithin(col, q, r)
-  DWITHIN_SPHERE = 11, // st_dwithinsphere(col, q, meters)
-};
-
 // Distance metric for Best-First `KNN_TOPK` spatial index scans.
 enum class SpatialKnnMetric : uint8_t {
   EUCLIDEAN = 0,  // geom <-> q / st_distance(geom, q)
@@ -1021,6 +1008,61 @@ struct PhysicalRangeJoinNode : PhysicalPlanNode {
         build_hi_key(std::move(b_hi_key)),
         lo_op(l_op),
         hi_op(h_op),
+        residual_condition(std::move(residual)),
+        output_build_first(build_first) {
+    children.push_back(std::move(build_child));
+    children.push_back(std::move(probe_child));
+  }
+};
+
+// Native in-memory / block-spillable STR-Tree spatial join physical operator.
+//
+// Structural invariants (mirroring `PhysicalRangeJoinNode` and
+// `PhysicalHashJoinNode`):
+//   - `children[0]` is ALWAYS the Build input; `children[1]` is ALWAYS the
+//     Probe input.
+//   - `join_type` stores the flipped physical `JoinType` whenever logical right
+//     is placed on `children[0]` (`output_build_first == false`), applying
+//     `FlipOuterJoinType` (`LEFT <-> RIGHT`). Consequently:
+//       * `build_outer = (join_type == JoinType::LEFT || join_type == JoinType::FULL)`
+//       * `probe_outer = (join_type == JoinType::RIGHT || join_type == JoinType::FULL)`
+//   - `pred_kind` is canonically oriented as `pred_kind(build_geom, probe_geom)`:
+//     e.g., logical `ST_Within(probe, build)` normalizes to
+//     `CONTAINS(build, probe)` so `build_geom_expr` is always argument 0 and
+//     `probe_geom_expr` is always argument 1.
+//   - `probe_radius_expr` is non-null strictly when `pred_kind` is `DWITHIN` or
+//     `DWITHIN_SPHERE` and evaluates strictly against `children[1]->schema`
+//     (Probe).
+//   - `SEMI` and `ANTI` pin logical right as Build (`output_build_first == false`,
+//     `build_outer == false`, `probe_outer == false`) and emit
+//     `children[1]->schema` only.
+//   - `residual_condition` (optional) ALWAYS evaluates against logical
+//     `left || right` (`build || probe` when `output_build_first`, else
+//     `probe || build`).
+struct PhysicalSpatialJoinNode : PhysicalPlanNode {
+  JoinType join_type = JoinType::INNER;
+  SpatialPredKind pred_kind = SpatialPredKind::INTERSECTS;
+  std::unique_ptr<PhysicalExpr> build_geom_expr;
+  std::unique_ptr<PhysicalExpr> probe_geom_expr;
+  std::unique_ptr<PhysicalExpr> probe_radius_expr;
+  std::unique_ptr<PhysicalExpr> residual_condition;
+  bool output_build_first = true;
+
+  PhysicalSpatialJoinNode(JoinType jt, SpatialPredKind pred,
+                          std::unique_ptr<PhysicalExpr> build_geom,
+                          std::unique_ptr<PhysicalExpr> probe_geom,
+                          std::unique_ptr<PhysicalExpr> probe_radius,
+                          std::unique_ptr<PhysicalExpr> residual,
+                          bool build_first,
+                          std::vector<ColumnSchema> out_schema,
+                          std::unique_ptr<PhysicalPlanNode> build_child,
+                          std::unique_ptr<PhysicalPlanNode> probe_child)
+      : PhysicalPlanNode(PhysicalPlanKind::SPATIAL_JOIN, std::move(out_schema)),
+        join_type(jt),
+        pred_kind(pred),
+        build_geom_expr(std::move(build_geom)),
+        probe_geom_expr(std::move(probe_geom)),
+        probe_radius_expr(std::move(probe_radius)),
         residual_condition(std::move(residual)),
         output_build_first(build_first) {
     children.push_back(std::move(build_child));
@@ -1814,6 +1856,15 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
       visit(rj.build_lo_key.get());
       visit(rj.build_hi_key.get());
       visit(rj.residual_condition.get());
+      return;
+    }
+
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
+      visit(sj.build_geom_expr.get());
+      visit(sj.probe_geom_expr.get());
+      visit(sj.probe_radius_expr.get());
+      visit(sj.residual_condition.get());
       return;
     }
 

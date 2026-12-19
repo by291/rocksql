@@ -263,6 +263,22 @@ void PipelineTelemetryTable::AddSpatialIndexStats(
       records[idx].spatial_fallback_exact || fallback_exact;
 }
 
+void PipelineTelemetryTable::AddSpatialJoinStats(
+    const PhysicalPlanNode* node, uint64_t rtree_nodes_visited,
+    uint64_t bbox_candidates, uint64_t refine_rejected,
+    uint64_t prepared_hits) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].spatial_rtree_nodes_visited += rtree_nodes_visited;
+  records[idx].spatial_bbox_candidates += bbox_candidates;
+  records[idx].spatial_refine_rejected += refine_rejected;
+  records[idx].spatial_prepared_hits += prepared_hits;
+}
+
 void PipelineTelemetryTable::SetCustomNote(const PhysicalPlanNode* node,
                                            std::string note) {
   if (node == nullptr || note.empty()) {

@@ -219,6 +219,16 @@ uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
       break;
     }
 
+    case PhysicalPlanKind::SPATIAL_JOIN: {
+      const auto& j = static_cast<const PhysicalSpatialJoinNode&>(node);
+      HashMix(h, static_cast<uint64_t>(j.join_type));
+      HashMix(h, static_cast<uint64_t>(j.pred_kind));
+      HashMix(h, j.output_build_first ? 1u : 0u);
+      HashMix(h, j.probe_radius_expr != nullptr ? 1u : 0u);
+      HashMix(h, j.residual_condition != nullptr ? 1u : 0u);
+      break;
+    }
+
     case PhysicalPlanKind::NESTED_LOOP_JOIN: {
       const auto& j = static_cast<const PhysicalNestedLoopJoinNode&>(node);
       HashMix(h, static_cast<uint64_t>(j.join_type));

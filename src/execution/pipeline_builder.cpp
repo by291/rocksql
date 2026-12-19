@@ -614,6 +614,7 @@ Result<LoweredChain> BuildPipelineChain(const PhysicalPlanNode& node,
 
     case PhysicalPlanKind::HASH_JOIN:
     case PhysicalPlanKind::RANGE_JOIN:
+    case PhysicalPlanKind::SPATIAL_JOIN:
     case PhysicalPlanKind::ASOF_JOIN:
     case PhysicalPlanKind::MERGE_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:

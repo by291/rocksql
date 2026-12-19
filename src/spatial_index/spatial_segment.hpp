@@ -49,16 +49,7 @@ namespace rocksql {
 // single non-zero SRID, `-1` = mixed non-zero SRIDs) with `incoming`.
 [[nodiscard]] constexpr int32_t CombineSridSummary(int32_t current,
                                                    int32_t incoming) noexcept {
-  if (incoming == 0) {
-    return current;
-  }
-  if (current == 0) {
-    return incoming;
-  }
-  if (current == incoming) {
-    return current;
-  }
-  return -1;
+  return MergeUniformSrid(current, incoming);
 }
 
 // Returns the empty sentinel bounding box `{+inf, +inf, -inf, -inf}` which acts
