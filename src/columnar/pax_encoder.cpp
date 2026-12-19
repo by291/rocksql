@@ -583,11 +583,25 @@ template <typename PbMsg>
   *out_has_zm = pb_msg.has_spatial_zone_map();
   *out_zm = SpatialZoneMap{};
   if (!*out_has_zm) {
+    if (pb_msg.has_spatial_bbox() || pb_msg.has_spatial_empty() ||
+        pb_msg.spatial_uniform_srid() != 0) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "PAX footer: unexpected spatial metadata in {} when "
+          "has_spatial_zone_map is false",
+          label);
+    }
     return Status::Ok();
   }
 
   out_zm->has_bbox = pb_msg.has_spatial_bbox();
   out_zm->uniform_srid = pb_msg.spatial_uniform_srid();
+  if (out_zm->uniform_srid != -1 &&
+      !IsValidGeometrySrid(out_zm->uniform_srid)) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "PAX footer: invalid spatial_uniform_srid {} in {}",
+                          out_zm->uniform_srid, label);
+  }
   out_zm->has_empty = pb_msg.has_spatial_empty();
   if (out_zm->has_bbox) {
     const double min_x = pb_msg.spatial_min_x();
@@ -643,12 +657,14 @@ void ResolveMissingSpatialZoneMap(uint32_t col_id, uint32_t block_row_count,
     }
     const GeometryHeader& hdr = hdr_res.value();
     *out_null_count = 0;
-    out_zm->uniform_srid = hdr.srid;
-    if (hdr.is_empty()) {
-      out_zm->has_empty = (block_row_count > 0);
-    } else if (block_row_count > 0) {
-      out_zm->has_bbox = true;
-      out_zm->bbox = hdr.bbox;
+    if (block_row_count > 0) {
+      out_zm->uniform_srid = hdr.srid;
+      if (hdr.is_empty()) {
+        out_zm->has_empty = true;
+      } else {
+        out_zm->has_bbox = true;
+        out_zm->bbox = hdr.bbox;
+      }
     }
     *out_has_zm = true;
     return;

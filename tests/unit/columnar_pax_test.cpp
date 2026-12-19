@@ -3226,6 +3226,97 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
     EXPECT_FALSE(dec_mb.ok());
     EXPECT_EQ(dec_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
+
+  // Corrupt `spatial_uniform_srid` values (`-2`, `kMaxGeometrySrid + 1`) must
+  // be rejected on both RowGroup and Mini-Block footers.
+  const std::array<int32_t, 2> bad_srids = {{-2, kMaxGeometrySrid + 1}};
+  for (int32_t bad_srid : bad_srids) {
+    PaxSegmentFooter bad_rg = legacy_footer;
+    bad_rg.row_groups[0].columns[0].zone_map.has_spatial_zone_map = true;
+    bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.has_bbox = false;
+    bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.uniform_srid =
+        bad_srid;
+    auto enc_rg = EncodePaxFooter(bad_rg);
+    ASSERT_TRUE(enc_rg.ok());
+    auto dec_rg = DecodePaxFooter(enc_rg.value());
+    EXPECT_FALSE(dec_rg.ok());
+    EXPECT_EQ(dec_rg.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    PaxSegmentFooter bad_mb = legacy_footer;
+    bad_mb.row_groups[0].columns[0].mini_blocks[0].has_spatial_zone_map = true;
+    bad_mb.row_groups[0].columns[0].mini_blocks[0].spatial_zone_map.has_bbox =
+        false;
+    bad_mb.row_groups[0]
+        .columns[0]
+        .mini_blocks[0]
+        .spatial_zone_map.uniform_srid = bad_srid;
+    auto enc_mb = EncodePaxFooter(bad_mb);
+    ASSERT_TRUE(enc_mb.ok());
+    auto dec_mb = DecodePaxFooter(enc_mb.value());
+    EXPECT_FALSE(dec_mb.ok());
+    EXPECT_EQ(dec_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // Raw protobuf footers with `has_spatial_bbox == true` while
+  // `has_spatial_zone_map == false` must be rejected with `INTERNAL_ERROR`.
+  auto append_varint = [](std::string* dst, uint64_t v) {
+    while (v >= 0x80u) {
+      dst->push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+      v >>= 7u;
+    }
+    dst->push_back(static_cast<char>(v));
+  };
+  auto append_len_field = [&](std::string* dst, uint32_t field_num,
+                              std::string_view payload) {
+    append_varint(dst, (static_cast<uint64_t>(field_num) << 3u) | 2u);
+    append_varint(dst, payload.size());
+    dst->append(payload.data(), payload.size());
+  };
+  auto build_raw_footer = [&](std::string_view zm_bytes,
+                              std::string_view mb_bytes) {
+    std::string col_bytes;
+    append_varint(&col_bytes, (1u << 3u) | 0u);
+    append_varint(&col_bytes, 1u);
+    append_varint(&col_bytes, (2u << 3u) | 0u);
+    append_varint(&col_bytes, static_cast<uint64_t>(TypeId::GEOMETRY));
+    append_len_field(&col_bytes, 3u, zm_bytes);
+    append_len_field(&col_bytes, 4u, mb_bytes);
+
+    std::string rg_bytes;
+    append_varint(&rg_bytes, (2u << 3u) | 0u);
+    append_varint(&rg_bytes, 128u);
+    append_varint(&rg_bytes, (4u << 3u) | 0u);
+    append_varint(&rg_bytes, 128u);
+    append_len_field(&rg_bytes, 5u, col_bytes);
+
+    std::string footer_bytes;
+    append_varint(&footer_bytes, (1u << 3u) | 0u);
+    append_varint(&footer_bytes, kPaxFormatVersion);
+    append_len_field(&footer_bytes, 9u, rg_bytes);
+    return footer_bytes;
+  };
+
+  std::string mb_clean;
+  append_varint(&mb_clean, (4u << 3u) | 0u);
+  append_varint(&mb_clean, 128u);
+
+  std::string zm_unexpected_bbox;
+  append_varint(&zm_unexpected_bbox, (6u << 3u) | 0u);
+  append_varint(&zm_unexpected_bbox, 1u);
+
+  std::string mb_unexpected_bbox = mb_clean;
+  append_varint(&mb_unexpected_bbox, (9u << 3u) | 0u);
+  append_varint(&mb_unexpected_bbox, 1u);
+
+  auto dec_raw_rg =
+      DecodePaxFooter(build_raw_footer(zm_unexpected_bbox, mb_clean));
+  EXPECT_FALSE(dec_raw_rg.ok());
+  EXPECT_EQ(dec_raw_rg.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+  auto dec_raw_mb =
+      DecodePaxFooter(build_raw_footer("", mb_unexpected_bbox));
+  EXPECT_FALSE(dec_raw_mb.ok());
+  EXPECT_EQ(dec_raw_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
 
 }  // namespace

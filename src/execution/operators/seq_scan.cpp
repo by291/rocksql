@@ -684,6 +684,15 @@ constexpr std::array<SpatialPredSpec, 12> kSpatialPredTable = {{
   // Ahead of a trailing faulting conjunct we must skip pushing so
   // `NULL AND <fault>` still evaluates `<fault>`.
   if (qval.IsNull()) {
+    // `ExpressionExecutor` evaluates all `SCALAR_FUNC` arguments eagerly before
+    // invoking `eval`, so a faulting 3rd argument (e.g., `1.0 / 0.0`) still
+    // raises on non-empty tables even when `query_geom` is `NULL`.
+    if (spec->arity == 3u && radius_expr != nullptr) {
+      auto r_res = EvalScalarConstOrParamOnce(*radius_expr, exec_ctx);
+      if (!r_res.ok()) {
+        return false;
+      }
+    }
     if (has_trailing_fault) {
       return false;
     }
