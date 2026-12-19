@@ -58,6 +58,34 @@ namespace {
 
 constexpr size_t kCancelCheckStride = 1024;
 constexpr uint64_t kSpillRowOverheadEstimateBytes = 96;
+// Floor preventing initial 16-64 KiB `TupleDataCollection` data+heap slab
+// allocations from causing 1-row-per-block spill thrashing when `work_mem` is
+// `<= 512 KiB` (every non-NULL `RSG1` is >= 40B > 12B inline slot limit).
+constexpr uint64_t kSlabOverflowHardFloorBytes = 256ULL * 1024ULL;
+
+// Computes the logical byte footprint of one compact row (fixed slot width +
+// out-of-line variable-length bytes) so spill block sizing tracks real data
+// rather than initial slab capacity.
+[[nodiscard]] uint64_t EstimateCompactRowPayloadBytes(
+    const RowLayout& layout, const uint8_t* row) noexcept {
+  uint64_t bytes = layout.row_width();
+  const auto& types = layout.types();
+  for (size_t c = 0; c < types.size(); ++c) {
+    if (RowLayout::IsNull(row, c)) {
+      continue;
+    }
+    const TypeId id = types[c].id;
+    if (id == TypeId::TEXT || id == TypeId::BYTEA || id == TypeId::JSONB ||
+        id == TypeId::JSONPATH || id == TypeId::VECTOR ||
+        id == TypeId::GEOMETRY || id == TypeId::ARRAY || id == TypeId::STRUCT) {
+      const size_t len = layout.GetStringView(row, c).size();
+      if (len > CompactStringSlot::kInlineMaxBytes) {
+        bytes += static_cast<uint64_t>(len);
+      }
+    }
+  }
+  return bytes;
+}
 
 // Writes `col_count` NULL cells into `dst` columns `[dst_col_offset .. +count)`
 // at row `dst_row`.
@@ -347,6 +375,7 @@ Status SpatialJoinState::FlushResidentBuildBlock() {
   build_blocks.push_back(
       BuildBlockDesc{start_off, end_off, row_count, resident_summary});
   build_tuples->Reset();
+  resident_payload_bytes = 0;
   resident_summary = SpatialBuildSummary{};
   ClearIndex();
   return Status::Ok();
@@ -428,6 +457,7 @@ Status SpatialJoinState::SpillResidentTuplesSplitByBudget(
   }
 
   build_tuples->Reset();
+  resident_payload_bytes = 0;
   resident_summary = SpatialBuildSummary{};
   return Status::Ok();
 }
@@ -440,6 +470,7 @@ Status SpatialJoinState::LoadSpilledBuildBlock(size_t block_idx) {
 
   ClearIndex();
   build_tuples->Reset();
+  resident_payload_bytes = 0;
 
   const BuildBlockDesc& desc = build_blocks[block_idx];
   SpillStream::Reader reader =
@@ -507,6 +538,7 @@ void SpatialJoinState::Cleanup() noexcept {
   if (build_tuples != nullptr) {
     build_tuples->Reset();
   }
+  resident_payload_bytes = 0;
 
   build_matched.reset();
   build_matched_count = 0;
@@ -630,6 +662,9 @@ Result<SinkResult> SpatialJoinBuildSink::Consume(const DataChunk& chunk) {
     }
 
     (void)state_->build_tuples->AppendRowFromVectors(combined_cols_, r);
+    const uint64_t appended_row = state_->build_tuples->RowCount() - 1u;
+    state_->resident_payload_bytes += EstimateCompactRowPayloadBytes(
+        state_->build_row_layout, state_->build_tuples->RowPtr(appended_row));
 
     const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
     const uint64_t dyn_block_budget =
@@ -637,8 +672,15 @@ Result<SinkResult> SpatialJoinBuildSink::Consume(const DataChunk& chunk) {
                            state_->block_budget_bytes,
                            std::max<uint64_t>(kMinWorkMemBytes / 4, dyn_wm / 4))
                      : state_->block_budget_bytes;
-    if ((state_->tracker.UsedBytes() > dyn_block_budget ||
-         state_->tracker.ShouldSpill()) &&
+    const bool over_payload =
+        state_->resident_payload_bytes >= dyn_block_budget;
+    const bool over_hard_mem =
+        state_->tracker.UsedBytes() >
+        std::max<uint64_t>(dyn_block_budget, kSlabOverflowHardFloorBytes);
+    const bool pressure_spill =
+        state_->tracker.ShouldSpill() &&
+        state_->resident_payload_bytes >= (kMinWorkMemBytes / 4);
+    if ((over_payload || over_hard_mem || pressure_spill) &&
         state_->build_tuples->RowCount() > 0) {
       if (Status st = state_->FlushResidentBuildBlock(); !st.ok()) {
         release_refs();
@@ -807,6 +849,7 @@ void SpatialJoinProbeOp::ReleaseSpilledProbeBuffer() noexcept {
   if (probe_buf_ != nullptr) {
     probe_buf_->Reset();
   }
+  probe_buf_payload_bytes_ = 0;
   std::vector<uint8_t>().swap(probe_buf_matched_);
   if (tracked_probe_matched_bytes_ > 0 && state_ != nullptr) {
     state_->tracker.Release(tracked_probe_matched_bytes_);
@@ -1707,6 +1750,9 @@ Result<OperatorResult> SpatialJoinProbeOp::Execute(const DataChunk& input,
 
   for (size_t r = 0; r < n_rows; ++r) {
     (void)probe_buf_->AppendRowFromVectors(probe_combined_cols_, r);
+    const uint64_t appended_row = probe_buf_->RowCount() - 1u;
+    probe_buf_payload_bytes_ += EstimateCompactRowPayloadBytes(
+        probe_buf_layout_, probe_buf_->RowPtr(appended_row));
   }
 
   for (Vector& v : probe_combined_cols_) {
@@ -1729,7 +1775,15 @@ Result<OperatorResult> SpatialJoinProbeOp::Execute(const DataChunk& input,
     }
   }
 
-  if (probe_buf_->ResidentBytes() >= state_->block_budget_bytes) {
+  const uint64_t dyn_wm = state_->tracker.EffectiveWorkMemBytes();
+  const uint64_t dyn_block_budget =
+      (dyn_wm > 0) ? std::min<uint64_t>(
+                         state_->block_budget_bytes,
+                         std::max<uint64_t>(kMinWorkMemBytes / 4, dyn_wm / 4))
+                   : state_->block_budget_bytes;
+  if (probe_buf_payload_bytes_ >= dyn_block_budget ||
+      probe_buf_->ResidentBytes() >
+          std::max<uint64_t>(dyn_block_budget, kSlabOverflowHardFloorBytes)) {
     spill_probe_phase_ = SpillProbePhase::PROBING_BLOCKS;
     spill_block_idx_ = 0;
     spill_probe_row_ = 0;

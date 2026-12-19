@@ -167,6 +167,7 @@ struct SpatialJoinState {
   // Build row layout: `[build_geom (col 0, GEOMETRY), payload_cols...]`.
   RowLayout build_row_layout;
   std::unique_ptr<TupleDataCollection> build_tuples;
+  uint64_t resident_payload_bytes = 0;
 
   // Resident spatial index and auxiliary row-ID vectors (tracked in `tracker`).
   StrTree str_tree;
@@ -376,6 +377,7 @@ class SpatialJoinProbeOp final : public PhysicalOperator {
   size_t probe_buf_radius_col_ = 1;
   size_t probe_buf_payload_offset_ = 1;
   std::unique_ptr<TupleDataCollection> probe_buf_;
+  uint64_t probe_buf_payload_bytes_ = 0;
   std::vector<uint8_t> probe_buf_matched_;
   uint64_t tracked_probe_matched_bytes_ = 0;
   std::vector<Vector> probe_combined_cols_;
