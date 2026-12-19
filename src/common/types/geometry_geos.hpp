@@ -152,8 +152,10 @@ class PreparedGeometryLruCache {
   PreparedGeometryLruCache(const PreparedGeometryLruCache&) = delete;
   PreparedGeometryLruCache& operator=(const PreparedGeometryLruCache&) = delete;
 
+  // Returns a prepared handle for `key`, preparing `wkb` on cache miss. When
+  // `out_hit != nullptr`, writes `true` on LRU hit and `false` otherwise.
   [[nodiscard]] Result<std::shared_ptr<const PreparedGeometryHandle>>
-  GetOrPrepare(uint64_t key, std::string_view wkb);
+  GetOrPrepare(uint64_t key, std::string_view wkb, bool* out_hit = nullptr);
 
   void Clear() noexcept;
   [[nodiscard]] size_t size() const noexcept;

@@ -655,7 +655,11 @@ PreparedGeometryLruCache& PreparedGeometryLruCache::operator=(
     PreparedGeometryLruCache&&) noexcept = default;
 
 Result<std::shared_ptr<const PreparedGeometryHandle>>
-PreparedGeometryLruCache::GetOrPrepare(uint64_t key, std::string_view wkb) {
+PreparedGeometryLruCache::GetOrPrepare(uint64_t key, std::string_view wkb,
+                                       bool* out_hit) {
+  if (out_hit != nullptr) {
+    *out_hit = false;
+  }
   if (impl_ == nullptr) {
     impl_ = std::make_unique<Impl>(256u);
   }
@@ -667,6 +671,9 @@ PreparedGeometryLruCache::GetOrPrepare(uint64_t key, std::string_view wkb) {
   auto it = impl_->index.find(key);
   if (it != impl_->index.end()) {
     impl_->lru.splice(impl_->lru.begin(), impl_->lru, it->second);
+    if (out_hit != nullptr) {
+      *out_hit = true;
+    }
     return it->second->handle;
   }
 

@@ -451,6 +451,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/hash_join_spill.cpp
   src/execution/operators/merge_join.cpp
   src/execution/operators/range_join.cpp
+  src/execution/operators/spatial_join.cpp
   src/execution/operators/asof_join.cpp
   src/execution/operators/nested_loop_join.cpp
   src/execution/operators/index_nested_loop_join.cpp
@@ -736,6 +737,7 @@ if(BUILD_TESTING)
     tests/unit/graph_algorithms_test.cpp
     tests/unit/spatial_index_test.cpp
     tests/unit/spatial_index_scan_test.cpp
+    tests/unit/spatial_join_operator_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE

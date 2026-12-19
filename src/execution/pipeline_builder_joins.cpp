@@ -22,6 +22,7 @@
 #include "execution/aqe_safety_gates.hpp"
 #include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/operators/join_operators.hpp"
+#include "execution/operators/spatial_join.hpp"
 #include "execution/tuple_utils.hpp"
 
 namespace rocksql::pipeline_builder_detail {
@@ -204,9 +205,89 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
     }
 
     case PhysicalPlanKind::SPATIAL_JOIN: {
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "SPATIAL_JOIN lowering implemented in Task 2");
+      const auto& sj = static_cast<const PhysicalSpatialJoinNode&>(node);
+      if (sj.children.size() != 2 || sj.children[0] == nullptr ||
+          sj.children[1] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalSpatialJoinNode expected 2 children");
+      }
+      if (sj.build_geom_expr == nullptr || sj.probe_geom_expr == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalSpatialJoinNode requires non-null "
+            "build/probe geometry expressions");
+      }
+      const bool needs_radius =
+          (sj.pred_kind == SpatialPredKind::DWITHIN ||
+           sj.pred_kind == SpatialPredKind::DWITHIN_SPHERE);
+      if (needs_radius != (sj.probe_radius_expr != nullptr)) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalSpatialJoinNode radius expression "
+            "mismatch for predicate kind");
+      }
+
+      auto state =
+          std::make_shared<SpatialJoinState>(ctx.exec_ctx, ctx.telemetry, &node);
+      state->join_type = sj.join_type;
+      state->pred_kind = sj.pred_kind;
+      state->has_radius = needs_radius;
+      state->build_outer =
+          (sj.join_type == JoinType::LEFT || sj.join_type == JoinType::FULL);
+      state->probe_outer =
+          (sj.join_type == JoinType::RIGHT || sj.join_type == JoinType::FULL);
+      state->output_build_first = sj.output_build_first;
+      state->build_types = ExtractSchemaTypes(sj.children[0]->schema);
+      state->probe_types = ExtractSchemaTypes(sj.children[1]->schema);
+      state->output_types = ExtractSchemaTypes(sj.schema);
+
+      // 1. Build pipeline: materialize `children[0]` into `SpatialJoinState`.
+      size_t build_stage_idx = 0;
+      {
+        auto build_res = BuildPipelineChain(*sj.children[0], ctx);
+        if (!build_res.ok()) {
+          return build_res.status();
+        }
+        LoweredChain bc = std::move(build_res).value();
+
+        auto build_pipe = std::make_unique<Pipeline>(
+            std::move(bc.source), std::move(bc.ops),
+            std::make_unique<SpatialJoinBuildSink>(
+                state, sj.build_geom_expr->Clone(), ctx.exec_ctx),
+            bc.source_plan, std::move(bc.op_plans), &node, ctx.telemetry,
+            ctx.exec_ctx);
+        for (auto& g : bc.guards) {
+          build_pipe->AddEmptyBuildGuard(std::move(g.state), g.plan_node,
+                                         g.guarded_op_idx);
+        }
+        build_stage_idx = AppendPipelineStage(
+            ctx, std::move(build_pipe), bc.direct_deps,
+            bc.must_run_serial || PlanNodeExprsNeedSerial(&node),
+            /*is_hash_join_build=*/false);
+      }
+
+      // 2. Probe pipeline: stream `children[1]` through `SpatialJoinProbeOp`.
+      auto probe_res = BuildPipelineChain(*sj.children[1], ctx);
+      if (!probe_res.ok()) {
+        return probe_res.status();
+      }
+      LoweredChain out = std::move(probe_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+
+      AddUniqueDep(&out.direct_deps, build_stage_idx);
+      if (PlanNodeExprsNeedSerial(&node)) {
+        out.must_run_serial = true;
+      }
+
+      out.ops.push_back(std::make_unique<SpatialJoinProbeOp>(
+          std::move(state), sj.probe_geom_expr->Clone(),
+          sj.probe_radius_expr ? sj.probe_radius_expr->Clone() : nullptr,
+          sj.residual_condition ? sj.residual_condition->Clone() : nullptr,
+          ctx.exec_ctx));
+      out.op_plans.push_back(&node);
+      return out;
     }
 
     case PhysicalPlanKind::RANGE_JOIN: {
