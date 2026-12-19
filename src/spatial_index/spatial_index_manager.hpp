@@ -281,7 +281,10 @@ class SpatialIndexManager final : public SidecarEngine {
 
   [[nodiscard]] Status SyncOneIndex(const std::shared_ptr<SpatialIndex>& idx);
 
-  [[nodiscard]] Status RebuildIndexFromCurrentSnapshot(
+  // Caller MUST hold `idx->sync_mutex()` continuously (including across any
+  // preceding `DrainStreamBatchesLocked` call) so concurrent syncs cannot
+  // advance `visible_ts` past a skipped event during resync.
+  [[nodiscard]] Status RebuildIndexFromCurrentSnapshotLocked(
       const std::shared_ptr<SpatialIndex>& idx);
 
   [[nodiscard]] Status CompactOneIndex(

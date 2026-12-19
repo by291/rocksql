@@ -889,7 +889,8 @@ Status SpatialIndexManager::RecoverOnOpen() {
                    KV("index_id", item.index_entry.index_id),
                    KV("artifact_id", artifact_id), KV("err", st.message()));
           if (RegisterIndexIfLive(sidx)) {
-            if (Status rb_st = RebuildIndexFromCurrentSnapshot(sidx);
+            std::lock_guard<std::mutex> slk(sidx->sync_mutex());
+            if (Status rb_st = RebuildIndexFromCurrentSnapshotLocked(sidx);
                 !rb_st.ok()) {
               return rb_st;
             }
@@ -1346,19 +1347,15 @@ Status SpatialIndexManager::DrainStreamBatchesLocked(
   return Status::Ok();
 }
 
-Status SpatialIndexManager::RebuildIndexFromCurrentSnapshot(
+Status SpatialIndexManager::RebuildIndexFromCurrentSnapshotLocked(
     const std::shared_ptr<SpatialIndex>& idx) {
   if (idx == nullptr || catalog_ == nullptr || txn_mgr_ == nullptr ||
       idx->is_dropping()) {
     return Status::Ok();
   }
 
-  // Task 3 Lock Contract: caller MUST hold `sync_mutex()` across
+  // Caller MUST hold `idx->sync_mutex()` continuously across
   // `MarkResyncing` through `FinishResync` / `AbortResyncToEvicted`.
-  std::lock_guard<std::mutex> slk(idx->sync_mutex());
-  if (idx->is_dropping()) {
-    return Status::Ok();
-  }
 
   uint64_t resync_epoch = 0;
   if (!idx->MarkResyncing(&resync_epoch)) {
@@ -1473,20 +1470,21 @@ Status SpatialIndexManager::SyncOneIndex(
   }
 
   const uint64_t pre_poll_ts = txn_mgr_->CurrentTimestamp();
-  bool needs_resync = false;
   {
     std::lock_guard<std::mutex> slk(idx->sync_mutex());
     if (idx->is_dropping() || idx->state() != SidecarResidencyState::READY ||
         !idx->subscription().is_open()) {
       return Status::Ok();
     }
+    bool needs_resync = false;
     (void)DrainStreamBatchesLocked(cs, idx, /*min_commit_ts=*/0u,
                                    /*clear_delta_on_error=*/false,
                                    &needs_resync);
-  }
-
-  if (needs_resync) {
-    return RebuildIndexFromCurrentSnapshot(idx);
+    if (needs_resync) {
+      // Hold `sync_mutex()` continuously from drain through rebuild so no
+      // concurrent sync can advance `visible_ts` past a skipped event.
+      return RebuildIndexFromCurrentSnapshotLocked(idx);
+    }
   }
 
   if (idx->is_dropping() || idx->state() != SidecarResidencyState::READY) {

@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <numbers>
 #include <optional>
 #include <string_view>
@@ -79,6 +80,37 @@ struct BBox2D {
 
   constexpr bool operator==(const BBox2D&) const noexcept = default;
 };
+
+// Combines an accumulated SRID summary (`0` = none/unspecified-only, `> 0` =
+// single non-zero SRID, `-1` = mixed non-zero SRIDs) with `next_srid`.
+// Identical lattice across PAX ZoneMaps, `SpatialColumnStats`, `SpatialSegment`,
+// and `SpatialIndex`.
+[[nodiscard]] constexpr int32_t MergeUniformSrid(
+    int32_t current, int32_t next_srid) noexcept {
+  if (next_srid == 0) {
+    return current;
+  }
+  if (current == 0) {
+    return next_srid;
+  }
+  if (current == next_srid) {
+    return current;
+  }
+  return -1;
+}
+
+// Compact 40-byte POD spatial summary for one PAX RowGroup or 4K Mini-Block.
+// Tracks exact union MBR of non-empty geometries, homogeneous SRID across ALL
+// non-NULL geometries (including `EMPTY` rows), and `EMPTY` row presence.
+struct SpatialZoneMap {
+  BBox2D bbox{};
+  int32_t uniform_srid = 0;  // 0 = all 0/NULL; >0 = single non-zero SRID; -1 = mixed
+  bool has_bbox = false;     // true iff >= 1 non-NULL, non-EMPTY geometry exists
+  bool has_empty = false;    // true iff >= 1 non-NULL `EMPTY` geometry exists
+
+  constexpr bool operator==(const SpatialZoneMap&) const noexcept = default;
+};
+static_assert(sizeof(SpatialZoneMap) == 40);
 
 // -----------------------------------------------------------------------------
 // Axis-Aligned 2D Bounding Box Primitives
@@ -208,9 +240,11 @@ struct BBox2D {
 
   const double min_dist =
       2.0 * kWgs84MeanRadiusMeters * std::asin(std::sqrt(h));
-  // 1e-12 relative guard prevents 1-ulp FPU rounding from falsely pruning
-  // boundary-exact pairs.
-  return min_dist * (1.0 - 1e-12);
+  // Relative + absolute guards prevent 1-ulp FPU rounding on tiny gaps, and the
+  // antipodal cap protects near-antipodal pairs from exceeding Haversine.
+  constexpr double kMaxBound =
+      (std::numbers::pi - 1e-6) * kWgs84MeanRadiusMeters;
+  return std::clamp(min_dist * (1.0 - 1e-12) - 1e-7, 0.0, kMaxBound);
 }
 
 // Expands a geographic `BBox2D` (`lon in [-180, 180], lat in [-90, 90]`) by
@@ -235,8 +269,14 @@ struct BBox2D {
 
   constexpr double kRadToDeg = 180.0 / std::numbers::pi;
   constexpr double kDegToRad = std::numbers::pi / 180.0;
+  // Angular guard guarantees tiny radii (including 0 m) still split across
+  // +/-180 deg so both date-line longitude representations stay mutually
+  // reachable despite float64 ULP spacing at 180.0.
+  constexpr double kAngularGuard =
+      8.0 * std::numeric_limits<double>::epsilon() * 360.0;
   const double delta_lat =
-      (meters / kWgs84MeanRadiusMeters) * kRadToDeg * (1.0 + 1e-6);
+      (meters / kWgs84MeanRadiusMeters) * kRadToDeg * (1.0 + 1e-6) +
+      kAngularGuard;
   const double lat_min = std::max(-90.0, b.min_y - delta_lat);
   const double lat_max = std::min(90.0, b.max_y + delta_lat);
   if (lat_min <= -89.9 || lat_max >= 89.9) {

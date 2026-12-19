@@ -2699,5 +2699,148 @@ TEST(ColumnarPaxTest, DictionaryAndPlainVarlenZeroCopyDecodeEdgeCases) {
   }
 }
 
+TEST(ColumnarPaxTest, SpatialZoneMapParityGatesAndPruning) {
+  const SpatialZoneMap base_zm{
+      .bbox = BBox2D{0.0, 0.0, 10.0, 10.0},
+      .uniform_srid = 4326,
+      .has_bbox = true,
+      .has_empty = false,
+  };
+
+  PushedSpatialPredicate disjoint_sp{};
+  disjoint_sp.query_boxes[0] = BBox2D{20.0, 20.0, 30.0, 30.0};
+  disjoint_sp.box_count = 1;
+  disjoint_sp.query_srid = 4326;
+
+  // Legacy block without spatial ZoneMap metadata never passes or prunes.
+  EXPECT_FALSE(SpatialZoneMapPassesParityGates(base_zm, /*has_zm=*/false, 0,
+                                               disjoint_sp));
+  EXPECT_FALSE(
+      SpatialZoneMapCanPrune(base_zm, /*has_zm=*/false, 0, disjoint_sp));
+
+  // Trailing fault guard (`require_no_nulls`): blocks with NULLs never prune.
+  PushedSpatialPredicate no_null_sp = disjoint_sp;
+  no_null_sp.require_no_nulls = true;
+  EXPECT_FALSE(SpatialZoneMapPassesParityGates(base_zm, true, 1, no_null_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(base_zm, true, 1, no_null_sp));
+  EXPECT_TRUE(SpatialZoneMapPassesParityGates(base_zm, true, 0, no_null_sp));
+  EXPECT_TRUE(SpatialZoneMapCanPrune(base_zm, true, 0, no_null_sp));
+
+  // SRID mismatch and mixed SRID (-1) never pass parity gates or prune.
+  SpatialZoneMap srid_3857_zm = base_zm;
+  srid_3857_zm.uniform_srid = 3857;
+  EXPECT_FALSE(
+      SpatialZoneMapPassesParityGates(srid_3857_zm, true, 0, disjoint_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(srid_3857_zm, true, 0, disjoint_sp));
+
+  SpatialZoneMap mixed_zm = base_zm;
+  mixed_zm.uniform_srid = -1;
+  EXPECT_FALSE(SpatialZoneMapPassesParityGates(mixed_zm, true, 0, disjoint_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(mixed_zm, true, 0, disjoint_sp));
+
+  // Unspecified SRID (0) in block or query passes parity gates.
+  SpatialZoneMap srid_0_zm = base_zm;
+  srid_0_zm.uniform_srid = 0;
+  EXPECT_TRUE(SpatialZoneMapCanPrune(srid_0_zm, true, 0, disjoint_sp));
+
+  PushedSpatialPredicate query_srid_0_sp = disjoint_sp;
+  query_srid_0_sp.query_srid = 0;
+  EXPECT_TRUE(SpatialZoneMapCanPrune(mixed_zm, true, 0, query_srid_0_sp));
+
+  // Geographic bounds parity (`ST_DWithinSphere`).
+  PushedSpatialPredicate geo_sp = disjoint_sp;
+  geo_sp.require_geographic_bounds = true;
+  geo_sp.query_srid = 0;
+  EXPECT_TRUE(SpatialZoneMapCanPrune(base_zm, true, 0, geo_sp));
+  EXPECT_TRUE(SpatialZoneMapCanPrune(srid_0_zm, true, 0, geo_sp));
+  EXPECT_FALSE(SpatialZoneMapPassesParityGates(srid_3857_zm, true, 0, geo_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(srid_3857_zm, true, 0, geo_sp));
+  EXPECT_FALSE(SpatialZoneMapPassesParityGates(mixed_zm, true, 0, geo_sp));
+
+  SpatialZoneMap bad_lon_zm = base_zm;
+  bad_lon_zm.bbox = BBox2D{185.0, 0.0, 200.0, 10.0};
+  EXPECT_FALSE(SpatialZoneMapPassesParityGates(bad_lon_zm, true, 0, geo_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(bad_lon_zm, true, 0, geo_sp));
+
+  // Geographic bounds parity with NaN coordinate never passes.
+  SpatialZoneMap nan_lon_zm = base_zm;
+  nan_lon_zm.bbox =
+      BBox2D{std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0, 1.0};
+  EXPECT_FALSE(SpatialZoneMapPassesParityGates(nan_lon_zm, true, 0, geo_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(nan_lon_zm, true, 0, geo_sp));
+
+  // `ST_Equals(EMPTY)` guard: passes fault-parity gates (so another disjoint
+  // conjunct in the same AND can still prune), yet is NOT itself disjoint when
+  // `zm.has_empty == true`.
+  PushedSpatialPredicate eq_empty_sp{};
+  eq_empty_sp.box_count = 0;
+  eq_empty_sp.allow_empty_match = true;
+  SpatialZoneMap with_empty_zm = base_zm;
+  with_empty_zm.has_empty = true;
+  EXPECT_TRUE(
+      SpatialZoneMapPassesParityGates(with_empty_zm, true, 0, eq_empty_sp));
+  EXPECT_FALSE(SpatialZoneMapIsDisjoint(with_empty_zm, eq_empty_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(with_empty_zm, true, 0, eq_empty_sp));
+  EXPECT_TRUE(SpatialZoneMapIsDisjoint(base_zm, eq_empty_sp));
+  EXPECT_TRUE(SpatialZoneMapCanPrune(base_zm, true, 0, eq_empty_sp));
+
+  // Multi-predicate AND: `ST_Equals(g1, EMPTY)` passes parity gates even when
+  // `zm1.has_empty == true`, so a second disjoint conjunct can still prune.
+  const bool multi_and_parity =
+      SpatialZoneMapPassesParityGates(with_empty_zm, true, 0, eq_empty_sp) &&
+      SpatialZoneMapPassesParityGates(base_zm, true, 0, disjoint_sp);
+  const bool multi_and_disjoint =
+      SpatialZoneMapIsDisjoint(with_empty_zm, eq_empty_sp) ||
+      SpatialZoneMapIsDisjoint(base_zm, disjoint_sp);
+  EXPECT_TRUE(multi_and_parity && multi_and_disjoint);
+
+  // All-NULL block (`has_zm && !has_bbox && !has_empty`) prunes cleanly.
+  const SpatialZoneMap all_null_zm{};
+  EXPECT_TRUE(SpatialZoneMapCanPrune(all_null_zm, true, 128, disjoint_sp));
+  EXPECT_TRUE(SpatialZoneMapCanPrune(all_null_zm, true, 128, eq_empty_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(all_null_zm, true, 128, no_null_sp));
+
+  // Unsatisfiable predicate (`box_count == 0`, `!allow_empty_match`) prunes.
+  PushedSpatialPredicate unsat_sp{};
+  unsat_sp.box_count = 0;
+  unsat_sp.query_srid = 4326;
+  EXPECT_TRUE(SpatialZoneMapCanPrune(base_zm, true, 0, unsat_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(mixed_zm, true, 0, unsat_sp));
+
+  // Antimeridian 2-box split pruning.
+  PushedSpatialPredicate split_sp{};
+  split_sp.query_boxes[0] = BBox2D{179.0, -1.0, 180.0, 1.0};
+  split_sp.query_boxes[1] = BBox2D{-180.0, -1.0, -179.0, 1.0};
+  split_sp.box_count = 2;
+  EXPECT_TRUE(SpatialZoneMapCanPrune(base_zm, true, 0, split_sp));
+
+  SpatialZoneMap east_zm = base_zm;
+  east_zm.bbox = BBox2D{179.5, -0.5, 179.8, 0.5};
+  EXPECT_FALSE(SpatialZoneMapCanPrune(east_zm, true, 0, split_sp));
+
+  SpatialZoneMap west_zm = base_zm;
+  west_zm.bbox = BBox2D{-179.8, -0.5, -179.5, 0.5};
+  EXPECT_FALSE(SpatialZoneMapCanPrune(west_zm, true, 0, split_sp));
+
+  // Containment check (`require_block_contains_query`) for CONTAINS/COVERS.
+  PushedSpatialPredicate contains_sp{};
+  contains_sp.query_boxes[0] = BBox2D{5.0, 5.0, 12.0, 12.0};
+  contains_sp.box_count = 1;
+  contains_sp.require_block_contains_query = true;
+  EXPECT_TRUE(SpatialZoneMapCanPrune(base_zm, true, 0, contains_sp));
+
+  contains_sp.query_boxes[0] = BBox2D{0.0, 0.0, 10.0, 10.0};
+  EXPECT_FALSE(SpatialZoneMapCanPrune(base_zm, true, 0, contains_sp));
+
+  contains_sp.query_boxes[0] = BBox2D{2.0, 2.0, 8.0, 8.0};
+  EXPECT_FALSE(SpatialZoneMapCanPrune(base_zm, true, 0, contains_sp));
+
+  // Defensive: malformed box_count > 2 refuses to prune.
+  PushedSpatialPredicate bad_count_sp = disjoint_sp;
+  bad_count_sp.box_count = 3;
+  EXPECT_FALSE(SpatialZoneMapIsDisjoint(base_zm, bad_count_sp));
+  EXPECT_FALSE(SpatialZoneMapCanPrune(base_zm, true, 0, bad_count_sp));
+}
+
 }  // namespace
 }  // namespace rocksql

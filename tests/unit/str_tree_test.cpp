@@ -25,6 +25,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <numbers>
 #include <optional>
 #include <random>
 #include <type_traits>
@@ -1239,6 +1240,88 @@ TEST(StrTreeTest, KnnCursorSphericalMetricAndClipBBoxModes) {
     EXPECT_FALSE(disjoint_cur.Next(&id, &dist, &visited));
     EXPECT_EQ(visited, 0u);
   }
+}
+
+TEST(StrTreeTest, SphericalMicroHardeningDateLineAndAntipode) {
+  std::array<BBox2D, 2> out{};
+  const BBox2D east_dateline{180.0, 0.0, 180.0, 0.0};
+  const BBox2D west_dateline{-180.0, 0.0, -180.0, 0.0};
+
+  // Tiny radius (1.57e-9 m) at +/-180 deg must split into 2 boxes covering both
+  // date-line longitude representations.
+  for (double radius : {1.57e-9, 0.0}) {
+    const size_t n_east = ExpandBBoxSpherical(east_dateline, radius, &out);
+    ASSERT_EQ(n_east, 2u) << "radius=" << radius;
+    EXPECT_TRUE(BBoxOverlaps(out[0], east_dateline) ||
+                BBoxOverlaps(out[1], east_dateline));
+    EXPECT_TRUE(BBoxOverlaps(out[0], west_dateline) ||
+                BBoxOverlaps(out[1], west_dateline));
+
+    const size_t n_west = ExpandBBoxSpherical(west_dateline, radius, &out);
+    ASSERT_EQ(n_west, 2u) << "radius=" << radius;
+    EXPECT_TRUE(BBoxOverlaps(out[0], east_dateline) ||
+                BBoxOverlaps(out[1], east_dateline));
+    EXPECT_TRUE(BBoxOverlaps(out[0], west_dateline) ||
+                BBoxOverlaps(out[1], west_dateline));
+  }
+
+  // Near-antipodal and exact-antipodal bounds stay <= HaversineMeters and
+  // clamped below the antipodal singularity.
+  const double kMaxBound =
+      (std::numbers::pi - 1e-6) * kWgs84MeanRadiusMeters;
+  const BBox2D origin{0.0, 0.0, 0.0, 0.0};
+  const BBox2D antipode{180.0, 0.0, 180.0, 0.0};
+  const double antipode_lb = BBoxMinSphericalDistMeters(origin, antipode);
+  const double antipode_exact =
+      geometry_ops::HaversineMeters(0.0, 0.0, 180.0, 0.0);
+  EXPECT_LE(antipode_lb, kMaxBound);
+  EXPECT_LE(antipode_lb, antipode_exact);
+  EXPECT_GT(antipode_lb, 20000000.0);
+
+  const BBox2D near_antipode{179.9999999, 0.0, 179.9999999, 0.0};
+  const double near_lb = BBoxMinSphericalDistMeters(origin, near_antipode);
+  const double near_exact =
+      geometry_ops::HaversineMeters(0.0, 0.0, 179.9999999, 0.0);
+  EXPECT_LE(near_lb, kMaxBound);
+  EXPECT_LE(near_lb, near_exact);
+
+  // Tiny-gap pair remains non-negative and admissible.
+  const BBox2D tiny_gap{1e-12, 0.0, 1e-12, 0.0};
+  const double tiny_lb = BBoxMinSphericalDistMeters(origin, tiny_gap);
+  const double tiny_exact = geometry_ops::HaversineMeters(0.0, 0.0, 1e-12, 0.0);
+  EXPECT_GE(tiny_lb, 0.0);
+  EXPECT_LE(tiny_lb, tiny_exact);
+}
+
+TEST(StrTreeTest, MergeUniformSridLatticeAndSpatialZoneMapLayout) {
+  static_assert(sizeof(SpatialZoneMap) == 40);
+  static_assert(MergeUniformSrid(0, 0) == 0);
+  static_assert(MergeUniformSrid(0, 4326) == 4326);
+  static_assert(MergeUniformSrid(4326, 0) == 4326);
+  static_assert(MergeUniformSrid(4326, 4326) == 4326);
+  static_assert(MergeUniformSrid(4326, 3857) == -1);
+  static_assert(MergeUniformSrid(-1, 4326) == -1);
+
+  EXPECT_EQ(MergeUniformSrid(0, 0), 0);
+  EXPECT_EQ(MergeUniformSrid(0, 4326), 4326);
+  EXPECT_EQ(MergeUniformSrid(4326, 0), 4326);
+  EXPECT_EQ(MergeUniformSrid(4326, 4326), 4326);
+  EXPECT_EQ(MergeUniformSrid(4326, 3857), -1);
+  EXPECT_EQ(MergeUniformSrid(-1, 4326), -1);
+  EXPECT_EQ(MergeUniformSrid(-1, 0), -1);
+  EXPECT_EQ(MergeUniformSrid(0, -1), -1);
+  EXPECT_EQ(MergeUniformSrid(4326, -1), -1);
+  EXPECT_EQ(MergeUniformSrid(-1, -1), -1);
+
+  SpatialZoneMap a{};
+  a.bbox = BBox2D{1.0, 2.0, 3.0, 4.0};
+  a.uniform_srid = 4326;
+  a.has_bbox = true;
+  a.has_empty = false;
+  SpatialZoneMap b = a;
+  EXPECT_EQ(a, b);
+  b.has_empty = true;
+  EXPECT_NE(a, b);
 }
 
 }  // namespace
