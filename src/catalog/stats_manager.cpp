@@ -72,12 +72,96 @@ void WidenPkBounds(const std::string& src_min, const std::string& src_max,
   }
 }
 
+// Returns true iff refreshed `next` spatial grid statistics differ materially
+// from `prev` (SRID change, empty/non-empty toggle, geographic bounds validity
+// toggle, >= 20% extent shift, grid dimension change, or >= 0.25 normalized L1
+// cell-distribution shift).
+[[nodiscard]] bool SpatialStatsChangedMaterially(
+    const SpatialColumnStats& prev, const SpatialColumnStats& next) noexcept {
+  if (prev.uniform_srid != next.uniform_srid ||
+      (prev.sampled_non_empty == 0u) != (next.sampled_non_empty == 0u) ||
+      (prev.sampled_empty == 0u) != (next.sampled_empty == 0u)) {
+    return true;
+  }
+
+  if (prev.sampled_non_empty == 0u) {
+    return false;
+  }
+
+  auto is_geo_valid = [](const BBox2D& b) noexcept {
+    return b.min_x >= -180.0 && b.max_x <= 180.0 && b.min_y >= -90.0 &&
+           b.max_y <= 90.0;
+  };
+  if (is_geo_valid(prev.observed_extent) !=
+      is_geo_valid(next.observed_extent)) {
+    return true;
+  }
+
+  if (prev.grid_nx != next.grid_nx || prev.grid_ny != next.grid_ny ||
+      prev.cell_counts.size() != next.cell_counts.size()) {
+    return true;
+  }
+
+  auto extent_shifted = [](const BBox2D& a, const BBox2D& b) noexcept {
+    const double span_x = std::max(a.max_x - a.min_x, b.max_x - b.min_x);
+    const double span_y = std::max(a.max_y - a.min_y, b.max_y - b.min_y);
+    const double dx =
+        std::max(std::abs(a.min_x - b.min_x), std::abs(a.max_x - b.max_x));
+    const double dy =
+        std::max(std::abs(a.min_y - b.min_y), std::abs(a.max_y - b.max_y));
+    if (span_x > 0.0) {
+      if (dx >= 0.20 * span_x) {
+        return true;
+      }
+    } else if (dx > 0.0) {
+      return true;
+    }
+    if (span_y > 0.0) {
+      if (dy >= 0.20 * span_y) {
+        return true;
+      }
+    } else if (dy > 0.0) {
+      return true;
+    }
+    return false;
+  };
+
+  if (extent_shifted(prev.observed_extent, next.observed_extent) ||
+      extent_shifted(prev.grid_extent, next.grid_extent)) {
+    return true;
+  }
+
+  double prev_sum = 0.0;
+  double next_sum = 0.0;
+  for (size_t i = 0; i < prev.cell_counts.size(); ++i) {
+    prev_sum += static_cast<double>(prev.cell_counts[i]);
+    next_sum += static_cast<double>(next.cell_counts[i]);
+  }
+  if ((prev_sum > 0.0) != (next_sum > 0.0)) {
+    return true;
+  }
+  if (prev_sum > 0.0) {
+    double l1 = 0.0;
+    for (size_t i = 0; i < prev.cell_counts.size(); ++i) {
+      const double p_norm = static_cast<double>(prev.cell_counts[i]) / prev_sum;
+      const double n_norm = static_cast<double>(next.cell_counts[i]) / next_sum;
+      l1 += std::abs(p_norm - n_norm);
+    }
+    if (l1 >= 0.25) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 // Returns true iff refreshed `next` statistics differ materially from `prev`
 // (row count crossed `0` or shifted by `>= 20%`, column/extended-stats count
-// changed, any column NDV shifted by `>= 2x`, or MCV presence / top-1
-// frequency shifted by `>= 0.05`). Used by `AUTO-ANALYZE` (`force_bump_version
-// = false`) to avoid invalidating prepared statement caches on steady-state
-// OLTP updates while still triggering replans on real data-skew shifts.
+// changed, any column NDV shifted by `>= 2x`, MCV presence / top-1 frequency
+// shifted by `>= 0.05`, or spatial grid stats drifted materially). Used by
+// `AUTO-ANALYZE` (`force_bump_version = false`) to avoid invalidating prepared
+// statement caches on steady-state OLTP updates while still triggering replans
+// on real data-skew shifts.
 [[nodiscard]] bool TableStatsChangedMaterially(
     const TableStats& prev, const TableStats& next) noexcept {
   if ((prev.row_count == 0) != (next.row_count == 0)) {
@@ -119,6 +203,15 @@ void WidenPkBounds(const std::string& src_min, const std::string& src_max,
     const double next_top_mcv =
         matched->mcv.empty() ? 0.0 : matched->mcv[0].freq;
     if (std::abs(prev_top_mcv - next_top_mcv) >= 0.05) {
+      return true;
+    }
+
+    if (p.spatial_stats.has_value() != matched->spatial_stats.has_value()) {
+      return true;
+    }
+    if (p.spatial_stats.has_value() &&
+        SpatialStatsChangedMaterially(*p.spatial_stats,
+                                      *matched->spatial_stats)) {
       return true;
     }
   }

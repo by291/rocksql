@@ -1692,6 +1692,44 @@ Status ValidateAndNormalizeSingleColumnStats(const ColumnStats& cs,
     }
   }
 
+  if (clean_cs.spatial_stats.has_value()) {
+    const SpatialColumnStats& ss = *clean_cs.spatial_stats;
+    auto valid_bbox = [](const BBox2D& b) noexcept {
+      return std::isfinite(b.min_x) && std::isfinite(b.min_y) &&
+             std::isfinite(b.max_x) && std::isfinite(b.max_y) &&
+             b.min_x <= b.max_x && b.min_y <= b.max_y;
+    };
+    bool ok = (col.type.id == TypeId::GEOMETRY) &&
+              (ss.uniform_srid == -1 || IsValidGeometrySrid(ss.uniform_srid));
+    if (ok && ss.sampled_non_empty == 0u) {
+      ok = (ss.grid_nx == 0u && ss.grid_ny == 0u && ss.cell_counts.empty() &&
+            ss.avg_bbox_width == 0.0 && ss.avg_bbox_height == 0.0);
+    } else if (ok) {
+      ok = valid_bbox(ss.grid_extent) && valid_bbox(ss.observed_extent) &&
+           ss.grid_nx >= 1u && ss.grid_nx <= kMaxSpatialGridDim &&
+           ss.grid_ny >= 1u && ss.grid_ny <= kMaxSpatialGridDim &&
+           ss.cell_counts.size() ==
+               static_cast<size_t>(ss.grid_nx) *
+                   static_cast<size_t>(ss.grid_ny) &&
+           std::isfinite(ss.avg_bbox_width) && ss.avg_bbox_width >= 0.0 &&
+           std::isfinite(ss.avg_bbox_height) && ss.avg_bbox_height >= 0.0;
+      if (ok) {
+        for (float c : ss.cell_counts) {
+          if (!std::isfinite(c) || c < 0.0f) {
+            ok = false;
+            break;
+          }
+        }
+      }
+    }
+    if (!ok) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid spatial_stats metadata for column '" + col.name +
+              "'");
+    }
+  }
+
   *out_clean = std::move(clean_cs);
   return Status::Ok();
 }
@@ -1732,6 +1770,28 @@ void WriteColumnStatsPb(const ColumnStats& cs, pb::ColumnStatsPb* cs_pb) {
       pf_pb->set_path_hash(pf.path_hash);
       pf_pb->set_freq(pf.freq);
     }
+  }
+  if (cs.spatial_stats.has_value()) {
+    const SpatialColumnStats& ss = *cs.spatial_stats;
+    pb::SpatialColumnStatsPb* s_pb = cs_pb->mutable_spatial_stats();
+    s_pb->set_sampled_non_empty(ss.sampled_non_empty);
+    s_pb->set_sampled_empty(ss.sampled_empty);
+    s_pb->set_extent_min_x(ss.grid_extent.min_x);
+    s_pb->set_extent_min_y(ss.grid_extent.min_y);
+    s_pb->set_extent_max_x(ss.grid_extent.max_x);
+    s_pb->set_extent_max_y(ss.grid_extent.max_y);
+    s_pb->set_observed_min_x(ss.observed_extent.min_x);
+    s_pb->set_observed_min_y(ss.observed_extent.min_y);
+    s_pb->set_observed_max_x(ss.observed_extent.max_x);
+    s_pb->set_observed_max_y(ss.observed_extent.max_y);
+    s_pb->set_grid_nx(ss.grid_nx);
+    s_pb->set_grid_ny(ss.grid_ny);
+    for (float c : ss.cell_counts) {
+      s_pb->add_cell_counts(c);
+    }
+    s_pb->set_avg_bbox_width(ss.avg_bbox_width);
+    s_pb->set_avg_bbox_height(ss.avg_bbox_height);
+    s_pb->set_uniform_srid(ss.uniform_srid);
   }
 }
 
@@ -1800,6 +1860,34 @@ Result<ColumnStats> ReadColumnStatsPb(const pb::ColumnStatsPb& cs_pb,
       js.top_path_vals.push_back(JsonbPathValFreq{pf.path_hash(), pf.freq()});
     }
     cs.jsonb_stats = std::move(js);
+  }
+
+  if (cs_pb.has_spatial_stats()) {
+    const pb::SpatialColumnStatsPb& s_pb = cs_pb.spatial_stats();
+    constexpr int kMaxSpatialCells =
+        static_cast<int>(kMaxSpatialGridDim * kMaxSpatialGridDim);
+    // Reject oversized cell arrays before allocating to guard against corrupt
+    // payloads triggering excessive memory allocation on startup.
+    if (s_pb.cell_counts_size() > kMaxSpatialCells) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: spatial_stats cell_counts exceeds maximum for column '" +
+              col.name + "'");
+    }
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = s_pb.sampled_non_empty();
+    ss.sampled_empty = s_pb.sampled_empty();
+    ss.grid_extent = BBox2D{s_pb.extent_min_x(), s_pb.extent_min_y(),
+                            s_pb.extent_max_x(), s_pb.extent_max_y()};
+    ss.observed_extent = BBox2D{s_pb.observed_min_x(), s_pb.observed_min_y(),
+                                s_pb.observed_max_x(), s_pb.observed_max_y()};
+    ss.grid_nx = s_pb.grid_nx();
+    ss.grid_ny = s_pb.grid_ny();
+    ss.cell_counts.assign(s_pb.cell_counts().begin(), s_pb.cell_counts().end());
+    ss.avg_bbox_width = s_pb.avg_bbox_width();
+    ss.avg_bbox_height = s_pb.avg_bbox_height();
+    ss.uniform_srid = s_pb.uniform_srid();
+    cs.spatial_stats = std::move(ss);
   }
 
   return cs;

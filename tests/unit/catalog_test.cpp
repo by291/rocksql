@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <string>
 #include <thread>
 #include <unordered_set>
@@ -27,6 +28,7 @@
 #include "catalog/table_row_codec.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/obs/session_activity.hpp"
+#include "common/types/geometry_types.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
@@ -3717,4 +3719,325 @@ TEST(CatalogTest, GraphIndexSpecDescriptorCodecAndExtraColHooks) {
   ASSERT_EQ(dec_drop.value().retired_sidecars.size(), 1u);
   EXPECT_EQ(dec_drop.value().retired_sidecars[0],
             (RetiredSidecarArtifact{SidecarKind::GRAPH_INDEX, 999}));
+}
+
+TEST(CatalogTest, SpatialColumnStatsProtoRoundTripAndValidation) {
+  TableCatalogEntry tbl;
+  tbl.table_id = 42;
+  tbl.schema_name = "public";
+  tbl.table_name = "spatial_meta";
+  tbl.schema_version = 1;
+  tbl.columns = {
+      ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{2, "geom", LogicalType{TypeId::GEOMETRY}, true},
+      ColumnDef{3, "note", LogicalType{TypeId::TEXT}, true},
+  };
+  tbl.pk_col_indices = {0};
+
+  auto make_valid_stats = [&]() {
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 120;
+    ss.sampled_empty = 5;
+    ss.grid_extent = BBox2D{10.0, 20.0, 30.0, 40.0};
+    ss.observed_extent = BBox2D{0.0, 0.0, 50.0, 60.0};
+    ss.grid_nx = 2;
+    ss.grid_ny = 3;
+    ss.cell_counts = {10.0f, 20.0f, 30.0f, 15.0f, 25.0f, 20.0f};
+    ss.avg_bbox_width = 1.5;
+    ss.avg_bbox_height = 2.5;
+    ss.uniform_srid = 4326;
+
+    ColumnStats geom_cs;
+    geom_cs.col_id = 2;
+    geom_cs.null_frac = 0.1;
+    geom_cs.ndv = 100;
+    geom_cs.avg_width = 61;
+    geom_cs.spatial_stats = ss;
+
+    TableStats ts;
+    ts.table_id = tbl.table_id;
+    ts.row_count = 139;
+    ts.column_stats.push_back(geom_cs);
+    return ts;
+  };
+
+  // Valid round-trip (non-empty grid).
+  const TableStats valid = make_valid_stats();
+  auto raw_valid = catalog_detail::SerializeTableStatsProto(valid);
+  ASSERT_TRUE(raw_valid.ok()) << raw_valid.status().message();
+  auto dec_valid =
+      catalog_detail::DeserializeTableStatsProto(raw_valid.value(), tbl);
+  ASSERT_TRUE(dec_valid.ok()) << dec_valid.status().message();
+  ASSERT_EQ(dec_valid.value().column_stats.size(), 1u);
+  EXPECT_EQ(dec_valid.value().column_stats[0].spatial_stats,
+            valid.column_stats[0].spatial_stats);
+  EXPECT_EQ(dec_valid.value().column_stats[0], valid.column_stats[0]);
+
+  // `ColumnStats::operator==` must include `spatial_stats`.
+  ColumnStats mutated_cs = valid.column_stats[0];
+  mutated_cs.spatial_stats->uniform_srid = 3857;
+  EXPECT_NE(mutated_cs, valid.column_stats[0]);
+
+  // Valid round-trip (all-EMPTY geometry column: `sampled_non_empty == 0`).
+  {
+    TableStats empty_ts = make_valid_stats();
+    SpatialColumnStats empty_ss;
+    empty_ss.sampled_non_empty = 0;
+    empty_ss.sampled_empty = 7;
+    empty_ss.uniform_srid = 4326;
+    empty_ts.column_stats[0].spatial_stats = empty_ss;
+    auto raw = catalog_detail::SerializeTableStatsProto(empty_ts);
+    ASSERT_TRUE(raw.ok());
+    auto dec = catalog_detail::DeserializeTableStatsProto(raw.value(), tbl);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value().column_stats[0].spatial_stats, empty_ss);
+  }
+
+  auto expect_rejected = [&](const TableStats& bad, const char* label) {
+    auto raw = catalog_detail::SerializeTableStatsProto(bad);
+    ASSERT_TRUE(raw.ok()) << label;
+    auto dec = catalog_detail::DeserializeTableStatsProto(raw.value(), tbl);
+    EXPECT_FALSE(dec.ok()) << label;
+    EXPECT_EQ(dec.status().sql_state(), SqlState::INTERNAL_ERROR) << label;
+  };
+
+  // Non-geometry column with spatial_stats.
+  {
+    TableStats bad;
+    bad.table_id = tbl.table_id;
+    bad.row_count = 10;
+    ColumnStats note_cs;
+    note_cs.col_id = 3;
+    note_cs.spatial_stats = valid.column_stats[0].spatial_stats;
+    bad.column_stats.push_back(note_cs);
+    expect_rejected(bad, "spatial_stats on TEXT column");
+  }
+
+  // Invalid SRID values.
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->uniform_srid = -2;
+    expect_rejected(bad, "uniform_srid = -2");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->uniform_srid = kMaxGeometrySrid + 1;
+    expect_rejected(bad, "uniform_srid out of range");
+  }
+
+  // Non-empty grid metadata when `sampled_non_empty == 0`.
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->sampled_non_empty = 0;
+    expect_rejected(bad, "zero sampled_non_empty with grid");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    auto& ss = *bad.column_stats[0].spatial_stats;
+    ss.sampled_non_empty = 0;
+    ss.grid_nx = 0;
+    ss.grid_ny = 0;
+    ss.cell_counts.clear();
+    expect_rejected(bad, "zero sampled_non_empty with non-zero avg_bbox_width");
+  }
+
+  // NaN and inverted extents.
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->grid_extent.min_x =
+        std::numeric_limits<double>::quiet_NaN();
+    expect_rejected(bad, "NaN grid_extent");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->grid_extent.min_x = 100.0;
+    expect_rejected(bad, "inverted grid_extent");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->observed_extent.min_y = 100.0;
+    expect_rejected(bad, "inverted observed_extent");
+  }
+
+  // Out-of-range grid dimensions & mismatched cell_counts length.
+  {
+    TableStats bad = make_valid_stats();
+    auto& ss = *bad.column_stats[0].spatial_stats;
+    ss.grid_nx = kMaxSpatialGridDim + 1;
+    ss.grid_ny = 1;
+    ss.cell_counts.assign(ss.grid_nx, 1.0f);
+    expect_rejected(bad, "grid_nx > kMaxSpatialGridDim");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    auto& ss = *bad.column_stats[0].spatial_stats;
+    ss.grid_nx = 1;
+    ss.grid_ny = kMaxSpatialGridDim + 1;
+    ss.cell_counts.assign(ss.grid_ny, 1.0f);
+    expect_rejected(bad, "grid_ny > kMaxSpatialGridDim");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->cell_counts.pop_back();
+    expect_rejected(bad, "cell_counts size mismatch");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->cell_counts.assign(
+        kMaxSpatialGridDim * kMaxSpatialGridDim + 1u, 1.0f);
+    expect_rejected(bad, "oversized cell_counts");
+  }
+
+  // Negative / non-finite cell counts and avg bbox dims.
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->cell_counts[0] = -0.5f;
+    expect_rejected(bad, "negative cell_count");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->cell_counts[0] =
+        std::numeric_limits<float>::quiet_NaN();
+    expect_rejected(bad, "NaN cell_count");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->avg_bbox_width = -1.0;
+    expect_rejected(bad, "negative avg_bbox_width");
+  }
+  {
+    TableStats bad = make_valid_stats();
+    bad.column_stats[0].spatial_stats->avg_bbox_height =
+        std::numeric_limits<double>::infinity();
+    expect_rejected(bad, "infinite avg_bbox_height");
+  }
+}
+
+TEST(CatalogTest, SpatialStatsMaterialChangeDetection) {
+  auto tmp = FreshTestDir("rocksql_catalog_spatial_mat_diff_test");
+  {
+    auto eng = RocksEngine::Open(tmp.string()).value();
+    auto cat = Catalog::Load(eng.get(), true).value();
+
+    CreateTableRequest req;
+    req.table_name = "geo_mat";
+    req.columns = {
+        {0, "id", {TypeId::INT4}, false},
+        {1, "geom", {TypeId::GEOMETRY}, true},
+    };
+    req.pk_column_names = {"id"};
+    auto tbl_res = test_helpers::TestCreateTable(cat.get(), eng.get(), req);
+    ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+    const uint32_t tid = tbl_res.value()->table_id;
+    const uint32_t geom_cid = tbl_res.value()->columns[1].col_id;
+
+    auto make_stats = [&](const SpatialColumnStats& ss) {
+      TableStats ts;
+      ts.table_id = tid;
+      ts.row_count = 100;
+      ColumnStats cs;
+      cs.col_id = geom_cid;
+      cs.ndv = 100;
+      cs.spatial_stats = ss;
+      ts.column_stats.push_back(cs);
+      return ts;
+    };
+
+    SpatialColumnStats base;
+    base.sampled_non_empty = 100;
+    base.sampled_empty = 0;
+    base.grid_extent = BBox2D{0.0, 0.0, 10.0, 10.0};
+    base.observed_extent = BBox2D{0.0, 0.0, 10.0, 10.0};
+    base.grid_nx = 2;
+    base.grid_ny = 2;
+    base.cell_counts = {25.0f, 25.0f, 25.0f, 25.0f};
+    base.uniform_srid = 4326;
+
+    // 1. Presence toggle: nullopt -> populated bumps version.
+    {
+      TableStats no_spatial = make_stats(base);
+      no_spatial.column_stats[0].spatial_stats.reset();
+      ASSERT_TRUE(cat->UpdateTableStats(no_spatial, 0, false).ok());
+    }
+    uint64_t ver = cat->GetTableStatsVersion(tid);
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(base), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+    ver = cat->GetTableStatsVersion(tid);
+
+    // 2. Identical stats and minor noise (< 20% extent shift, L1 < 0.25) do NOT
+    //    bump version.
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(base), 0, false).ok());
+    EXPECT_EQ(cat->GetTableStatsVersion(tid), ver);
+
+    SpatialColumnStats noisy = base;
+    noisy.grid_extent = BBox2D{0.5, 0.0, 10.5, 10.0};
+    noisy.observed_extent = BBox2D{0.5, 0.0, 10.5, 10.0};
+    noisy.cell_counts = {28.0f, 22.0f, 25.0f, 25.0f};  // L1 = 0.06
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(noisy), 0, false).ok());
+    EXPECT_EQ(cat->GetTableStatsVersion(tid), ver);
+
+    // 3. SRID change bumps version.
+    SpatialColumnStats srid_chg = base;
+    srid_chg.uniform_srid = 3857;
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(srid_chg), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+
+    // Reset baseline cleanly for independent checks.
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(base), 0, true).ok());
+    ver = cat->GetTableStatsVersion(tid);
+
+    // 4. `sampled_empty == 0` toggle bumps version.
+    SpatialColumnStats empty_chg = base;
+    empty_chg.sampled_empty = 1;
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(empty_chg), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+
+    // 5. Geographic validity toggle (`observed_extent` crossing +180) bumps
+    //    version even when extent shift is < 20% of span.
+    SpatialColumnStats geo_base = base;
+    geo_base.grid_extent = BBox2D{170.0, 0.0, 179.0, 10.0};
+    geo_base.observed_extent = BBox2D{170.0, 0.0, 179.0, 10.0};
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(geo_base), 0, true).ok());
+    ver = cat->GetTableStatsVersion(tid);
+    SpatialColumnStats geo_oob = geo_base;
+    geo_oob.observed_extent = BBox2D{170.0, 0.0, 180.5, 10.0};
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(geo_oob), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+
+    // 6. `>= 20%` grid_extent shift bumps version.
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(base), 0, true).ok());
+    ver = cat->GetTableStatsVersion(tid);
+    SpatialColumnStats shift_grid = base;
+    shift_grid.grid_extent = BBox2D{2.5, 0.0, 12.5, 10.0};
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(shift_grid), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+
+    // 7. Normalized L1 density shift >= 0.25 bumps version.
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(base), 0, true).ok());
+    ver = cat->GetTableStatsVersion(tid);
+    SpatialColumnStats skew = base;
+    skew.cell_counts = {40.0f, 10.0f, 25.0f, 25.0f};  // L1 = 0.30
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(skew), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+
+    // 8. Grid dimension change bumps version.
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(base), 0, true).ok());
+    ver = cat->GetTableStatsVersion(tid);
+    SpatialColumnStats dim_chg = base;
+    dim_chg.grid_nx = 4;
+    dim_chg.grid_ny = 1;
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(dim_chg), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+
+    // 9. `sampled_non_empty == 0` toggle bumps version.
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(base), 0, true).ok());
+    ver = cat->GetTableStatsVersion(tid);
+    SpatialColumnStats all_empty;
+    all_empty.sampled_non_empty = 0;
+    all_empty.sampled_empty = 100;
+    all_empty.uniform_srid = 4326;
+    ASSERT_TRUE(cat->UpdateTableStats(make_stats(all_empty), 0, false).ok());
+    EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
+  }
+  std::filesystem::remove_all(tmp);
 }

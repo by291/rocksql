@@ -38,6 +38,7 @@
 
 #include "common/base/index_enums.hpp"
 #include "common/base/sql_enums.hpp"
+#include "common/types/geometry_types.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "storage/key_codec.hpp"
@@ -1147,6 +1148,28 @@ struct JsonbColumnStats {
   bool operator==(const JsonbColumnStats&) const = default;
 };
 
+// Default and maximum per-axis 2D histogram grid dimensions for `GEOMETRY`.
+inline constexpr uint32_t kDefaultSpatialGridNx = 16;
+inline constexpr uint32_t kDefaultSpatialGridNy = 16;
+inline constexpr uint32_t kMaxSpatialGridDim = 32;
+
+// Compact 2D spatial grid histogram statistics (~1 KiB for 16x16) collected
+// during `ANALYZE` / `AUTO-ANALYZE` for `TypeId::GEOMETRY` columns.
+struct SpatialColumnStats {
+  uint64_t sampled_non_empty = 0;
+  uint64_t sampled_empty = 0;
+  BBox2D grid_extent{};      // Outlier-clamped (1%..99%) extent spanned by grid
+  BBox2D observed_extent{};  // Raw union extent of all sampled non-empty rows
+  uint32_t grid_nx = 0;
+  uint32_t grid_ny = 0;
+  std::vector<float> cell_counts;  // Row-major `[iy * grid_nx + ix]`
+  double avg_bbox_width = 0.0;
+  double avg_bbox_height = 0.0;
+  int32_t uniform_srid = 0;
+
+  bool operator==(const SpatialColumnStats&) const = default;
+};
+
 // Per-column optimizer statistics collected by `ANALYZE` and persisted under
 // `cf_meta["stats:<table_id>"]`.
 struct ColumnStats {
@@ -1173,6 +1196,11 @@ struct ColumnStats {
   // Optional structural JSONB statistics populated by `ANALYZE` on
   // `TypeId::JSONB` columns (`std::nullopt` for non-JSONB or unanalyzed cols).
   std::optional<JsonbColumnStats> jsonb_stats;
+
+  // Optional 2D spatial grid histogram statistics populated by `ANALYZE` on
+  // `TypeId::GEOMETRY` columns (`std::nullopt` for non-geometry or unanalyzed
+  // cols).
+  std::optional<SpatialColumnStats> spatial_stats;
 
   // Non-persisted canonical `KeyCodec::EncodeValueAsc` byte caches aligned 1:1
   // with `mcv`, `histogram_bounds`, `min_val`, and `max_val`. Populated once
@@ -1226,7 +1254,7 @@ struct ColumnStats {
     return col_id == o.col_id && null_frac == o.null_frac && ndv == o.ndv &&
            min_val == o.min_val && max_val == o.max_val && mcv == o.mcv &&
            histogram_bounds == o.histogram_bounds && avg_width == o.avg_width &&
-           jsonb_stats == o.jsonb_stats;
+           jsonb_stats == o.jsonb_stats && spatial_stats == o.spatial_stats;
   }
 };
 

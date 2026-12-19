@@ -496,6 +496,26 @@ message JsonbColumnStatsPb {
   repeated JsonbPathValFreqPb top_path_vals = 6;
 }
 
+// Compact 2D spatial grid histogram statistics persisted on `ColumnStatsPb`.
+message SpatialColumnStatsPb {
+  uint64 sampled_non_empty = 1;
+  double extent_min_x = 2;
+  double extent_min_y = 3;
+  double extent_max_x = 4;
+  double extent_max_y = 5;
+  uint32 grid_nx = 6;
+  uint32 grid_ny = 7;
+  repeated float cell_counts = 8;
+  double avg_bbox_width = 9;
+  double avg_bbox_height = 10;
+  double observed_min_x = 11;
+  double observed_min_y = 12;
+  double observed_max_x = 13;
+  double observed_max_y = 14;
+  int32 uniform_srid = 15;
+  uint64 sampled_empty = 16;
+}
+
 // Single-column optimizer statistics computed by `ANALYZE` / `AUTO-ANALYZE`.
 message ColumnStatsPb {
   uint32 col_id = 1;
@@ -507,6 +527,7 @@ message ColumnStatsPb {
   repeated StatValuePb histogram_bounds = 7;
   int32 avg_width = 8;
   JsonbColumnStatsPb jsonb_stats = 9;
+  SpatialColumnStatsPb spatial_stats = 10;
 }
 
 // Multi-column distinct-count estimate (`CREATE STATISTICS (ndistinct)`).

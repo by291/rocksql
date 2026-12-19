@@ -19,6 +19,8 @@
 #include "catalog/catalog_codec.hpp"
 #include "catalog/stats_manager.hpp"
 #include "catalog_test_helpers.hpp"
+#include "common/types/geometry_codec.hpp"
+#include "execution/stats/spatial_stats_collector.hpp"
 #include "execution/stats/stats_analyzer.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -1773,6 +1775,276 @@ TEST(StatsAnalyzeTest,
     ASSERT_EQ(hist_alter_res.value()[0].rows.size(), 1u);
     EXPECT_EQ(hist_alter_res.value()[0].rows[0][0].GetInt8(), 15);
     ASSERT_TRUE(s1->Execute("COMMIT").ok());
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest, AnalyzeGeometryBuildsSpatialGridAndSkips1DStats) {
+  auto tmp = FreshTestDir("rocksql_spatial_analyze_grid_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  uint32_t tid = 0;
+
+  auto check_stats = [](const TableStats& st) {
+    EXPECT_EQ(st.row_count, 210u);
+    ASSERT_EQ(st.column_stats.size(), 2u);
+    const ColumnStats& gcs = st.column_stats[1];
+
+    // 1D MCV / histogram / min / max must be skipped on `GEOMETRY`.
+    EXPECT_TRUE(gcs.mcv.empty());
+    EXPECT_TRUE(gcs.histogram_bounds.empty());
+    EXPECT_FALSE(gcs.min_val.has_value());
+    EXPECT_FALSE(gcs.max_val.has_value());
+
+    // Basic scalar summaries (`null_frac`, `avg_width`, `ndv`) still collected.
+    EXPECT_NEAR(gcs.null_frac, 4.0 / 210.0, 1e-6);
+    EXPECT_GT(gcs.avg_width, 0);
+    EXPECT_GT(gcs.ndv, 1u);
+
+    // 2D spatial grid histogram assertions.
+    ASSERT_TRUE(gcs.spatial_stats.has_value());
+    const SpatialColumnStats& ss = *gcs.spatial_stats;
+    EXPECT_EQ(ss.sampled_non_empty, 201u);
+    EXPECT_EQ(ss.sampled_empty, 5u);
+    EXPECT_EQ(ss.uniform_srid, 4326);
+    EXPECT_EQ(ss.grid_nx, 16u);
+    EXPECT_EQ(ss.grid_ny, 16u);
+    ASSERT_EQ(ss.cell_counts.size(), 256u);
+
+    double total_mass = 0.0;
+    for (float c : ss.cell_counts) {
+      EXPECT_GE(c, 0.0f);
+      total_mass += static_cast<double>(c);
+    }
+    EXPECT_NEAR(total_mass, static_cast<double>(ss.sampled_non_empty), 1e-2);
+
+    // Raw `observed_extent` must include `(0, 0)` outlier and cluster max.
+    EXPECT_LE(ss.observed_extent.min_x, 0.0);
+    EXPECT_LE(ss.observed_extent.min_y, 0.0);
+    EXPECT_GE(ss.observed_extent.max_x, 20.0);
+    EXPECT_GE(ss.observed_extent.max_y, 40.0);
+
+    // 1%-99% clamped `grid_extent` must exclude the single `(0, 0)` outlier.
+    EXPECT_GT(ss.grid_extent.min_x, 5.0);
+    EXPECT_GT(ss.grid_extent.min_y, 20.0);
+
+    EXPECT_GT(ss.avg_bbox_width, 0.0);
+    EXPECT_GT(ss.avg_bbox_height, 0.0);
+  };
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE places (id INT PRIMARY KEY, geom GEOMETRY)")
+            .ok());
+
+    // 180 clustered points in `[10.0, 20.0] x [30.0, 40.0]`, SRID=4326.
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO places "
+                   "SELECT g, ST_SetSRID(ST_MakePoint("
+                   "  10.0 + (g % 18) * (10.0 / 17.0), "
+                   "  30.0 + (g / 18) * (10.0 / 9.0)), 4326) "
+                   "FROM generate_series(0, 179) AS g")
+            .ok());
+
+    // 20 polygons inside `[10.0, 20.0] x [30.0, 40.0]`, SRID=4326.
+    for (int i = 0; i < 20; ++i) {
+      const double x0 = 10.0 + i * 0.4;
+      const double y0 = 30.0 + (i % 10) * 0.8;
+      const std::string sql =
+          "INSERT INTO places VALUES (" + std::to_string(180 + i) +
+          ", ST_GeomFromText('SRID=4326;POLYGON((" + std::to_string(x0) + " " +
+          std::to_string(y0) + ", " + std::to_string(x0 + 1.0) + " " +
+          std::to_string(y0) + ", " + std::to_string(x0 + 1.0) + " " +
+          std::to_string(y0 + 1.0) + ", " + std::to_string(x0) + " " +
+          std::to_string(y0 + 1.0) + ", " + std::to_string(x0) + " " +
+          std::to_string(y0) + "))'))";
+      ASSERT_TRUE(s->Execute(sql).ok()) << sql;
+    }
+
+    // 1 stray outlier at `(0, 0)`, 5 EMPTY geometries, 4 NULLs.
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO places VALUES "
+                   "(200, ST_GeomFromText('SRID=4326;POINT(0 0)')),"
+                   "(201, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                   "(202, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                   "(203, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                   "(204, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                   "(205, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                   "(206, NULL), (207, NULL), (208, NULL), (209, NULL)")
+            .ok());
+
+    auto an = s->Execute("ANALYZE places");
+    ASSERT_TRUE(an.ok()) << an.status().message();
+
+    tid = db->catalog()->GetTable("public", "places").value()->table_id;
+    auto st = db->catalog()->GetTableStats(tid);
+    ASSERT_NE(st, nullptr);
+    check_stats(*st);
+  }
+
+  // Verify persistence across DB restart.
+  {
+    auto db = Database::Open(cfg).value();
+    auto st = db->catalog()->GetTableStats(tid);
+    ASSERT_NE(st, nullptr);
+    check_stats(*st);
+  }
+
+  std::filesystem::remove_all(tmp);
+}
+
+TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
+  auto tmp = FreshTestDir("rocksql_spatial_analyze_degen_test");
+  DbConfig cfg;
+  cfg.data_dir = tmp.string();
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  {
+    auto db = Database::Open(cfg).value();
+    auto s = db->CreateSession();
+
+    // Degenerate single-point table -> 1x1 grid.
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE one_pt (id INT PRIMARY KEY, geom GEOMETRY)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO one_pt SELECT g, "
+                   "ST_GeomFromText('SRID=4326;POINT(7 9)') "
+                   "FROM generate_series(1, 5) AS g")
+            .ok());
+    ASSERT_TRUE(s->Execute("ANALYZE one_pt").ok());
+    const uint32_t pt_tid =
+        db->catalog()->GetTable("public", "one_pt").value()->table_id;
+    auto pt_st = db->catalog()->GetTableStats(pt_tid);
+    ASSERT_NE(pt_st, nullptr);
+    ASSERT_TRUE(pt_st->column_stats[1].spatial_stats.has_value());
+    const SpatialColumnStats& pt_ss = *pt_st->column_stats[1].spatial_stats;
+    EXPECT_EQ(pt_ss.sampled_non_empty, 5u);
+    EXPECT_EQ(pt_ss.grid_nx, 1u);
+    EXPECT_EQ(pt_ss.grid_ny, 1u);
+    ASSERT_EQ(pt_ss.cell_counts.size(), 1u);
+    EXPECT_NEAR(pt_ss.cell_counts[0], 5.0f, 1e-4f);
+    EXPECT_EQ(pt_ss.observed_extent, (BBox2D{7.0, 9.0, 7.0, 9.0}));
+    EXPECT_EQ(pt_ss.uniform_srid, 4326);
+
+    // All-EMPTY table -> empty grid with preserved SRID & `sampled_empty`.
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE all_emp (id INT PRIMARY KEY, geom GEOMETRY)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO all_emp VALUES "
+                   "(1, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                   "(2, ST_GeomFromText('SRID=4326;POLYGON EMPTY')),"
+                   "(3, ST_GeomFromText('SRID=4326;LINESTRING EMPTY'))")
+            .ok());
+    ASSERT_TRUE(s->Execute("ANALYZE all_emp").ok());
+    const uint32_t emp_tid =
+        db->catalog()->GetTable("public", "all_emp").value()->table_id;
+    auto emp_st = db->catalog()->GetTableStats(emp_tid);
+    ASSERT_NE(emp_st, nullptr);
+    ASSERT_TRUE(emp_st->column_stats[1].spatial_stats.has_value());
+    const SpatialColumnStats& emp_ss = *emp_st->column_stats[1].spatial_stats;
+    EXPECT_EQ(emp_ss.sampled_non_empty, 0u);
+    EXPECT_EQ(emp_ss.sampled_empty, 3u);
+    EXPECT_EQ(emp_ss.grid_nx, 0u);
+    EXPECT_EQ(emp_ss.grid_ny, 0u);
+    EXPECT_TRUE(emp_ss.cell_counts.empty());
+    EXPECT_EQ(emp_ss.uniform_srid, 4326);
+
+    // Mixed SRIDs -> `uniform_srid == -1`.
+    ASSERT_TRUE(
+        s->Execute("CREATE TABLE mix_srid (id INT PRIMARY KEY, geom GEOMETRY)")
+            .ok());
+    ASSERT_TRUE(
+        s->Execute("INSERT INTO mix_srid VALUES "
+                   "(1, ST_GeomFromText('SRID=4326;POINT(1 1)')),"
+                   "(2, ST_GeomFromText('SRID=3857;POINT(2 2)'))")
+            .ok());
+    ASSERT_TRUE(s->Execute("ANALYZE mix_srid").ok());
+    const uint32_t mix_tid =
+        db->catalog()->GetTable("public", "mix_srid").value()->table_id;
+    auto mix_st = db->catalog()->GetTableStats(mix_tid);
+    ASSERT_NE(mix_st, nullptr);
+    ASSERT_TRUE(mix_st->column_stats[1].spatial_stats.has_value());
+    EXPECT_EQ(mix_st->column_stats[1].spatial_stats->uniform_srid, -1);
+  }
+
+  // Direct `SpatialStatsAccumulator` cap, determinism & reservation accounting.
+  {
+    RootMemoryPool root(1024ULL * 1024ULL);
+    OperatorMemoryPool pool(&root, /*work_mem_bytes=*/0u,
+                            /*is_spillable=*/false, MemoryClass::STANDARD);
+    TrackedReservation res(&pool);
+
+    SpatialStatsAccumulator acc1(7, 2);
+    SpatialStatsAccumulator acc2(7, 2);
+    for (int i = 0; i < 10000; ++i) {
+      auto pt = geometry_codec::EncodePoint(
+          static_cast<double>(i % 100), static_cast<double>(i / 100), 4326);
+      ASSERT_TRUE(pt.ok());
+      acc1.Observe(pt.value(), &res);
+    }
+    EXPECT_LE(res.reserved_bytes(), 256ULL * 1024ULL);
+    const SpatialColumnStats s1 = acc1.Finalize(&res);
+    EXPECT_EQ(res.reserved_bytes(), 0u);
+    EXPECT_EQ(s1.sampled_non_empty, 10000u);
+    EXPECT_EQ(s1.uniform_srid, 4326);
+
+    double sum1 = 0.0;
+    for (float c : s1.cell_counts) {
+      sum1 += static_cast<double>(c);
+    }
+    EXPECT_NEAR(sum1, 10000.0, 1.0);
+
+    for (int i = 0; i < 10000; ++i) {
+      auto pt = geometry_codec::EncodePoint(
+          static_cast<double>(i % 100), static_cast<double>(i / 100), 4326);
+      ASSERT_TRUE(pt.ok());
+      acc2.Observe(pt.value(), &res);
+    }
+    const SpatialColumnStats s2 = acc2.Finalize(&res);
+    EXPECT_EQ(s1, s2);
+    EXPECT_EQ(res.reserved_bytes(), 0u);
+  }
+
+  // Denied growth keeps reservoir bounded while preserving exact extent/counts.
+  {
+    RootMemoryPool root(4096ULL);
+    OperatorMemoryPool pool(&root, /*work_mem_bytes=*/0u,
+                            /*is_spillable=*/false, MemoryClass::STANDARD);
+    TrackedReservation res(&pool);
+    // Reserve almost everything so spatial reservoir growth is denied.
+    ASSERT_TRUE(res.TryAdd(3900ULL).ok());
+
+    SpatialStatsAccumulator acc(9, 1);
+    for (int i = 0; i < 200; ++i) {
+      auto pt = geometry_codec::EncodePoint(
+          static_cast<double>(i), static_cast<double>(i * 2), 4326);
+      ASSERT_TRUE(pt.ok());
+      acc.Observe(pt.value(), &res);
+    }
+    EXPECT_LE(res.reserved_bytes(), 4096ULL);
+    const SpatialColumnStats ss = acc.Finalize(&res);
+    EXPECT_EQ(ss.sampled_non_empty, 200u);
+    EXPECT_EQ(ss.observed_extent, (BBox2D{0.0, 0.0, 199.0, 398.0}));
+    EXPECT_EQ(ss.uniform_srid, 4326);
+    EXPECT_GE(ss.grid_nx, 1u);
+    EXPECT_GE(ss.grid_ny, 1u);
+    EXPECT_EQ(ss.cell_counts.size(),
+              static_cast<size_t>(ss.grid_nx) * static_cast<size_t>(ss.grid_ny));
+    double mass = 0.0;
+    for (float c : ss.cell_counts) {
+      mass += static_cast<double>(c);
+    }
+    EXPECT_NEAR(mass, 200.0, 1e-1);
+    res.Release(3900ULL);
+    EXPECT_EQ(res.reserved_bytes(), 0u);
   }
 
   std::filesystem::remove_all(tmp);

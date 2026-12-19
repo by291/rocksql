@@ -1149,34 +1149,37 @@ void BuildMultiColMcv(
 
   KeyCodec::EncodeValueAsc(val, encoded_key);
 
-  if (!acc->has_min_max) {
-    acc->min_key = *encoded_key;
-    acc->max_key = *encoded_key;
-    acc->min_val = val;
-    acc->max_val = val;
-    acc->has_min_max = true;
-    if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(*acc),
-                                     &acc->tracked_minmax_bytes, reservation);
-        !st.ok()) {
-      return st;
-    }
-  } else {
-    bool mm_changed = false;
-    if (*encoded_key < acc->min_key) {
+  if (val.Type().id != TypeId::GEOMETRY) {
+    if (!acc->has_min_max) {
       acc->min_key = *encoded_key;
-      acc->min_val = val;
-      mm_changed = true;
-    }
-    if (*encoded_key > acc->max_key) {
       acc->max_key = *encoded_key;
+      acc->min_val = val;
       acc->max_val = val;
-      mm_changed = true;
-    }
-    if (mm_changed) {
+      acc->has_min_max = true;
       if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(*acc),
                                        &acc->tracked_minmax_bytes, reservation);
           !st.ok()) {
         return st;
+      }
+    } else {
+      bool mm_changed = false;
+      if (*encoded_key < acc->min_key) {
+        acc->min_key = *encoded_key;
+        acc->min_val = val;
+        mm_changed = true;
+      }
+      if (*encoded_key > acc->max_key) {
+        acc->max_key = *encoded_key;
+        acc->max_val = val;
+        mm_changed = true;
+      }
+      if (mm_changed) {
+        if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(*acc),
+                                         &acc->tracked_minmax_bytes,
+                                         reservation);
+            !st.ok()) {
+          return st;
+        }
       }
     }
   }
@@ -1214,6 +1217,15 @@ void BuildMultiColMcv(
         }
       }
     }
+  }
+
+  // Route `GEOMETRY` into the dedicated 2D grid collector and skip 1D sample
+  // copying while keeping `null_count`, `avg_width`, and `ndv` above.
+  if (val.Type().id == TypeId::GEOMETRY) {
+    if (acc->spatial_acc != nullptr) {
+      acc->spatial_acc->Observe(val.GetGeometryBytes(), reservation);
+    }
+    return Status::Ok();
   }
 
   // Feed eligible non-NULL values into Vitter's Algorithm R reservoir,
@@ -1385,10 +1397,12 @@ void BuildMultiColMcv(
   cs.max_val = std::move(acc->max_val);
 
   const double non_null_frac = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
-  if (Status st = BuildMcvAndHistogram(acc, non_null_frac, cs.ndv, &cs,
-                                       reservation);
-      !st.ok()) {
-    return st;
+  if (col_type.id != TypeId::GEOMETRY) {
+    if (Status st = BuildMcvAndHistogram(acc, non_null_frac, cs.ndv, &cs,
+                                         reservation);
+        !st.ok()) {
+      return st;
+    }
   }
 
   if (col_type.id == TypeId::JSONB && !acc->jsonb_docs.empty()) {
@@ -1398,6 +1412,11 @@ void BuildMultiColMcv(
       return js_res.status();
     }
     cs.jsonb_stats = std::move(js_res).value();
+  }
+
+  if (col_type.id == TypeId::GEOMETRY && acc->spatial_acc != nullptr) {
+    cs.spatial_stats = acc->spatial_acc->Finalize(reservation);
+    acc->spatial_acc.reset();
   }
 
   acc->distinct_keys.clear();
@@ -1503,6 +1522,12 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
     }
   }
   out.accs.resize(user_col_count);
+  for (size_t c = 0; c < user_col_count; ++c) {
+    if (table.columns[c].type.id == TypeId::GEOMETRY) {
+      out.accs[c].spatial_acc = std::make_unique<SpatialStatsAccumulator>(
+          table.table_id, table.columns[c].col_id);
+    }
+  }
 
   // Initialize per-index accumulators for expression and partial indexes
   // (1-to-1 with `compiled_index_specs`).

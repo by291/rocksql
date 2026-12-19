@@ -43,6 +43,7 @@
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/stats/spatial_stats_collector.hpp"
 #include "plan/inline_index_spec.hpp"
 #include "runtime/memory_pool.hpp"
 #include "txn/txn.hpp"
@@ -95,6 +96,10 @@ struct ColumnStatsAccumulator {
   uint64_t tracked_jsonb_bytes = 0;
   bool jsonb_sample_capped = false;
   std::vector<std::string> jsonb_docs;
+
+  // Heap-allocated so non-`GEOMETRY` columns pay only 8 bytes instead of
+  // embedding `std::mt19937_64` inline.
+  std::unique_ptr<SpatialStatsAccumulator> spatial_acc;
 };
 
 // One row-aligned reservoir entry used for multi-column extended statistics
@@ -195,6 +200,11 @@ struct TableAnalyzeSample {
   }
 
   void ReleaseTrackedMemory() noexcept {
+    for (ColumnStatsAccumulator& acc : accs) {
+      if (acc.spatial_acc != nullptr) {
+        acc.spatial_acc->ReleaseMemory(&reservation);
+      }
+    }
     row_sample.clear();
     row_sample.shrink_to_fit();
     index_accs.clear();
