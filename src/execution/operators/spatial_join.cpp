@@ -1872,12 +1872,19 @@ Result<OperatorResult> SpatialJoinProbeOp::Drain(DataChunk* output) {
       const auto& desc = state_->build_blocks[spill_drain_block_idx_];
       SpillStream::Reader reader = state_->build_spill_file.NewRangeReader(
           desc.start_offset, desc.end_offset);
+      uint64_t loaded = 0;
       while (reader.Valid()) {
+        if (exec_ctx_ != nullptr && (loaded % kCancelCheckStride) == 0) {
+          if (Status st = exec_ctx_->CheckCancelled(); !st.ok()) {
+            return st;
+          }
+        }
         auto row_res =
             state_->build_tuples->AppendSerializedRow(reader.Payload());
         if (!row_res.ok()) {
           return row_res.status();
         }
+        ++loaded;
         reader.Next();
       }
       if (!reader.status().ok()) {

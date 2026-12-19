@@ -12,6 +12,7 @@
 #include "optimizer/cbo/join_order_internal.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
