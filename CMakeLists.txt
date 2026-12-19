@@ -1146,6 +1146,19 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   target_compile_options(rocksql_bench_document_db PRIVATE -Wall -Wextra -Wpedantic)
 
   # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Full-Stack Spatial HTAP (RSG1/STR-Tree/PAX ZoneMaps/SPATIAL_JOIN)
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_spatial_htap
+    benchmarks/micro/bench_spatial_htap.cpp
+  )
+  target_link_libraries(rocksql_bench_spatial_htap
+    PRIVATE
+      rocksql_server
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_spatial_htap PRIVATE -Wall -Wextra -Wpedantic)
+
+  # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner
   # ---------------------------------------------------------------------------
   add_executable(rocksql_bench_macro
@@ -1177,6 +1190,7 @@ if(ROCKSQL_BUILD_BENCHMARKS)
     rocksql_bench_bm25_search
     rocksql_bench_graph_csr
     rocksql_bench_document_db
+    rocksql_bench_spatial_htap
     rocksql_bench_macro
   )
 endif()
