@@ -979,6 +979,7 @@ if(BUILD_TESTING)
     tests/integration/spatial_index_lifecycle_test.cpp
     tests/integration/spatial_index_scan_integration_test.cpp
     tests/integration/spatial_pax_cbo_integration_test.cpp
+    tests/integration/spatial_join_integration_test.cpp
     tests/integration/vector_search_integration_test.cpp
     tests/integration/bm25_hybrid_search_integration_test.cpp
     tests/integration/trigram_index_integration_test.cpp
