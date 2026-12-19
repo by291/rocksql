@@ -428,6 +428,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
       const auto& nt = static_cast<const BoundNullTestExpr&>(*expr);
       return nt.arg != nullptr && nt.arg->kind == BoundExprKind::COLUMN_REF;
     }
+    if (IsPushableSpatialZoneMapPredicate(expr)) {
+      return true;
+    }
     if (expr->kind == BoundExprKind::BINARY) {
       const auto& bin = static_cast<const BoundBinaryExpr&>(*expr);
       if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::NEQ &&

@@ -1519,6 +1519,12 @@ double EstimateSelectivityT(const typename Traits::Expr::Expr* predicate,
           jsonb_fn_sel.has_value()) {
         return *jsonb_fn_sel;
       }
+      if (const auto spatial_fn_sel = TryEstimateSpatialFuncSelectivity(
+              static_cast<const typename ET::ScalarFunc&>(*predicate),
+              col_sources, sel_cfg);
+          spatial_fn_sel.has_value()) {
+        return *spatial_fn_sel;
+      }
       return CostModel::kDefaultOtherSelectivity;
     }
 

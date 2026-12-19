@@ -351,6 +351,18 @@ using rocksql::LiveColumnRangeContext;
     const BoundJsonExpr& je, const LogicalColumnStatMap& sources,
     SelectivityConfig sel_cfg);
 
+// Spatial 2D grid histogram selectivity helpers (defined in
+// `selectivity_spatial.cpp`).
+[[nodiscard]] std::optional<double> TryEstimateSpatialFuncSelectivity(
+    const BoundScalarFuncExpr& sf, const std::vector<ColumnStatSource>& sources,
+    SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateSpatialFuncSelectivity(
+    const PhysicalScalarFuncExpr& sf,
+    const std::vector<ColumnStatSource>& sources, SelectivityConfig sel_cfg);
+[[nodiscard]] std::optional<double> TryEstimateSpatialFuncSelectivity(
+    const BoundScalarFuncExpr& sf, const LogicalColumnStatMap& sources,
+    SelectivityConfig sel_cfg);
+
 // -----------------------------------------------------------------------------
 // Extended Stats Helper (defined in `selectivity_extended.cpp`)
 // -----------------------------------------------------------------------------

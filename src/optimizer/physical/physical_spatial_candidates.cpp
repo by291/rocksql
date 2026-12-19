@@ -516,6 +516,9 @@ struct MatchedSpatialAtom {
     std::vector<std::vector<MatchedSpatialAtom>> combined_dnf =
         std::move(matched_conjs[0].raw_dnf);
     bool all_pushed_exact_bbox = matched_conjs[0].exact_bbox_only;
+    std::vector<const BoundExpr*> pushed_conjuncts;
+    pushed_conjuncts.reserve(matched_conjs.size());
+    pushed_conjuncts.push_back(matched_conjs[0].orig_conj);
 
     for (size_t i = 1; i < matched_conjs.size(); ++i) {
       const auto& mc = matched_conjs[i];
@@ -534,6 +537,7 @@ struct MatchedSpatialAtom {
         }
         combined_dnf = std::move(next);
         all_pushed_exact_bbox = all_pushed_exact_bbox && mc.exact_bbox_only;
+        pushed_conjuncts.push_back(mc.orig_conj);
       } else {
         unpushed_conjuncts.push_back(mc.orig_conj);
       }
@@ -559,7 +563,14 @@ struct MatchedSpatialAtom {
       phys_dnf.push_back(std::move(phys_branch));
     }
 
-    const double spatial_sel = EstimateSpatialDnfSelectivity(combined_dnf);
+    double spatial_sel = EstimateSpatialDnfSelectivity(combined_dnf);
+    if (get_props != nullptr && !pushed_conjuncts.empty()) {
+      const double est_sel = CostModel::EstimateLogicalAndConjunctsSelectivity(
+          pushed_conjuncts, get_props->column_stats, sel_cfg);
+      if (std::isfinite(est_sel)) {
+        spatial_sel = std::clamp(est_sel, 1e-4, 1.0);
+      }
+    }
     double filter_sel = 1.0;
     if (!unpushed_conjuncts.empty()) {
       if (get_props != nullptr) {
@@ -1021,6 +1032,44 @@ struct MatchedSpatialAtom {
   AnnotateNodeCost(proj_node.get(), lctx, LookupLogicalProps(lim, lctx));
   return std::optional<LoweredPlan>{
       LoweredPlan{std::move(proj_node), std::move(out_props)}};
+}
+
+bool IsPushableSpatialZoneMapPredicate(const BoundExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != BoundExprKind::SCALAR_FUNC) {
+    return false;
+  }
+  const auto& fn = static_cast<const BoundScalarFuncExpr&>(*expr);
+  if (fn.func == nullptr) {
+    return false;
+  }
+
+  const SpatialPredSpec* spec = LookupSpatialPredSpec(fn.func->name);
+  if (spec == nullptr || fn.args.size() != spec->arity) {
+    return false;
+  }
+  for (const auto& arg : fn.args) {
+    if (arg == nullptr) {
+      return false;
+    }
+  }
+
+  if (spec->arity == 3u) {
+    if (BoundExprHasLocalColumnRef(*fn.args[2]) ||
+        BoundExprHasVolatileOrSubquery(*fn.args[2])) {
+      return false;
+    }
+  }
+
+  auto is_geom_col_ref = [](const BoundExpr* e) noexcept -> bool {
+    const BoundExpr* stripped = StripIdentityGeometryCast(e);
+    return stripped != nullptr && stripped->kind == BoundExprKind::COLUMN_REF &&
+           stripped->return_type.id == TypeId::GEOMETRY;
+  };
+
+  const BoundExpr* arg0 = fn.args[0].get();
+  const BoundExpr* arg1 = fn.args[1].get();
+  return (is_geom_col_ref(arg0) && IsScanInvariantGeomQuery(arg1)) ||
+         (is_geom_col_ref(arg1) && IsScanInvariantGeomQuery(arg0));
 }
 
 }  // namespace rocksql::physical_opt_detail

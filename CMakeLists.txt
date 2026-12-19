@@ -551,6 +551,7 @@ add_library(rocksql_frontend STATIC
   src/optimizer/cbo/selectivity_jsonb.cpp
   src/optimizer/cbo/selectivity_join_index.cpp
   src/optimizer/cbo/selectivity_scalar.cpp
+  src/optimizer/cbo/selectivity_spatial.cpp
   src/optimizer/physical/index_selection.cpp
   src/optimizer/physical/inlj_selection.cpp
   src/optimizer/physical/physical_expr_lowering.cpp

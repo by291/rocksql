@@ -170,6 +170,9 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
     std::optional<int64_t> const_offset,
     const planner_detail::LowerContext& lctx);
 
+[[nodiscard]] bool IsPushableSpatialZoneMapPredicate(
+    const BoundExpr* expr) noexcept;
+
 // Row locking (`FOR UPDATE`/`SHARE` + EPQ) and DML (`INSERT`/`UPDATE`/`DELETE`)
 // lowering, defined in `physical_dml_lowering.cpp`.
 [[nodiscard]] Result<LoweredPlan> LowerLockRowsNode(

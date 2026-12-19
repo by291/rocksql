@@ -26,8 +26,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -39,7 +41,10 @@
 #include "catalog/index_am.hpp"
 #include "catalog_test_helpers.hpp"
 #include "common/base/index_enums.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/type.hpp"
+#include "optimizer/cbo/cost_model.hpp"
+#include "optimizer/cbo/selectivity_estimator.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
@@ -668,8 +673,12 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
     }
   }
 
-  // 6. `WHERE ST_Equals(geom, $1)` WITHOUT `NULLS FIRST` -> allowed, with
-  //    `filter_excludes_empty == false`.
+  // 6. `WHERE ST_Equals(geom, $1)` WITHOUT `NULLS FIRST`:
+  //    - Standalone `ST_Equals` has heuristic selectivity `0.005`, so CBO picks
+  //      `PREDICATE_FILTER + TopN` over a `3000`-row KNN expansion.
+  //    - Combined with `OR ST_Intersects(geom, q)` (higher selectivity, still
+  //      allowing `EMPTY` through the `ST_Equals(geom, $1)` arm), `KNN_TOPK` is
+  //      chosen with `col_is_not_null == true && filter_excludes_empty == false`.
   {
     auto plan = env.PlanSql(
         "SELECT id FROM places_nn WHERE ST_Equals(geom, $1) "
@@ -679,8 +688,20 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
     const auto* scan = static_cast<const PhysicalSpatialIndexScanNode*>(
         FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
     ASSERT_NE(scan, nullptr) << FormatExplainTree(*plan);
-    EXPECT_TRUE(scan->col_is_not_null);
-    EXPECT_FALSE(scan->filter_excludes_empty);
+    EXPECT_EQ(scan->mode, SpatialScanMode::PREDICATE_FILTER);
+    EXPECT_NE(FindNodeOfKind(plan.get(), PhysicalPlanKind::TOP_N), nullptr);
+
+    auto knn_plan = env.PlanSql(
+        "SELECT id FROM places_nn WHERE ST_Equals(geom, $1) OR "
+        "ST_Intersects(geom, " +
+            q + ") ORDER BY geom <-> " + q + " LIMIT 10",
+        {}, 100000, {LogicalType::Geometry()});
+    const auto* knn_scan = static_cast<const PhysicalSpatialIndexScanNode*>(
+        FindNodeOfKind(knn_plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
+    ASSERT_NE(knn_scan, nullptr) << FormatExplainTree(*knn_plan);
+    EXPECT_EQ(knn_scan->mode, SpatialScanMode::KNN_TOPK);
+    EXPECT_TRUE(knn_scan->col_is_not_null);
+    EXPECT_FALSE(knn_scan->filter_excludes_empty);
   }
 
   // 7. Nullable column + `WHERE ST_Intersects(geom, q)` under `NULLS FIRST` ->
@@ -697,14 +718,36 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
   }
 
   // 8. Static non-empty `WHERE ST_Equals(geom, 'POINT(1 2)')` under
-  //    `NULLS FIRST` -> accepted!
+  //    `NULLS FIRST` -> accepted! Seed a degenerate single-point cluster at
+  //    `(1, 2)` (`sel = 0.25`) so `KNN_TOPK` legitimately beats `filter + TopN`
+  //    and exercises `col_is_not_null && filter_excludes_empty`.
   {
+    TableStats dense_stats;
+    dense_stats.table_id = nullable_tbl.table->table_id;
+    dense_stats.row_count = 10000;
+    ColumnStats geom_cs;
+    geom_cs.col_id = nullable_tbl.table->columns[3].col_id;
+    geom_cs.ndv = 1;
+    geom_cs.null_frac = 0.0;
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 10000;
+    ss.sampled_empty = 0;
+    ss.grid_extent = BBox2D{1.0, 2.0, 1.0, 2.0};
+    ss.observed_extent = BBox2D{1.0, 2.0, 1.0, 2.0};
+    ss.grid_nx = 1;
+    ss.grid_ny = 1;
+    ss.cell_counts = {10000.0f};
+    geom_cs.spatial_stats = std::move(ss);
+    dense_stats.column_stats.push_back(std::move(geom_cs));
+    ASSERT_TRUE(env.catalog->UpdateTableStats(dense_stats).ok());
+
     auto plan = env.PlanSql(
         "SELECT id FROM places_null WHERE ST_Equals(geom, " + q +
         ") ORDER BY geom <-> " + q + " ASC NULLS FIRST LIMIT 10");
     const auto* scan = static_cast<const PhysicalSpatialIndexScanNode*>(
         FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
     ASSERT_NE(scan, nullptr) << FormatExplainTree(*plan);
+    EXPECT_EQ(scan->mode, SpatialScanMode::KNN_TOPK);
     EXPECT_TRUE(scan->col_is_not_null);
     EXPECT_TRUE(scan->filter_excludes_empty);
   }
@@ -826,6 +869,367 @@ TEST(SpatialOptimizerTest, GucMvccDescWideOrAndTwoColGuards) {
         "SELECT id FROM places_big ORDER BY ST_Distance(geom, geom2) LIMIT 10");
     EXPECT_EQ(FindNodeOfKind(k2.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN),
               nullptr);
+  }
+}
+
+TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) {
+  SpatialOptTestEnv env("rocksql_spatial_opt_grid_sel");
+  auto created = env.CreatePlacesTable("places");
+  const TableCatalogEntry& tbl = *created.table;
+
+  auto estimate_where = [&](const std::string& where_sql,
+                            const std::vector<LogicalType>& param_hints = {},
+                            const std::vector<Value>* sample_params = nullptr)
+      -> double {
+    const std::string sql = "SELECT id FROM places WHERE " + where_sql;
+    auto stmts = Parser::Parse(sql);
+    EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
+    std::vector<LogicalType> out_param_types;
+    auto bound =
+        param_hints.empty()
+            ? Binder::Bind(*stmts.value()[0], env.catalog->View())
+            : Binder::BindWithParams(*stmts.value()[0], env.catalog->View(),
+                                     param_hints, &out_param_types);
+    EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
+    auto logical = Planner::CreateLogicalPlan(*bound.value());
+    EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
+
+    const LogicalPlanNode* cur = logical.value().get();
+    while (cur != nullptr && cur->kind != LogicalPlanKind::FILTER) {
+      cur = cur->children.empty() ? nullptr : cur->children[0].get();
+    }
+    EXPECT_NE(cur, nullptr) << sql;
+    if (cur == nullptr || cur->children.empty()) {
+      return -1.0;
+    }
+    const auto* flt = static_cast<const LogicalFilter*>(cur);
+
+    OptimizerContext octx;
+    octx.catalog = env.catalog->View();
+    octx.snapshot_read_ts = 100000;
+    octx.psp_sample_params = sample_params;
+
+    const auto col_map =
+        CostModel::ResolveLogicalColumnStatMap(*cur->children[0], octx);
+    return CostModel::EstimateLogicalSelectivity(flt->predicate.get(), col_map,
+                                                 SelectivityConfigFrom(octx));
+  };
+
+  auto seed_spatial_stats = [&](uint64_t row_count, double null_frac,
+                                const SpatialColumnStats& ss) {
+    TableStats stats;
+    stats.table_id = tbl.table_id;
+    stats.row_count = row_count;
+
+    ColumnStats geom_cs;
+    geom_cs.col_id = tbl.columns[3].col_id;
+    geom_cs.null_frac = null_frac;
+    geom_cs.ndv = row_count;
+    geom_cs.spatial_stats = ss;
+    stats.column_stats.push_back(std::move(geom_cs));
+
+    ASSERT_TRUE(env.catalog->UpdateTableStats(stats).ok());
+  };
+
+  // 1. Hotspot vs sparse vs disjoint + topological factors on a 16x16 grid
+  //    spanning [0, 160] x [0, 160] (cell size 10 x 10).
+  {
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 10000;
+    ss.sampled_empty = 0;
+    ss.grid_extent = BBox2D{0.0, 0.0, 160.0, 160.0};
+    ss.observed_extent = BBox2D{0.0, 0.0, 160.0, 160.0};
+    ss.grid_nx = 16;
+    ss.grid_ny = 16;
+    ss.cell_counts.assign(256u, 0.0f);
+    // Cell (2, 2) = [20, 30] x [20, 30] holds 5000 rows; (14, 14) = 50 rows.
+    ss.cell_counts[2u * 16u + 2u] = 5000.0f;
+    ss.cell_counts[14u * 16u + 14u] = 50.0f;
+    const float rem = 4950.0f / 254.0f;
+    for (size_t i = 0; i < ss.cell_counts.size(); ++i) {
+      if (i != 2u * 16u + 2u && i != 14u * 16u + 14u) {
+        ss.cell_counts[i] = rem;
+      }
+    }
+    seed_spatial_stats(/*row_count=*/10000, /*null_frac=*/0.0, ss);
+
+    const double floor_sel = 1.0 / 10000.0;
+    const double disjoint_sel = estimate_where(
+        "ST_Intersects(geom, "
+        "'POLYGON((500 500,510 500,510 510,500 510,500 500))'::geometry)");
+    EXPECT_NEAR(disjoint_sel, floor_sel, 1e-6);
+
+    const double hotspot_sel = estimate_where(
+        "geom && 'POLYGON((20 20,30 20,30 30,20 30,20 20))'::geometry");
+    const double sparse_sel = estimate_where(
+        "geom && 'POLYGON((140 140,150 140,150 150,140 150,140 140))'::geometry");
+    EXPECT_NEAR(hotspot_sel, 0.50, 1e-3);
+    EXPECT_NEAR(sparse_sel, 0.005, 1e-4);
+    EXPECT_GT(hotspot_sel, sparse_sel * 50.0);
+
+    // Topological refinement factors on the same hotspot cell.
+    const double contains_sel = estimate_where(
+        "ST_Contains(geom, "
+        "'POLYGON((20 20,30 20,30 30,20 30,20 20))'::geometry)");
+    const double touches_sel = estimate_where(
+        "ST_Touches(geom, "
+        "'POLYGON((20 20,30 20,30 30,20 30,20 20))'::geometry)");
+    const double equals_sel = estimate_where(
+        "ST_Equals(geom, "
+        "'POLYGON((20 20,30 20,30 30,20 30,20 20))'::geometry)");
+    EXPECT_NEAR(contains_sel, 0.50 * 0.75, 1e-3);
+    EXPECT_NEAR(touches_sel, 0.50 * 0.50, 1e-3);
+    EXPECT_NEAR(equals_sel, 0.50 * 0.25, 1e-3);
+
+    // Euclidean ST_DWithin expands [25,25] by 5 -> covers cell [20,30]x[20,30].
+    const double dwithin_sel =
+        estimate_where("ST_DWithin(geom, 'POINT(25 25)'::geometry, 5.0)");
+    EXPECT_NEAR(dwithin_sel, 0.50, 1e-3);
+
+    // NULL query, NULL radius, and negative radius return exact floor 1/N.
+    EXPECT_NEAR(estimate_where("ST_Intersects(geom, NULL::geometry)"),
+                floor_sel, 1e-6);
+    EXPECT_NEAR(
+        estimate_where("ST_DWithin(geom, 'POINT(25 25)'::geometry, NULL::float8)"),
+        floor_sel, 1e-6);
+    EXPECT_NEAR(
+        estimate_where("ST_DWithin(geom, 'POINT(25 25)'::geometry, -10.0)"),
+        floor_sel, 1e-6);
+
+    // NaN radius -> 0.05 heuristic; +Inf radius -> 1.0 - null_frac; EMPTY query
+    // with +Inf radius still returns floor 1/N.
+    EXPECT_NEAR(estimate_where(
+                    "ST_DWithin(geom, 'POINT(25 25)'::geometry, 'NaN'::float8)"),
+                0.05, 1e-6);
+    EXPECT_NEAR(estimate_where(
+                    "ST_DWithin(geom, 'POINT(25 25)'::geometry, 'Infinity'::float8)"),
+                1.0, 1e-6);
+    EXPECT_NEAR(estimate_where(
+                    "ST_DWithin(geom, 'POINT EMPTY'::geometry, 'Infinity'::float8)"),
+                floor_sel, 1e-6);
+
+    // Unresolvable generic $1 params fall back to predicate-class heuristics,
+    // while sample_params resolve accurately to floor on disjoint query.
+    EXPECT_NEAR(
+        estimate_where("ST_Intersects(geom, $1)", {LogicalType::Geometry()}),
+        0.05, 1e-6);
+    EXPECT_NEAR(
+        estimate_where("ST_Contains(geom, $1)", {LogicalType::Geometry()}),
+        0.02, 1e-6);
+    EXPECT_NEAR(
+        estimate_where("ST_Equals(geom, $1)", {LogicalType::Geometry()}),
+        0.005, 1e-6);
+
+    const std::string far_rsg1 =
+        geometry_codec::EncodePoint(999.0, 999.0, 0).value();
+    const std::vector<Value> sample_far = {Value::MakeGeometry(far_rsg1)};
+    EXPECT_NEAR(estimate_where("ST_Intersects(geom, $1)",
+                               {LogicalType::Geometry()}, &sample_far),
+                floor_sel, 1e-6);
+  }
+
+  // 2. Minkowski-sum expansion for point query over wide polygons (Review Focus
+  //    #4), plus non-expansion on ST_Within / flipped ST_Contains / ST_Equals.
+  {
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 10000;
+    ss.sampled_empty = 0;
+    ss.grid_extent = BBox2D{0.0, 0.0, 100.0, 100.0};
+    ss.observed_extent = BBox2D{0.0, 0.0, 100.0, 100.0};
+    ss.grid_nx = 16;
+    ss.grid_ny = 16;
+    ss.cell_counts.assign(256u, 10000.0f / 256.0f);
+    ss.avg_bbox_width = 20.0;
+    ss.avg_bbox_height = 20.0;
+    seed_spatial_stats(/*row_count=*/10000, /*null_frac=*/0.0, ss);
+
+    const double floor_sel = 1.0 / 10000.0;
+    // Expanded point [50,50] -> [40,60] x [40,60] = 400 / 10000 = 0.04.
+    const double pt_intersects_sel =
+        estimate_where("ST_Intersects(geom, 'POINT(50 50)'::geometry)");
+    EXPECT_NEAR(pt_intersects_sel, 0.04, 1e-3);
+    EXPECT_GT(pt_intersects_sel, floor_sel * 100.0);
+
+    const double pt_contains_sel =
+        estimate_where("ST_Contains(geom, 'POINT(50 50)'::geometry)");
+    EXPECT_NEAR(pt_contains_sel, 0.04 * 0.75, 1e-3);
+
+    // Flipped ST_Contains('POINT(50 50)', geom) normalizes to WITHIN (col <= Q)
+    // and must NOT Minkowski-expand, yielding floor selectivity.
+    const double flipped_contains_sel =
+        estimate_where("ST_Contains('POINT(50 50)'::geometry, geom)");
+    EXPECT_NEAR(flipped_contains_sel, floor_sel, 1e-6);
+    EXPECT_NEAR(estimate_where("ST_Within(geom, 'POINT(50 50)'::geometry)"),
+                floor_sel, 1e-6);
+    EXPECT_NEAR(estimate_where("ST_Equals(geom, 'POINT(50 50)'::geometry)"),
+                floor_sel, 1e-6);
+  }
+
+  // 3. Antimeridian ST_DWithinSphere splits across +/-180 without double
+  //    counting, ST_Equals(EMPTY) uses sampled_empty ratio, and null_frac
+  //    scales selectivities cleanly.
+  {
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 900;
+    ss.sampled_empty = 100;
+    ss.grid_extent = BBox2D{-180.0, -90.0, 180.0, 90.0};
+    ss.observed_extent = BBox2D{-180.0, -90.0, 180.0, 90.0};
+    ss.grid_nx = 16;
+    ss.grid_ny = 16;
+    ss.cell_counts.assign(256u, 900.0f / 256.0f);
+    ss.uniform_srid = 4326;
+    seed_spatial_stats(/*row_count=*/10000, /*null_frac=*/0.2, ss);
+
+    const double eq_empty_sel =
+        estimate_where("ST_Equals(geom, 'POINT EMPTY'::geometry)");
+    EXPECT_NEAR(eq_empty_sel, (100.0 / 1000.0) * 0.8, 1e-6);
+
+    const double inter_empty_sel =
+        estimate_where("ST_Intersects(geom, 'POINT EMPTY'::geometry)");
+    EXPECT_NEAR(inter_empty_sel, 1.0 / 10000.0, 1e-6);
+
+    const double am_sel = estimate_where(
+        "ST_DWithinSphere(geom, 'SRID=4326;POINT(179.5 0)'::geometry, "
+        "200000.0)");
+    const double mid_sel = estimate_where(
+        "ST_DWithinSphere(geom, 'SRID=4326;POINT(0 0)'::geometry, 200000.0)");
+    EXPECT_GT(am_sel, 1.0 / 10000.0);
+    EXPECT_LE(am_sel, 0.8);
+    EXPECT_NEAR(am_sel, mid_sel, 1e-3);
+
+    // Out-of-range geographic query falls back cleanly to heuristic * non_null.
+    const double bad_geo_sel = estimate_where(
+        "ST_DWithinSphere(geom, 'SRID=4326;POINT(200 0)'::geometry, 1000.0)");
+    EXPECT_NEAR(bad_geo_sel, 0.05 * 0.8, 1e-6);
+
+    // +Inf radius caps cleanly at 1.0 - null_frac = 0.8.
+    EXPECT_NEAR(
+        estimate_where("ST_DWithinSphere(geom, "
+                       "'SRID=4326;POINT(0 0)'::geometry, 'Infinity'::float8)"),
+        0.8, 1e-6);
+  }
+}
+
+TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate) {
+  SpatialOptTestEnv env("rocksql_spatial_opt_htap_crossover");
+
+  auto attach_ready_pax = [&](uint32_t table_id, uint32_t rg_rows) {
+    const uint64_t rid = env.catalog->AllocateColumnarReplicaId().value();
+    auto ddl_txn = env.txn_mgr->Begin(IsolationLevel::READ_COMMITTED);
+    auto cur = env.catalog->GetTableById(table_id, {ddl_txn.get()}).value();
+    auto updated = std::make_shared<TableCatalogEntry>(*cur);
+    updated->columnar_replica = ColumnarReplicaSpec{
+        .replica_id = rid,
+        .state = ColumnarReplicaState::READY,
+        .row_group_target_rows = rg_rows,
+    };
+    TableOverlayMutationFlags flags;
+    flags.replica_only = true;
+    ASSERT_TRUE(
+        env.catalog->StageTableMutationInTxn(ddl_txn.get(), updated, flags)
+            .ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(ddl_txn.get(), env.catalog.get()).ok());
+  };
+
+  auto seed_uniform_50k = [&](const TableCatalogEntry& tbl) {
+    TableStats stats;
+    stats.table_id = tbl.table_id;
+    stats.row_count = 50000;
+
+    ColumnStats id_cs;
+    id_cs.col_id = tbl.columns[0].col_id;
+    id_cs.ndv = 50000;
+    id_cs.null_frac = 0.0;
+    stats.column_stats.push_back(std::move(id_cs));
+
+    ColumnStats geom_cs;
+    geom_cs.col_id = tbl.columns[3].col_id;
+    geom_cs.ndv = 50000;
+    geom_cs.null_frac = 0.0;
+    SpatialColumnStats ss;
+    ss.sampled_non_empty = 8192;
+    ss.sampled_empty = 0;
+    ss.grid_extent = BBox2D{0.0, 0.0, 100.0, 100.0};
+    ss.observed_extent = BBox2D{0.0, 0.0, 100.0, 100.0};
+    ss.grid_nx = 16;
+    ss.grid_ny = 16;
+    ss.cell_counts.assign(256u, 8192.0f / 256.0f);
+    geom_cs.spatial_stats = std::move(ss);
+    stats.column_stats.push_back(std::move(geom_cs));
+
+    ASSERT_TRUE(env.catalog->UpdateTableStats(stats).ok());
+  };
+
+  // Table A: BOTH READY columnar replica (rg=16384) AND GiST spatial index.
+  auto htap = env.CreatePlacesTable("places_htap");
+  attach_ready_pax(htap.table->table_id, /*rg_rows=*/16384);
+  seed_uniform_50k(*htap.table);
+
+  // 1. Tight selective viewport (sel ~ 0.0049) chooses SpatialIndexScan.
+  {
+    auto plan = env.PlanSql(
+        "SELECT id FROM places_htap WHERE ST_Intersects(geom, "
+        "'POLYGON((10 10,17 10,17 17,10 17,10 10))'::geometry)");
+    const auto* sscan = static_cast<const PhysicalSpatialIndexScanNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
+    ASSERT_NE(sscan, nullptr) << FormatExplainTree(*plan);
+    EXPECT_NEAR(sscan->spatial_selectivity, 0.0049, 1e-3);
+  }
+
+  // 2. Broad continent-wide query (sel ~ 0.7225) chooses SeqScan (columnar).
+  {
+    auto plan = env.PlanSql(
+        "SELECT id FROM places_htap WHERE ST_Intersects(geom, "
+        "'POLYGON((5 5,90 5,90 90,5 90,5 5))'::geometry)");
+    EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN),
+              nullptr)
+        << FormatExplainTree(*plan);
+    const auto* seq = static_cast<const PhysicalSeqScanNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SEQ_SCAN));
+    ASSERT_NE(seq, nullptr) << FormatExplainTree(*plan);
+    EXPECT_EQ(seq->scan_format, StorageFormat::COLUMNAR_PAX)
+        << FormatExplainTree(*plan);
+  }
+
+  // Table B: PAX-only table (NO GiST index) for ZoneMap skip ratio estimate.
+  CreateTableRequest req;
+  req.schema_name = "public";
+  req.table_name = "places_pax_only";
+  req.columns = {
+      MakeCol("id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol("tenant_id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol("cat", LogicalType{TypeId::TEXT}, /*nullable=*/false),
+      MakeCol("geom", LogicalType::Geometry(), /*nullable=*/true),
+  };
+  req.pk_column_names = {"id"};
+  auto pax_tbl_res = test_helpers::TestCreateTable(env.catalog.get(),
+                                                   env.txn_mgr.get(), req);
+  ASSERT_TRUE(pax_tbl_res.ok()) << pax_tbl_res.status().message();
+  attach_ready_pax(pax_tbl_res.value()->table_id, /*rg_rows=*/16384);
+  seed_uniform_50k(*pax_tbl_res.value());
+
+  // 3. Medium-selectivity spatial predicate stamps estimated_zonemap_skip_ratio > 0.
+  {
+    auto plan = env.PlanSql(
+        "SELECT id FROM places_pax_only WHERE ST_Intersects(geom, "
+        "'POLYGON((10 10,55 10,55 55,10 55,10 10))'::geometry)");
+    const auto* seq = static_cast<const PhysicalSeqScanNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SEQ_SCAN));
+    ASSERT_NE(seq, nullptr) << FormatExplainTree(*plan);
+    EXPECT_EQ(seq->scan_format, StorageFormat::COLUMNAR_PAX)
+        << FormatExplainTree(*plan);
+    EXPECT_GT(seq->estimated_zonemap_skip_ratio, 0.0);
+  }
+
+  // 4. Non-pushable ST_Disjoint must NOT stamp spatial ZoneMap skip ratio.
+  {
+    auto plan = env.PlanSql(
+        "SELECT id FROM places_pax_only WHERE ST_Disjoint(geom, "
+        "'POLYGON((10 10,55 10,55 55,10 55,10 10))'::geometry)");
+    const auto* seq = static_cast<const PhysicalSeqScanNode*>(
+        FindNodeOfKind(plan.get(), PhysicalPlanKind::SEQ_SCAN));
+    ASSERT_NE(seq, nullptr) << FormatExplainTree(*plan);
+    EXPECT_DOUBLE_EQ(seq->estimated_zonemap_skip_ratio, 0.0);
   }
 }
 
