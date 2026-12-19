@@ -157,6 +157,18 @@ struct PaxDecodeScratch {
     const RowGroupMeta& rg,
     std::span<const PushedColumnPredicate> pushed_predicates,
     std::span<const PushedRuntimeFilter> pushed_rfs = {},
+    const TableCatalogEntry* table = nullptr,
+    std::span<const PushedSpatialPredicate> pushed_spatial_predicates = {});
+
+// Evaluates a conjunction of pushed spatial predicates against one Mini-Block's
+// inline `SpatialZoneMap` using strict two-phase pruning:
+//   Phase 1: ALL predicates must pass `SpatialZoneMapPassesParityGates`
+//            (metadata presence, `NULL AND <fault>`, SRID, geographic bounds).
+//   Phase 2: Returns `true` iff ANY predicate satisfies
+//            `SpatialZoneMapIsDisjoint`.
+[[nodiscard]] bool EvaluateMiniBlockSpatialPruning(
+    const RowGroupMeta& rg, uint32_t mb_idx,
+    std::span<const PushedSpatialPredicate> pushed_spatial_predicates,
     const TableCatalogEntry* table = nullptr);
 
 }  // namespace rocksql

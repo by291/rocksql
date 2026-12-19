@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -33,10 +34,14 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/types/geometry_codec.hpp"
+#include "common/types/geometry_ops.hpp"
+#include "common/types/geometry_types.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/scan/columnar_scan_session.hpp"
 #include "plan/physical_expr_visitor.hpp"
@@ -467,6 +472,351 @@ void ExtractPushedAndResidualPredicates(
   } else if (residual_conjuncts.size() > 1) {
     *out_residual = std::make_unique<PhysicalBoolExpr>(
         BoolOp::AND, std::move(residual_conjuncts));
+  }
+}
+
+// -----------------------------------------------------------------------------
+// Lossless PAX Spatial ZoneMap Predicate Extraction (Spec §6.3)
+// -----------------------------------------------------------------------------
+
+struct SpatialPredSpec {
+  std::string_view func_name;
+  size_t arity = 2;
+  SpatialPredKind fwd_kind = SpatialPredKind::BBOX_OVERLAPS;
+  SpatialPredKind rev_kind = SpatialPredKind::BBOX_OVERLAPS;
+};
+
+constexpr std::array<SpatialPredSpec, 12> kSpatialPredTable = {{
+    {"st_bbox_overlaps", 2, SpatialPredKind::BBOX_OVERLAPS,
+     SpatialPredKind::BBOX_OVERLAPS},
+    {"st_intersects", 2, SpatialPredKind::INTERSECTS,
+     SpatialPredKind::INTERSECTS},
+    {"st_contains", 2, SpatialPredKind::CONTAINS, SpatialPredKind::WITHIN},
+    {"st_within", 2, SpatialPredKind::WITHIN, SpatialPredKind::CONTAINS},
+    {"st_covers", 2, SpatialPredKind::COVERS, SpatialPredKind::COVERED_BY},
+    {"st_coveredby", 2, SpatialPredKind::COVERED_BY, SpatialPredKind::COVERS},
+    {"st_touches", 2, SpatialPredKind::TOUCHES, SpatialPredKind::TOUCHES},
+    {"st_crosses", 2, SpatialPredKind::CROSSES, SpatialPredKind::CROSSES},
+    {"st_overlaps", 2, SpatialPredKind::OVERLAPS, SpatialPredKind::OVERLAPS},
+    {"st_equals", 2, SpatialPredKind::EQUALS, SpatialPredKind::EQUALS},
+    {"st_dwithin", 3, SpatialPredKind::DWITHIN, SpatialPredKind::DWITHIN},
+    {"st_dwithinsphere", 3, SpatialPredKind::DWITHIN_SPHERE,
+     SpatialPredKind::DWITHIN_SPHERE},
+}};
+
+[[nodiscard]] const SpatialPredSpec* LookupSpatialPredSpec(
+    std::string_view func_name) noexcept {
+  for (const SpatialPredSpec& spec : kSpatialPredTable) {
+    if (spec.func_name == func_name) {
+      return &spec;
+    }
+  }
+  return nullptr;
+}
+
+// Unwraps identity or widening unconstrained `GEOMETRY` casts (`GEOMETRY(T, S)`
+// -> `GEOMETRY` or identical typmod) while refusing narrowing typmod casts
+// that enforce subtype/SRID validation at runtime.
+[[nodiscard]] const PhysicalExpr* StripIdentityGeometryCast(
+    const PhysicalExpr* e) noexcept {
+  while (e != nullptr && e->kind == PhysicalExprKind::CAST) {
+    const auto& cast = static_cast<const PhysicalCastExpr&>(*e);
+    if (cast.arg != nullptr && cast.arg->return_type.id == TypeId::GEOMETRY &&
+        cast.return_type.id == TypeId::GEOMETRY &&
+        (cast.return_type == cast.arg->return_type ||
+         (cast.return_type.GeomSubtype() == GeometrySubtype::ANY &&
+          cast.return_type.GeomSrid() == 0))) {
+      e = cast.arg.get();
+    } else {
+      break;
+    }
+  }
+  return e;
+}
+
+[[nodiscard]] bool IsScanInvariantPhysicalExpr(const PhysicalExpr& expr) {
+  bool invariant = true;
+  VisitPhysicalExpr(expr, [&](const PhysicalExpr& e) {
+    if (!invariant) {
+      return;
+    }
+    switch (e.kind) {
+      case PhysicalExprKind::COLUMN_REF:
+      case PhysicalExprKind::OUTER_COLUMN_REF:
+      case PhysicalExprKind::SUBQUERY:
+        invariant = false;
+        return;
+      case PhysicalExprKind::SCALAR_FUNC: {
+        const auto& fn = static_cast<const PhysicalScalarFuncExpr&>(e);
+        if (fn.func == nullptr ||
+            fn.func->volatility == FunctionVolatility::VOLATILE ||
+            fn.func->volatility == FunctionVolatility::CATALOG_DEPENDENT) {
+          invariant = false;
+        }
+        return;
+      }
+      default:
+        return;
+    }
+  });
+  return invariant;
+}
+
+[[nodiscard]] Result<Value> EvalScalarConstOrParamOnce(
+    const PhysicalExpr& expr, const ExecContext* exec_ctx) {
+  DataChunk empty_chunk;
+  empty_chunk.Initialize({}, 1);
+  empty_chunk.SetCardinality(1);
+
+  Vector out_vec(expr.return_type, 1);
+  if (Status st =
+          ExpressionExecutor::Evaluate(expr, empty_chunk, &out_vec, exec_ctx);
+      !st.ok()) {
+    return st;
+  }
+  return out_vec.GetValue(0);
+}
+
+[[nodiscard]] Result<std::optional<double>> ValueToRadiusDouble(
+    const Value& v) {
+  if (v.IsNull()) {
+    return std::optional<double>{std::nullopt};
+  }
+  switch (v.Type().id) {
+    case TypeId::FLOAT8:
+      return std::optional<double>{v.GetFloat8()};
+    case TypeId::INT4:
+      return std::optional<double>{static_cast<double>(v.GetInt4())};
+    case TypeId::INT8:
+      return std::optional<double>{static_cast<double>(v.GetInt8())};
+    case TypeId::NUMERIC: {
+      const double scale = std::pow(10.0, static_cast<double>(v.Type().scale));
+      return std::optional<double>{static_cast<double>(v.GetNumeric()) / scale};
+    }
+    default:
+      return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                            "spatial distance radius must be numeric, got {}",
+                            v.Type().Name());
+  }
+}
+
+[[nodiscard]] bool TryResolveGeomColIndex(
+    const PhysicalExpr* expr, const TableCatalogEntry& table,
+    std::span<const uint32_t> projected_col_indices, uint32_t* out_table_col) {
+  const PhysicalExpr* stripped = StripIdentityGeometryCast(expr);
+  if (stripped == nullptr || stripped->kind != PhysicalExprKind::COLUMN_REF ||
+      stripped->return_type.id != TypeId::GEOMETRY) {
+    return false;
+  }
+  const auto& ref = static_cast<const PhysicalColumnRefExpr&>(*stripped);
+  if (ref.col_idx >= projected_col_indices.size()) {
+    return false;
+  }
+  const uint32_t table_col_idx = projected_col_indices[ref.col_idx];
+  if (table_col_idx >= table.columns.size() ||
+      table.columns[table_col_idx].type.id != TypeId::GEOMETRY) {
+    return false;
+  }
+  *out_table_col = table_col_idx;
+  return true;
+}
+
+// Attempts to translate one top-level `AND` conjunct into a lossless
+// `PushedSpatialPredicate` hint. Never removes the conjunct from
+// `residual_filter_`; exact Refine still executes on every surviving row.
+[[nodiscard]] bool TryExtractSpatialPredicateConjunct(
+    const PhysicalExpr* conjunct, const TableCatalogEntry& table,
+    std::span<const uint32_t> projected_col_indices,
+    const ExecContext* exec_ctx, bool has_trailing_fault,
+    PushedSpatialPredicate* out_pred) {
+  if (conjunct == nullptr || conjunct->kind != PhysicalExprKind::SCALAR_FUNC) {
+    return false;
+  }
+  const auto& fn = static_cast<const PhysicalScalarFuncExpr&>(*conjunct);
+  if (fn.func == nullptr) {
+    return false;
+  }
+  const SpatialPredSpec* spec = LookupSpatialPredSpec(fn.func->name);
+  if (spec == nullptr || fn.args.size() != spec->arity ||
+      fn.args[0] == nullptr || fn.args[1] == nullptr) {
+    return false;
+  }
+
+  uint32_t table_col_idx = 0;
+  SpatialPredKind kind = spec->fwd_kind;
+  const PhysicalExpr* query_expr = nullptr;
+  const PhysicalExpr* radius_expr =
+      (spec->arity == 3u) ? fn.args[2].get() : nullptr;
+
+  if (TryResolveGeomColIndex(fn.args[0].get(), table, projected_col_indices,
+                             &table_col_idx) &&
+      fn.args[1]->return_type.id == TypeId::GEOMETRY &&
+      IsScanInvariantPhysicalExpr(*fn.args[1])) {
+    kind = spec->fwd_kind;
+    query_expr = fn.args[1].get();
+  } else if (TryResolveGeomColIndex(fn.args[1].get(), table,
+                                    projected_col_indices, &table_col_idx) &&
+             fn.args[0]->return_type.id == TypeId::GEOMETRY &&
+             IsScanInvariantPhysicalExpr(*fn.args[0])) {
+    kind = spec->rev_kind;
+    query_expr = fn.args[0].get();
+  } else {
+    return false;
+  }
+
+  if (spec->arity == 3u &&
+      (radius_expr == nullptr || !IsScanInvariantPhysicalExpr(*radius_expr))) {
+    return false;
+  }
+
+  auto q_res = EvalScalarConstOrParamOnce(*query_expr, exec_ctx);
+  if (!q_res.ok()) {
+    return false;
+  }
+  const Value& qval = q_res.value();
+  const ColumnDef& col_def = table.columns[table_col_idx];
+
+  PushedSpatialPredicate sp{};
+  sp.col_idx = table_col_idx;
+  sp.col_id = col_def.col_id;
+
+  // Strict SQL spatial predicates return `NULL` when `query_geom` is `NULL`.
+  // Ahead of a trailing faulting conjunct we must skip pushing so
+  // `NULL AND <fault>` still evaluates `<fault>`.
+  if (qval.IsNull()) {
+    if (has_trailing_fault) {
+      return false;
+    }
+    *out_pred = sp;
+    return true;
+  }
+  if (qval.Type().id != TypeId::GEOMETRY) {
+    return false;
+  }
+
+  auto hdr_res = geometry_codec::ReadHeader(qval.GetGeometryBytes());
+  if (!hdr_res.ok()) {
+    return false;
+  }
+  const GeometryHeader& hdr = hdr_res.value();
+
+  if (spec->arity == 3u) {
+    auto r_res = EvalScalarConstOrParamOnce(*radius_expr, exec_ctx);
+    if (!r_res.ok()) {
+      return false;
+    }
+    auto d_res = ValueToRadiusDouble(r_res.value());
+    if (!d_res.ok()) {
+      return false;
+    }
+    if (!d_res.value().has_value()) {
+      // Strict `NULL` radius: skip ahead of trailing faults; otherwise prune
+      // safely with zero SRID/geographic risk.
+      if (has_trailing_fault) {
+        return false;
+      }
+      *out_pred = sp;
+      return true;
+    }
+
+    const double radius = *d_res.value();
+    const bool is_sphere = (kind == SpatialPredKind::DWITHIN_SPHERE);
+    if (is_sphere && !geometry_ops::CheckGeographicOperand(hdr).ok()) {
+      return false;
+    }
+    if (std::isnan(radius) || (std::isinf(radius) && radius > 0.0)) {
+      return false;
+    }
+
+    sp.query_srid = hdr.srid;
+    sp.require_geographic_bounds = is_sphere;
+    sp.require_no_nulls = has_trailing_fault;
+
+    if (hdr.is_empty() || radius < 0.0) {
+      sp.box_count = 0;
+      *out_pred = sp;
+      return true;
+    }
+
+    if (is_sphere) {
+      const size_t n_boxes =
+          ExpandBBoxSpherical(hdr.bbox, radius, &sp.query_boxes);
+      if (n_boxes == 0u) {
+        return false;
+      }
+      sp.box_count = static_cast<uint8_t>(n_boxes);
+    } else {
+      auto expanded = ExpandBBoxEuclidean(hdr.bbox, radius);
+      if (!expanded.has_value()) {
+        return false;
+      }
+      sp.query_boxes[0] = *expanded;
+      sp.box_count = 1;
+    }
+
+    *out_pred = sp;
+    return true;
+  }
+
+  sp.query_srid = hdr.srid;
+  sp.require_no_nulls = has_trailing_fault;
+  if (hdr.is_empty()) {
+    sp.box_count = 0;
+    sp.allow_empty_match = (kind == SpatialPredKind::EQUALS);
+    *out_pred = sp;
+    return true;
+  }
+
+  sp.query_boxes[0] = hdr.bbox;
+  sp.box_count = 1;
+  sp.require_block_contains_query = (kind == SpatialPredKind::CONTAINS ||
+                                     kind == SpatialPredKind::COVERS);
+  *out_pred = sp;
+  return true;
+}
+
+// Extracts lossless spatial ZoneMap pruning hints from `pushed_filter` for
+// `COLUMNAR_PAX` scans, honoring the strict left-to-right fault barrier and
+// `NULL`-operand trailing-fault semantics (Spec §6.3).
+void ExtractPushedSpatialPredicates(
+    const PhysicalExpr* pushed_filter, const TableCatalogEntry& table,
+    std::span<const uint32_t> projected_col_indices,
+    const ExecContext* exec_ctx,
+    std::vector<PushedSpatialPredicate>* out_spatial) {
+  out_spatial->clear();
+  if (pushed_filter == nullptr) {
+    return;
+  }
+
+  std::vector<const PhysicalExpr*> conjuncts;
+  FlattenAndConjuncts(pushed_filter, &conjuncts);
+
+  const size_t n_conj = conjuncts.size();
+  std::vector<uint8_t> has_trailing_faulting(n_conj, 0u);
+  bool any_fault_after = false;
+  for (size_t i = n_conj; i-- > 0;) {
+    has_trailing_faulting[i] = any_fault_after ? 1u : 0u;
+    if (conjuncts[i] != nullptr && MayPhysicalExprFault(*conjuncts[i])) {
+      any_fault_after = true;
+    }
+  }
+
+  for (size_t i = 0; i < n_conj; ++i) {
+    const PhysicalExpr* c = conjuncts[i];
+    if (c == nullptr) {
+      continue;
+    }
+    PushedSpatialPredicate sp{};
+    if (TryExtractSpatialPredicateConjunct(c, table, projected_col_indices,
+                                           exec_ctx,
+                                           has_trailing_faulting[i] != 0u,
+                                           &sp)) {
+      out_spatial->push_back(sp);
+      continue;
+    }
+    if (MayPhysicalExprFault(*c)) {
+      break;
+    }
   }
 }
 
@@ -955,6 +1305,11 @@ Result<bool> PhysicalSeqScan::EnsureSessionOpened(size_t batch_cap) {
   req.txn = txn_;
   req.pushed_predicates = std::move(pushed_preds);
   req.pushed_rfs = std::move(pushed_rfs);
+  if (scan_format_ == StorageFormat::COLUMNAR_PAX) {
+    ExtractPushedSpatialPredicates(pushed_filter_.get(), *table_,
+                                   projected_col_indices_, exec_ctx_,
+                                   &req.pushed_spatial_predicates);
+  }
   req.preserve_order = preserve_order_;
   req.max_batch_rows = batch_cap;
   if (has_read_opts_override_) {
@@ -1370,6 +1725,11 @@ Result<std::shared_ptr<SeqScanGlobalState>> PhysicalSeqScan::CreateGlobalState(
   req.txn = txn_;
   req.pushed_predicates = std::move(pushed_preds);
   req.pushed_rfs = std::move(pushed_rfs);
+  if (scan_format_ == StorageFormat::COLUMNAR_PAX) {
+    ExtractPushedSpatialPredicates(pushed_filter_.get(), *table_,
+                                   projected_col_indices_, exec_ctx_,
+                                   &req.pushed_spatial_predicates);
+  }
   req.preserve_order = preserve_order_;
   req.max_batch_rows = kStandardVectorSize;
   if (has_read_opts_override_) {

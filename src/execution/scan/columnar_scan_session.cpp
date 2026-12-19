@@ -188,6 +188,7 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   projected_col_indices_ = req.projected_col_indices;
   pushed_predicates_ = req.pushed_predicates;
   pushed_rfs_ = req.pushed_rfs;
+  pushed_spatial_predicates_ = req.pushed_spatial_predicates;
 
   const uint32_t read_sid = table_->effective_storage_id_for_read_ts(read_ts_);
   const std::string table_prefix = KeyCodec::EncodeTablePrefix(read_sid);
@@ -493,9 +494,10 @@ Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
 
         ++w->telemetry.row_groups_total;
 
-        // O(1) RowGroup ZoneMap + RuntimeFilter pruning.
+        // O(1) RowGroup ZoneMap + RuntimeFilter + spatial ZoneMap pruning.
         const ZoneMapPruneResult prune = reader.CanPruneRowGroup(
-            rg_idx, pushed_predicates_, pushed_rfs_, table_.get());
+            rg_idx, pushed_predicates_, pushed_rfs_, table_.get(),
+            pushed_spatial_predicates_);
         if (prune == ZoneMapPruneResult::PRUNED_BY_PREDICATE) {
           ++w->telemetry.row_groups_pruned_zonemap;
           w->has_active_morsel = false;
@@ -599,6 +601,7 @@ void ColumnarScanSession::Close() noexcept {
   output_slot_to_delta_slot_.clear();
   full_schema_.clear();
   output_types_.clear();
+  pushed_spatial_predicates_.clear();
   table_.reset();
   txn_ = nullptr;
   workload_budget_.reset();
@@ -763,6 +766,16 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     }
 
     ++w->telemetry.mini_blocks_total;
+
+    // O(1) pre-decode Mini-Block spatial ZoneMap pruning (zero disk I/O for
+    // `_commit_ts`, `_pk`, or any user column).
+    if (!pushed_spatial_predicates_.empty() &&
+        reader.CanPruneMiniBlockSpatial(rg_idx, mb_idx,
+                                        pushed_spatial_predicates_,
+                                        table_.get())) {
+      ++w->telemetry.mini_blocks_skipped_late_mat;
+      continue;
+    }
 
     // -------------------------------------------------------------------------
     // Step 1: Build Initial MVCC + DeleteMap Live Selection

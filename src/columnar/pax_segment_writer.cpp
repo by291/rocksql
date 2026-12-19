@@ -17,6 +17,7 @@
 #include <bit>
 #include <cassert>
 #include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -27,6 +28,8 @@
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/types/composite_codec.hpp"
+#include "common/types/geometry_codec.hpp"
+#include "common/types/geometry_types.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -87,6 +90,33 @@ constexpr size_t kEarlyFlushVarlenBytes = 128u * 1024u * 1024u;
          id == TypeId::GEOMETRY || id == TypeId::ARRAY || id == TypeId::STRUCT;
 }
 
+[[nodiscard]] inline bool IsFiniteNonInvertedBBox(const BBox2D& b) noexcept {
+  return std::isfinite(b.min_x) && std::isfinite(b.min_y) &&
+         std::isfinite(b.max_x) && std::isfinite(b.max_y) &&
+         b.min_x <= b.max_x && b.min_y <= b.max_y;
+}
+
+inline void UnionSpatialBBox(const BBox2D& src, SpatialZoneMap* dst) noexcept {
+  if (!dst->has_bbox) {
+    dst->bbox = src;
+    dst->has_bbox = true;
+  } else {
+    dst->bbox.min_x = std::min(dst->bbox.min_x, src.min_x);
+    dst->bbox.min_y = std::min(dst->bbox.min_y, src.min_y);
+    dst->bbox.max_x = std::max(dst->bbox.max_x, src.max_x);
+    dst->bbox.max_y = std::max(dst->bbox.max_y, src.max_y);
+  }
+}
+
+inline void MergeSpatialZoneMap(const SpatialZoneMap& src,
+                                SpatialZoneMap* dst) noexcept {
+  dst->uniform_srid = MergeUniformSrid(dst->uniform_srid, src.uniform_srid);
+  dst->has_empty = dst->has_empty || src.has_empty;
+  if (src.has_bbox) {
+    UnionSpatialBBox(src.bbox, dst);
+  }
+}
+
 }  // namespace
 
 // =============================================================================
@@ -110,11 +140,12 @@ void PaxSegmentWriter::ColumnBuffer::ResetForRowGroup() {
   }
 
   zone_map = ColumnZoneMap{};
-  // High-dimensional `VECTOR` columns, `GEOMETRY` columns (Stage 1A has no
-  // 1D spatial ZoneMap), and non-orderable types (`JSONPATH`, `JSONPATH[]`, or
-  // `STRUCT` containing `JSONPATH`) are never range-pruned via min/max
-  // ZoneMaps; skipping ZoneMap construction avoids invoking `KeyCodec` on
-  // non-orderable / spatial values and keeps sibling scalar ZoneMaps active.
+  // High-dimensional `VECTOR` columns, `GEOMETRY` columns (which use Stage 3A
+  // `SpatialZoneMap` instead of 1D min/max bounds), and non-orderable types
+  // (`JSONPATH`, `JSONPATH[]`, or `STRUCT` containing `JSONPATH`) are never
+  // range-pruned via min/max ZoneMaps; skipping 1D ZoneMap construction avoids
+  // invoking `KeyCodec` on non-orderable / spatial values and keeps sibling
+  // scalar ZoneMaps active.
   zone_map.has_zone_map = (type.id != TypeId::VECTOR &&
                            type.id != TypeId::GEOMETRY && type.IsOrderable());
 }
@@ -993,6 +1024,10 @@ Status PaxSegmentWriter::FlushRowGroup() {
     col_meta.zone_map = std::move(buf.zone_map);
     col_meta.mini_blocks.reserve(num_mbs);
 
+    const bool is_geom = (buf.type.id == TypeId::GEOMETRY);
+    bool rg_has_spatial_zm = is_geom;
+    SpatialZoneMap rg_spatial_zm{};
+
     for (uint32_t mb_idx = 0; mb_idx < num_mbs; ++mb_idx) {
       const uint32_t start = mb_idx * options_.mini_block_rows;
       const uint32_t count =
@@ -1024,6 +1059,51 @@ Status PaxSegmentWriter::FlushRowGroup() {
       }
       EncodedMiniBlock encoded = std::move(encoded_res).value();
 
+      if (is_geom) {
+        bool mb_has_spatial_zm = true;
+        SpatialZoneMap mb_spatial_zm{};
+        for (uint32_t r = 0; r < count; ++r) {
+          const uint32_t row_idx = start + r;
+          if (buf.has_any_null && buf.valid[row_idx] == 0) {
+            continue;
+          }
+          const uint64_t begin = buf.varlen_offsets[row_idx];
+          const uint64_t end = buf.varlen_offsets[row_idx + 1u];
+          const std::string_view raw(buf.varlen_bytes.data() + begin,
+                                     static_cast<size_t>(end - begin));
+          auto hdr_res = geometry_codec::ReadHeader(raw);
+          if (!hdr_res.ok()) {
+            // Conservatively disable spatial pruning for both this Mini-Block
+            // and the enclosing RowGroup if any cell header is malformed.
+            mb_has_spatial_zm = false;
+            mb_spatial_zm = SpatialZoneMap{};
+            rg_has_spatial_zm = false;
+            rg_spatial_zm = SpatialZoneMap{};
+            break;
+          }
+          const GeometryHeader& hdr = hdr_res.value();
+          mb_spatial_zm.uniform_srid =
+              MergeUniformSrid(mb_spatial_zm.uniform_srid, hdr.srid);
+          if (hdr.is_empty()) {
+            mb_spatial_zm.has_empty = true;
+          } else if (IsFiniteNonInvertedBBox(hdr.bbox)) {
+            UnionSpatialBBox(hdr.bbox, &mb_spatial_zm);
+          } else {
+            mb_has_spatial_zm = false;
+            mb_spatial_zm = SpatialZoneMap{};
+            rg_has_spatial_zm = false;
+            rg_spatial_zm = SpatialZoneMap{};
+            break;
+          }
+        }
+
+        encoded.meta.has_spatial_zone_map = mb_has_spatial_zm;
+        encoded.meta.spatial_zone_map = mb_spatial_zm;
+        if (rg_has_spatial_zm && mb_has_spatial_zm) {
+          MergeSpatialZoneMap(mb_spatial_zm, &rg_spatial_zm);
+        }
+      }
+
       encoded.meta.offset = current_offset_;
       if (!encoded.payload.empty()) {
         if (Status st =
@@ -1034,6 +1114,12 @@ Status PaxSegmentWriter::FlushRowGroup() {
       }
 
       col_meta.mini_blocks.push_back(encoded.meta);
+    }
+
+    if (is_geom) {
+      col_meta.zone_map.has_spatial_zone_map = rg_has_spatial_zm;
+      col_meta.zone_map.spatial_zone_map =
+          rg_has_spatial_zm ? rg_spatial_zm : SpatialZoneMap{};
     }
 
     rg.columns.push_back(std::move(col_meta));

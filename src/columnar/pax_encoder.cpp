@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <bit>
 #include <cassert>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -30,6 +31,8 @@
 #include "columnar/proto/columnar.pb.h"
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
+#include "common/types/geometry_codec.hpp"
+#include "common/types/geometry_types.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -554,6 +557,179 @@ ColumnZoneMap SynthesizeMissingColumnZoneMap(const ColumnDef& col_def,
   return zm;
 }
 
+template <typename PbMsg>
+void EncodeSpatialZoneMapFields(bool has_zm, const SpatialZoneMap& zm,
+                                PbMsg* pb_msg) {
+  pb_msg->set_has_spatial_zone_map(has_zm);
+  if (!has_zm) {
+    return;
+  }
+  pb_msg->set_has_spatial_bbox(zm.has_bbox);
+  if (zm.has_bbox) {
+    pb_msg->set_spatial_min_x(zm.bbox.min_x);
+    pb_msg->set_spatial_min_y(zm.bbox.min_y);
+    pb_msg->set_spatial_max_x(zm.bbox.max_x);
+    pb_msg->set_spatial_max_y(zm.bbox.max_y);
+  }
+  pb_msg->set_spatial_uniform_srid(zm.uniform_srid);
+  pb_msg->set_has_spatial_empty(zm.has_empty);
+}
+
+template <typename PbMsg>
+[[nodiscard]] Status DecodeSpatialZoneMapFields(const PbMsg& pb_msg,
+                                                std::string_view label,
+                                                bool* out_has_zm,
+                                                SpatialZoneMap* out_zm) {
+  *out_has_zm = pb_msg.has_spatial_zone_map();
+  *out_zm = SpatialZoneMap{};
+  if (!*out_has_zm) {
+    return Status::Ok();
+  }
+
+  out_zm->has_bbox = pb_msg.has_spatial_bbox();
+  out_zm->uniform_srid = pb_msg.spatial_uniform_srid();
+  out_zm->has_empty = pb_msg.has_spatial_empty();
+  if (out_zm->has_bbox) {
+    const double min_x = pb_msg.spatial_min_x();
+    const double min_y = pb_msg.spatial_min_y();
+    const double max_x = pb_msg.spatial_max_x();
+    const double max_y = pb_msg.spatial_max_y();
+    if (!std::isfinite(min_x) || !std::isfinite(min_y) ||
+        !std::isfinite(max_x) || !std::isfinite(max_y) ||
+        min_x > max_x || min_y > max_y) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "PAX footer: invalid spatial bbox in {} ([{}, {}] x [{}, {}])",
+          label, min_x, max_x, min_y, max_y);
+    }
+    out_zm->bbox = BBox2D{min_x, min_y, max_x, max_y};
+  }
+
+  return Status::Ok();
+}
+
+// Synthesizes the exact `SpatialZoneMap` for an absent `GEOMETRY` column
+// written prior to an O(1) `ALTER TABLE ADD COLUMN`. Leaves `*out_has_zm`
+// false whenever the table schema is unavailable or the default cannot be
+// decoded safely.
+void ResolveMissingSpatialZoneMap(uint32_t col_id, uint32_t block_row_count,
+                                  const TableCatalogEntry* table,
+                                  SpatialZoneMap* out_zm, bool* out_has_zm,
+                                  uint32_t* out_null_count) {
+  *out_zm = SpatialZoneMap{};
+  *out_has_zm = false;
+  *out_null_count = block_row_count;
+
+  if (table == nullptr) {
+    return;
+  }
+  for (const ColumnDef& col_def : table->columns) {
+    if (col_def.col_id != col_id) {
+      continue;
+    }
+    if (!col_def.missing_default_value.has_value() ||
+        col_def.missing_default_value->IsNull()) {
+      *out_has_zm = true;
+      *out_null_count = block_row_count;
+      return;
+    }
+    if (col_def.missing_default_value->Type().id != TypeId::GEOMETRY) {
+      return;
+    }
+    auto hdr_res = geometry_codec::ReadHeader(
+        col_def.missing_default_value->GetGeometryBytes());
+    if (!hdr_res.ok()) {
+      return;
+    }
+    const GeometryHeader& hdr = hdr_res.value();
+    *out_null_count = 0;
+    out_zm->uniform_srid = hdr.srid;
+    if (hdr.is_empty()) {
+      out_zm->has_empty = (block_row_count > 0);
+    } else if (block_row_count > 0) {
+      out_zm->has_bbox = true;
+      out_zm->bbox = hdr.bbox;
+    }
+    *out_has_zm = true;
+    return;
+  }
+}
+
+void ResolveRowGroupSpatialZoneMap(const RowGroupMeta& rg, uint32_t col_id,
+                                   const TableCatalogEntry* table,
+                                   SpatialZoneMap* out_zm, bool* out_has_zm,
+                                   uint32_t* out_null_count) {
+  const ColumnChunkMeta* col = rg.FindColumn(col_id);
+  if (col != nullptr) {
+    *out_has_zm = col->zone_map.has_spatial_zone_map;
+    *out_zm = col->zone_map.spatial_zone_map;
+    *out_null_count = col->zone_map.null_count;
+    return;
+  }
+  ResolveMissingSpatialZoneMap(col_id, rg.row_count, table, out_zm, out_has_zm,
+                               out_null_count);
+}
+
+void ResolveMiniBlockSpatialZoneMap(const RowGroupMeta& rg, uint32_t mb_idx,
+                                    uint32_t col_id,
+                                    const TableCatalogEntry* table,
+                                    SpatialZoneMap* out_zm, bool* out_has_zm,
+                                    uint32_t* out_null_count) {
+  const uint64_t mb_start = static_cast<uint64_t>(mb_idx) * rg.mini_block_rows;
+  const uint32_t mb_row_count = static_cast<uint32_t>(
+      std::min<uint64_t>(rg.mini_block_rows, rg.row_count - mb_start));
+  const ColumnChunkMeta* col = rg.FindColumn(col_id);
+  if (col != nullptr) {
+    if (mb_idx >= col->mini_blocks.size()) {
+      *out_zm = SpatialZoneMap{};
+      *out_has_zm = false;
+      *out_null_count = mb_row_count;
+      return;
+    }
+    const MiniBlockMeta& mb = col->mini_blocks[mb_idx];
+    *out_has_zm = mb.has_spatial_zone_map;
+    *out_zm = mb.spatial_zone_map;
+    *out_null_count = mb.null_count;
+    return;
+  }
+  ResolveMissingSpatialZoneMap(col_id, mb_row_count, table, out_zm, out_has_zm,
+                               out_null_count);
+}
+
+template <typename ResolveFn>
+[[nodiscard]] bool TwoPhaseSpatialPrune(
+    std::span<const PushedSpatialPredicate> pushed_spatial_predicates,
+    ResolveFn&& resolve_fn) {
+  if (pushed_spatial_predicates.empty()) {
+    return false;
+  }
+
+  // Phase 1: verify ALL fault-safety parity gates first so no disjoint
+  // predicate can suppress another predicate's `22023` or `22012` error.
+  for (const PushedSpatialPredicate& sp : pushed_spatial_predicates) {
+    SpatialZoneMap zm{};
+    bool has_zm = false;
+    uint32_t null_count = 0;
+    resolve_fn(sp.col_id, &zm, &has_zm, &null_count);
+    if (!SpatialZoneMapPassesParityGates(zm, has_zm, null_count, sp)) {
+      return false;
+    }
+  }
+
+  // Phase 2: prune if ANY predicate is disjoint on this block.
+  for (const PushedSpatialPredicate& sp : pushed_spatial_predicates) {
+    SpatialZoneMap zm{};
+    bool has_zm = false;
+    uint32_t null_count = 0;
+    resolve_fn(sp.col_id, &zm, &has_zm, &null_count);
+    if (SpatialZoneMapIsDisjoint(zm, sp)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -933,6 +1109,8 @@ Result<std::string> EncodePaxFooter(const PaxSegmentFooter& footer) {
         zm_pb->set_min_encoded_key(col.zone_map.min_encoded_key);
         zm_pb->set_max_encoded_key(col.zone_map.max_encoded_key);
       }
+      EncodeSpatialZoneMapFields(col.zone_map.has_spatial_zone_map,
+                                 col.zone_map.spatial_zone_map, zm_pb);
 
       for (const MiniBlockMeta& mb : col.mini_blocks) {
         auto* mb_pb = col_pb->add_mini_blocks();
@@ -944,6 +1122,8 @@ Result<std::string> EncodePaxFooter(const PaxSegmentFooter& footer) {
         mb_pb->set_encoding(ToPbEncoding(mb.encoding));
         mb_pb->set_compression(ToPbCompression(mb.compression));
         mb_pb->set_checksum_xxh3(mb.checksum_xxh3);
+        EncodeSpatialZoneMapFields(mb.has_spatial_zone_map,
+                                   mb.spatial_zone_map, mb_pb);
       }
     }
   }
@@ -1018,6 +1198,13 @@ Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
         col.zone_map.min_encoded_key = zm_pb.min_encoded_key();
         col.zone_map.max_encoded_key = zm_pb.max_encoded_key();
       }
+      if (Status st = DecodeSpatialZoneMapFields(
+              zm_pb, "RowGroup ColumnZoneMap",
+              &col.zone_map.has_spatial_zone_map,
+              &col.zone_map.spatial_zone_map);
+          !st.ok()) {
+        return st;
+      }
 
       col.mini_blocks.reserve(static_cast<size_t>(col_pb.mini_blocks_size()));
       for (const auto& mb_pb : col_pb.mini_blocks()) {
@@ -1039,6 +1226,12 @@ Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
         mb.encoding = enc.value();
         mb.compression = comp.value();
         mb.checksum_xxh3 = mb_pb.checksum_xxh3();
+        if (Status st = DecodeSpatialZoneMapFields(
+                mb_pb, "MiniBlockMeta", &mb.has_spatial_zone_map,
+                &mb.spatial_zone_map);
+            !st.ok()) {
+          return st;
+        }
         col.mini_blocks.push_back(mb);
       }
 
@@ -1059,7 +1252,8 @@ ZoneMapPruneResult EvaluateZoneMapPruning(
     const RowGroupMeta& rg,
     std::span<const PushedColumnPredicate> pushed_predicates,
     std::span<const PushedRuntimeFilter> pushed_rfs,
-    const TableCatalogEntry* table) {
+    const TableCatalogEntry* table,
+    std::span<const PushedSpatialPredicate> pushed_spatial_predicates) {
   // 1. Evaluate pushed single-column predicates against RowGroup ZoneMaps.
   for (const PushedColumnPredicate& pred : pushed_predicates) {
     const ColumnChunkMeta* col = rg.FindColumn(pred.col_id);
@@ -1139,7 +1333,35 @@ ZoneMapPruneResult EvaluateZoneMapPruning(
     }
   }
 
+  // 3. Two-phase evaluation of pushed spatial ZoneMap predicates.
+  if (TwoPhaseSpatialPrune(pushed_spatial_predicates,
+                           [&](uint32_t col_id, SpatialZoneMap* out_zm,
+                               bool* out_has_zm, uint32_t* out_null_count) {
+                             ResolveRowGroupSpatialZoneMap(
+                                 rg, col_id, table, out_zm, out_has_zm,
+                                 out_null_count);
+                           })) {
+    return ZoneMapPruneResult::PRUNED_BY_PREDICATE;
+  }
+
   return ZoneMapPruneResult::KEEP;
+}
+
+bool EvaluateMiniBlockSpatialPruning(
+    const RowGroupMeta& rg, uint32_t mb_idx,
+    std::span<const PushedSpatialPredicate> pushed_spatial_predicates,
+    const TableCatalogEntry* table) {
+  if (pushed_spatial_predicates.empty() || mb_idx >= rg.MiniBlockCount()) {
+    return false;
+  }
+
+  return TwoPhaseSpatialPrune(pushed_spatial_predicates,
+                              [&](uint32_t col_id, SpatialZoneMap* out_zm,
+                                  bool* out_has_zm, uint32_t* out_null_count) {
+                                ResolveMiniBlockSpatialZoneMap(
+                                    rg, mb_idx, col_id, table, out_zm,
+                                    out_has_zm, out_null_count);
+                              });
 }
 
 }  // namespace rocksql

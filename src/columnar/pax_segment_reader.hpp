@@ -78,10 +78,20 @@ class PaxSegmentReader {
   [[nodiscard]] const ColumnChunkMeta* FindColumn(
       uint32_t rg_idx, uint32_t col_id) const noexcept;
 
-  // Evaluates RowGroup ZoneMap & RuntimeFilter pruning for `rg_idx`.
+  // Evaluates RowGroup ZoneMap, RuntimeFilter & spatial ZoneMap pruning for
+  // `rg_idx`.
   [[nodiscard]] ZoneMapPruneResult CanPruneRowGroup(
       uint32_t rg_idx, std::span<const PushedColumnPredicate> pushed_predicates,
       std::span<const PushedRuntimeFilter> pushed_rfs = {},
+      const TableCatalogEntry* table = nullptr,
+      std::span<const PushedSpatialPredicate> pushed_spatial_predicates = {})
+      const;
+
+  // Evaluates pre-decode Mini-Block spatial ZoneMap pruning for
+  // `(rg_idx, mb_idx)` using strict two-phase parity-then-disjointness checks.
+  [[nodiscard]] bool CanPruneMiniBlockSpatial(
+      uint32_t rg_idx, uint32_t mb_idx,
+      std::span<const PushedSpatialPredicate> pushed_spatial_predicates,
       const TableCatalogEntry* table = nullptr) const;
 
   // Thread-safe (`pread`-backed) column Mini-Block decode into `out_vec`.

@@ -391,12 +391,25 @@ const ColumnChunkMeta* PaxSegmentReader::FindColumn(
 ZoneMapPruneResult PaxSegmentReader::CanPruneRowGroup(
     uint32_t rg_idx, std::span<const PushedColumnPredicate> pushed_predicates,
     std::span<const PushedRuntimeFilter> pushed_rfs,
-    const TableCatalogEntry* table) const {
+    const TableCatalogEntry* table,
+    std::span<const PushedSpatialPredicate> pushed_spatial_predicates) const {
   if (rg_idx >= footer_.row_groups.size()) {
     return ZoneMapPruneResult::KEEP;
   }
   return EvaluateZoneMapPruning(footer_.row_groups[rg_idx], pushed_predicates,
-                                pushed_rfs, table);
+                                pushed_rfs, table, pushed_spatial_predicates);
+}
+
+bool PaxSegmentReader::CanPruneMiniBlockSpatial(
+    uint32_t rg_idx, uint32_t mb_idx,
+    std::span<const PushedSpatialPredicate> pushed_spatial_predicates,
+    const TableCatalogEntry* table) const {
+  if (pushed_spatial_predicates.empty() ||
+      rg_idx >= footer_.row_groups.size()) {
+    return false;
+  }
+  return EvaluateMiniBlockSpatialPruning(footer_.row_groups[rg_idx], mb_idx,
+                                         pushed_spatial_predicates, table);
 }
 
 Status PaxSegmentReader::DecodeMiniBlockColumn(

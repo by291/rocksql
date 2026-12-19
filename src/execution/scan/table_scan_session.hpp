@@ -50,6 +50,7 @@ struct TableScanRequest {
 
   std::vector<PushedColumnPredicate> pushed_predicates;
   std::vector<PushedRuntimeFilter> pushed_rfs;
+  std::vector<PushedSpatialPredicate> pushed_spatial_predicates;
 
   bool preserve_order = false;
   size_t max_batch_rows = kStandardVectorSize;

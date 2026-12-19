@@ -187,6 +187,7 @@ class ColumnarScanSession final : public TableScanSession {
   std::vector<LogicalType> output_types_;
   std::vector<PushedColumnPredicate> pushed_predicates_;
   std::vector<PushedRuntimeFilter> pushed_rfs_;
+  std::vector<PushedSpatialPredicate> pushed_spatial_predicates_;
   bool any_rf_always_false_ = false;
 
   // Stage-1 Mini-Block Late Materialization plan.

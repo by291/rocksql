@@ -50,6 +50,16 @@ message ColumnZoneMapPb {
   // MemComparable ascending lower/upper bounds across all non-NULL values.
   bytes min_encoded_key = 4;
   bytes max_encoded_key = 5;
+
+  // Stage 3A spatial ZoneMap summary for `TypeId::GEOMETRY` columns.
+  bool has_spatial_bbox = 6;
+  double spatial_min_x = 7;
+  double spatial_min_y = 8;
+  double spatial_max_x = 9;
+  double spatial_max_y = 10;
+  int32 spatial_uniform_srid = 11;
+  bool has_spatial_empty = 12;
+  bool has_spatial_zone_map = 13;
 }
 
 // Physical directory entry for one Mini-Block (up to 4,096 rows) within a
@@ -63,6 +73,16 @@ message MiniBlockMetaPb {
   PaxEncodingPb encoding = 6;
   PaxCompressionPb compression = 7;
   uint64 checksum_xxh3 = 8;
+
+  // Stage 3A spatial ZoneMap summary for `TypeId::GEOMETRY` columns.
+  bool has_spatial_bbox = 9;
+  double spatial_min_x = 10;
+  double spatial_min_y = 11;
+  double spatial_max_x = 12;
+  double spatial_max_y = 13;
+  int32 spatial_uniform_srid = 14;
+  bool has_spatial_empty = 15;
+  bool has_spatial_zone_map = 16;
 }
 
 // Metadata for a single column (`ColumnDef::col_id` or system column ID)

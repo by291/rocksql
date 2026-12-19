@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "common/types/geometry_types.hpp"
 #include "common/types/type.hpp"
 
 namespace rocksql {
@@ -73,6 +74,12 @@ struct ColumnZoneMap {
   std::string min_encoded_key;
   std::string max_encoded_key;
 
+  // Stage 3A spatial summary populated iff this column chunk is `GEOMETRY`
+  // and was written with validated `RSG1` header bounds. Remains `false` on
+  // legacy `.pax` segments so old files never falsely prune.
+  bool has_spatial_zone_map = false;
+  SpatialZoneMap spatial_zone_map{};
+
   bool operator==(const ColumnZoneMap&) const = default;
 };
 
@@ -86,6 +93,10 @@ struct MiniBlockMeta {
   PaxEncoding encoding = PaxEncoding::PLAIN;
   ColumnarCompression compression = ColumnarCompression::NONE;
   uint64_t checksum_xxh3 = 0;
+
+  // Stage 3A per-Mini-Block spatial summary (inline POD; zero heap churn).
+  bool has_spatial_zone_map = false;
+  SpatialZoneMap spatial_zone_map{};
 
   bool operator==(const MiniBlockMeta&) const = default;
 };

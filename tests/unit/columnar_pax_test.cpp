@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 #include <unistd.h>
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -27,6 +28,7 @@
 #include "columnar/pax_segment_writer.hpp"
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
+#include "common/types/geometry_codec.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -2840,6 +2842,390 @@ TEST(ColumnarPaxTest, SpatialZoneMapParityGatesAndPruning) {
   bad_count_sp.box_count = 3;
   EXPECT_FALSE(SpatialZoneMapIsDisjoint(base_zm, bad_count_sp));
   EXPECT_FALSE(SpatialZoneMapCanPrune(base_zm, true, 0, bad_count_sp));
+}
+
+TEST(ColumnarPaxTest, TwoLevelSpatialZoneMapRoundTripAndPruning) {
+  TempDirGuard tmp("pax_spatial_zm");
+  RootMemoryPool pool;
+
+  auto table = std::make_shared<TableCatalogEntry>();
+  table->table_id = 77;
+  table->storage_id = 77;
+  table->schema_name = "public";
+  table->table_name = "spatial_pax";
+  table->schema_version = 1;
+  table->columns = {
+      ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
+      ColumnDef{1, "g1", LogicalType{TypeId::GEOMETRY}, true},
+      ColumnDef{2, "g2", LogicalType{TypeId::GEOMETRY}, true},
+  };
+  table->next_col_id = 3;
+  table->pk_col_indices = {0};
+
+  auto make_geom = [](std::string_view ewkt) -> Value {
+    auto res = geometry_codec::ParseText(ewkt);
+    EXPECT_TRUE(res.ok()) << ewkt << ": " << res.status().message();
+    return Value::MakeGeometry(std::move(res).value());
+  };
+
+  constexpr uint32_t kRgRows = 1024;
+  constexpr uint32_t kMbRows = 128;
+  PaxWriterOptions opts;
+  opts.row_group_target_rows = kRgRows;
+  opts.mini_block_rows = kMbRows;
+  opts.fsync_on_finish = false;
+
+  const std::string pax_path = tmp.File("spatial.pax");
+  PaxSegmentWriter writer(table, /*segment_id=*/1, pax_path, opts, &pool);
+  ASSERT_TRUE(writer.Open().ok());
+
+  for (uint32_t i = 0; i < kRgRows * 2u; ++i) {
+    const uint32_t rg = i / kRgRows;
+    const uint32_t mb = (i % kRgRows) / kMbRows;
+    const uint32_t local = i % kMbRows;
+    const double frac = static_cast<double>(local) / static_cast<double>(kMbRows - 1u);
+
+    Value g1 = Value::Null(TypeId::GEOMETRY);
+    Value g2 = make_geom("SRID=4326;POINT(0 0)");
+
+    if (rg == 0) {
+      if (mb == 0) {
+        // Cluster A: Points in [0, 10] x [0, 10], SRID=4326.
+        const double x = frac * 10.0;
+        g1 = make_geom("SRID=4326;POINT(" + std::to_string(x) + " " +
+                       std::to_string(x) + ")");
+      } else if (mb == 1) {
+        // Cluster B: Polygons spanning [20, 30] x [20, 30], SRID=4326.
+        const double x0 = 20.0 + frac * 8.0;
+        const double x1 = x0 + 2.0;
+        g1 = make_geom("SRID=4326;POLYGON((" + std::to_string(x0) + " " +
+                       std::to_string(x0) + "," + std::to_string(x1) + " " +
+                       std::to_string(x0) + "," + std::to_string(x1) + " " +
+                       std::to_string(x1) + "," + std::to_string(x0) + " " +
+                       std::to_string(x1) + "," + std::to_string(x0) + " " +
+                       std::to_string(x0) + "))");
+      } else if (mb == 2) {
+        // All-NULL Mini-Block on `g1`.
+        g1 = Value::Null(TypeId::GEOMETRY);
+      } else if (mb == 3) {
+        // Contains `EMPTY` rows + Points in [40, 50] x [40, 50], SRID=4326.
+        if (local == 0) {
+          g1 = make_geom("SRID=4326;POINT EMPTY");
+        } else {
+          const double x = 40.0 + frac * 10.0;
+          g1 = make_geom("SRID=4326;POINT(" + std::to_string(x) + " " +
+                         std::to_string(x) + ")");
+        }
+        g2 = make_geom("SRID=4326;POINT(500 500)");
+      } else if (mb == 4) {
+        // Mixed SRID block via `SRID=3857 POINT EMPTY`.
+        if (local == 0) {
+          g1 = make_geom("SRID=3857;POINT EMPTY");
+        } else {
+          g1 = make_geom("SRID=4326;POINT(15 15)");
+        }
+      } else if (mb == 5) {
+        // Out-of-range geographic coordinate (`lon = 200`, SRID=4326).
+        g1 = (local == 0) ? make_geom("SRID=4326;POINT(200 10)")
+                          : make_geom("SRID=4326;POINT(55 55)");
+      } else if (mb == 6) {
+        // Cluster D in [60, 70] x [60, 70] with 1 NULL row.
+        if (local != 0) {
+          const double x = 60.0 + frac * 10.0;
+          g1 = make_geom("SRID=4326;POINT(" + std::to_string(x) + " " +
+                         std::to_string(x) + ")");
+        }
+      } else {
+        // Cluster E in [80, 90] x [80, 90], zero NULLs.
+        const double x = 80.0 + frac * 10.0;
+        g1 = make_geom("SRID=4326;POINT(" + std::to_string(x) + " " +
+                       std::to_string(x) + ")");
+      }
+    } else {
+      // RowGroup 1: Clean SRID=4326 Points inside [100, 110] x [100, 110].
+      const double x = (mb == 0) ? (100.0 + frac * 2.0)
+                                 : (mb == 1 ? (105.0 + frac * 2.0)
+                                            : (108.0 + frac * 2.0));
+      g1 = make_geom("SRID=4326;POINT(" + std::to_string(x) + " " +
+                     std::to_string(x) + ")");
+      g2 = make_geom("SRID=4326;POINT(10 10)");
+    }
+
+    std::string pk;
+    KeyCodec::EncodeValueAsc(Value::MakeInt4(static_cast<int32_t>(i)), &pk);
+    const Value row[3] = {Value::MakeInt4(static_cast<int32_t>(i)), g1, g2};
+    ASSERT_TRUE(writer.AppendRow(pk, 100ULL + i, row).ok());
+  }
+
+  auto meta_res = writer.Finish();
+  ASSERT_TRUE(meta_res.ok()) << meta_res.status().message();
+  ASSERT_EQ(meta_res.value().row_group_count, 2u);
+
+  auto reader_res = PaxSegmentReader::Open(pax_path, &pool);
+  ASSERT_TRUE(reader_res.ok()) << reader_res.status().message();
+  auto reader = std::move(reader_res).value();
+
+  // Verify RowGroup-level SpatialZoneMaps loaded accurately.
+  const ColumnChunkMeta* rg0_g1 = reader->FindColumn(0, 1);
+  ASSERT_NE(rg0_g1, nullptr);
+  EXPECT_TRUE(rg0_g1->zone_map.has_spatial_zone_map);
+  EXPECT_TRUE(rg0_g1->zone_map.spatial_zone_map.has_bbox);
+  EXPECT_TRUE(rg0_g1->zone_map.spatial_zone_map.has_empty);
+  EXPECT_EQ(rg0_g1->zone_map.spatial_zone_map.uniform_srid, -1);
+  EXPECT_DOUBLE_EQ(rg0_g1->zone_map.spatial_zone_map.bbox.min_x, 0.0);
+  EXPECT_DOUBLE_EQ(rg0_g1->zone_map.spatial_zone_map.bbox.max_x, 200.0);
+  EXPECT_DOUBLE_EQ(rg0_g1->zone_map.spatial_zone_map.bbox.min_y, 0.0);
+  EXPECT_DOUBLE_EQ(rg0_g1->zone_map.spatial_zone_map.bbox.max_y, 90.0);
+
+  const ColumnChunkMeta* rg1_g1 = reader->FindColumn(1, 1);
+  ASSERT_NE(rg1_g1, nullptr);
+  EXPECT_TRUE(rg1_g1->zone_map.has_spatial_zone_map);
+  EXPECT_TRUE(rg1_g1->zone_map.spatial_zone_map.has_bbox);
+  EXPECT_FALSE(rg1_g1->zone_map.spatial_zone_map.has_empty);
+  EXPECT_EQ(rg1_g1->zone_map.spatial_zone_map.uniform_srid, 4326);
+  EXPECT_DOUBLE_EQ(rg1_g1->zone_map.spatial_zone_map.bbox.min_x, 100.0);
+  EXPECT_DOUBLE_EQ(rg1_g1->zone_map.spatial_zone_map.bbox.max_x, 110.0);
+
+  // Verify Mini-Block SpatialZoneMaps across all clusters.
+  ASSERT_EQ(rg0_g1->mini_blocks.size(), 8u);
+  EXPECT_TRUE(rg0_g1->mini_blocks[0].has_spatial_zone_map);
+  EXPECT_TRUE(rg0_g1->mini_blocks[0].spatial_zone_map.has_bbox);
+  EXPECT_FALSE(rg0_g1->mini_blocks[0].spatial_zone_map.has_empty);
+  EXPECT_EQ(rg0_g1->mini_blocks[0].spatial_zone_map.uniform_srid, 4326);
+  EXPECT_DOUBLE_EQ(rg0_g1->mini_blocks[0].spatial_zone_map.bbox.max_x, 10.0);
+
+  EXPECT_DOUBLE_EQ(rg0_g1->mini_blocks[1].spatial_zone_map.bbox.min_x, 20.0);
+  EXPECT_DOUBLE_EQ(rg0_g1->mini_blocks[1].spatial_zone_map.bbox.max_x, 30.0);
+
+  EXPECT_TRUE(rg0_g1->mini_blocks[2].has_spatial_zone_map);
+  EXPECT_FALSE(rg0_g1->mini_blocks[2].spatial_zone_map.has_bbox);
+  EXPECT_FALSE(rg0_g1->mini_blocks[2].spatial_zone_map.has_empty);
+  EXPECT_EQ(rg0_g1->mini_blocks[2].spatial_zone_map.uniform_srid, 0);
+  EXPECT_EQ(rg0_g1->mini_blocks[2].null_count, kMbRows);
+
+  EXPECT_TRUE(rg0_g1->mini_blocks[3].has_spatial_zone_map);
+  EXPECT_TRUE(rg0_g1->mini_blocks[3].spatial_zone_map.has_empty);
+  EXPECT_TRUE(rg0_g1->mini_blocks[3].spatial_zone_map.has_bbox);
+  EXPECT_EQ(rg0_g1->mini_blocks[3].spatial_zone_map.uniform_srid, 4326);
+
+  EXPECT_TRUE(rg0_g1->mini_blocks[4].has_spatial_zone_map);
+  EXPECT_TRUE(rg0_g1->mini_blocks[4].spatial_zone_map.has_empty);
+  EXPECT_EQ(rg0_g1->mini_blocks[4].spatial_zone_map.uniform_srid, -1);
+
+  EXPECT_TRUE(rg0_g1->mini_blocks[5].has_spatial_zone_map);
+  EXPECT_DOUBLE_EQ(rg0_g1->mini_blocks[5].spatial_zone_map.bbox.max_x, 200.0);
+
+  EXPECT_EQ(rg0_g1->mini_blocks[6].null_count, 1u);
+  EXPECT_EQ(rg0_g1->mini_blocks[7].null_count, 0u);
+
+  // Disjoint SRID=4326 query targeting [21, 22] x [21, 22] (hits only RG 0 MB 1).
+  PushedSpatialPredicate q_mb1{};
+  q_mb1.col_idx = 1;
+  q_mb1.col_id = 1;
+  q_mb1.query_boxes[0] = BBox2D{21.0, 21.0, 22.0, 22.0};
+  q_mb1.box_count = 1;
+  q_mb1.query_srid = 4326;
+
+  // RG 0 kept (mixed SRID -1 blocks RowGroup prune); RG 1 pruned.
+  EXPECT_EQ(reader->CanPruneRowGroup(0, {}, {}, table.get(), {&q_mb1, 1}),
+            ZoneMapPruneResult::KEEP);
+  EXPECT_EQ(reader->CanPruneRowGroup(1, {}, {}, table.get(), {&q_mb1, 1}),
+            ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+  // Intra-RG 0 Mini-Block pruning:
+  //   MB 0 disjoint -> pruned; MB 1 overlaps -> kept; MB 2 all-NULL -> pruned;
+  //   MB 3 disjoint -> pruned; MB 4 mixed SRID (-1) -> kept;
+  //   MB 5 disjoint SRID=4326 (non-geographic) -> pruned;
+  //   MB 6 disjoint -> pruned; MB 7 disjoint -> pruned.
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 0, {&q_mb1, 1}, table.get()));
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 1, {&q_mb1, 1}, table.get()));
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 2, {&q_mb1, 1}, table.get()));
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 3, {&q_mb1, 1}, table.get()));
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 4, {&q_mb1, 1}, table.get()));
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 5, {&q_mb1, 1}, table.get()));
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 6, {&q_mb1, 1}, table.get()));
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 7, {&q_mb1, 1}, table.get()));
+
+  // Intra-RG 1 Mini-Block pruning for [105.5, 106.5].
+  PushedSpatialPredicate q_rg1_mb1 = q_mb1;
+  q_rg1_mb1.query_boxes[0] = BBox2D{105.5, 105.5, 106.5, 106.5};
+  EXPECT_TRUE(
+      reader->CanPruneMiniBlockSpatial(1, 0, {&q_rg1_mb1, 1}, table.get()));
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(1, 1, {&q_rg1_mb1, 1}, table.get()));
+  EXPECT_TRUE(
+      reader->CanPruneMiniBlockSpatial(1, 2, {&q_rg1_mb1, 1}, table.get()));
+
+  // Geographic bounds gate: MB 5 (lon=200) must NOT prune.
+  PushedSpatialPredicate q_geo = q_mb1;
+  q_geo.query_srid = 0;
+  q_geo.require_geographic_bounds = true;
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 5, {&q_geo, 1}, table.get()));
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 0, {&q_geo, 1}, table.get()));
+
+  // Trailing fault guard (`require_no_nulls`): MB 2 (all NULL) and MB 6 (1 NULL)
+  // must NOT prune, while MB 7 (0 NULLs) prunes cleanly.
+  PushedSpatialPredicate q_no_null = q_mb1;
+  q_no_null.require_no_nulls = true;
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 2, {&q_no_null, 1}, table.get()));
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 6, {&q_no_null, 1}, table.get()));
+  EXPECT_TRUE(
+      reader->CanPruneMiniBlockSpatial(0, 7, {&q_no_null, 1}, table.get()));
+
+  // `ST_Equals(EMPTY)` must NOT prune MB 3 (`has_empty == true`), while pruning
+  // MB 0 and RG 1.
+  PushedSpatialPredicate q_eq_empty{};
+  q_eq_empty.col_idx = 1;
+  q_eq_empty.col_id = 1;
+  q_eq_empty.box_count = 0;
+  q_eq_empty.query_srid = 4326;
+  q_eq_empty.allow_empty_match = true;
+  EXPECT_TRUE(
+      reader->CanPruneMiniBlockSpatial(0, 0, {&q_eq_empty, 1}, table.get()));
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 3, {&q_eq_empty, 1}, table.get()));
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 4, {&q_eq_empty, 1}, table.get()));
+  EXPECT_EQ(reader->CanPruneRowGroup(1, {}, {}, table.get(), {&q_eq_empty, 1}),
+            ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+  // Two-phase multi-predicate AND:
+  //   1. `g2` disjoint + `g1` fails SRID parity on RG 0 / MB 4 -> MUST KEEP.
+  PushedSpatialPredicate q_g2_disjoint{};
+  q_g2_disjoint.col_idx = 2;
+  q_g2_disjoint.col_id = 2;
+  q_g2_disjoint.query_boxes[0] = BBox2D{490.0, 490.0, 510.0, 510.0};
+  q_g2_disjoint.box_count = 1;
+  q_g2_disjoint.query_srid = 4326;
+  const PushedSpatialPredicate and_srid_fail[2] = {q_g2_disjoint, q_mb1};
+  EXPECT_EQ(reader->CanPruneRowGroup(0, {}, {}, table.get(), and_srid_fail),
+            ZoneMapPruneResult::KEEP);
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 4, and_srid_fail, table.get()));
+  EXPECT_TRUE(
+      reader->CanPruneMiniBlockSpatial(0, 0, and_srid_fail, table.get()));
+  EXPECT_EQ(reader->CanPruneRowGroup(1, {}, {}, table.get(), and_srid_fail),
+            ZoneMapPruneResult::PRUNED_BY_PREDICATE);
+
+  //   2. `g2` disjoint + `g1` fails geographic bounds on MB 5 -> MUST KEEP.
+  const PushedSpatialPredicate and_geo_fail[2] = {q_g2_disjoint, q_geo};
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(0, 5, and_geo_fail, table.get()));
+  EXPECT_EQ(reader->CanPruneRowGroup(0, {}, {}, table.get(), and_geo_fail),
+            ZoneMapPruneResult::KEEP);
+
+  //   3. `g1 ST_Equals(EMPTY)` (passes parity gates, has_empty=true) AND
+  //      `g2` disjoint (targets [0, 0], disjoint from MB 3's [500, 500]) ->
+  //      `g1` passes parity, `g2` is disjoint -> PRUNED!
+  PushedSpatialPredicate q_g2_zero = q_g2_disjoint;
+  q_g2_zero.query_boxes[0] = BBox2D{-1.0, -1.0, 1.0, 1.0};
+  const PushedSpatialPredicate and_empty_plus_disjoint[2] = {q_eq_empty,
+                                                             q_g2_zero};
+  EXPECT_TRUE(reader->CanPruneMiniBlockSpatial(0, 3, and_empty_plus_disjoint,
+                                               table.get()));
+
+  // Historical `ADD COLUMN` missing geometry column: NULL default prunes iff
+  // `table != nullptr`, never when `table == nullptr`.
+  auto evolved = std::make_shared<TableCatalogEntry>(*table);
+  evolved->columns.push_back(
+      ColumnDef{3, "g_added", LogicalType{TypeId::GEOMETRY}, true});
+  PushedSpatialPredicate q_missing = q_mb1;
+  q_missing.col_idx = 3;
+  q_missing.col_id = 3;
+  EXPECT_FALSE(
+      reader->CanPruneMiniBlockSpatial(1, 0, {&q_missing, 1}, nullptr));
+  EXPECT_TRUE(
+      reader->CanPruneMiniBlockSpatial(1, 0, {&q_missing, 1}, evolved.get()));
+
+  reader->Close();
+  EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
+}
+
+TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
+  // Legacy footer (`has_spatial_zone_map == false`) round-trips cleanly and
+  // never prunes even with valid-looking coordinates.
+  PaxSegmentFooter legacy_footer;
+  legacy_footer.format_version = kPaxFormatVersion;
+  RowGroupMeta rg;
+  rg.row_group_id = 0;
+  rg.row_count = 128;
+  rg.mini_block_rows = 128;
+  ColumnChunkMeta col;
+  col.col_id = 1;
+  col.type_id = TypeId::GEOMETRY;
+  col.zone_map.has_spatial_zone_map = false;
+  col.zone_map.spatial_zone_map = SpatialZoneMap{
+      .bbox = BBox2D{0.0, 0.0, 1.0, 1.0},
+      .uniform_srid = 4326,
+      .has_bbox = true,
+      .has_empty = false,
+  };
+  MiniBlockMeta mb;
+  mb.row_count = 128;
+  mb.has_spatial_zone_map = false;
+  mb.spatial_zone_map = col.zone_map.spatial_zone_map;
+  col.mini_blocks.push_back(mb);
+  rg.columns.push_back(col);
+  legacy_footer.row_groups.push_back(rg);
+
+  auto legacy_bytes = EncodePaxFooter(legacy_footer);
+  ASSERT_TRUE(legacy_bytes.ok()) << legacy_bytes.status().message();
+  auto legacy_decoded = DecodePaxFooter(legacy_bytes.value());
+  ASSERT_TRUE(legacy_decoded.ok()) << legacy_decoded.status().message();
+  EXPECT_FALSE(legacy_decoded.value()
+                   .row_groups[0]
+                   .columns[0]
+                   .zone_map.has_spatial_zone_map);
+  EXPECT_FALSE(legacy_decoded.value()
+                   .row_groups[0]
+                   .columns[0]
+                   .mini_blocks[0]
+                   .has_spatial_zone_map);
+
+  PushedSpatialPredicate sp{};
+  sp.col_idx = 1;
+  sp.col_id = 1;
+  sp.query_boxes[0] = BBox2D{50.0, 50.0, 60.0, 60.0};
+  sp.box_count = 1;
+  EXPECT_EQ(EvaluateZoneMapPruning(legacy_decoded.value().row_groups[0], {}, {},
+                                   nullptr, {&sp, 1}),
+            ZoneMapPruneResult::KEEP);
+
+  // Corrupt RowGroup and Mini-Block spatial bboxes (`NaN`, `+Inf`, inverted X/Y)
+  // must be rejected with `SqlState::INTERNAL_ERROR`.
+  const std::array<BBox2D, 4> bad_boxes = {{
+      BBox2D{std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0, 1.0},
+      BBox2D{0.0, 0.0, std::numeric_limits<double>::infinity(), 1.0},
+      BBox2D{10.0, 0.0, 5.0, 1.0},
+      BBox2D{0.0, 10.0, 1.0, 5.0},
+  }};
+  for (const BBox2D& bad : bad_boxes) {
+    PaxSegmentFooter bad_rg = legacy_footer;
+    bad_rg.row_groups[0].columns[0].zone_map.has_spatial_zone_map = true;
+    bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.has_bbox = true;
+    bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.bbox = bad;
+    auto enc_rg = EncodePaxFooter(bad_rg);
+    ASSERT_TRUE(enc_rg.ok());
+    auto dec_rg = DecodePaxFooter(enc_rg.value());
+    EXPECT_FALSE(dec_rg.ok());
+    EXPECT_EQ(dec_rg.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    PaxSegmentFooter bad_mb = legacy_footer;
+    bad_mb.row_groups[0].columns[0].mini_blocks[0].has_spatial_zone_map = true;
+    bad_mb.row_groups[0].columns[0].mini_blocks[0].spatial_zone_map.has_bbox =
+        true;
+    bad_mb.row_groups[0].columns[0].mini_blocks[0].spatial_zone_map.bbox = bad;
+    auto enc_mb = EncodePaxFooter(bad_mb);
+    ASSERT_TRUE(enc_mb.ok());
+    auto dec_mb = DecodePaxFooter(enc_mb.value());
+    EXPECT_FALSE(dec_mb.ok());
+    EXPECT_EQ(dec_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
 }
 
 }  // namespace
