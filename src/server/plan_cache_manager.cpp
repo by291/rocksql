@@ -701,6 +701,22 @@ class AstDependencyCollector {
       add_with_children(mv.backing_table_id);
     }
 
+    // Include the parent partitioned table for any referenced child partition
+    // so parent-level epoch mutations (e.g., `cagg_epoch` when a Continuous
+    // Aggregate is created/dropped on the parent) invalidate direct
+    // child-partition cached DML plans as well.
+    std::vector<uint32_t> parent_tids;
+    for (uint32_t tid : table_ids_) {
+      if (auto t_res = cat_.GetTableById(tid);
+          t_res.ok() && t_res.value() != nullptr &&
+          t_res.value()->parent_table_id != 0) {
+        parent_tids.push_back(t_res.value()->parent_table_id);
+      }
+    }
+    for (uint32_t ptid : parent_tids) {
+      table_ids_.insert(ptid);
+    }
+
     PlanDependencySet deps;
     deps.validated_ddl_epoch = cat_.ddl_epoch();
     deps.schema_ddl_epoch = cat_.schema_ddl_epoch();

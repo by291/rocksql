@@ -239,14 +239,25 @@ CatalogStore::CreateMaterializedViewInTxn(
 
   // Configure `columnar_order_by = 'bucket[, group_keys...]'` on the backing
   // `TIERED` parent so sealed `COLD` PAX segments cluster by `(bucket, groups)`.
+  // Skip non-orderable group-key types (e.g., JSONB, ARRAY, STRUCT, GEOMETRY,
+  // VECTOR) and cap at `kMaxColumnarOrderByColumns` so cold PAX sealing never
+  // fails in `PaxClusteringSorter::Init`.
   ColumnarReplicaSpec order_spec;
   order_spec.replica_id = 0;
   order_spec.hot_replica = false;
-  order_spec.order_by_col_ids.push_back(req.bucket_spec.bucket_col_idx);
-  order_spec.order_by_desc.push_back(false);
+  if (req.bucket_spec.bucket_col_idx < req.columns.size() &&
+      IsColumnarOrderByType(
+          req.columns[req.bucket_spec.bucket_col_idx].type)) {
+    order_spec.order_by_col_ids.push_back(req.bucket_spec.bucket_col_idx);
+    order_spec.order_by_desc.push_back(false);
+  }
   for (uint32_t gk_idx : req.group_key_col_indices) {
+    if (order_spec.order_by_col_ids.size() >= kMaxColumnarOrderByColumns) {
+      break;
+    }
     if (gk_idx < req.columns.size() &&
-        gk_idx != req.bucket_spec.bucket_col_idx) {
+        gk_idx != req.bucket_spec.bucket_col_idx &&
+        IsColumnarOrderByType(req.columns[gk_idx].type)) {
       order_spec.order_by_col_ids.push_back(gk_idx);
       order_spec.order_by_desc.push_back(false);
     }
@@ -288,13 +299,24 @@ CatalogStore::CreateMaterializedViewInTxn(
     return st;
   }
 
-  // Bump ONLY in-memory `cagg_epoch` on `source_table` so cached `DELETE` plans
-  // recompile to preserve `ts_col` and disable `pk_only_fast_path` without
-  // mutating `source_table`'s `cf_meta` or `schema_epoch`.
+  // Bump ONLY in-memory `cagg_epoch` on `source_table` (and every attached
+  // child partition when `source_table` is partitioned) so cached `DELETE`
+  // plans — including direct child-partition `DELETE`s — recompile to preserve
+  // `ts_col` and disable `pk_only_fast_path` without mutating `cf_meta` or
+  // `schema_epoch`.
   txn->ddl_journal().RecordTableEpochMutation(
       req.source_table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
       /*topology_mutated=*/false, /*storage_gen_mutated=*/false,
       /*cagg_mutated=*/true);
+  if (const auto pit = snap->partitions_by_parent_id.find(req.source_table_id);
+      pit != snap->partitions_by_parent_id.end()) {
+    for (uint32_t child_tid : pit->second) {
+      txn->ddl_journal().RecordTableEpochMutation(
+          child_tid, /*schema_mutated=*/false, /*replica_mutated=*/false,
+          /*topology_mutated=*/false, /*storage_gen_mutated=*/false,
+          /*cagg_mutated=*/true);
+    }
+  }
 
   return std::make_shared<const MaterializedViewCatalogEntry>(std::move(entry));
 }
@@ -557,12 +579,22 @@ Status CatalogStore::DropMaterializedViewInTxn(std::string_view schema,
     }
   }
 
-  // Bump ONLY in-memory `cagg_epoch` on `source_table` so cached `DELETE` plans
-  // can re-enable column pruning / `pk_only_fast_path`.
+  // Bump ONLY in-memory `cagg_epoch` on `source_table` (and every attached
+  // child partition) so cached `DELETE` plans can re-enable column pruning /
+  // `pk_only_fast_path`.
   txn->ddl_journal().RecordTableEpochMutation(
       mv->source_table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
       /*topology_mutated=*/false, /*storage_gen_mutated=*/false,
       /*cagg_mutated=*/true);
+  if (const auto pit = snap->partitions_by_parent_id.find(mv->source_table_id);
+      pit != snap->partitions_by_parent_id.end()) {
+    for (uint32_t child_tid : pit->second) {
+      txn->ddl_journal().RecordTableEpochMutation(
+          child_tid, /*schema_mutated=*/false, /*replica_mutated=*/false,
+          /*topology_mutated=*/false, /*storage_gen_mutated=*/false,
+          /*cagg_mutated=*/true);
+    }
+  }
 
   return Status::Ok();
 }

@@ -820,5 +820,145 @@ TEST(TimeSeriesStage3CTest, GucBackgroundWorkerAndConcurrentOltpStress) {
                     "SELECT * FROM mv_stream ORDER BY 1, 2", kTruth);
 }
 
+// -----------------------------------------------------------------------------
+// 8. Regression coverage for Stage 3C adversarial review fixes:
+//    - Full-resync Chunk 0 auto-partition creation (no self-deadlock).
+//    - Direct child-partition prepared DELETE PlanCache invalidation.
+//    - Non-orderable GROUP BY key (JSONB) cold PAX sealing.
+//    - REPEATABLE READ concurrent DROP TABLE vs CREATE MATERIALIZED VIEW RI.
+// -----------------------------------------------------------------------------
+TEST(TimeSeriesStage3CTest, ReviewFixRegressions) {
+  Stage3CEnv env("review_regressions");
+
+  // 8a. Full-resync Chunk 0 auto-partition creation must NOT self-deadlock
+  //     when `TRUNCATE` is followed by inserts at a brand-new partition date.
+  MustExec(env.session.get(),
+           "CREATE TABLE r_trunc (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL, "
+           "val INT)");
+  MustExec(env.session.get(),
+           "INSERT INTO r_trunc VALUES (1, '2025-01-01 01:00:00', 10)");
+  MustExec(env.session.get(),
+           "CREATE MATERIALIZED VIEW mv_trunc WITH (continuous = on) AS "
+           "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+           "FROM r_trunc GROUP BY 1");
+  MustExec(env.session.get(), "TRUNCATE TABLE r_trunc");
+  // Brand-new date `2025-03-15` requires `EnsureAutoPartitionForRow` inside
+  // Chunk 0 of the full-resync refresh!
+  MustExec(env.session.get(),
+           "INSERT INTO r_trunc VALUES (2, '2025-03-15 04:15:00', 77)");
+  MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_trunc");
+  ExpectExactParity(
+      env.session.get(), "SELECT * FROM mv_trunc ORDER BY 1",
+      "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+      "FROM r_trunc GROUP BY 1 ORDER BY 1");
+
+  // 8b. Direct child-partition prepared DELETE cached BEFORE CAGG creation
+  //     must invalidate on `CREATE MATERIALIZED VIEW` so `ts_col` is preserved.
+  MustExec(env.session.get(),
+           "CREATE TABLE r_part (id INT, ts TIMESTAMP NOT NULL, val INT, "
+           "PRIMARY KEY (id, ts)) PARTITION BY RANGE (ts)");
+  MustExec(env.session.get(),
+           "CREATE TABLE r_part_p1 PARTITION OF r_part "
+           "FOR VALUES FROM ('2025-01-01 00:00:00') TO ('2025-01-02 00:00:00')");
+  MustExec(env.session.get(),
+           "INSERT INTO r_part VALUES "
+           "(1, '2025-01-01 01:00:00', 10), "
+           "(2, '2025-01-01 01:10:00', 20), "
+           "(3, '2025-01-01 01:20:00', 30)");
+  ASSERT_TRUE(env.session
+                  ->Parse("del_child", "DELETE FROM r_part_p1 WHERE id = $1",
+                          {23u})
+                  .ok());
+  // Warm PlanCache past generic-plan threshold while no CAGG exists (`ts_col`
+  // pruned, pk-only fast path).
+  for (int i = 0; i < 6; ++i) {
+    const int target_id = (i == 0) ? 1 : 999;
+    ASSERT_TRUE(env.session
+                    ->BindValues("p_del", "del_child",
+                                 {Value::MakeInt4(target_id)})
+                    .ok());
+    auto ex = env.session->ExecutePortal("p_del", /*max_rows=*/0);
+    ASSERT_TRUE(ex.ok()) << ex.status().message();
+    ASSERT_TRUE(env.session->ClosePortal("p_del").ok());
+  }
+
+  MustExec(env.session.get(),
+           "CREATE MATERIALIZED VIEW mv_part WITH (continuous = on) AS "
+           "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+           "FROM r_part GROUP BY 1");
+  // Now execute the cached child DELETE: must invalidate stale plan & mark
+  // bucket dirty so refresh picks up the deletion.
+  ASSERT_TRUE(
+      env.session->BindValues("p_del2", "del_child", {Value::MakeInt4(2)})
+          .ok());
+  {
+    auto ex = env.session->ExecutePortal("p_del2", /*max_rows=*/0);
+    ASSERT_TRUE(ex.ok()) << ex.status().message();
+    ASSERT_TRUE(env.session->ClosePortal("p_del2").ok());
+  }
+  MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_part");
+  ExpectExactParity(
+      env.session.get(), "SELECT * FROM mv_part ORDER BY 1",
+      "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+      "FROM r_part GROUP BY 1 ORDER BY 1");
+
+  // 8c. Non-orderable GROUP BY key (`JSONB`) must be excluded from backing
+  //     `columnar_order_by` so `COLD` PAX sealing succeeds cleanly.
+  MustExec(env.session.get(),
+           "CREATE TABLE r_json (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL, "
+           "meta JSONB, val INT)");
+  MustExec(env.session.get(),
+           "INSERT INTO r_json VALUES "
+           "(1, '2025-01-01 01:00:00', '{\"k\": 1}', 10), "
+           "(2, '2025-01-01 01:30:00', '{\"k\": 1}', 20)");
+  MustExec(env.session.get(),
+           "CREATE MATERIALIZED VIEW mv_json WITH ("
+           "continuous = on, partition_interval = '1 day', "
+           "columnar_tier_after = '1 day') AS "
+           "SELECT time_bucket('1 hour', ts) AS b, meta, SUM(val) AS s "
+           "FROM r_json GROUP BY 1, 2");
+  env.db->SetPartitionClockForTest(
+      []() { return ParsePgTimestampUtc("2025-01-05 00:00:00"); });
+  auto pm_stats = env.db->RunPartitionMaintenanceNow();
+  ASSERT_TRUE(pm_stats.ok()) << pm_stats.status().message();
+  EXPECT_EQ(pm_stats.value().errors, 0u);
+  EXPECT_GE(pm_stats.value().partitions_sealed, 1u);
+  ExpectExactParity(
+      env.session.get(), "SELECT b, s FROM mv_json ORDER BY 1, 2",
+      "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+      "FROM r_json GROUP BY 1, meta ORDER BY 1, 2");
+  env.db->SetPartitionClockForTest(nullptr);
+
+  // 8d. `REPEATABLE READ` concurrent `DROP TABLE RESTRICT` after another
+  //     session commits `CREATE MATERIALIZED VIEW` must fail commit-time RI.
+  MustExec(env.session.get(),
+           "CREATE TABLE r_rr (id INT PRIMARY KEY, ts TIMESTAMP NOT NULL, "
+           "val INT)");
+  auto sess_a = env.db->CreateSession();
+  auto sess_b = env.db->CreateSession();
+  MustExec(sess_a.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ");
+  MustExec(sess_a.get(), "SELECT 1");
+
+  MustExec(sess_b.get(),
+           "CREATE MATERIALIZED VIEW mv_rr WITH (continuous = on) AS "
+           "SELECT time_bucket('1 hour', ts) AS b, COUNT(*) AS c "
+           "FROM r_rr GROUP BY 1 WITH NO DATA");
+
+  auto drop_res = sess_a->Execute("DROP TABLE r_rr RESTRICT");
+  if (drop_res.ok()) {
+    auto commit_res = sess_a->Execute("COMMIT");
+    EXPECT_FALSE(commit_res.ok())
+        << "REPEATABLE READ DROP TABLE must not orphan a concurrently created "
+           "materialized view";
+  } else {
+    (void)sess_a->Execute("ROLLBACK");
+  }
+  // Source table and MV must remain consistent and queryable after rollback.
+  MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_rr");
+  auto cnt_rr = MustExec(env.session.get(), "SELECT COUNT(*) FROM mv_rr");
+  ASSERT_EQ(cnt_rr.rows.size(), 1u);
+  EXPECT_EQ(cnt_rr.rows[0][0].ToPgText(), "0");
+}
+
 }  // namespace
 }  // namespace rocksql

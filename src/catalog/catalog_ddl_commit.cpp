@@ -577,6 +577,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     ankerl::unordered_dense::set<std::string_view> renamed_target_schema_names;
     ankerl::unordered_dense::set<uint32_t> dropped_tids;
     ankerl::unordered_dense::set<uint32_t> dropped_vids;
+    ankerl::unordered_dense::set<uint32_t> dropped_mvids;
     ankerl::unordered_dense::set<uint32_t> dropped_typids;
 
     for (const CatalogSnapshot::ObjectDelta& d : applied_deltas) {
@@ -605,6 +606,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           dropped_tids.insert(d.obj_id);
         } else if (d.kind == KeyCodec::kMetaViewKind) {
           dropped_vids.insert(d.obj_id);
+        } else if (d.kind == KeyCodec::kMetaMatviewKind) {
+          dropped_mvids.insert(d.obj_id);
         } else if (d.kind == KeyCodec::kMetaTypeKind) {
           dropped_typids.insert(d.obj_id);
         }
@@ -672,6 +675,30 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                 }
               }
             }
+            // Verify every surviving Continuous Aggregate referencing this
+            // altered table still finds every depended-on `col_id`.
+            for (const auto& [mvid, mv] : next_snap->matviews_by_id) {
+              (void)mvid;
+              if (mv == nullptr || mv->source_table_id != d.obj_id) {
+                continue;
+              }
+              for (uint32_t dep_cid : mv->dep_source_col_ids) {
+                bool col_exists = false;
+                for (const ColumnDef& col : d.table->columns) {
+                  if (col.col_id == dep_cid) {
+                    col_exists = true;
+                    break;
+                  }
+                }
+                if (!col_exists) {
+                  return make_ref_error(
+                      SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                      "cannot alter table \"" + d.table->table_name +
+                          "\" because materialized view \"" + mv->view_name +
+                          "\" depends on column id " + std::to_string(dep_cid));
+                }
+              }
+            }
           }
           break;
 
@@ -697,6 +724,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                                       "view referenced by view \"" +
                                           d.view->view_name +
                                           "\" does not exist");
+              }
+            }
+            for (uint32_t dep_mvid : d.view->dep_matview_ids) {
+              if (!next_snap->matviews_by_id.contains(dep_mvid)) {
+                return make_ref_error(
+                    SqlState::UNDEFINED_TABLE,
+                    "materialized view referenced by view \"" +
+                        d.view->view_name + "\" does not exist");
               }
             }
             for (uint32_t dep_typid : d.view->dep_type_ids) {
@@ -740,6 +775,49 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                                     "table owning sequence \"" +
                                         d.sequence->seq_name +
                                         "\" does not exist");
+            }
+          }
+          break;
+
+        case KeyCodec::kMetaMatviewKind:
+          if (d.matview != nullptr) {
+            if (Status st = verify_schema_alive(d.matview->schema_name);
+                !st.ok()) {
+              return st;
+            }
+            // Verify source table, backing table, and all referenced source
+            // columns still exist in `next_snap` (protects `REPEATABLE READ`
+            // DDL transactions against concurrent `DROP TABLE` / `DROP COLUMN`).
+            const auto src_it =
+                next_snap->tables_by_id.find(d.matview->source_table_id);
+            if (src_it == next_snap->tables_by_id.end() ||
+                src_it->second == nullptr) {
+              return make_ref_error(
+                  SqlState::UNDEFINED_TABLE,
+                  "source table referenced by materialized view \"" +
+                      d.matview->view_name + "\" does not exist");
+            }
+            if (!next_snap->tables_by_id.contains(
+                    d.matview->backing_table_id)) {
+              return make_ref_error(
+                  SqlState::UNDEFINED_TABLE,
+                  "backing table for materialized view \"" +
+                      d.matview->view_name + "\" does not exist");
+            }
+            for (uint32_t dep_cid : d.matview->dep_source_col_ids) {
+              bool col_exists = false;
+              for (const ColumnDef& col : src_it->second->columns) {
+                if (col.col_id == dep_cid) {
+                  col_exists = true;
+                  break;
+                }
+              }
+              if (!col_exists) {
+                return make_ref_error(
+                    SqlState::UNDEFINED_COLUMN,
+                    "column referenced by materialized view \"" +
+                        d.matview->view_name + "\" does not exist");
+              }
             }
           }
           break;
@@ -791,6 +869,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           }
         }
       }
+      for (const auto& [mvid, mv] : next_snap->matviews_by_id) {
+        (void)mvid;
+        if (mv != nullptr) {
+          if (Status st = check_no_orphan(mv->schema_name); !st.ok()) {
+            return st;
+          }
+        }
+      }
       for (const auto& [typid, ct] : next_snap->types_by_id) {
         (void)typid;
         if (ct != nullptr) {
@@ -810,6 +896,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     if (!renamed_target_schema_names.empty()) {
       ankerl::unordered_dense::set<uint32_t> renamed_tids;
       ankerl::unordered_dense::set<uint32_t> renamed_vids;
+      ankerl::unordered_dense::set<uint32_t> renamed_mvids;
       ankerl::unordered_dense::set<uint32_t> renamed_typids;
       for (const auto& [tid, tbl] : next_snap->tables_by_id) {
         if (tbl != nullptr &&
@@ -823,10 +910,28 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           renamed_vids.insert(vid);
         }
       }
+      for (const auto& [mvid, mv] : next_snap->matviews_by_id) {
+        if (mv != nullptr &&
+            renamed_target_schema_names.contains(mv->schema_name)) {
+          renamed_mvids.insert(mvid);
+        }
+      }
       for (const auto& [typid, ct] : next_snap->types_by_id) {
         if (ct != nullptr &&
             renamed_target_schema_names.contains(ct->schema_name)) {
           renamed_typids.insert(typid);
+        }
+      }
+      for (const auto& [mvid, mv] : next_snap->matviews_by_id) {
+        (void)mvid;
+        if (mv == nullptr) {
+          continue;
+        }
+        if (renamed_tids.contains(mv->source_table_id)) {
+          return make_ref_error(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot rename schema because materialized view \"" +
+                  mv->view_name + "\" depends on objects in it");
         }
       }
       for (const auto& [vid, view] : next_snap->views_by_id) {
@@ -844,6 +949,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         }
         for (uint32_t dep_vid : view->dep_view_ids) {
           if (renamed_vids.contains(dep_vid)) {
+            return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                                  "cannot rename schema because view \"" +
+                                      view->view_name +
+                                      "\" depends on objects in it");
+          }
+        }
+        for (uint32_t dep_mvid : view->dep_matview_ids) {
+          if (renamed_mvids.contains(dep_mvid)) {
             return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
                                   "cannot rename schema because view \"" +
                                       view->view_name +
@@ -900,10 +1013,23 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                                     seq.seq_name + "\" depends on it");
         }
       }
+      for (const auto& [mvid, mv] : next_snap->matviews_by_id) {
+        (void)mvid;
+        if (mv == nullptr) {
+          continue;
+        }
+        if (dropped_tids.contains(mv->source_table_id) ||
+            dropped_tids.contains(mv->backing_table_id)) {
+          return make_ref_error(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop table because materialized view \"" + mv->view_name +
+                  "\" depends on it");
+        }
+      }
     }
 
     if (!dropped_tids.empty() || !dropped_vids.empty() ||
-        !dropped_typids.empty()) {
+        !dropped_mvids.empty() || !dropped_typids.empty()) {
       for (const auto& [vid, view] : next_snap->views_by_id) {
         (void)vid;
         if (view == nullptr) {
@@ -921,6 +1047,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
             return make_ref_error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
                                   "cannot drop view because view \"" +
                                       view->view_name + "\" depends on it");
+          }
+        }
+        for (uint32_t dep_mvid : view->dep_matview_ids) {
+          if (dropped_mvids.contains(dep_mvid)) {
+            return make_ref_error(
+                SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                "cannot drop materialized view because view \"" +
+                    view->view_name + "\" depends on it");
           }
         }
         for (uint32_t dep_typid : view->dep_type_ids) {

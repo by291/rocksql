@@ -628,11 +628,15 @@ QueryMinMaxInTxn(Database* db, Transaction* txn, std::string_view schema_name,
 //   - `TABLE(mv, mv_mode)` (`SHARE_UPDATE_EXCLUSIVE` for incremental refresh,
 //     `EXCLUSIVE` for `WITH NO DATA`)
 //   - `TABLE(source + children, ACCESS_SHARE)` (never stalls OLTP DML)
-//   - `TABLE(backing + children, backing_mode)` (`ROW_EXCLUSIVE` for chunk
+//   - `TABLE(backing parent, backing_parent_mode)` (kept `ROW_EXCLUSIVE` during
+//     DML chunks so `EnsureAutoPartitionForRow`'s autonomous
+//     `SHARE_UPDATE_EXCLUSIVE` lock on the backing parent never self-deadlocks)
+//   - `TABLE(backing children, backing_child_mode)` (`ROW_EXCLUSIVE` for chunk
 //     DELETE/INSERT, `ACCESS_EXCLUSIVE` when truncating existing backing
 //     partitions on full resync / `WITH NO DATA`)
 Status AcquireRefreshMdl(Database* db, uint64_t owner_id, uint32_t matview_id,
-                         RowLockMode mv_mode, RowLockMode backing_mode,
+                         RowLockMode mv_mode, RowLockMode backing_parent_mode,
+                         RowLockMode backing_child_mode,
                          SessionActivity* activity, uint64_t lock_timeout_ms,
                          uint32_t session_pid, std::string_view op_name) {
   Catalog* catalog = db->catalog();
@@ -688,7 +692,7 @@ Status AcquireRefreshMdl(Database* db, uint64_t owner_id, uint32_t matview_id,
             back_res.ok() && back_res.value() != nullptr) {
           const TableCatalogEntry& back = *back_res.value();
           targets.emplace_back(LockResourceKind::RELATION, back.schema_name,
-                               back.table_name, backing_mode,
+                               back.table_name, backing_parent_mode,
                                MdlObjectDomain::TABLE);
           if (back.IsPartitionedParent()) {
             for (uint32_t cid : cat.GetChildPartitionIds(back.table_id)) {
@@ -696,7 +700,8 @@ Status AcquireRefreshMdl(Database* db, uint64_t owner_id, uint32_t matview_id,
                   c_res.ok() && c_res.value() != nullptr) {
                 targets.emplace_back(LockResourceKind::RELATION,
                                      c_res.value()->schema_name,
-                                     c_res.value()->table_name, backing_mode,
+                                     c_res.value()->table_name,
+                                     backing_child_mode,
                                      MdlObjectDomain::TABLE);
               }
             }
@@ -940,8 +945,8 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     ScopedLockOwnerGuard owner_guard(lock_mgr, plan_owner);
     if (Status mdl_st = AcquireRefreshMdl(
             db_, plan_owner, matview_id, RowLockMode::ACCESS_SHARE,
-            RowLockMode::ACCESS_SHARE, activity, lock_timeout_ms, session_pid,
-            "REFRESH MATERIALIZED VIEW (plan)");
+            RowLockMode::ACCESS_SHARE, RowLockMode::ACCESS_SHARE, activity,
+            lock_timeout_ms, session_pid, "REFRESH MATERIALIZED VIEW (plan)");
         !mdl_st.ok()) {
       return mdl_st;
     }
@@ -1173,7 +1178,13 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     }
 
     const bool wipe_now = !chunk0_wipe_done;
-    const RowLockMode backing_mode =
+    // Keep the backing parent in `ROW_EXCLUSIVE` during DML chunks so
+    // `EnsureAutoPartitionForRow` (which acquires an autonomous
+    // `SHARE_UPDATE_EXCLUSIVE` on the backing parent when inserting into a new
+    // bucket partition) never self-deadlocks against this thread's MDL owner.
+    // Existing child partitions still take `ACCESS_EXCLUSIVE` when truncating.
+    const RowLockMode backing_parent_mode = RowLockMode::ROW_EXCLUSIVE;
+    const RowLockMode backing_child_mode =
         (wipe_now && !cutoff.has_value()) ? RowLockMode::ACCESS_EXCLUSIVE
                                           : RowLockMode::ROW_EXCLUSIVE;
 
@@ -1181,8 +1192,8 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     ScopedLockOwnerGuard owner_guard(lock_mgr, owner_id);
     if (Status mdl_st = AcquireRefreshMdl(
             db_, owner_id, matview_id, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-            backing_mode, activity, lock_timeout_ms, session_pid,
-            "REFRESH MATERIALIZED VIEW");
+            backing_parent_mode, backing_child_mode, activity, lock_timeout_ms,
+            session_pid, "REFRESH MATERIALIZED VIEW");
         !mdl_st.ok()) {
       return mdl_st;
     }
@@ -1321,73 +1332,97 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
 
       // If this window spans more than one chunk, probe for the next non-empty
       // bucket in `source` or `backing` when `cursor` starts a long sparse gap.
+      // Any probe error MUST abort the refresh rather than treating the range
+      // as empty (otherwise `cursor = win.hi` would advance watermark / drop
+      // dirty markers and silently lose data).
       if (c_hi < win.hi) {
         const uint64_t probe_owner = txn_mgr->AllocateLockOwnerId();
         ScopedLockOwnerGuard probe_guard(lock_mgr, probe_owner);
-        if (AcquireRefreshMdl(db_, probe_owner, matview_id,
-                              RowLockMode::ACCESS_SHARE,
-                              RowLockMode::ACCESS_SHARE, activity,
-                              lock_timeout_ms, session_pid,
-                              "REFRESH MATERIALIZED VIEW (probe)")
-                .ok()) {
-          ScopedAutoTxnAbort probe_txn{
-              txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                                      AccessMode::READ_ONLY,
-                                      /*deferrable=*/false, session_pid,
-                                      probe_owner)};
-          if (probe_txn.txn != nullptr) {
-            const CatalogView pcat = catalog->View(probe_txn.txn.get());
-            auto src_r = pcat.GetTableById(mv_plan.source_table_id);
-            auto back_r = pcat.GetTableById(mv_plan.backing_table_id);
-            std::optional<int64_t> next_non_empty;
-            if (src_r.ok() && src_r.value() != nullptr) {
-              const int64_t p_lo =
-                  grid.has_dst_pad ? SaturatedSub(cursor, kDstPadUsecs) : cursor;
-              const int64_t p_hi =
-                  grid.has_dst_pad ? SaturatedAdd(win.hi, kDstPadUsecs) : win.hi;
-              auto s_mm = QueryMinMaxInTxn(
-                  db_, probe_txn.txn.get(), src_r.value()->schema_name,
-                  src_r.value()->table_name, mv_plan.bucket_spec.ts_col_name,
-                  mv_plan.bucket_spec.ts_type_id, p_lo, p_hi, activity,
-                  lock_timeout_ms, session_pid);
-              if (s_mm.ok() && s_mm.value().first.has_value()) {
-                if (auto fl = grid.Floor(*s_mm.value().first); fl.ok()) {
-                  next_non_empty = std::max(fl.value(), cursor);
-                }
-              }
-            }
-            if (back_r.ok() && back_r.value() != nullptr &&
-                mv_plan.bucket_spec.bucket_col_idx < mv_plan.columns.size()) {
-              const std::string& bcol =
-                  mv_plan.columns[mv_plan.bucket_spec.bucket_col_idx].name;
-              auto b_mm = QueryMinMaxInTxn(
-                  db_, probe_txn.txn.get(), back_r.value()->schema_name,
-                  back_r.value()->table_name, bcol,
-                  mv_plan.bucket_spec.ts_type_id, cursor, win.hi, activity,
-                  lock_timeout_ms, session_pid);
-              if (b_mm.ok() && b_mm.value().first.has_value()) {
-                const int64_t b_lo = std::max(*b_mm.value().first, cursor);
-                if (!next_non_empty.has_value() || b_lo < *next_non_empty) {
-                  next_non_empty = b_lo;
-                }
-              }
-            }
+        if (Status probe_mdl_st = AcquireRefreshMdl(
+                db_, probe_owner, matview_id, RowLockMode::ACCESS_SHARE,
+                RowLockMode::ACCESS_SHARE, RowLockMode::ACCESS_SHARE, activity,
+                lock_timeout_ms, session_pid,
+                "REFRESH MATERIALIZED VIEW (probe)");
+            !probe_mdl_st.ok()) {
+          return probe_mdl_st;
+        }
 
-            if (!next_non_empty.has_value()) {
-              // Entire remaining `[cursor, win.hi)` has zero rows in both
-              // source and backing: jump directly to `win.hi`!
-              cursor = win.hi;
-              break;
-            }
-            if (*next_non_empty > cursor) {
-              cursor = *next_non_empty;
-              auto next_step = grid.AdvanceFrom(cursor, kMaxBucketsPerChunk);
-              if (!next_step.ok()) {
-                return next_step.status();
-              }
-              c_hi = std::min(next_step.value(), win.hi);
+        ScopedAutoTxnAbort probe_txn{
+            txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+                                    AccessMode::READ_ONLY,
+                                    /*deferrable=*/false, session_pid,
+                                    probe_owner)};
+        if (probe_txn.txn == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "failed to begin CAGG sparse-gap probe transaction");
+        }
+
+        const CatalogView pcat = catalog->View(probe_txn.txn.get());
+        auto src_r = pcat.GetTableById(mv_plan.source_table_id);
+        if (!src_r.ok() || src_r.value() == nullptr) {
+          return Status::Error(SqlState::UNDEFINED_TABLE,
+                               "continuous aggregate source table was dropped");
+        }
+        auto back_r = pcat.GetTableById(mv_plan.backing_table_id);
+        if (!back_r.ok() || back_r.value() == nullptr) {
+          return Status::Error(
+              SqlState::UNDEFINED_TABLE,
+              "continuous aggregate backing table was dropped");
+        }
+
+        std::optional<int64_t> next_non_empty;
+        const int64_t p_lo =
+            grid.has_dst_pad ? SaturatedSub(cursor, kDstPadUsecs) : cursor;
+        const int64_t p_hi =
+            grid.has_dst_pad ? SaturatedAdd(win.hi, kDstPadUsecs) : win.hi;
+        auto s_mm = QueryMinMaxInTxn(
+            db_, probe_txn.txn.get(), src_r.value()->schema_name,
+            src_r.value()->table_name, mv_plan.bucket_spec.ts_col_name,
+            mv_plan.bucket_spec.ts_type_id, p_lo, p_hi, activity,
+            lock_timeout_ms, session_pid);
+        if (!s_mm.ok()) {
+          return s_mm.status();
+        }
+        if (s_mm.value().first.has_value()) {
+          auto fl = grid.Floor(*s_mm.value().first);
+          if (!fl.ok()) {
+            return fl.status();
+          }
+          next_non_empty = std::max(fl.value(), cursor);
+        }
+
+        if (mv_plan.bucket_spec.bucket_col_idx < mv_plan.columns.size()) {
+          const std::string& bcol =
+              mv_plan.columns[mv_plan.bucket_spec.bucket_col_idx].name;
+          auto b_mm = QueryMinMaxInTxn(
+              db_, probe_txn.txn.get(), back_r.value()->schema_name,
+              back_r.value()->table_name, bcol, mv_plan.bucket_spec.ts_type_id,
+              cursor, win.hi, activity, lock_timeout_ms, session_pid);
+          if (!b_mm.ok()) {
+            return b_mm.status();
+          }
+          if (b_mm.value().first.has_value()) {
+            const int64_t b_lo = std::max(*b_mm.value().first, cursor);
+            if (!next_non_empty.has_value() || b_lo < *next_non_empty) {
+              next_non_empty = b_lo;
             }
           }
+        }
+
+        if (!next_non_empty.has_value()) {
+          // Entire remaining `[cursor, win.hi)` verified empty in both source
+          // and backing: jump directly to `win.hi`!
+          cursor = win.hi;
+          break;
+        }
+        if (*next_non_empty > cursor) {
+          cursor = *next_non_empty;
+          auto next_step = grid.AdvanceFrom(cursor, kMaxBucketsPerChunk);
+          if (!next_step.ok()) {
+            return next_step.status();
+          }
+          c_hi = std::min(next_step.value(), win.hi);
         }
       }
 
@@ -1467,7 +1502,8 @@ Status ContinuousAggManager::RefreshWithNoData(
   ScopedLockOwnerGuard owner_guard(lock_mgr, owner_id);
   if (Status mdl_st = AcquireRefreshMdl(
           db_, owner_id, matview_id, RowLockMode::EXCLUSIVE,
-          RowLockMode::ACCESS_EXCLUSIVE, activity, lock_timeout_ms, session_pid,
+          RowLockMode::ACCESS_EXCLUSIVE, RowLockMode::ACCESS_EXCLUSIVE,
+          activity, lock_timeout_ms, session_pid,
           "REFRESH MATERIALIZED VIEW WITH NO DATA");
       !mdl_st.ok()) {
     return mdl_st;
@@ -1652,8 +1688,8 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
     ScopedLockOwnerGuard owner_guard(lock_mgr, plan_owner);
     if (Status mdl_st = AcquireRefreshMdl(
             db_, plan_owner, matview_id, RowLockMode::ACCESS_SHARE,
-            RowLockMode::ACCESS_SHARE, /*activity=*/nullptr,
-            /*lock_timeout_ms=*/0, /*session_pid=*/0,
+            RowLockMode::ACCESS_SHARE, RowLockMode::ACCESS_SHARE,
+            /*activity=*/nullptr, /*lock_timeout_ms=*/0, /*session_pid=*/0,
             "rocksql_refresh_continuous_aggregate (plan)");
         !mdl_st.ok()) {
       return mdl_st;
@@ -1751,16 +1787,32 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
       ScopedLockOwnerGuard owner_guard(lock_mgr, owner_id);
       if (Status mdl_st = AcquireRefreshMdl(
               db_, owner_id, matview_id, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-              RowLockMode::ROW_EXCLUSIVE, nullptr, 0, 0,
-              "rocksql_refresh_continuous_aggregate");
+              RowLockMode::ROW_EXCLUSIVE, RowLockMode::ROW_EXCLUSIVE, nullptr,
+              0, 0, "rocksql_refresh_continuous_aggregate");
           !mdl_st.ok()) {
         return mdl_st;
       }
       ScopedAutoTxnAbort txn_guard{
           txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                   AccessMode::READ_WRITE, false, 0, owner_id)};
-      if (txn_guard.txn != nullptr) {
-        MaterializedViewCatalogEntry updated = mv_plan;
+      if (txn_guard.txn == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "failed to begin empty-source window-refresh transaction");
+      }
+
+      // Re-fetch live MV entry under MDL to prevent TOCTOU reversion of a
+      // concurrent `ALTER MATERIALIZED VIEW` or `RENAME`.
+      auto mv_live_res = catalog->View(txn_guard.txn.get())
+                             .GetMaterializedViewById(matview_id);
+      if (!mv_live_res.ok() || mv_live_res.value() == nullptr) {
+        return Status::Errorf(SqlState::UNDEFINED_TABLE,
+                              "materialized view \"{}\" was dropped during "
+                              "refresh",
+                              mv_name);
+      }
+      if (!mv_live_res.value()->is_populated) {
+        MaterializedViewCatalogEntry updated = *mv_live_res.value();
         updated.is_populated = true;
         updated.last_refresh_commit_ts = txn_guard.txn->read_ts();
         updated.last_refresh_wall_us = now_us;
@@ -1829,8 +1881,8 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
     ScopedLockOwnerGuard owner_guard(lock_mgr, owner_id);
     if (Status mdl_st = AcquireRefreshMdl(
             db_, owner_id, matview_id, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-            RowLockMode::ROW_EXCLUSIVE, nullptr, 0, 0,
-            "rocksql_refresh_continuous_aggregate");
+            RowLockMode::ROW_EXCLUSIVE, RowLockMode::ROW_EXCLUSIVE, nullptr, 0,
+            0, "rocksql_refresh_continuous_aggregate");
         !mdl_st.ok()) {
       return mdl_st;
     }
