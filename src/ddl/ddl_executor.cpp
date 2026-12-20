@@ -1265,6 +1265,181 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
   }
 
   // ---------------------------------------------------------------------------
+  // `CREATE MATERIALIZED VIEW [IF NOT EXISTS] [schema.]mv [(cols)]
+  //  WITH (continuous = on, ...) AS <SelectStmt> [WITH [NO] DATA]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::CREATE_MATERIALIZED_VIEW) {
+    auto bound_res = Binder::Bind(stmt, cat_view);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& create =
+        static_cast<const BoundCreateMaterializedView&>(*bound_res.value());
+    const bool already_exists =
+        create.request.if_not_exists &&
+        cat_view
+            .GetMaterializedView(create.request.schema_name,
+                                 create.request.view_name)
+            .ok();
+    auto mv_res = catalog->CreateMaterializedViewInTxn(create.request, txn);
+    if (!mv_res.ok()) {
+      return mv_res.status();
+    }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_create_materialized_view",
+             KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
+             KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", create.request.schema_name),
+             KV("matview", create.request.view_name),
+             KV("skip_data", create.skip_data),
+             KV("already_exists", already_exists),
+             KV("cols", create.request.columns.size()),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+    DdlResult res;
+    res.command_tag = "SELECT 0";
+    if (!already_exists) {
+      res.created_matview_schema = create.request.schema_name;
+      res.created_matview_name = create.request.view_name;
+    }
+    return res;
+  }
+
+  // ---------------------------------------------------------------------------
+  // `ALTER MATERIALIZED VIEW [IF EXISTS] [schema.]mv SET/RESET (...)`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::ALTER_MATERIALIZED_VIEW) {
+    auto bound_res = Binder::Bind(stmt, cat_view);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& alt =
+        static_cast<const BoundAlterMaterializedView&>(*bound_res.value());
+    auto mv_res = catalog->AlterMaterializedViewInTxn(alt.request, txn);
+    if (!mv_res.ok()) {
+      return mv_res.status();
+    }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_alter_materialized_view",
+             KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
+             KV("in_txn", ctx.in_explicit_txn),
+             KV("schema", alt.request.schema_name),
+             KV("matview", alt.request.view_name),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+    return DdlResult{.command_tag = "ALTER MATERIALIZED VIEW"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `ALTER MATERIALIZED VIEW [IF EXISTS] [schema.]mv RENAME TO new_name`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::RENAME_MATERIALIZED_VIEW) {
+    auto bound_res = Binder::Bind(stmt, cat_view);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& ren =
+        static_cast<const BoundRenameMaterializedView&>(*bound_res.value());
+    if (ren.if_exists &&
+        !cat_view.GetMaterializedView(ren.schema_name, ren.mv_name).ok()) {
+      return DdlResult{.command_tag = "ALTER MATERIALIZED VIEW"};
+    }
+    if (Status st = catalog->RenameMaterializedViewInTxn(
+            ren.schema_name, ren.mv_name, ren.new_name, txn);
+        !st.ok()) {
+      return st;
+    }
+
+    RSQL_LOG(AUDIT, INFO, "ddl_rename_materialized_view",
+             KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
+             KV("in_txn", ctx.in_explicit_txn), KV("schema", ren.schema_name),
+             KV("old_matview", ren.mv_name), KV("new_matview", ren.new_name),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+    return DdlResult{.command_tag = "ALTER MATERIALIZED VIEW"};
+  }
+
+  // ---------------------------------------------------------------------------
+  // `DROP MATERIALIZED VIEW [IF EXISTS] mv1 [, mv2 ...] [RESTRICT | CASCADE]`
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::DROP_MATERIALIZED_VIEW) {
+    auto bound_res = Binder::Bind(stmt, cat_view);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    const auto& drop =
+        static_cast<const BoundDropMaterializedView&>(*bound_res.value());
+
+    std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>> drop_mvs;
+    std::unordered_set<uint32_t> drop_mvids;
+    for (const auto& [sch, mvname] : drop.targets) {
+      auto mv_res = cat_view.GetMaterializedView(sch, mvname);
+      if (!mv_res.ok()) {
+        if (drop.if_exists &&
+            mv_res.status().sql_state() == SqlState::UNDEFINED_TABLE) {
+          continue;
+        }
+        return mv_res.status();
+      }
+      if (drop_mvids.insert(mv_res.value()->matview_id).second) {
+        drop_mvs.push_back(mv_res.value());
+      }
+    }
+
+    if (drop_mvs.empty()) {
+      return DdlResult{.command_tag = "DROP MATERIALIZED VIEW"};
+    }
+
+    // Collect any dependent regular views on these materialized views.
+    std::vector<std::shared_ptr<const ViewCatalogEntry>> seed_dep_views;
+    for (const auto& mv : drop_mvs) {
+      for (const auto& dep_v :
+           cat_view.ListDependentViewsOfMatview(mv->matview_id)) {
+        if (dep_v == nullptr) {
+          continue;
+        }
+        if (!drop.cascade) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop materialized view \"{}\" because view \"{}\" "
+              "depends on it",
+              mv->view_name, dep_v->view_name);
+        }
+        seed_dep_views.push_back(dep_v);
+      }
+    }
+
+    if (!seed_dep_views.empty()) {
+      const auto ordered_dep_views =
+          cat_view.CollectTransitiveDependentViewsReverseTopo(seed_dep_views);
+      for (const auto& dep_v : ordered_dep_views) {
+        if (Status st = catalog->DropViewInTxn(dep_v->schema_name,
+                                               dep_v->view_name,
+                                               /*if_exists=*/false, txn);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+
+    for (const auto& mv : drop_mvs) {
+      if (Status st = catalog->DropMaterializedViewInTxn(
+              mv->schema_name, mv->view_name, /*if_exists=*/false, drop.cascade,
+              txn);
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    const std::string joined_mvs = join_names(drop_mvs, [](const auto& m) {
+      return m->schema_name + "." + m->view_name;
+    });
+    RSQL_LOG(AUDIT, INFO, "ddl_drop_materialized_view",
+             KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
+             KV("in_txn", ctx.in_explicit_txn), KV("matviews", joined_mvs),
+             KV("cascade", drop.cascade), KV("if_exists", drop.if_exists),
+             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+    return DdlResult{.command_tag = "DROP MATERIALIZED VIEW"};
+  }
+
+  // ---------------------------------------------------------------------------
   // `ALTER TABLE` (delegated to `ddl/alter_table_executor.cpp`)
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::ALTER_TABLE) {

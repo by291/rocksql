@@ -327,6 +327,33 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
     }
   }
 
+  // For `CREATE MATERIALIZED VIEW ... [WITH DATA]` (default), populate the
+  // brand-new Continuous Aggregate strictly AFTER its catalog metadata commits
+  // so initial chunked `REPEATABLE READ` refreshes never hold a long DDL lock.
+  // On initial population failure (e.g., `1/0`, OOM, cancel), perform a
+  // best-effort compensating `DROP MATERIALIZED VIEW` and surface the error.
+  if (stmt.kind == ast::StmtKind::CREATE_MATERIALIZED_VIEW &&
+      !static_cast<const ast::CreateMaterializedViewStmt&>(stmt).skip_data &&
+      !ddl_res.created_matview_name.empty() && db_ != nullptr &&
+      db_->continuous_agg_manager() != nullptr) {
+    const SessionGucs& eff = config_.effective();
+    const uint32_t session_pid = (activity_ != nullptr) ? activity_->pid() : 0;
+    auto pop_res = db_->continuous_agg_manager()->RefreshIncremental(
+        ddl_res.created_matview_schema, ddl_res.created_matview_name,
+        /*is_manual_refresh=*/true, activity_.get(), eff.lock_timeout_ms,
+        session_pid);
+    if (!pop_res.ok()) {
+      ast::DropMaterializedViewStmt drop_stmt;
+      drop_stmt.if_exists = true;
+      drop_stmt.cascade = false;
+      drop_stmt.targets.push_back(ast::TableRef{ddl_res.created_matview_schema,
+                                                ddl_res.created_matview_name,
+                                                ""});
+      (void)ExecuteDdl(drop_stmt, exec_ctx);
+      return pop_res.status();
+    }
+  }
+
   return WrapDdlResult(std::move(ddl_res));
 }
 

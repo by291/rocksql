@@ -69,6 +69,15 @@ std::string_view StmtBlockRejectionName(ast::StmtKind kind) noexcept {
       return "DROP VIEW";
     case ast::StmtKind::ALTER_VIEW:
       return "ALTER VIEW";
+    case ast::StmtKind::CREATE_MATERIALIZED_VIEW:
+      return "CREATE MATERIALIZED VIEW";
+    case ast::StmtKind::REFRESH_MATERIALIZED_VIEW:
+      return "REFRESH MATERIALIZED VIEW";
+    case ast::StmtKind::ALTER_MATERIALIZED_VIEW:
+    case ast::StmtKind::RENAME_MATERIALIZED_VIEW:
+      return "ALTER MATERIALIZED VIEW";
+    case ast::StmtKind::DROP_MATERIALIZED_VIEW:
+      return "DROP MATERIALIZED VIEW";
     case ast::StmtKind::CREATE_STATISTICS:
       return "CREATE STATISTICS";
     case ast::StmtKind::DROP_STATISTICS:
@@ -147,6 +156,7 @@ bool IsLockFreeExpr(const ast::Expr* expr,
       // must never take the lock-free admin fast path.
       if (fc.func_name == "nextval" || fc.func_name == "currval" ||
           fc.func_name == "setval" || fc.func_name == "lastval" ||
+          fc.func_name == "rocksql_refresh_continuous_aggregate" ||
           IsGraphQueryBuiltinName(fc.func_name)) {
         return false;
       }
@@ -485,6 +495,11 @@ Status SessionTxnController::CheckReadOnlyReject(const ast::Statement& stmt,
     case ast::StmtKind::CREATE_VIEW:
     case ast::StmtKind::DROP_VIEW:
     case ast::StmtKind::ALTER_VIEW:
+    case ast::StmtKind::CREATE_MATERIALIZED_VIEW:
+    case ast::StmtKind::REFRESH_MATERIALIZED_VIEW:
+    case ast::StmtKind::ALTER_MATERIALIZED_VIEW:
+    case ast::StmtKind::RENAME_MATERIALIZED_VIEW:
+    case ast::StmtKind::DROP_MATERIALIZED_VIEW:
     case ast::StmtKind::CREATE_TABLE:
     case ast::StmtKind::CREATE_TABLE_AS:
     case ast::StmtKind::ALTER_TABLE:

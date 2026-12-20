@@ -621,6 +621,7 @@ add_library(rocksql_server STATIC
   src/server/partition_lifecycle_manager.cpp
   src/server/tiered_storage_manager.cpp
   src/server/append_only_storage_manager.cpp
+  src/server/continuous_agg_manager.cpp
   src/server/resource_scheduler.cpp
   src/server/session.cpp
   src/server/session_txn.cpp

@@ -79,6 +79,11 @@ struct DdlResult {
   uint64_t rows_affected = 0;
   std::optional<PrebuiltSidecarBackfill> prebuilt_sidecar_backfill;
   std::vector<PrebuiltSidecarBackfill> extra_prebuilt_sidecar_backfills;
+  // Set strictly when `CREATE MATERIALIZED VIEW` created a brand-new
+  // Continuous Aggregate (empty on `IF NOT EXISTS` no-op) so `Session` runs
+  // initial `WITH DATA` population strictly after metadata commit.
+  std::string created_matview_schema;
+  std::string created_matview_name;
 };
 
 // Narrow execution context supplied by `Session` to `src/ddl/` entry points.

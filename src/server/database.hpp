@@ -34,6 +34,7 @@
 #include "notify/notification_broker.hpp"
 #include "runtime/spill_engine.hpp"
 #include "server/append_only_storage_manager.hpp"
+#include "server/continuous_agg_manager.hpp"
 #include "server/partition_lifecycle_manager.hpp"
 #include "server/tiered_storage_manager.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -170,6 +171,11 @@ class Database final : public EngineTelemetryProvider {
   RunAppendOnlyMaintenanceNow(bool force_flush = false,
                               bool force_compact = false);
 
+  // Executes one synchronous Continuous Aggregate background refresh sweep
+  // serialized with `cagg_refresh_thread_` via `resource_scheduler_`.
+  [[nodiscard]] Result<CaggRefreshStats> RunCaggRefreshNow(
+      bool ignore_interval = true);
+
   // Executes targeted `VACUUM [schema.]table;` (cascading partitioned parents
   // to their concrete children, flushing/compacting `APPEND_ONLY` and cold
   // `TIERED` partitions, and advancing MVCC GC).
@@ -204,6 +210,9 @@ class Database final : public EngineTelemetryProvider {
   }
   [[nodiscard]] AppendOnlyStorageManager* append_only_storage() const noexcept {
     return append_only_storage_.get();
+  }
+  [[nodiscard]] ContinuousAggManager* continuous_agg_manager() const noexcept {
+    return continuous_agg_manager_.get();
   }
   [[nodiscard]] ColumnarManager* columnar_manager() const noexcept;
   [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept;
@@ -257,6 +266,8 @@ class Database final : public EngineTelemetryProvider {
       const override;
   [[nodiscard]] std::vector<PaxEncodingTelemetryRow> GetPaxEncodingStats()
       const override;
+  [[nodiscard]] std::vector<ContinuousAggTelemetryRow> GetContinuousAggStats()
+      const override;
 
   // Live runtime tiered cold-partition `S_patch` re-compaction thresholds
   // (initialized from `DbConfig`, updated dynamically on `SET rocksql.tiered_*`).
@@ -295,6 +306,9 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] bool pax_enable_ts_codecs() const noexcept {
     return pax_enable_ts_codecs_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] int64_t cagg_refresh_interval_ms() const noexcept {
+    return cagg_refresh_interval_ms_.load(std::memory_order_relaxed);
+  }
   void SetPaxStagingFlushRows(uint64_t rows) noexcept {
     pax_staging_flush_rows_.store(rows, std::memory_order_relaxed);
   }
@@ -308,6 +322,7 @@ class Database final : public EngineTelemetryProvider {
     pax_compaction_min_segments_.store(min_segs, std::memory_order_relaxed);
   }
   void SetPaxEnableTsCodecs(bool enabled) noexcept;
+  void SetCaggRefreshIntervalMs(int64_t interval_ms);
   [[nodiscard]] std::vector<VectorIndexTelemetryRow> GetVectorIndexStats()
       const override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
@@ -357,6 +372,7 @@ class Database final : public EngineTelemetryProvider {
   std::atomic<uint64_t> pax_compaction_min_segments_{
       kDefaultPaxCompactionMinSegments};
   std::atomic<bool> pax_enable_ts_codecs_{kDefaultPaxEnableTsCodecs};
+  std::atomic<int64_t> cagg_refresh_interval_ms_{0};
   std::string spill_dir_;
   uint64_t block_cache_min_bytes_ = 0;
   uint64_t block_cache_max_bytes_ = 0;
@@ -378,6 +394,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<PartitionLifecycleManager> partition_lifecycle_;
   std::unique_ptr<TieredStorageManager> tiered_storage_;
   std::unique_ptr<AppendOnlyStorageManager> append_only_storage_;
+  std::unique_ptr<ContinuousAggManager> continuous_agg_manager_;
 
   // High-water marks observed on the most recent successful GC sweep (guarded
   // by `resource_scheduler_`'s GC serialization mutex). Used by background GC

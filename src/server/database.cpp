@@ -59,6 +59,7 @@ Database::Database(
       pax_staging_flush_interval_ms_(config_.pax_staging_flush_interval_ms),
       pax_compaction_min_segments_(config_.pax_compaction_min_segments),
       pax_enable_ts_codecs_(config_.pax_enable_ts_codecs),
+      cagg_refresh_interval_ms_(config_.cagg_refresh_interval_ms),
       spill_dir_(std::move(spill_dir)),
       block_cache_min_bytes_(block_cache_min_bytes),
       block_cache_max_bytes_(block_cache_max_bytes),
@@ -73,6 +74,7 @@ Database::Database(
       partition_lifecycle_(std::make_unique<PartitionLifecycleManager>(this)),
       tiered_storage_(std::make_unique<TieredStorageManager>(this)),
       append_only_storage_(std::make_unique<AppendOnlyStorageManager>(this)),
+      continuous_agg_manager_(std::make_unique<ContinuousAggManager>(this)),
       resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {
@@ -91,6 +93,16 @@ void Database::SetPaxEnableTsCodecs(bool enabled) noexcept {
   pax_enable_ts_codecs_.store(enabled, std::memory_order_relaxed);
   if (ColumnarManager* col_mgr = columnar_manager(); col_mgr != nullptr) {
     col_mgr->SetEnableTsCodecs(enabled);
+  }
+}
+
+void Database::SetCaggRefreshIntervalMs(int64_t interval_ms) {
+  const int64_t clamped =
+      std::clamp<int64_t>(interval_ms, 0, kMaxCaggRefreshIntervalMs);
+  cagg_refresh_interval_ms_.store(clamped, std::memory_order_relaxed);
+  if (resource_scheduler_ != nullptr) {
+    resource_scheduler_->SetCaggRefreshIntervalMs(
+        static_cast<uint64_t>(clamped));
   }
 }
 
@@ -730,6 +742,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
               /*non_blocking_mdl=*/true,
               raw_db->resource_scheduler_->append_only_maintenance_stop_flag());
         }
+      },
+      [raw_db]() {
+        if (raw_db->continuous_agg_manager_ != nullptr) {
+          (void)raw_db->continuous_agg_manager_->RunBackgroundRefreshPass(
+              raw_db->resource_scheduler_->cagg_refresh_stop_flag(),
+              /*ignore_interval=*/false);
+        }
       });
 
   return db;
@@ -933,7 +952,7 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
       cat_view.ListTables();
 
   for (const auto& tbl : tables) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
     const ColumnarStorageMode mode = tbl->EffectiveColumnarMode();
@@ -1063,8 +1082,26 @@ std::vector<PaxEncodingTelemetryRow> Database::GetPaxEncodingStats() const {
   const uint64_t visible_ts = pin_guard.txn->read_ts();
   const CatalogView cat_view = catalog_->View(pin_guard.txn.get());
   for (const auto& tbl : cat_view.ListTables()) {
-    if (tbl != nullptr) {
-      col_mgr->CollectPaxEncodingStats(*tbl, visible_ts, &out);
+    if (tbl == nullptr) {
+      continue;
+    }
+    const size_t before = out.size();
+    col_mgr->CollectPaxEncodingStats(*tbl, visible_ts, &out);
+
+    // Remap internal Continuous Aggregate backing tables/partitions from
+    // `pg_rocksql_internal.__cagg_*` to their user-facing materialized view
+    // `(schema_name, view_name)` so `rocksql_pax_encoding_stats` never leaks
+    // internal backing names while remaining fully observable.
+    if (tbl->is_internal_backing && out.size() > before) {
+      const uint32_t backing_parent_id =
+          tbl->IsPartitionChild() ? tbl->parent_table_id : tbl->table_id;
+      if (auto mv = cat_view.GetMatviewByBackingTableId(backing_parent_id);
+          mv != nullptr) {
+        for (size_t i = before; i < out.size(); ++i) {
+          out[i].schema_name = mv->schema_name;
+          out[i].table_name = mv->view_name;
+        }
+      }
     }
   }
 
@@ -1083,6 +1120,13 @@ std::vector<PaxEncodingTelemetryRow> Database::GetPaxEncodingStats() const {
               return a.encoding < b.encoding;
             });
   return out;
+}
+
+std::vector<ContinuousAggTelemetryRow> Database::GetContinuousAggStats() const {
+  if (continuous_agg_manager_ == nullptr) {
+    return {};
+  }
+  return continuous_agg_manager_->GetContinuousAggStats();
 }
 
 std::vector<VectorIndexTelemetryRow> Database::GetVectorIndexStats() const {
@@ -1279,6 +1323,17 @@ Result<AppendOnlyMaintenanceStats> Database::RunAppendOnlyMaintenanceNow(
     return append_only_storage_->MaintainAllAppendOnlyTables(
         force_flush, force_compact, /*non_blocking_mdl=*/false,
         resource_scheduler_->append_only_maintenance_stop_flag());
+  });
+}
+
+Result<CaggRefreshStats> Database::RunCaggRefreshNow(bool ignore_interval) {
+  if (continuous_agg_manager_ == nullptr || resource_scheduler_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "continuous aggregate manager not initialized");
+  }
+  return resource_scheduler_->RunCaggRefreshSerialized([&]() {
+    return continuous_agg_manager_->RunBackgroundRefreshPass(
+        resource_scheduler_->cagg_refresh_stop_flag(), ignore_interval);
   });
 }
 

@@ -42,6 +42,7 @@
 
 namespace rocksql {
 
+class CaggRefreshProvider;
 class Catalog;
 class ColumnarManager;
 class CooperativeScheduler;
@@ -126,6 +127,7 @@ struct EngineServices {
   SessionActivity* activity = nullptr;
   SessionSequenceState* seq_state = nullptr;
   SessionNotifyState* notify_state = nullptr;
+  CaggRefreshProvider* cagg_refresh_provider = nullptr;
 };
 
 // Immutable per-statement configuration and session snapshots.
@@ -204,6 +206,12 @@ struct QueryConfig {
 
   // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`.
   uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;
+
+  // Stage 3C `rocksql_refresh_continuous_aggregate()` safety metadata.
+  bool in_explicit_txn = false;
+  bool is_read_only_txn = false;
+  bool is_parallel_worker = false;
+  uint64_t outer_txn_id = 0;
 };
 
 // Mutable per-scope / per-plan execution state shared across operators and
@@ -329,6 +337,11 @@ struct ExecContext {
     fctx.txn_start_pg_usecs = config.txn_start_pg_usecs;
     fctx.stmt_start_pg_usecs = config.stmt_start_pg_usecs;
     fctx.graph_provider = state.graph_provider.get();
+    fctx.cagg_refresh_provider = services.cagg_refresh_provider;
+    fctx.in_explicit_txn = config.in_explicit_txn;
+    fctx.is_read_only_txn = config.is_read_only_txn;
+    fctx.is_parallel_worker = config.is_parallel_worker;
+    fctx.outer_txn_id = config.outer_txn_id;
     return fctx;
   }
 

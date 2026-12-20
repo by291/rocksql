@@ -164,6 +164,11 @@ std::shared_ptr<ExecContext> MakeEffectiveExecContext(
       (txn != nullptr)
           ? txn
           : (caller_ctx != nullptr ? caller_ctx->config.txn : nullptr);
+  if (effective->config.txn != nullptr) {
+    effective->config.is_read_only_txn =
+        (effective->config.txn->access_mode() == AccessMode::READ_ONLY);
+    effective->config.outer_txn_id = effective->config.txn->txn_id();
+  }
   effective->services.catalog =
       (catalog != nullptr)
           ? catalog

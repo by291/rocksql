@@ -61,6 +61,10 @@ bool IsDdlStmt(ast::StmtKind kind) noexcept {
          kind == ast::StmtKind::CREATE_VIEW ||
          kind == ast::StmtKind::DROP_VIEW ||
          kind == ast::StmtKind::ALTER_VIEW ||
+         kind == ast::StmtKind::CREATE_MATERIALIZED_VIEW ||
+         kind == ast::StmtKind::ALTER_MATERIALIZED_VIEW ||
+         kind == ast::StmtKind::RENAME_MATERIALIZED_VIEW ||
+         kind == ast::StmtKind::DROP_MATERIALIZED_VIEW ||
          kind == ast::StmtKind::CREATE_TABLE ||
          kind == ast::StmtKind::CREATE_TABLE_AS ||
          kind == ast::StmtKind::ALTER_TABLE ||
@@ -257,6 +261,11 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (effective_ctx.services.notify_state == nullptr) {
     effective_ctx.services.notify_state = notify_state_.get();
   }
+  if (effective_ctx.services.cagg_refresh_provider == nullptr &&
+      db_ != nullptr) {
+    effective_ctx.services.cagg_refresh_provider =
+        db_->continuous_agg_manager();
+  }
   if (effective_ctx.services.memory_pool == nullptr && db_ != nullptr) {
     effective_ctx.services.memory_pool = db_->memory_pool();
   }
@@ -278,6 +287,15 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.config.lock_timeout_ms = eff.lock_timeout_ms;
   effective_ctx.config.work_mem_bytes = eff.optimizer.work_mem_bytes;
   effective_ctx.config.max_gapfill_buckets = eff.max_gapfill_buckets;
+  effective_ctx.config.in_explicit_txn =
+      (txn_ctrl_.txn_state() == TxnState::IN_TXN);
+  const Transaction* active = active_txn();
+  effective_ctx.config.is_read_only_txn =
+      (active != nullptr)
+          ? (active->access_mode() == AccessMode::READ_ONLY)
+          : (config_.default_txn_chars().access_mode == AccessMode::READ_ONLY);
+  effective_ctx.config.outer_txn_id =
+      (active != nullptr) ? active->txn_id() : 0;
   effective_ctx.config.enable_runtime_filter =
       eff.optimizer.toggles.enable_runtime_filter;
   effective_ctx.config.enable_aqe = eff.enable_aqe;
@@ -478,6 +496,11 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       db_->SetPaxEnableTsCodecs(enabled);
     }
   };
+  ctx.on_cagg_refresh_interval_ms_changed = [this](int64_t interval_ms) {
+    if (db_ != nullptr) {
+      db_->SetCaggRefreshIntervalMs(interval_ms);
+    }
+  };
 
   auto tag_res = GucRegistry::Instance().ExecuteSet(stmt, ctx);
   if (!tag_res.ok()) {
@@ -502,6 +525,7 @@ Result<QueryResult> Session::ExecuteShowGuc(
         db_->pax_staging_flush_interval_ms();
     ctx.live_pax_compaction_min_segments = db_->pax_compaction_min_segments();
     ctx.live_pax_enable_ts_codecs = db_->pax_enable_ts_codecs();
+    ctx.live_cagg_refresh_interval_ms = db_->cagg_refresh_interval_ms();
     if (db_->scheduler() != nullptr) {
       const CooperativeSchedulerStats sched_stats =
           db_->scheduler()->GetStats();
@@ -1217,6 +1241,60 @@ Result<QueryResult> Session::ExecuteInIdleState(
     }
   }
 
+  if (stmt.kind == ast::StmtKind::REFRESH_MATERIALIZED_VIEW) {
+    if (Status ro_st =
+            CheckReadOnlyReject(stmt, config_.default_txn_chars().access_mode);
+        !ro_st.ok()) {
+      return ro_st;
+    }
+    if (db_ == nullptr || db_->continuous_agg_manager() == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "continuous aggregate manager not initialized");
+    }
+    const auto& rmv =
+        static_cast<const ast::RefreshMaterializedViewStmt&>(stmt);
+    const SessionGucs& eff = config_.effective();
+    const uint32_t session_pid = (activity_ != nullptr) ? activity_->pid() : 0;
+
+    std::string resolved_schema = rmv.schema_name;
+    if (resolved_schema.empty()) {
+      const CatalogView lookup_view =
+          db_->catalog()->View(/*txn=*/nullptr, eff.search_path);
+      auto rel_res = lookup_view.ResolveRelation("", rmv.mv_name);
+      if (!rel_res.ok()) {
+        return rel_res.status();
+      }
+      if (rel_res.value().kind == ResolvedRelationKind::NONE) {
+        return Status::Errorf(SqlState::UNDEFINED_TABLE,
+                              "materialized view \"{}\" does not exist",
+                              rmv.mv_name);
+      }
+      if (rel_res.value().kind != ResolvedRelationKind::MATVIEW) {
+        return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
+                              "\"{}\" is not a materialized view",
+                              rmv.mv_name);
+      }
+      resolved_schema = rel_res.value().schema_name;
+    }
+
+    if (rmv.skip_data) {
+      if (Status st = db_->continuous_agg_manager()->RefreshWithNoData(
+              resolved_schema, rmv.mv_name, activity_.get(),
+              eff.lock_timeout_ms, session_pid);
+          !st.ok()) {
+        return st;
+      }
+    } else {
+      auto ref_res = db_->continuous_agg_manager()->RefreshIncremental(
+          resolved_schema, rmv.mv_name, /*is_manual_refresh=*/true,
+          activity_.get(), eff.lock_timeout_ms, session_pid);
+      if (!ref_res.ok()) {
+        return ref_res.status();
+      }
+    }
+    return QueryResult{.command_tag = "REFRESH MATERIALIZED VIEW"};
+  }
+
   if (IsDdlStmt(stmt.kind)) {
     if (Status ro_st =
             CheckReadOnlyReject(stmt, config_.default_txn_chars().access_mode);
@@ -1447,6 +1525,20 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
         SqlState::FEATURE_NOT_SUPPORTED,
         "{} cannot run inside a transaction block",
         stmt.kind == ast::StmtKind::VACUUM ? "VACUUM" : "ANALYZE");
+  }
+
+  if (stmt.kind == ast::StmtKind::REFRESH_MATERIALIZED_VIEW) {
+    return FailInTxn(Status::Error(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "REFRESH MATERIALIZED VIEW cannot run inside a transaction block"));
+  }
+
+  if (stmt.kind == ast::StmtKind::CREATE_MATERIALIZED_VIEW &&
+      !static_cast<const ast::CreateMaterializedViewStmt&>(stmt).skip_data) {
+    return FailInTxn(Status::Error(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "CREATE MATERIALIZED VIEW ... WITH DATA cannot run inside a "
+        "transaction block; use WITH NO DATA inside a transaction"));
   }
 
   // Disallow `ALTER TABLE ... SET/RESET (columnar_tier = ...)` inside an
