@@ -873,6 +873,44 @@ Status Binder::ValidateAlterPartitionedTableAction(
         return Status::Ok();
       }
 
+      case ast::AlterTableActionKind::SET_RELOPTIONS:
+      case ast::AlterTableActionKind::RESET_RELOPTIONS: {
+        // Mode-family and parent-level tiered lifecycle options MUST be altered
+        // on the partitioned parent table so all children stay homogeneous;
+        // child-level `columnar_tier` and `columnar_order_by` remain allowed.
+        for (const ast::TableStorageOption& opt : action.storage_options) {
+          std::string lower;
+          lower.reserve(opt.key.size());
+          for (char ch : opt.key) {
+            lower.push_back(text_utils::ToLowerAscii(ch));
+          }
+          if (lower == "columnar_mode") {
+            return Status::Errorf(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot change columnar_mode directly on partition \"{}\"; "
+                "alter parent table instead",
+                table.table_name);
+          }
+          if (lower == "columnar_replica" &&
+              table.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+            return Status::Errorf(
+                SqlState::FEATURE_NOT_SUPPORTED,
+                "cannot set or reset columnar_replica on tiered partition "
+                "\"{}\"; use columnar_hot_replica on parent table instead",
+                table.table_name);
+          }
+          if (lower == "columnar_hot_replica" ||
+              lower == "columnar_tier_after") {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "storage parameter \"{}\" can only be set on a partitioned "
+                "parent table",
+                lower);
+          }
+        }
+        return Status::Ok();
+      }
+
       default:
         return Status::Ok();
     }

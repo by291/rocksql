@@ -1240,6 +1240,30 @@ void StatsManager::ResetColdPatchCounters(uint32_t table_id,
                                        std::memory_order_relaxed);
 }
 
+void StatsManager::SubtractColdPatchCounters(uint32_t table_id,
+                                             uint64_t sub_writes,
+                                             uint64_t sub_bytes) noexcept {
+  auto slot = FindMutationSlot(table_id);
+  if (!slot) {
+    return;
+  }
+
+  auto sat_sub = [](std::atomic<uint64_t>& counter, uint64_t sub) noexcept {
+    if (sub == 0) {
+      return;
+    }
+    uint64_t cur = counter.load(std::memory_order_relaxed);
+    while (cur > 0) {
+      const uint64_t next = (cur > sub) ? (cur - sub) : 0u;
+      if (counter.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
+        break;
+      }
+    }
+  };
+  sat_sub(slot->writes_since_storage_swap, sub_writes);
+  sat_sub(slot->bytes_since_storage_swap, sub_bytes);
+}
+
 void StatsManager::EraseTableMutations(uint32_t table_id) noexcept {
   std::shared_ptr<AtomicTableMutationSlot> erased_slot;
   {

@@ -244,6 +244,12 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] uint64_t tiered_patch_compact_bytes() const noexcept {
     return tiered_patch_compact_bytes_.load(std::memory_order_relaxed);
   }
+  void SetTieredPatchCompactRows(uint64_t rows) noexcept {
+    tiered_patch_compact_rows_.store(rows, std::memory_order_relaxed);
+  }
+  void SetTieredPatchCompactBytes(uint64_t bytes) noexcept {
+    tiered_patch_compact_bytes_.store(bytes, std::memory_order_relaxed);
+  }
   void SetTieredPatchCompactThresholds(uint64_t rows, uint64_t bytes) noexcept {
     tiered_patch_compact_rows_.store(rows, std::memory_order_relaxed);
     tiered_patch_compact_bytes_.store(bytes, std::memory_order_relaxed);

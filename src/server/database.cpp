@@ -16,7 +16,6 @@
 #include "catalog/catalog.hpp"
 #include "catalog/partition_interval_math.hpp"
 #include "catalog/pax_segment_ledger.hpp"
-#include "catalog/pax_segment_ledger.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
@@ -855,10 +854,29 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
     replica_by_tid.emplace(r.table_id, std::move(r));
   }
 
-  const uint64_t visible_ts = txn_manager_->CurrentTimestamp();
+  // Pin a short `READ_ONLY` `REPEATABLE_READ` snapshot so `ListTables()`,
+  // `PaxSegmentLedger::GetActiveSegments()`, and `NewStorageIterator()` all
+  // observe one atomic, GC-pinned timestamp (`pin_txn->read_ts()`).
+  std::unique_ptr<Transaction> pin_txn = txn_manager_->Begin(
+      IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+  struct PinAbortGuard {
+    TxnManager* mgr = nullptr;
+    std::unique_ptr<Transaction> txn;
+    ~PinAbortGuard() noexcept {
+      if (mgr != nullptr && txn != nullptr) {
+        mgr->Abort(txn.get());
+      }
+    }
+  } pin_guard{txn_manager_.get(), std::move(pin_txn)};
+  if (pin_guard.txn == nullptr) {
+    return out;
+  }
+
+  const uint64_t visible_ts = pin_guard.txn->read_ts();
   const PaxSegmentLedger* ledger = catalog_->pax_segment_ledger();
+  const CatalogView cat_view = catalog_->View(pin_guard.txn.get());
   const std::vector<std::shared_ptr<const TableCatalogEntry>> tables =
-      catalog_->ListTables();
+      cat_view.ListTables();
 
   for (const auto& tbl : tables) {
     if (tbl == nullptr) {
@@ -876,7 +894,7 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
     row.columnar_mode = std::string(ColumnarStorageModeName(mode));
 
     if (tbl->IsPartitionChild()) {
-      if (auto p_res = catalog_->GetTableById(tbl->parent_table_id);
+      if (auto p_res = cat_view.GetTableById(tbl->parent_table_id);
           p_res.ok() && p_res.value() != nullptr) {
         row.parent_table_name = p_res.value()->table_name;
       }

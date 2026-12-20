@@ -263,6 +263,8 @@ class Catalog final : public TxnCommitParticipant {
       uint32_t table_id) const noexcept;
   void ResetColdPatchCounters(uint32_t table_id, uint64_t initial_writes = 0,
                               uint64_t initial_bytes = 0);
+  void SubtractColdPatchCounters(uint32_t table_id, uint64_t sub_writes,
+                                 uint64_t sub_bytes) noexcept;
 
   [[nodiscard]] Status DropOwnedSequenceInTxn(uint32_t seq_id,
                                               Transaction* txn);

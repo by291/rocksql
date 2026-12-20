@@ -383,6 +383,11 @@ void Catalog::ResetColdPatchCounters(uint32_t table_id, uint64_t initial_writes,
   stats_mgr_->ResetColdPatchCounters(table_id, initial_writes, initial_bytes);
 }
 
+void Catalog::SubtractColdPatchCounters(uint32_t table_id, uint64_t sub_writes,
+                                        uint64_t sub_bytes) noexcept {
+  stats_mgr_->SubtractColdPatchCounters(table_id, sub_writes, sub_bytes);
+}
+
 Status Catalog::DropOwnedSequenceInTxn(uint32_t seq_id, Transaction* txn) {
   return store_->DropOwnedSequenceInTxn(seq_id, txn);
 }

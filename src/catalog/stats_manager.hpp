@@ -195,6 +195,13 @@ class StatsManager {
   void ResetColdPatchCounters(uint32_t table_id, uint64_t initial_writes = 0,
                               uint64_t initial_bytes = 0);
 
+  // Atomically subtracts `(sub_writes, sub_bytes)` from
+  // `(writes_since_storage_swap, bytes_since_storage_swap)` using saturating
+  // CAS loops (clamped at 0) so concurrent writers committing after an online
+  // storage swap or snapshot probe never lose their newly recorded counts.
+  void SubtractColdPatchCounters(uint32_t table_id, uint64_t sub_writes,
+                                 uint64_t sub_bytes) noexcept;
+
   // Returns sorted `table_id`s eligible for `AUTO-ANALYZE`, using
   // `is_eligible_table(tid)` to verify the table still exists outside
   // `pg_catalog`. Never nests shard locks and `mu_`.

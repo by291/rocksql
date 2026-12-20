@@ -31,6 +31,9 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
+#include <mutex>
+#include <string_view>
 
 #include "common/base/status.hpp"
 
@@ -102,8 +105,19 @@ class TieredStorageManager {
       bool force_if_any_patch_or_stale_order, bool non_blocking_mdl = true,
       const std::atomic<bool>* stop_flag = nullptr);
 
+  // Test-only deterministic barrier invoked strictly AFTER Phase 1 releases
+  // `SHARE_UPDATE_EXCLUSIVE` MDL and BEFORE Phase 2 acquires `ACCESS_EXCLUSIVE`
+  // MDL (`op_name` is `"seal"`, `"compact"`, or `"thaw"`). Enables concurrent
+  // tail-delta (`(t0, switch_ts]`) injection tests without sleeps or flakiness.
+  void SetPhase1CompleteHookForTest(
+      std::function<void(std::string_view op_name)> hook);
+
  private:
+  void InvokePhase1CompleteHookIfSet(std::string_view op_name) const;
+
   Database* db_ = nullptr;
+  mutable std::mutex test_hook_mu_;
+  std::function<void(std::string_view op_name)> phase1_complete_hook_;
 };
 
 }  // namespace rocksql

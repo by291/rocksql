@@ -44,6 +44,19 @@
 namespace rocksql {
 namespace {
 
+// Matches `FkEnforcer::MakeRowToken` encoding `(table_id_be32 || pk_key)` for
+// global intra-statement delete deduplication & cycle termination.
+std::string MakeColdRowToken(uint32_t table_id, std::string_view pk_key) {
+  std::string tok;
+  tok.reserve(sizeof(uint32_t) + pk_key.size());
+  tok.push_back(static_cast<char>((table_id >> 24) & 0xFF));
+  tok.push_back(static_cast<char>((table_id >> 16) & 0xFF));
+  tok.push_back(static_cast<char>((table_id >> 8) & 0xFF));
+  tok.push_back(static_cast<char>(table_id & 0xFF));
+  tok.append(pk_key.data(), pk_key.size());
+  return tok;
+}
+
 // Estimates memory footprint of a `Value` vector for `TrackedReservation`.
 [[nodiscard]] uint64_t EstimateColdRowBytes(
     const std::string& pk_key, std::span<const Value> row_vals,
@@ -226,6 +239,10 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
 
         const std::string pk_key =
             detail::EncodePkFromRowValues(child_table, row_vals, &pk_vals);
+        if (deleted_row_tokens_.contains(
+                MakeColdRowToken(child_table.table_id, pk_key))) {
+          continue;
+        }
         auto [it, inserted] =
             pk_to_match_idx.emplace(pk_key, matches.size());
         if (!inserted) {
@@ -277,8 +294,23 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
           return true;
         }
 
+        // Under `REPEATABLE READ` / `SERIALIZABLE`, NEVER suppress a Step A
+        // snapshot-visible match due to a post-snapshot concurrent commit:
+        // leave it in `matches` so `ApplyChildWaveDelete` / `Update` acquires
+        // the row lock and `VerifyColdChildPostLock` raises `40001`.
+        const bool allow_suppress =
+            is_stmt_write ||
+            txn_->isolation_level() == IsolationLevel::READ_COMMITTED;
+
         if (RowCodec::IsColdPatchTombstone(entry.value)) {
-          suppressed_pks.insert(key_str);
+          if (allow_suppress) {
+            suppressed_pks.insert(key_str);
+          }
+          return true;
+        }
+
+        if (deleted_row_tokens_.contains(
+                MakeColdRowToken(child_table.table_id, key_str))) {
           return true;
         }
 
@@ -302,8 +334,10 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
             child_table, fk, dec_res.value(), expected_child_vals);
         if (!still_matches) {
           // Row was repointed away from `parent_key_vals` by an in-flight
-          // statement mutation or post-snapshot commit.
-          suppressed_pks.insert(key_str);
+          // statement mutation or (under `READ COMMITTED`) post-snapshot commit.
+          if (allow_suppress) {
+            suppressed_pks.insert(key_str);
+          }
           return true;
         }
 

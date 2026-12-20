@@ -536,7 +536,10 @@ Status TxnManager::StageAndValidateTxnWrites(
           // `WriteIntent::COLD_DELETE_NEW` deletes a row inserted earlier in
           // the same transaction -> exact net delta 0.
 
-          if (!item.write_entry.is_delete && item.logical_key.size() > 6) {
+          if (!item.write_entry.is_delete &&
+              !IsColdDeleteIntent(item.write_entry.intent) &&
+              !RowCodec::IsColdPatchTombstone(item.write_entry.value) &&
+              item.logical_key.size() > 6) {
             const std::string_view pk_suffix(item.logical_key.data() + 6,
                                              item.logical_key.size() - 6);
             if (delta.min_pk_prefix.empty() ||

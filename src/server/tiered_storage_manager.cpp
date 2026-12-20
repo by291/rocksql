@@ -446,6 +446,28 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
 }  // namespace
 
 // =============================================================================
+// 0. Test-Only Deterministic Phase-1 Complete Barrier Hook
+// =============================================================================
+
+void TieredStorageManager::SetPhase1CompleteHookForTest(
+    std::function<void(std::string_view op_name)> hook) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  phase1_complete_hook_ = std::move(hook);
+}
+
+void TieredStorageManager::InvokePhase1CompleteHookIfSet(
+    std::string_view op_name) const {
+  std::function<void(std::string_view)> hook;
+  {
+    std::lock_guard<std::mutex> lock(test_hook_mu_);
+    hook = phase1_complete_hook_;
+  }
+  if (hook) {
+    hook(op_name);
+  }
+}
+
+// =============================================================================
 // 1. `SealPartitionToCold` (`HOT -> COLD`)
 // =============================================================================
 
@@ -601,6 +623,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
     // Fault-injection point: simulate `SIGKILL` after Phase-1 `.pax` files are
     // durable on disk but BEFORE Phase-2 WAL switchover commits.
     MaybeTriggerTestCrashPoint("seal_phase1_before_commit");
+    InvokePhase1CompleteHookIfSet("seal");
 
     // -------------------------------------------------------------------------
     // Phase 2: Brief Atomic Switchover (`ACCESS_EXCLUSIVE` MDL on child)
@@ -707,12 +730,23 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
             }
             tail_patch_bytes += patch_key.size() + encoded_row.size();
             ++tail_deltas_replayed;
-            return switch_guard.txn->BufferPut(
-                patch_key, std::move(encoded_row), WriteIntent::INSERT);
+            // Use `WriteIntent::UPDATE_OR_DELETE` (not `INSERT`) so
+            // `StageAndValidateTxnWrites` records `net_row_delta = 0`: the
+            // original concurrent transaction already accounted for its row
+            // delta against the previous storage generation.
+            return switch_guard.txn->BufferPut(patch_key,
+                                               std::move(encoded_row),
+                                               WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
         UnlinkBuiltSegments(built_segments);
         return replay_st;
+      }
+      if (tail_deltas_replayed > 0) {
+        if (Status st = switch_guard.txn->CommitStatement(); !st.ok()) {
+          UnlinkBuiltSegments(built_segments);
+          return st;
+        }
       }
     }
 
@@ -760,6 +794,12 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
         BuildOldStorageDropRanges(s_old), /*dropped_committed_table_id=*/0);
     switch_guard.txn->RecordStorageTableMapping(s_patch, child_table_id);
 
+    // Sample pre-swap cold-patch counters while `ACCESS_EXCLUSIVE` MDL still
+    // fences all concurrent writers so post-commit saturating subtraction never
+    // clobbers newly committed writes on `s_patch`.
+    const auto [pre_patch_writes, pre_patch_bytes] =
+        catalog->GetColdPatchCounters(child_table_id);
+
     const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
     if (!commit_st.ok()) {
       // `TxnManager::Commit` / `~Transaction` unlinks `staging_file_path`
@@ -770,8 +810,8 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
     }
     switch_guard.txn.reset();
 
-    catalog->ResetColdPatchCounters(child_table_id, tail_deltas_replayed,
-                                    tail_patch_bytes);
+    catalog->SubtractColdPatchCounters(child_table_id, pre_patch_writes,
+                                       pre_patch_bytes);
 
     RSQL_LOG(AUDIT, INFO, "partition_tiered_sealed",
              KV("table_id", child_table_id), KV("table", child_v2->table_name),
@@ -895,6 +935,12 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
         return st;
       }
 
+      // Sample counters BEFORE opening `pin_txn` (`t0`) so if `S_patch_old` is
+      // empty at `t0`, saturating subtraction never wipes concurrent writes
+      // committed strictly after `t0`.
+      const auto [pre_t0_writes, pre_t0_bytes] =
+          catalog->GetColdPatchCounters(child_table_id);
+
       pin_guard.txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                      AccessMode::READ_ONLY,
                                      /*deferrable=*/false, session_pid);
@@ -930,7 +976,8 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
       const bool stale_order =
           ColdSegmentsHaveStaleOrderBy(*child_v1, old_segments);
       if (!has_patch_res.value() && !stale_order) {
-        catalog->ResetColdPatchCounters(child_table_id, 0, 0);
+        catalog->SubtractColdPatchCounters(child_table_id, pre_t0_writes,
+                                           pre_t0_bytes);
         return TierTransitionResult{.transitioned = false};
       }
 
@@ -955,6 +1002,8 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
         }
       }
     }  // Release Phase-1 MDL while keeping `pin_txn` alive!
+
+    InvokePhase1CompleteHookIfSet("compact");
 
     // -------------------------------------------------------------------------
     // Phase 2: Brief Atomic Switchover (`ACCESS_EXCLUSIVE` MDL)
@@ -1077,12 +1126,23 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
             }
             tail_patch_bytes += patch_key.size() + encoded_row.size();
             ++tail_deltas_replayed;
-            return switch_guard.txn->BufferPut(
-                patch_key, std::move(encoded_row), WriteIntent::INSERT);
+            // Use `WriteIntent::UPDATE_OR_DELETE` (not `INSERT`) so
+            // `StageAndValidateTxnWrites` records `net_row_delta = 0`: the
+            // original concurrent transaction already accounted for its row
+            // delta against the previous storage generation.
+            return switch_guard.txn->BufferPut(patch_key,
+                                               std::move(encoded_row),
+                                               WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
         UnlinkBuiltSegments(built_segments);
         return replay_st;
+      }
+      if (tail_deltas_replayed > 0) {
+        if (Status st = switch_guard.txn->CommitStatement(); !st.ok()) {
+          UnlinkBuiltSegments(built_segments);
+          return st;
+        }
       }
     }
 
@@ -1130,6 +1190,9 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
         /*dropped_committed_table_id=*/0);
     switch_guard.txn->RecordStorageTableMapping(s_patch_new, child_table_id);
 
+    const auto [pre_patch_writes, pre_patch_bytes] =
+        catalog->GetColdPatchCounters(child_table_id);
+
     const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
     if (!commit_st.ok()) {
       // `TxnManager::Commit` / `~Transaction` unlinks `staging_file_path`
@@ -1140,8 +1203,8 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
     }
     switch_guard.txn.reset();
 
-    catalog->ResetColdPatchCounters(child_table_id, tail_deltas_replayed,
-                                    tail_patch_bytes);
+    catalog->SubtractColdPatchCounters(child_table_id, pre_patch_writes,
+                                       pre_patch_bytes);
 
     RSQL_LOG(AUDIT, INFO, "partition_tiered_patch_compacted",
              KV("table_id", child_table_id), KV("table", child_v2->table_name),
@@ -1292,10 +1355,12 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
       s_hot = s_hot_res.value();
 
       // Persist durable crash-recovery marker `cf_sys["thaw_staging:<S_hot>"]`
-      // strictly BEFORE writing any key into `0x01[S_hot]` or `0x04[S_hot]`.
+      // carrying `t0` strictly BEFORE writing any key into `0x01[S_hot]` or
+      // `0x04[S_hot]` so startup orphan sweep always deletes at `ts >= t0`.
       const std::string staging_key =
           std::string(Catalog::kThawStagingKeyPrefix) + std::to_string(s_hot);
-      if (Status st = engine->PutSys(staging_key, "1", /*sync_wal=*/true);
+      if (Status st =
+              engine->PutSys(staging_key, std::to_string(t0), /*sync_wal=*/true);
           !st.ok()) {
         return st;
       }
@@ -1412,6 +1477,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     // `thaw_staging:<S_hot>` + partial/full `S_hot` rows, BEFORE Phase-2 WAL
     // commit. Reopening MUST sweep `thaw_staging:<S_hot>` cleanly!
     MaybeTriggerTestCrashPoint("thaw_phase1_before_commit");
+    InvokePhase1CompleteHookIfSet("thaw");
 
     // -------------------------------------------------------------------------
     // Phase 2: Brief Atomic Switchover (`ACCESS_EXCLUSIVE` MDL)
@@ -1477,15 +1543,19 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     }
 
     // Replay tail deltas on `S_patch_old` in `(t0, switch_ts]` into `S_hot`:
+    //   - First tombstone any Phase-1 external TOAST blobs under `0x04[S_hot]`
+    //     for the superseded/deleted `hot_key` so zero `cf_blob` entries leak.
     //   - Live put -> re-encode TOAST under `S_hot` and `BufferPut`.
     //   - Cold tombstone `{0x00, 0x00}` or raw delete -> `BufferDelete` on
     //     `S_hot` so Phase-1's pre-populated row is cleanly removed!
     const uint64_t switch_ts = txn_mgr->CurrentTimestamp();
     uint64_t tail_deltas_replayed = 0;
+    uint64_t tail_hot_bytes = 0;
     if (switch_ts > t0) {
       const std::string old_prefix = KeyCodec::EncodeTablePrefix(s_patch_old);
       const std::string old_end = KeyCodec::PrefixUpperBound(old_prefix);
       const std::string hot_prefix = KeyCodec::EncodeTablePrefix(s_hot);
+      const bool has_toast_cols = child_v2->HasToastEligibleColumn();
 
       Status replay_st = engine->ForEachRawDataDeltaInRange(
           old_prefix, old_end, t0 + 1, switch_ts,
@@ -1501,8 +1571,34 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
             hot_key.append(hot_prefix);
             hot_key.append(pk_suffix);
 
+            // Reclaim any Phase-1 external TOAST blobs written into
+            // `0x04[S_hot]` at `t0` before overwriting or deleting `hot_key`.
+            if (has_toast_cols) {
+              std::string phase1_raw;
+              auto p1_res = engine->GetAtTimestamp(hot_key, t0, &phase1_raw);
+              if (!p1_res.ok()) {
+                return p1_res.status();
+              }
+              if (p1_res.value() && RowCodec::HasToastMeta(phase1_raw)) {
+                std::vector<ExternalToastPointer> old_ptrs;
+                if (Status ptr_st = ToastCodec::ExtractExternalToastPointers(
+                        phase1_raw, &old_ptrs);
+                    !ptr_st.ok()) {
+                  return ptr_st;
+                }
+                for (const ExternalToastPointer& ptr : old_ptrs) {
+                  if (Status del_st =
+                          switch_guard.txn->BufferDelete(ptr.BlobKey());
+                      !del_st.ok()) {
+                    return del_st;
+                  }
+                }
+              }
+            }
+
             ++tail_deltas_replayed;
             if (is_delete || RowCodec::IsColdPatchTombstone(value)) {
+              tail_hot_bytes += hot_key.size();
               return switch_guard.txn->BufferDelete(hot_key);
             }
 
@@ -1513,6 +1609,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
                 !enc_st.ok()) {
               return enc_st;
             }
+            tail_hot_bytes += hot_key.size() + encoded_row.size();
             return switch_guard.txn->BufferPut(hot_key, std::move(encoded_row),
                                                WriteIntent::UPDATE_OR_DELETE);
           });
@@ -1520,6 +1617,13 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
         CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                   db_->config().sync_wal);
         return replay_st;
+      }
+      if (tail_deltas_replayed > 0) {
+        if (Status st = switch_guard.txn->CommitStatement(); !st.ok()) {
+          CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
+                                    db_->config().sync_wal);
+          return st;
+        }
       }
     }
 
@@ -1574,6 +1678,9 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
         /*dropped_committed_table_id=*/0);
     switch_guard.txn->RecordStorageTableMapping(s_hot, child_table_id);
 
+    const auto [pre_patch_writes, pre_patch_bytes] =
+        catalog->GetColdPatchCounters(child_table_id);
+
     const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
     if (!commit_st.ok()) {
       switch_guard.txn.reset();
@@ -1583,7 +1690,9 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     }
     switch_guard.txn.reset();
 
-    catalog->ResetColdPatchCounters(child_table_id, 0, 0);
+    catalog->SubtractColdPatchCounters(child_table_id,
+                                       pre_patch_writes + tail_deltas_replayed,
+                                       pre_patch_bytes + tail_hot_bytes);
 
     RSQL_LOG(AUDIT, INFO, "partition_tiered_thawed",
              KV("table_id", child_table_id), KV("table", child_v2->table_name),

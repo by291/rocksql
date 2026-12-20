@@ -68,6 +68,7 @@ extern char** environ;
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/tiered_storage_manager.hpp"
+#include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -951,6 +952,28 @@ TEST(ColumnarStage2BTest,
     // Expected: row 20 + 20 newly inserted rows (100..119) = 21 rows!
     EXPECT_EQ(streamed_rows, 21u);
   }
+
+  // 5. `REPEATABLE READ` parent `DELETE` (`ON DELETE CASCADE`) MUST raise
+  //    `40001 SERIALIZATION_FAILURE` when a concurrent writer deletes a
+  //    matching cold-partition child row (`kColdPatchTombstone`) after `s1`'s
+  //    snapshot began (never silently skipping post-snapshot cold deletes!).
+  MustExec(s1.get(), "INSERT INTO devices VALUES (40, 'dev40')");
+  MustExec(s1.get(), "INSERT INTO readings VALUES (1, 400, 40, 4000)");
+  MustExec(s1.get(), "VACUUM");  // Compact row 400 into cold `.pax`.
+
+  MustExec(s1.get(), "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
+  // Pin `s1`'s snapshot before `s2` deletes cold child row 400.
+  EXPECT_EQ(
+      MustExec(s1.get(),
+               "SELECT COUNT(*) FROM readings WHERE part_k = 1 AND id = 400")
+          .rows[0][0]
+          .GetInt8(),
+      1);
+  MustExec(s2.get(), "DELETE FROM readings WHERE part_k = 1 AND id = 400");
+  EXPECT_EQ(ExecStatus(s1.get(), "DELETE FROM devices WHERE device_id = 40")
+                .sql_state(),
+            SqlState::SERIALIZATION_FAILURE);
+  MustExec(s1.get(), "ROLLBACK");
 }
 
 // =============================================================================
@@ -1354,6 +1377,277 @@ TEST(ColumnarStage2BTest, SigkillCrashRecoverySealPatchAndThawStagingCleanup) {
     EXPECT_EQ(qr.rows[0][1].GetText(), "alpha_v2");
     EXPECT_EQ(qr.rows[1][1].GetText(), big_val);
     EXPECT_EQ(qr.rows[2][1].GetText(), big_patch);
+  }
+}
+
+// =============================================================================
+// Test 6: Concurrent Phase-1 Tail-Delta Replay (Seal / Compact / Thaw),
+//         Zero TOAST Blob Leaks, Direct-Child Mode Guard, and GLOBAL_ADMIN GUCs
+// =============================================================================
+
+TEST(ColumnarStage2BTest,
+     OnlineConcurrentTailDeltasToastAndDirectChildGuard) {
+  ScopedTempDir dir("stage2b_online_tail_deltas");
+  DbConfig cfg;
+  cfg.data_dir = dir.path;
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.partition_maintenance_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto s1 = db->CreateSession();
+  auto s2 = db->CreateSession();
+
+  // 1. Verify direct partition-child `columnar_mode` / `columnar_replica` /
+  //    `columnar_hot_replica` / `columnar_tier_after` mutations are rejected.
+  MustExec(s1.get(),
+           "CREATE TABLE plain_p (part_k INT NOT NULL, id INT NOT NULL, "
+           "PRIMARY KEY (part_k, id)) PARTITION BY RANGE (part_k)");
+  MustExec(s1.get(),
+           "CREATE TABLE plain_p1 PARTITION OF plain_p "
+           "FOR VALUES FROM (0) TO (100)");
+  EXPECT_EQ(
+      ExecStatus(s1.get(),
+                 "ALTER TABLE plain_p1 SET (columnar_mode = 'tiered')")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+
+  MustExec(s1.get(),
+           "CREATE TABLE tail_t ("
+           "  part_k INT NOT NULL, id INT NOT NULL, payload TEXT, "
+           "  PRIMARY KEY (part_k, id)"
+           ") PARTITION BY RANGE (part_k) "
+           "WITH (columnar_mode = 'tiered', columnar_hot_replica = false)");
+  MustExec(s1.get(),
+           "CREATE TABLE tail_p1 PARTITION OF tail_t "
+           "FOR VALUES FROM (0) TO (100)");
+
+  EXPECT_EQ(
+      ExecStatus(s1.get(), "ALTER TABLE tail_p1 SET (columnar_mode = 'none')")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      ExecStatus(s1.get(), "ALTER TABLE tail_p1 RESET (columnar_mode)")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      ExecStatus(s1.get(), "ALTER TABLE tail_p1 SET (columnar_replica = true)")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      ExecStatus(s1.get(),
+                 "ALTER TABLE tail_p1 SET (columnar_hot_replica = true)")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      ExecStatus(s1.get(),
+                 "ALTER TABLE tail_p1 SET (columnar_tier_after = '7 days')")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+
+  // 2. Verify `GLOBAL_ADMIN` semantics for `rocksql.tiered_patch_compact_*`.
+  MustExec(s1.get(), "BEGIN");
+  EXPECT_EQ(ExecStatus(s1.get(),
+                       "SET LOCAL rocksql.tiered_patch_compact_rows = 128")
+                .sql_state(),
+            SqlState::CANT_CHANGE_RUNTIME_PARAM);
+  MustExec(s1.get(), "ROLLBACK");
+
+  MustExec(s1.get(), "SET rocksql.tiered_patch_compact_rows = 256");
+  EXPECT_EQ(MustExec(s2.get(), "SHOW rocksql.tiered_patch_compact_rows")
+                .rows[0][0]
+                .GetText(),
+            "256");
+  // `RESET ALL` preserves `GLOBAL_ADMIN` knobs; explicit `RESET` restores
+  // startup default (`8192`).
+  MustExec(s2.get(), "RESET ALL");
+  EXPECT_EQ(MustExec(s2.get(), "SHOW rocksql.tiered_patch_compact_rows")
+                .rows[0][0]
+                .GetText(),
+            "256");
+  MustExec(s1.get(), "RESET rocksql.tiered_patch_compact_rows");
+  EXPECT_EQ(MustExec(s2.get(), "SHOW rocksql.tiered_patch_compact_rows")
+                .rows[0][0]
+                .GetText(),
+            "8192");
+
+  // 3. Deterministic Phase-1 `(t0, switch_ts]` concurrent tail-delta replay
+  //    across ALL THREE online transitions (`Seal`, `Compact`, `Thaw`),
+  //    exercising `INSERT`, `UPDATE`, and `DELETE` on incompressible 6-7 KB
+  //    external `cf_blob` TOAST payloads!
+  auto make_incompressible = [](uint32_t seed, size_t len) -> std::string {
+    std::string out;
+    out.resize(len);
+    uint64_t s = seed * 0x9E3779B97F4A7C15ULL + 1u;
+    static constexpr char kAlphabet[] =
+        "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
+    for (size_t i = 0; i < len; ++i) {
+      s = s * 6364136223846793005ULL + 1442695040888963407ULL;
+      out[i] = kAlphabet[(s >> 58) & 63u];
+    }
+    return out;
+  };
+  const std::string toast_1 = make_incompressible(1, 6000);
+  const std::string toast_2 = make_incompressible(2, 6100);
+  const std::string toast_3 = make_incompressible(3, 6200);
+  const std::string toast_upd_seal = make_incompressible(4, 6500);
+  const std::string toast_ins_seal = make_incompressible(5, 6600);
+  const std::string toast_upd_compact = make_incompressible(6, 6700);
+  const std::string toast_ins_compact = make_incompressible(7, 6800);
+  const std::string toast_upd_thaw = make_incompressible(8, 6900);
+  const std::string toast_ins_thaw = make_incompressible(9, 7000);
+
+  MustExec(s1.get(),
+           "INSERT INTO tail_t VALUES (10, 1, '" + toast_1 + "')");
+  MustExec(s1.get(),
+           "INSERT INTO tail_t VALUES (10, 2, '" + toast_2 + "')");
+  MustExec(s1.get(),
+           "INSERT INTO tail_t VALUES (10, 3, '" + toast_3 + "')");
+
+  const uint32_t p1_tid =
+      db->catalog()->GetTable("public", "tail_p1").value()->table_id;
+
+  // --- 3a. Concurrent tail deltas during `SealPartitionToCold` ---
+  bool seal_hook_fired = false;
+  db->tiered_storage()->SetPhase1CompleteHookForTest(
+      [&](std::string_view op) {
+        if (op != "seal" || seal_hook_fired) {
+          return;
+        }
+        seal_hook_fired = true;
+        MustExec(s2.get(),
+                 "UPDATE tail_t SET payload = '" + toast_upd_seal +
+                     "' WHERE part_k = 10 AND id = 1");
+        MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 2");
+        MustExec(s2.get(),
+                 "INSERT INTO tail_t VALUES (10, 4, '" + toast_ins_seal + "')");
+      });
+
+  auto seal_res = db->tiered_storage()->SealPartitionToCold(p1_tid);
+  db->tiered_storage()->SetPhase1CompleteHookForTest(nullptr);
+  ASSERT_TRUE(seal_res.ok()) << seal_res.status().message();
+  EXPECT_TRUE(seal_hook_fired);
+  EXPECT_TRUE(seal_res.value().transitioned);
+  EXPECT_EQ(seal_res.value().tail_deltas_replayed, 3u);
+
+  // `S_patch` counter must reflect strictly the 3 replayed tail deltas (not
+  // old `S_old` writes).
+  EXPECT_EQ(db->catalog()->GetColdPatchCounters(p1_tid).first, 3u);
+
+  // Verify live data (including re-externalized TOAST blobs under `S_patch`)
+  // AFTER `S_old` / `0x04[S_old]` is retired and reclaimed!
+  {
+    QueryResult qr =
+        MustExec(s1.get(), "SELECT id, payload FROM tail_t ORDER BY id");
+    ASSERT_EQ(qr.rows.size(), 3u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(qr.rows[0][1].GetText(), toast_upd_seal);
+    EXPECT_EQ(qr.rows[1][0].GetInt4(), 3);
+    EXPECT_EQ(qr.rows[1][1].GetText(), toast_3);
+    EXPECT_EQ(qr.rows[2][0].GetInt4(), 4);
+    EXPECT_EQ(qr.rows[2][1].GetText(), toast_ins_seal);
+  }
+
+  // --- 3b. Concurrent tail deltas during `CompactColdPartitionPatches` ---
+  bool compact_hook_fired = false;
+  db->tiered_storage()->SetPhase1CompleteHookForTest(
+      [&](std::string_view op) {
+        if (op != "compact" || compact_hook_fired) {
+          return;
+        }
+        compact_hook_fired = true;
+        MustExec(s2.get(),
+                 "UPDATE tail_t SET payload = '" + toast_upd_compact +
+                     "' WHERE part_k = 10 AND id = 3");
+        MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 4");
+        MustExec(s2.get(),
+                 "INSERT INTO tail_t VALUES (10, 5, '" + toast_ins_compact +
+                     "')");
+      });
+
+  auto compact_res = db->tiered_storage()->CompactColdPartitionPatches(
+      p1_tid, /*force_if_any_patch_or_stale_order=*/true);
+  db->tiered_storage()->SetPhase1CompleteHookForTest(nullptr);
+  ASSERT_TRUE(compact_res.ok()) << compact_res.status().message();
+  EXPECT_TRUE(compact_hook_fired);
+  EXPECT_TRUE(compact_res.value().transitioned);
+  EXPECT_EQ(compact_res.value().tail_deltas_replayed, 3u);
+  EXPECT_EQ(db->catalog()->GetColdPatchCounters(p1_tid).first, 3u);
+
+  {
+    QueryResult qr =
+        MustExec(s1.get(), "SELECT id, payload FROM tail_t ORDER BY id");
+    ASSERT_EQ(qr.rows.size(), 3u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(qr.rows[0][1].GetText(), toast_upd_seal);
+    EXPECT_EQ(qr.rows[1][0].GetInt4(), 3);
+    EXPECT_EQ(qr.rows[1][1].GetText(), toast_upd_compact);
+    EXPECT_EQ(qr.rows[2][0].GetInt4(), 5);
+    EXPECT_EQ(qr.rows[2][1].GetText(), toast_ins_compact);
+  }
+
+  // --- 3c. Concurrent tail deltas during `ThawPartitionToHot` (+ zero TOAST
+  //     blob leak under `0x04[S_hot]`!) ---
+  bool thaw_hook_fired = false;
+  db->tiered_storage()->SetPhase1CompleteHookForTest(
+      [&](std::string_view op) {
+        if (op != "thaw" || thaw_hook_fired) {
+          return;
+        }
+        thaw_hook_fired = true;
+        MustExec(s2.get(),
+                 "UPDATE tail_t SET payload = '" + toast_upd_thaw +
+                     "' WHERE part_k = 10 AND id = 1");
+        MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 5");
+        MustExec(s2.get(),
+                 "INSERT INTO tail_t VALUES (10, 6, '" + toast_ins_thaw + "')");
+      });
+
+  auto thaw_res = db->tiered_storage()->ThawPartitionToHot(p1_tid);
+  db->tiered_storage()->SetPhase1CompleteHookForTest(nullptr);
+  ASSERT_TRUE(thaw_res.ok()) << thaw_res.status().message();
+  EXPECT_TRUE(thaw_hook_fired);
+  EXPECT_TRUE(thaw_res.value().transitioned);
+  EXPECT_EQ(thaw_res.value().tail_deltas_replayed, 3u);
+
+  // Reclaim all retired generations (`S_old`, `S_patch_old`) and verify all 3
+  // surviving rows and their 6-7 KB TOAST payloads read cleanly from `S_hot`.
+  MustExec(s1.get(), "VACUUM");
+  {
+    QueryResult qr =
+        MustExec(s1.get(), "SELECT id, payload FROM tail_t ORDER BY id");
+    ASSERT_EQ(qr.rows.size(), 3u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
+    EXPECT_EQ(qr.rows[0][1].GetText(), toast_upd_thaw);
+    EXPECT_EQ(qr.rows[1][0].GetInt4(), 3);
+    EXPECT_EQ(qr.rows[1][1].GetText(), toast_upd_compact);
+    EXPECT_EQ(qr.rows[2][0].GetInt4(), 6);
+    EXPECT_EQ(qr.rows[2][1].GetText(), toast_ins_thaw);
+  }
+
+  // Verify ZERO leaked Phase-1 TOAST blobs under `0x04[S_hot]`: exactly 3 live
+  // rows each have 1 external TOAST blob -> visible blob count MUST equal 3!
+  {
+    auto p1_hot = db->catalog()->GetTable("public", "tail_p1").value();
+    ASSERT_EQ(p1_hot->storage_tier, PartitionStorageTier::HOT);
+    const std::string blob_prefix =
+        KeyCodec::EncodeBlobTablePrefix(p1_hot->effective_storage_id());
+    const std::string blob_end = KeyCodec::PrefixUpperBound(blob_prefix);
+    const uint64_t vis_ts = db->txn_manager()->CurrentTimestamp();
+    auto it = db->engine()->NewStorageIterator(
+        blob_prefix, vis_ts, blob_prefix, blob_end, kOlapScanReadOptions);
+    ASSERT_NE(it, nullptr);
+    size_t live_blob_count = 0;
+    for (it->Seek(blob_prefix); it->Valid(); it->Next()) {
+      if (!it->Key().starts_with(blob_prefix)) {
+        break;
+      }
+      ++live_blob_count;
+    }
+    EXPECT_EQ(live_blob_count, 3u);
   }
 }
 

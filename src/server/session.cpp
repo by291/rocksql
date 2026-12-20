@@ -440,10 +440,14 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       activity_->SetApplicationName(std::string(app_name));
     }
   };
-  ctx.on_tiered_patch_thresholds_changed = [this](uint64_t rows,
-                                                  uint64_t bytes) {
+  ctx.on_tiered_patch_compact_rows_changed = [this](uint64_t rows) {
     if (db_ != nullptr) {
-      db_->SetTieredPatchCompactThresholds(rows, bytes);
+      db_->SetTieredPatchCompactRows(rows);
+    }
+  };
+  ctx.on_tiered_patch_compact_bytes_changed = [this](uint64_t bytes) {
+    if (db_ != nullptr) {
+      db_->SetTieredPatchCompactBytes(bytes);
     }
   };
 
@@ -461,10 +465,15 @@ Result<QueryResult> Session::ExecuteShowGuc(
   ctx.db_config = (db_ != nullptr) ? &db_->config() : nullptr;
   ctx.active_txn = txn_ctrl_.active_txn();
   ctx.in_active_txn = (txn_ctrl_.txn_state() == TxnState::IN_TXN);
-  if (db_ != nullptr && db_->scheduler() != nullptr) {
-    const CooperativeSchedulerStats sched_stats = db_->scheduler()->GetStats();
-    ctx.resolved_worker_threads = sched_stats.compute_cores;
-    ctx.resolved_olap_max_cores = sched_stats.olap_max_cores;
+  if (db_ != nullptr) {
+    ctx.live_tiered_patch_compact_rows = db_->tiered_patch_compact_rows();
+    ctx.live_tiered_patch_compact_bytes = db_->tiered_patch_compact_bytes();
+    if (db_->scheduler() != nullptr) {
+      const CooperativeSchedulerStats sched_stats =
+          db_->scheduler()->GetStats();
+      ctx.resolved_worker_threads = sched_stats.compute_cores;
+      ctx.resolved_olap_max_cores = sched_stats.olap_max_cores;
+    }
   }
 
   auto val_res = GucRegistry::Instance().ExecuteShow(stmt.name, ctx);

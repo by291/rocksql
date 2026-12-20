@@ -47,6 +47,8 @@ struct GucShowContext {
   bool in_active_txn = false;
   uint32_t resolved_worker_threads = 0;
   uint32_t resolved_olap_max_cores = 0;
+  uint64_t live_tiered_patch_compact_rows = 0;
+  uint64_t live_tiered_patch_compact_bytes = 0;
 };
 
 // Runtime context passed to `GucRegistry::ExecuteSet` (`SET` / `SET LOCAL` /
@@ -60,10 +62,10 @@ struct GucSetContext {
   // `RESET ALL`) so `SessionActivity` updates `pg_stat_activity` immediately.
   std::function<void(std::string_view)> on_application_name_changed;
 
-  // Invoked whenever `rocksql.tiered_patch_compact_rows` or
-  // `rocksql.tiered_patch_compact_bytes` is persisted via session `SET`/`RESET`
-  // so `Database` updates live background maintenance thresholds immediately.
-  std::function<void(uint64_t, uint64_t)> on_tiered_patch_thresholds_changed;
+  // Invoked whenever `GLOBAL_ADMIN` tiered cold-patch compaction threshold GUCs
+  // change via `SET`/`RESET` so `Database` updates live background thresholds.
+  std::function<void(uint64_t)> on_tiered_patch_compact_rows_changed;
+  std::function<void(uint64_t)> on_tiered_patch_compact_bytes_changed;
 };
 
 // Stateless singleton descriptor registry for all RockSQL GUCs.
