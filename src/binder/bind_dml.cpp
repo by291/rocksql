@@ -27,6 +27,7 @@
 #include "binder/expr_canonicalizer.hpp"
 #include "binder/parsed_expr_cache.hpp"
 #include "binder/predicate_implication.hpp"
+#include "catalog/partition_directory.hpp"
 #include "common/base/text_utils.hpp"
 #include "function/function_registry.hpp"
 
@@ -925,8 +926,8 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
 
   // Bind table `CHECK` constraints and `GENERATED STORED` column expressions
   // for proposed-row & `DO UPDATE` enforcement.
-  auto checks_res =
-      BindTableCheckConstraints(*table, bound->table_index, catalog);
+  auto checks_res = BindTableCheckConstraints(
+      *table, bound->table_index, catalog, /*include_child_local=*/true);
   if (!checks_res.ok()) {
     return checks_res.status();
   }
@@ -958,11 +959,14 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     bound->on_conflict = std::move(oc_res.value());
 
     // `INSERT ... ON CONFLICT DO UPDATE` can modify parent key columns and
-    // trigger `ON UPDATE` referential cascades on referencing child tables.
+    // trigger `ON UPDATE` referential cascades on referencing child tables,
+    // and on a partitioned parent can also migrate rows across partitions
+    // (deleting from the source child partition).
     if (bound->on_conflict->action == ast::OnConflictAction::DO_UPDATE) {
-      auto fk_res = Binder::BindFkCascadeExprs(*table, catalog,
-                                               /*root_triggers_delete=*/false,
-                                               /*root_triggers_update=*/true);
+      auto fk_res = Binder::BindFkCascadeExprs(
+          *table, catalog,
+          /*root_triggers_delete=*/table->IsPartitionedParent(),
+          /*root_triggers_update=*/true);
       if (!fk_res.ok()) {
         return fk_res.status();
       }
@@ -1084,8 +1088,8 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     return st;
   }
 
-  auto checks_res =
-      BindTableCheckConstraints(*table, bound->table_index, catalog);
+  auto checks_res = BindTableCheckConstraints(
+      *table, bound->table_index, catalog, /*include_child_local=*/true);
   if (!checks_res.ok()) {
     return checks_res.status();
   }
@@ -1105,9 +1109,10 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
   }
   bound->inline_indexes = std::move(idx_res.value());
 
-  auto fk_res = Binder::BindFkCascadeExprs(*table, catalog,
-                                           /*root_triggers_delete=*/false,
-                                           /*root_triggers_update=*/true);
+  auto fk_res = Binder::BindFkCascadeExprs(
+      *table, catalog,
+      /*root_triggers_delete=*/table->IsPartitionedParent(),
+      /*root_triggers_update=*/true);
   if (!fk_res.ok()) {
     return fk_res.status();
   }
@@ -1248,13 +1253,23 @@ Result<std::shared_ptr<const FkCascadeExprMap>> Binder::BindFkCascadeExprs(
   ankerl::unordered_dense::set<uint32_t> visited_update;
 
   std::vector<std::pair<uint32_t, bool>> queue;
-  if (root_triggers_delete &&
-      visited_delete.insert(target_table.table_id).second) {
-    queue.emplace_back(target_table.table_id, true);
-  }
-  if (root_triggers_update &&
-      visited_update.insert(target_table.table_id).second) {
-    queue.emplace_back(target_table.table_id, false);
+  auto seed_target = [&](uint32_t tid) {
+    if (root_triggers_delete && visited_delete.insert(tid).second) {
+      queue.emplace_back(tid, true);
+    }
+    if (root_triggers_update && visited_update.insert(tid).second) {
+      queue.emplace_back(tid, false);
+    }
+  };
+
+  seed_target(target_table.table_id);
+  if (target_table.IsPartitionedParent()) {
+    if (auto dir = catalog.GetPartitionDirectory(target_table.table_id);
+        dir != nullptr) {
+      for (uint32_t child_tid : dir->all_child_ids()) {
+        seed_target(child_tid);
+      }
+    }
   }
 
   for (size_t q_idx = 0; q_idx < queue.size(); ++q_idx) {

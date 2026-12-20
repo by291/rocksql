@@ -162,7 +162,7 @@ Status PhysicalBm25IndexScan::VerifyCandidateBatch(
     out_row.logical_pk = batch[batch_idx].first;
     out_row.projected_vals = sidecar_scan::ExtractProjectedValues(
         std::move(verified.rows[r]), verified.rows_are_full_schema,
-        projected_col_indices_);
+        projected_col_indices_, table_->table_id);
     accepted->push_back(std::move(out_row));
   }
 

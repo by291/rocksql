@@ -540,7 +540,8 @@ ResolveDmlTargetTable(const CatalogView& catalog, std::string_view schema,
     const ColumnDef& col, const CatalogView& catalog);
 [[nodiscard]] Result<std::vector<BoundCheckConstraint>>
 BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
-                          const CatalogView& catalog);
+                          const CatalogView& catalog,
+                          bool include_child_local = false);
 
 // -----------------------------------------------------------------------------
 // DDL Statement Binders (`bind_ddl.cpp`, `bind_ddl_index.cpp`, `bind_ddl_alter.cpp`)

@@ -1171,5 +1171,162 @@ TEST(PartitionExecutionDmlTest,
       t.MustExec("SELECT COUNT(*) FROM telemetry").rows[0][0].GetInt8(), 30);
 }
 
+TEST(PartitionExecutionDmlTest,
+     ReviewHardeningGeneratedKeyChildCheckVolatileSetMultiColGroupAndSidecar) {
+  PartExecTestDb t("part_review_hardening");
+
+  // 1. `GENERATED ALWAYS AS (...) STORED` partition key routing on parent
+  //    `INSERT` and cross-partition `UPDATE`!
+  t.MustExec(
+      "CREATE TABLE gen_part ("
+      "id INT NOT NULL, "
+      "raw_val INT NOT NULL, "
+      "bucket INT GENERATED ALWAYS AS (raw_val / 100) STORED NOT NULL, "
+      "PRIMARY KEY (bucket, id)"
+      ") PARTITION BY RANGE (bucket)");
+  t.MustExec(
+      "CREATE TABLE gen_p0 PARTITION OF gen_part FOR VALUES FROM (0) TO (1)");
+  t.MustExec(
+      "CREATE TABLE gen_p1 PARTITION OF gen_part FOR VALUES FROM (1) TO (2)");
+
+  t.MustExec("INSERT INTO gen_part (id, raw_val) VALUES (1, 25), (2, 150)");
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM gen_p0").rows[0][0].GetInt8(), 1);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM gen_p1").rows[0][0].GetInt8(), 1);
+
+  t.MustExec("UPDATE gen_part SET raw_val = 175 WHERE id = 1");
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM gen_p0").rows[0][0].GetInt8(), 0);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM gen_p1").rows[0][0].GetInt8(), 2);
+
+  // 2. Child-local `CHECK` constraint enforced on parent `INSERT` / `UPDATE` /
+  //    cross-partition `UPDATE`, while sibling partitions without that local
+  //    check remain queryable via `SELECT` (no false contradiction pruning!).
+  t.MustExec(
+      "CREATE TABLE chk_part ("
+      "ts INT NOT NULL, id INT NOT NULL, amount INT NOT NULL, "
+      "PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE chk_p1 PARTITION OF chk_part FOR VALUES FROM (0) TO (100)");
+  t.MustExec(
+      "CREATE TABLE chk_p2 PARTITION OF chk_part FOR VALUES FROM (100) TO (200)");
+  t.MustExec("ALTER TABLE chk_p1 ADD CONSTRAINT chk_p1_pos CHECK (amount > 0)");
+
+  EXPECT_EQ(
+      t.ExecStatus("INSERT INTO chk_part VALUES (10, 1, -5)").sql_state(),
+      SqlState::CHECK_VIOLATION);
+  t.MustExec("INSERT INTO chk_part VALUES (10, 1, 50), (110, 2, -5)");
+  // `SELECT` on parent with `amount < 0` MUST still find `(110, 2, -5)` in `p2`!
+  EXPECT_EQ(
+      t.MustExec("SELECT COUNT(*) FROM chk_part WHERE amount < 0")
+          .rows[0][0]
+          .GetInt8(),
+      1);
+  // Cross-partition `UPDATE` moving negative-amount row from `p2` into `p1`
+  // MUST fail with `23514`!
+  EXPECT_EQ(
+      t.ExecStatus("UPDATE chk_part SET ts = 20 WHERE ts = 110 AND id = 2")
+          .sql_state(),
+      SqlState::CHECK_VIOLATION);
+  // Same-partition `UPDATE` violating `chk_p1`'s local check MUST fail!
+  EXPECT_EQ(
+      t.ExecStatus("UPDATE chk_part SET amount = -1 WHERE ts = 10 AND id = 1")
+          .sql_state(),
+      SqlState::CHECK_VIOLATION);
+
+  // 3. Volatile `SET` expression (`nextval()`) during partition-key-modifying
+  //    `UPDATE` staying inside the same partition MUST advance sequence ONCE!
+  t.MustExec("CREATE SEQUENCE vol_seq START 1");
+  t.MustExec(
+      "UPDATE chk_part SET ts = ts + 1, amount = nextval('vol_seq')::int "
+      "WHERE ts = 10 AND id = 1");
+  EXPECT_EQ(
+      t.MustExec("SELECT amount FROM chk_part WHERE ts = 11 AND id = 1")
+          .rows[0][0]
+          .GetInt4(),
+      1);
+  EXPECT_EQ(t.MustExec("SELECT nextval('vol_seq')").rows[0][0].GetInt8(), 2);
+
+  // 4. Multi-column `RANGE (a, b)` with shared boundary `a = 10` across
+  //    adjacent partitions: `GROUP BY a, c` and `GROUP BY a` MUST NOT split
+  //    groups across partitions!
+  t.MustExec(
+      "CREATE TABLE mc_part ("
+      "a INT NOT NULL, b INT NOT NULL, c INT NOT NULL, "
+      "PRIMARY KEY (a, b)) PARTITION BY RANGE (a, b)");
+  t.MustExec(
+      "CREATE TABLE mc_p1 PARTITION OF mc_part "
+      "FOR VALUES FROM (0, 0) TO (10, 50)");
+  t.MustExec(
+      "CREATE TABLE mc_p2 PARTITION OF mc_part "
+      "FOR VALUES FROM (10, 50) TO (20, 100)");
+  t.MustExec(
+      "INSERT INTO mc_part VALUES "
+      "(10, 10, 1), (10, 20, 2), (10, 60, 1), (10, 70, 2)");
+  {
+    auto qr = t.MustExec(
+        "SELECT a, c, COUNT(*) FROM mc_part GROUP BY a, c ORDER BY a, c");
+    ASSERT_EQ(qr.rows.size(), 2u);
+    EXPECT_EQ(qr.rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(qr.rows[0][2].GetInt8(), 2);
+    EXPECT_EQ(qr.rows[1][1].GetInt4(), 2);
+    EXPECT_EQ(qr.rows[1][2].GetInt8(), 2);
+  }
+  {
+    auto qr = t.MustExec("SELECT a, COUNT(*) FROM mc_part GROUP BY a");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 10);
+    EXPECT_EQ(qr.rows[0][1].GetInt8(), 4);
+  }
+
+  // 5. `EXPLAIN ANALYZE` on fused `Filter(SeqScan)` children under
+  //    `PARTITION_APPEND` reports `loops=1` (NOT `(never executed)`).
+  {
+    auto qr = t.MustExec(
+        "EXPLAIN ANALYZE SELECT * FROM chk_part WHERE amount = 1");
+    std::string plan_text;
+    for (const auto& r : qr.rows) {
+      plan_text += r[0].GetText();
+      plan_text.push_back('\n');
+    }
+    EXPECT_NE(plan_text.find("loops=1"), std::string::npos) << plan_text;
+    EXPECT_EQ(plan_text.find("(never executed)"), std::string::npos)
+        << plan_text;
+  }
+
+  // 6. Sidecar trigram index scan on a child partition driven by parent
+  //    `DELETE` / `SELECT ... FOR UPDATE` with residual filter (`decode_full
+  //    == true`) — verifies `kPartitionTableIdColIdx` projection safety!
+  t.MustExec(
+      "CREATE TABLE docs_part ("
+      "ts INT NOT NULL, id INT NOT NULL, body TEXT NOT NULL, flag INT NOT NULL, "
+      "PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE docs_p1 PARTITION OF docs_part FOR VALUES FROM (0) TO (100)");
+  t.MustExec(
+      "CREATE TABLE docs_p2 PARTITION OF docs_part FOR VALUES FROM (100) TO (200)");
+  t.MustExec(
+      "CREATE INDEX idx_docs_p1_tri ON docs_p1 USING trigram (body)");
+  t.MustExec(
+      "INSERT INTO docs_part VALUES "
+      "(10, 1, 'hello partitioned world', 1), "
+      "(20, 2, 'hello partitioned world', 0), "
+      "(110, 3, 'hello partitioned world', 1)");
+  {
+    auto qr = t.MustExec(
+        "SELECT ts, id FROM docs_part "
+        "WHERE body LIKE '%partitioned%' AND flag = 1 ORDER BY ts FOR UPDATE");
+    ASSERT_EQ(qr.rows.size(), 2u);
+    EXPECT_EQ(qr.rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(qr.rows[1][1].GetInt4(), 3);
+  }
+  {
+    auto qr = t.MustExec(
+        "DELETE FROM docs_part WHERE body LIKE '%partitioned%' AND flag = 1 "
+        "RETURNING id");
+    ASSERT_EQ(qr.rows.size(), 2u);
+  }
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM docs_part").rows[0][0].GetInt8(),
+            1);
+}
+
 }  // namespace
 }  // namespace rocksql

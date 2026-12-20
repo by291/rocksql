@@ -750,8 +750,8 @@ Result<std::vector<PhysicalCheckConstraint>> LowerCheckConstraints(
     if (!expr_res.ok()) {
       return expr_res.status();
     }
-    out.push_back(
-        PhysicalCheckConstraint{chk.name, std::move(expr_res).value()});
+    out.push_back(PhysicalCheckConstraint{chk.name, std::move(expr_res).value(),
+                                          chk.target_table_id});
   }
   return out;
 }

@@ -329,10 +329,13 @@ struct BoundCheckConstraint {
   // Copied from `CheckConstraintDef::created_commit_ts` so Stage 2 optimizer
   // contradiction pruning ignores checks added after `snapshot_read_ts`.
   uint64_t created_commit_ts = 0;
+  // `0` for table-wide / parent-inherited checks; concrete child `table_id`
+  // for child-local (`!is_inherited`) checks bound on a partitioned parent DML.
+  uint32_t target_table_id = 0;
 
   [[nodiscard]] BoundCheckConstraint Clone() const {
     return BoundCheckConstraint{name, expr ? expr->Clone() : nullptr,
-                                created_commit_ts};
+                                created_commit_ts, target_table_id};
   }
 };
 

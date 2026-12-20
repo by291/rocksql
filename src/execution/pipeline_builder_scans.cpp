@@ -142,7 +142,12 @@ void CollectPartitionBranchRfDeps(const PhysicalPlanNode* node,
   }
   if (node->kind == PhysicalPlanKind::VIRTUAL_SCAN ||
       node->kind == PhysicalPlanKind::TABLE_FUNC ||
-      node->kind == PhysicalPlanKind::JSON_TABLE) {
+      node->kind == PhysicalPlanKind::JSON_TABLE ||
+      node->kind == PhysicalPlanKind::VECTOR_INDEX_SCAN ||
+      node->kind == PhysicalPlanKind::BM25_INDEX_SCAN ||
+      node->kind == PhysicalPlanKind::TRIGRAM_INDEX_SCAN ||
+      node->kind == PhysicalPlanKind::GIN_INDEX_SCAN ||
+      node->kind == PhysicalPlanKind::SPATIAL_INDEX_SCAN) {
     return true;
   }
   for (const auto& ch : node->children) {

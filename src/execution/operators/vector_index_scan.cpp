@@ -206,7 +206,8 @@ Status PhysicalVectorIndexScan::VerifyCandidateBatch(
 
     ResultRow out_row;
     out_row.projected_vals = sidecar_scan::ExtractProjectedValues(
-        std::move(row), verified.rows_are_full_schema, projected_col_indices_);
+        std::move(row), verified.rows_are_full_schema, projected_col_indices_,
+        table_->table_id);
     out_row.metric_is_null = false;
     out_row.metric = dist_res.value();
     out_row.logical_pk = batch_pks[verified.candidate_indices[i]];

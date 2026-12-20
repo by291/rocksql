@@ -35,6 +35,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/parsed_expr_cache.hpp"
+#include "catalog/partition_directory.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "function/function_registry.hpp"
 #include "parser/parser.hpp"
@@ -259,50 +260,87 @@ Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
 // `table_index`.
 Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
     const TableCatalogEntry& table, uint64_t table_index,
-    const CatalogView& catalog) {
+    const CatalogView& catalog, bool include_child_local) {
   std::vector<BoundCheckConstraint> out;
-  if (table.check_constraints.empty()) {
-    return out;
-  }
 
-  BindContext chk_ctx;
-  chk_ctx.allow_aggregates = false;
-  chk_ctx.catalog = catalog;
-  if (Status st = AddRelationBinding(
-          &chk_ctx, TableBinding{table.schema_name, table.table_name, "",
-                                 MakeBaseTableColumns(table), table_index});
+  auto bind_checks_for_relation = [&](const TableCatalogEntry& rel,
+                                      bool only_non_inherited,
+                                      uint32_t target_tid) -> Status {
+    if (rel.check_constraints.empty()) {
+      return Status::Ok();
+    }
+
+    BindContext chk_ctx;
+    chk_ctx.allow_aggregates = false;
+    chk_ctx.catalog = catalog;
+    if (Status st = AddRelationBinding(
+            &chk_ctx, TableBinding{rel.schema_name, rel.table_name, "",
+                                   MakeBaseTableColumns(rel), table_index});
+        !st.ok()) {
+      return st;
+    }
+
+    for (const CheckConstraintDef& def : rel.check_constraints) {
+      if (only_non_inherited && def.is_inherited) {
+        continue;
+      }
+      auto parsed_res =
+          ParsedExprCache::Instance().GetOrParseExpr(def.expr_sql);
+      if (!parsed_res.ok()) {
+        return parsed_res.status();
+      }
+
+      auto bound_res =
+          BindExpr(*parsed_res.value(), chk_ctx, LogicalType{TypeId::BOOLEAN});
+      if (!bound_res.ok()) {
+        return bound_res.status();
+      }
+
+      std::unique_ptr<BoundExpr> expr = std::move(bound_res.value());
+      if (expr->return_type.id != TypeId::BOOLEAN &&
+          expr->return_type.id != TypeId::SQL_NULL) {
+        return Status::Errorf(
+            SqlState::DATATYPE_MISMATCH,
+            "argument of CHECK must be type boolean, not type {}",
+            expr->return_type.Name());
+      }
+      if (expr->return_type.id == TypeId::SQL_NULL) {
+        expr = binder_detail::EnsureCast(std::move(expr),
+                                         LogicalType{TypeId::BOOLEAN});
+      }
+
+      out.push_back(BoundCheckConstraint{def.name, std::move(expr),
+                                         def.created_commit_ts, target_tid});
+    }
+    return Status::Ok();
+  };
+
+  if (Status st = bind_checks_for_relation(table, /*only_non_inherited=*/false,
+                                           /*target_tid=*/0u);
       !st.ok()) {
     return st;
   }
 
-  out.reserve(table.check_constraints.size());
-  for (const CheckConstraintDef& def : table.check_constraints) {
-    auto parsed_res = ParsedExprCache::Instance().GetOrParseExpr(def.expr_sql);
-    if (!parsed_res.ok()) {
-      return parsed_res.status();
+  // For partitioned parent DML (`INSERT`/`UPDATE`), also bind child-local
+  // (`!is_inherited`) CHECK constraints tagged with each child's `table_id` so
+  // `PhysicalPartitionInsert` / `PhysicalPartitionUpdate` enforce them on
+  // routed rows (omitted for `SELECT` contradiction pruning where a single
+  // child's local CHECK does not hold across sibling partitions).
+  if (include_child_local && table.IsPartitionedParent()) {
+    if (auto dir = catalog.GetPartitionDirectory(table.table_id);
+        dir != nullptr) {
+      for (uint32_t child_tid : dir->all_child_ids()) {
+        auto child_res = catalog.GetTableById(child_tid);
+        if (!child_res.ok() || child_res.value() == nullptr) {
+          continue;
+        }
+        if (Status st = bind_checks_for_relation(
+                *child_res.value(), /*only_non_inherited=*/true, child_tid);
+            !st.ok()) {
+          return st;
+        }
+      }
     }
-
-    auto bound_res =
-        BindExpr(*parsed_res.value(), chk_ctx, LogicalType{TypeId::BOOLEAN});
-    if (!bound_res.ok()) {
-      return bound_res.status();
-    }
-
-    std::unique_ptr<BoundExpr> expr = std::move(bound_res.value());
-    if (expr->return_type.id != TypeId::BOOLEAN &&
-        expr->return_type.id != TypeId::SQL_NULL) {
-      return Status::Errorf(
-          SqlState::DATATYPE_MISMATCH,
-          "argument of CHECK must be type boolean, not type {}",
-          expr->return_type.Name());
-    }
-    if (expr->return_type.id == TypeId::SQL_NULL) {
-      expr = binder_detail::EnsureCast(std::move(expr),
-                                       LogicalType{TypeId::BOOLEAN});
-    }
-
-    out.push_back(
-        BoundCheckConstraint{def.name, std::move(expr), def.created_commit_ts});
   }
 
   return out;

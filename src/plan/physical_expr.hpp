@@ -593,9 +593,13 @@ struct PhysicalWindowSpec {
 struct PhysicalCheckConstraint {
   std::string name;
   std::unique_ptr<PhysicalExpr> expr;
+  // `0` for table-wide / parent-inherited checks; concrete child `table_id`
+  // for child-local (`!is_inherited`) checks dispatched by partitioned DML.
+  uint32_t target_table_id = 0;
 
   [[nodiscard]] PhysicalCheckConstraint Clone() const {
-    return PhysicalCheckConstraint{name, expr ? expr->Clone() : nullptr};
+    return PhysicalCheckConstraint{name, expr ? expr->Clone() : nullptr,
+                                   target_table_id};
   }
 };
 

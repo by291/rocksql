@@ -1087,7 +1087,7 @@ Status SpatialScanExecutionAccess::RunPredicateFilter(
       PhysicalSpatialIndexScan::ResultRow out_row;
       out_row.projected_vals = sidecar_scan::ExtractProjectedValues(
           std::move(verified.rows[r]), verified.rows_are_full_schema,
-          op.projected_col_indices_);
+          op.projected_col_indices_, op.table_->table_id);
       out_row.logical_pk = std::move(candidate_pks[cand_idx]);
       op.results_.push_back(std::move(out_row));
     }
@@ -1513,7 +1513,7 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
       PhysicalSpatialIndexScan::ResultRow out_row;
       out_row.projected_vals = sidecar_scan::ExtractProjectedValues(
           std::move(row), verified.rows_are_full_schema,
-          op.projected_col_indices_);
+          op.projected_col_indices_, op.table_->table_id);
       out_row.logical_pk = std::move(batch_pks[verified.candidate_indices[r]]);
       if (!dist_res.value().has_value()) {
         out_row.metric_is_null = true;

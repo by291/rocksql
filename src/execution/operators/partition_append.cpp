@@ -446,6 +446,21 @@ struct PartitionBranchRunner {
   ~PartitionBranchRunner() noexcept { Close(); }
 };
 
+// Walks `node` and its descendants within one partition child branch to
+// increment `loops` on every operator — including fused `PhysicalFilter
+// (PhysicalSeqScan)` trees whose `LoweredChain` folds `Filter` into the scan
+// and leaves `source_plan == nullptr` / `op_plans` empty.
+void IncrementSubtreeLoops(detail::PipelineTelemetryTable* telemetry,
+                           const PhysicalPlanNode* node) {
+  if (telemetry == nullptr || node == nullptr) {
+    return;
+  }
+  telemetry->IncrementLoops(node);
+  for (const auto& ch : node->children) {
+    IncrementSubtreeLoops(telemetry, ch.get());
+  }
+}
+
 Result<std::unique_ptr<PartitionBranchRunner>> OpenBranchRunner(
     const PartitionBranchFactory& factory, const PhysicalPlanNode& child_plan,
     const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry,
@@ -470,16 +485,7 @@ Result<std::unique_ptr<PartitionBranchRunner>> OpenBranchRunner(
 
   // Dynamically opened child branches increment their own `loops` count here
   // (pruned children never reach this path and stay at `loops = 0`).
-  if (telemetry != nullptr) {
-    if (runner->branch.source_plan != nullptr) {
-      telemetry->IncrementLoops(runner->branch.source_plan);
-    }
-    for (const PhysicalPlanNode* op_plan : runner->branch.op_plans) {
-      if (op_plan != nullptr) {
-        telemetry->IncrementLoops(op_plan);
-      }
-    }
-  }
+  IncrementSubtreeLoops(telemetry, &child_plan);
 
   runner->raw_ops.reserve(runner->branch.ops.size());
   for (const auto& op : runner->branch.ops) {
@@ -1241,9 +1247,7 @@ PhysicalPartitionAppendSource::CreateGlobalSourceState(
       auto child_gs = std::move(child_gs_res).value();
       if (child_gs != nullptr &&
           child_gs->EffectiveWorkers(req.max_workers) > 1) {
-        if (telemetry_ != nullptr && branch.source_plan != nullptr) {
-          telemetry_->IncrementLoops(branch.source_plan);
-        }
+        IncrementSubtreeLoops(telemetry_, plan_node_->children[only_idx].get());
         state->delegated_branch = std::move(branch);
         state->delegated_child_global = std::move(child_gs);
       } else {

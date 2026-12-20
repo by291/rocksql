@@ -197,7 +197,7 @@ struct VerifiedBaseRowBatch {
 // column list.
 [[nodiscard]] inline std::vector<Value> ExtractProjectedValues(
     std::vector<Value>&& row, bool rows_are_full_schema,
-    std::span<const uint32_t> projected_col_indices) {
+    std::span<const uint32_t> projected_col_indices, uint32_t table_id = 0) {
   if (!rows_are_full_schema) {
     return std::move(row);
   }
@@ -205,7 +205,11 @@ struct VerifiedBaseRowBatch {
   std::vector<Value> projected;
   projected.reserve(projected_col_indices.size());
   for (uint32_t col_idx : projected_col_indices) {
-    projected.push_back(row[col_idx]);
+    if (col_idx == kPartitionTableIdColIdx) {
+      projected.push_back(Value::MakeInt4(static_cast<int32_t>(table_id)));
+    } else {
+      projected.push_back(row[col_idx]);
+    }
   }
   return projected;
 }

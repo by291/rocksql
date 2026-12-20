@@ -351,19 +351,24 @@ Result<std::vector<DynamicPruneClause>> LowerDynamicPruneClauses(
   }
 
   // Multi-column `RANGE (k_0, k_1, ...)`: adjacent partitions may share the
-  // same `k_0` boundary, so every strict `OrderKey` up to `arity` must match
-  // `key_col_indices[j]` with the SAME `want_desc` direction.
-  const size_t check_prefix = std::min(strict_n, arity);
+  // same `k_0` boundary, so EVERY leading `OrderKey` up to `min(Size, arity)`
+  // — including pure grouping orders (`strict_prefix_count == 0`, e.g.
+  // `StreamAgg` / `SortedDistinct`) — must match `key_col_indices[j]`, and any
+  // strict position (`j < strict_n`) must match `want_desc`.
+  const size_t check_prefix = std::min(required_order.Size(), arity);
   for (size_t j = 1; j < check_prefix; ++j) {
     const OrderKey& kj = required_order.keys[j];
-    if (kj.binding != ColumnBinding{table_index, key_col_indices[j]} ||
-        kj.is_desc != want_desc) {
+    if (kj.binding != ColumnBinding{table_index, key_col_indices[j]}) {
+      return 0;
+    }
+    if (j < strict_n && kj.is_desc != want_desc) {
       return 0;
     }
   }
-  // If more strict keys follow beyond `arity`, every `key_col_indices[0..arity-1]`
-  // matched with identical direction, so full-key tuples are strictly disjoint
-  // across partitions and trailing tie-breakers are satisfied per child.
+  // If more keys follow beyond `arity`, every `key_col_indices[0..arity-1]`
+  // matched, so full-key tuples are strictly disjoint across partitions and
+  // trailing tie-breakers are satisfied per child (provided all children are
+  // pinned to the same `want_desc` direction on `[0..check_prefix-1]`).
   return want_desc ? -1 : 1;
 }
 
@@ -463,8 +468,22 @@ Result<LoweredPlan> LowerPartitionedGetLeaf(
     std::reverse(children_entries.begin(), children_entries.end());
   }
 
-  const OrderSpec child_req_order =
-      (range_order_dir != 0) ? required_order : OrderSpec{};
+  // Pin every child's required order to a consistent monotonic direction across
+  // `[0 .. min(required_order.Size(), arity) - 1]` so pure grouping orders
+  // (`strict_prefix_count == 0`) cannot scan `p1` descending and `p2` ascending
+  // and split shared boundary values across adjacent multi-column partitions.
+  OrderSpec child_req_order;
+  if (range_order_dir != 0) {
+    child_req_order = required_order;
+    const size_t pin_prefix =
+        std::min(child_req_order.Size(), key_col_indices.size());
+    const bool pin_desc = (range_order_dir < 0);
+    for (size_t j = 0; j < pin_prefix; ++j) {
+      child_req_order.keys[j].is_desc = pin_desc;
+    }
+    child_req_order.strict_prefix_count =
+        std::max(child_req_order.strict_prefix_count, pin_prefix);
+  }
 
   auto append = std::make_unique<PhysicalPartitionAppendNode>(
       get.table, get.projected_col_indices, get.schema);
@@ -488,7 +507,7 @@ Result<LoweredPlan> LowerPartitionedGetLeaf(
       return child_plan_res.status();
     }
     if (all_children_satisfy_order &&
-        !OrderSatisfies(child_plan_res.value().props, required_order)) {
+        !OrderSatisfies(child_plan_res.value().props, child_req_order)) {
       all_children_satisfy_order = false;
     }
     append->child_table_ids.push_back(child_tbl->table_id);

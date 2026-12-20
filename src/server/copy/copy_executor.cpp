@@ -32,6 +32,7 @@
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/partition_directory.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -668,27 +669,59 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
     inline_indexes = std::move(phys_idx_res).value();
   }
 
-  // Compile table `CHECK` constraints for `PhysicalInsert`.
+  // Compile table `CHECK` constraints for `PhysicalInsert` (including
+  // child-local `!is_inherited` CHECK constraints for partitioned parents).
   std::vector<PhysicalCheckConstraint> check_constraints;
-  check_constraints.reserve(impl->table->check_constraints.size());
-  for (const CheckConstraintDef& chk : impl->table->check_constraints) {
-    auto ast_res = Parser::ParseExpr(chk.expr_sql);
-    if (!ast_res.ok()) {
-      return fail_open(ast_res.status());
+  auto append_table_checks = [&](const TableCatalogEntry& rel,
+                                 bool only_non_inherited,
+                                 uint32_t target_tid) -> Status {
+    for (const CheckConstraintDef& chk : rel.check_constraints) {
+      if (only_non_inherited && chk.is_inherited) {
+        continue;
+      }
+      auto ast_res = Parser::ParseExpr(chk.expr_sql);
+      if (!ast_res.ok()) {
+        return ast_res.status();
+      }
+      auto bound_chk =
+          Binder::BindTableCheckExpr(rel, *ast_res.value(), cat_view);
+      if (!bound_chk.ok()) {
+        return bound_chk.status();
+      }
+      auto phys_chk = LowerSimpleBoundExprToPhysical(*bound_chk.value());
+      if (!phys_chk.ok()) {
+        return phys_chk.status();
+      }
+      check_constraints.push_back(PhysicalCheckConstraint{
+          .name = chk.name,
+          .expr = std::move(phys_chk).value(),
+          .target_table_id = target_tid,
+      });
     }
-    auto bound_chk =
-        Binder::BindTableCheckExpr(*impl->table, *ast_res.value(), cat_view);
-    if (!bound_chk.ok()) {
-      return fail_open(bound_chk.status());
+    return Status::Ok();
+  };
+
+  if (Status chk_st = append_table_checks(*impl->table,
+                                          /*only_non_inherited=*/false,
+                                          /*target_tid=*/0u);
+      !chk_st.ok()) {
+    return fail_open(chk_st);
+  }
+  if (impl->table->IsPartitionedParent()) {
+    if (auto dir = cat_view.GetPartitionDirectory(impl->table->table_id);
+        dir != nullptr) {
+      for (uint32_t child_tid : dir->all_child_ids()) {
+        auto child_res = cat_view.GetTableById(child_tid);
+        if (!child_res.ok() || child_res.value() == nullptr) {
+          continue;
+        }
+        if (Status chk_st = append_table_checks(
+                *child_res.value(), /*only_non_inherited=*/true, child_tid);
+            !chk_st.ok()) {
+          return fail_open(chk_st);
+        }
+      }
     }
-    auto phys_chk = LowerSimpleBoundExprToPhysical(*bound_chk.value());
-    if (!phys_chk.ok()) {
-      return fail_open(phys_chk.status());
-    }
-    check_constraints.push_back(PhysicalCheckConstraint{
-        .name = chk.name,
-        .expr = std::move(phys_chk).value(),
-    });
   }
 
   // Compile optional `COPY ... WHERE <expr>` predicate.

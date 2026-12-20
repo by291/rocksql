@@ -106,6 +106,7 @@ class PhysicalPartitionInsert final : public PhysicalSink {
   std::vector<uint32_t> key_col_indices_;
   std::vector<LogicalType> user_schema_types_;
   size_t user_col_count_ = 0;
+  bool has_generated_partition_key_ = false;
 
   // Lazily instantiated child `PhysicalInsert` sinks keyed by `child_tid`,
   // with deterministic insertion order preserved in `child_order_`.
@@ -171,9 +172,12 @@ namespace partition_dml_detail {
     const TableCatalogEntry& child_tbl,
     std::span<const CompiledInlineIndex> parent_inline_indexes);
 
-// Clones parent `PhysicalCheckConstraint` templates for a concrete child.
-[[nodiscard]] std::vector<PhysicalCheckConstraint> CloneCheckConstraints(
-    std::span<const PhysicalCheckConstraint> src);
+// Clones `PhysicalCheckConstraint` templates applicable to `child_tid`
+// (parent-wide checks with `target_table_id == 0` plus child-local checks with
+// `target_table_id == child_tid`). Passing `child_tid == 0` clones parent-wide
+// checks only.
+[[nodiscard]] std::vector<PhysicalCheckConstraint> CloneCheckConstraintsForChild(
+    std::span<const PhysicalCheckConstraint> src, uint32_t child_tid);
 
 // Clones parent `CompiledGeneratedCol` templates for a concrete child.
 [[nodiscard]] std::vector<CompiledGeneratedCol> CloneGeneratedCols(
@@ -259,6 +263,7 @@ class PhysicalPartitionUpdate final : public PhysicalSink {
   std::vector<uint32_t> target_col_slots_;
   std::vector<uint32_t> extra_returning_col_slots_;
   std::vector<PhysicalCheckConstraint> check_constraints_;
+  std::vector<PhysicalCheckConstraint> parent_check_constraints_;
   Catalog* catalog_ = nullptr;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
   std::vector<CompiledGeneratedCol> generated_cols_;
@@ -274,6 +279,7 @@ class PhysicalPartitionUpdate final : public PhysicalSink {
   std::vector<uint32_t> extra_returning_indices_;
   std::vector<uint32_t> key_col_indices_;
   bool modifies_partition_key_ = false;
+  bool has_volatile_assignment_ = false;
 
   ankerl::unordered_dense::map<uint32_t, CachedSourceChild> source_children_;
   ankerl::unordered_dense::map<uint32_t, std::unique_ptr<PhysicalUpdate>>

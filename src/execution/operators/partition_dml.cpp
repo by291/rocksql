@@ -30,6 +30,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/partition_directory.hpp"
+#include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
@@ -56,12 +57,15 @@ std::vector<CompiledInlineIndex> RemapInlineIndexesForChild(
   return out;
 }
 
-std::vector<PhysicalCheckConstraint> CloneCheckConstraints(
-    std::span<const PhysicalCheckConstraint> src) {
+std::vector<PhysicalCheckConstraint> CloneCheckConstraintsForChild(
+    std::span<const PhysicalCheckConstraint> src, uint32_t child_tid) {
   std::vector<PhysicalCheckConstraint> out;
   out.reserve(src.size());
   for (const PhysicalCheckConstraint& c : src) {
-    out.push_back(c.Clone());
+    if (c.target_table_id == 0 ||
+        (child_tid != 0 && c.target_table_id == child_tid)) {
+      out.push_back(c.Clone());
+    }
   }
   return out;
 }
@@ -89,7 +93,7 @@ std::vector<LogicalType> ExtractChunkTypes(const DataChunk& chunk) {
 
 namespace {
 
-using partition_dml_detail::CloneCheckConstraints;
+using partition_dml_detail::CloneCheckConstraintsForChild;
 using partition_dml_detail::CloneGeneratedCols;
 using partition_dml_detail::ExtractChunkTypes;
 using partition_dml_detail::RemapInlineIndexesForChild;
@@ -166,6 +170,10 @@ PhysicalPartitionInsert::PhysicalPartitionInsert(
         if (auto idx = parent_table_->FindColumnIndexById(cid);
             idx.has_value()) {
           key_col_indices_.push_back(*idx);
+          if (*idx < parent_table_->columns.size() &&
+              parent_table_->columns[*idx].IsGenerated()) {
+            has_generated_partition_key_ = true;
+          }
         }
       }
     }
@@ -247,8 +255,8 @@ Result<PhysicalInsert*> PhysicalPartitionInsert::GetOrCreateChildInsert(
 
   auto child_ins = std::make_unique<PhysicalInsert>(
       child_tbl, txn_, catalog_, returning_state_, std::move(oc_res).value(),
-      exec_ctx_, CloneCheckConstraints(check_constraints_), fk_cascade_exprs_,
-      CloneGeneratedCols(generated_cols_),
+      exec_ctx_, CloneCheckConstraintsForChild(check_constraints_, child_tid),
+      fk_cascade_exprs_, CloneGeneratedCols(generated_cols_),
       RemapInlineIndexesForChild(*child_tbl, inline_indexes_));
   child_ins->SetDeferReturningFinalize(true);
 
@@ -323,6 +331,33 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
         "PhysicalPartitionInsert::Consume: chunk column count mismatch");
   }
 
+  // If any partition key column is `GENERATED ALWAYS AS (...) STORED`,
+  // evaluate generated columns BEFORE routing so `INSERT ... VALUES` /
+  // `INSERT ... SELECT` (which pass placeholder NULLs for generated columns)
+  // route every row using its true computed partition key!
+  const DataChunk* active_chunk = &chunk;
+  DataChunk eval_chunk;
+  if (has_generated_partition_key_ && !generated_cols_.empty()) {
+    eval_chunk.Initialize(ExtractChunkTypes(chunk), n);
+    std::vector<Value> row_vals(user_col_count_);
+    for (size_t r = 0; r < n; ++r) {
+      for (size_t c = 0; c < user_col_count_; ++c) {
+        row_vals[c] = chunk.data(c).GetValue(r);
+      }
+      if (Status gen_st = detail::EvaluateGeneratedColumns(
+              *parent_table_, generated_cols_, user_schema_types_, &row_vals,
+              exec_ctx_);
+          !gen_st.ok()) {
+        return gen_st;
+      }
+      for (size_t c = 0; c < user_col_count_; ++c) {
+        eval_chunk.data(c).SetValue(r, row_vals[c]);
+      }
+    }
+    eval_chunk.SetCardinality(n);
+    active_chunk = &eval_chunk;
+  }
+
   // Enforce `NOT NULL` on partition key columns if any key is NOT NULL, and
   // route every row to its destination child `table_id`.
   std::shared_ptr<const PartitionDirectory> dir =
@@ -337,7 +372,7 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
   for (size_t r = 0; r < n; ++r) {
     for (size_t k = 0; k < key_col_indices_.size(); ++k) {
       const uint32_t col_idx = key_col_indices_[k];
-      Value v = chunk.data(col_idx).GetValue(r);
+      Value v = active_chunk->data(col_idx).GetValue(r);
       if (v.IsNull() && !parent_table_->columns[col_idx].nullable) {
         return Status::Error(
             SqlState::NOT_NULL_VIOLATION,
@@ -361,14 +396,14 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
     row_dest_tids.push_back(tid);
   }
 
-  // Zero-copy single-child fast path: forward `chunk` straight to the single
-  // child `PhysicalInsert` with zero row copies!
+  // Zero-copy single-child fast path: forward `active_chunk` straight to the
+  // single child `PhysicalInsert` with zero row copies!
   if (all_same_child) {
     auto child_res = GetOrCreateChildInsert(first_tid);
     if (!child_res.ok()) {
       return child_res.status();
     }
-    return child_res.value()->Consume(chunk);
+    return child_res.value()->Consume(*active_chunk);
   }
 
   // Mixed-partition chunk:
@@ -376,7 +411,7 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
   //     order via contiguous same-child runs so `RETURNING` order and `21000`
   //     semantics match PostgreSQL identically.
   //   - Otherwise group by `dest_tid` to maximize per-child batch sizes.
-  const std::vector<LogicalType> chunk_types = ExtractChunkTypes(chunk);
+  const std::vector<LogicalType> chunk_types = ExtractChunkTypes(*active_chunk);
   const bool preserve_order =
       on_conflict_.has_value() || returning_state_ != nullptr;
 
@@ -396,7 +431,7 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
         run_chunk.Reset();
       }
       for (size_t i = 0; i < run_len; ++i) {
-        CopyChunkRowToChunk(chunk, run_start + i, &run_chunk, i,
+        CopyChunkRowToChunk(*active_chunk, run_start + i, &run_chunk, i,
                             /*dst_col_offset=*/0);
       }
       run_chunk.SetCardinality(run_len);
@@ -434,7 +469,8 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
       sub_chunk.Reset();
     }
     for (size_t i = 0; i < rows.size(); ++i) {
-      CopyChunkRowToChunk(chunk, rows[i], &sub_chunk, i, /*dst_col_offset=*/0);
+      CopyChunkRowToChunk(*active_chunk, rows[i], &sub_chunk, i,
+                          /*dst_col_offset=*/0);
     }
     sub_chunk.SetCardinality(rows.size());
 

@@ -51,6 +51,7 @@
 #include "execution/operators/dml_target_pk_set.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
+#include "plan/physical_expr_visitor.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
 #include "storage/key_codec.hpp"
@@ -60,7 +61,7 @@
 namespace rocksql {
 namespace {
 
-using partition_dml_detail::CloneCheckConstraints;
+using partition_dml_detail::CloneCheckConstraintsForChild;
 using partition_dml_detail::CloneGeneratedCols;
 using partition_dml_detail::ExtractChunkTypes;
 using partition_dml_detail::RemapInlineIndexesForChild;
@@ -447,11 +448,31 @@ PhysicalPartitionUpdate::PhysicalPartitionUpdate(
     if (assign.col_idx < assigned_col_mask.size() && assign.value != nullptr) {
       assigned_col_mask[assign.col_idx] = true;
       assignment_exec_.AddExpression(*assign.value);
+      if (!has_volatile_assignment_) {
+        VisitPhysicalExpr(*assign.value, [this](const PhysicalExpr& e) {
+          if (has_volatile_assignment_) {
+            return;
+          }
+          if (e.kind == PhysicalExprKind::SUBQUERY) {
+            has_volatile_assignment_ = true;
+            return;
+          }
+          if (e.kind == PhysicalExprKind::SCALAR_FUNC) {
+            const auto& sf = static_cast<const PhysicalScalarFuncExpr&>(e);
+            if (sf.func != nullptr &&
+                sf.func->volatility == FunctionVolatility::VOLATILE) {
+              has_volatile_assignment_ = true;
+            }
+          }
+        });
+      }
     } else {
       all_assigns_valid = false;
     }
   }
   assignment_exec_ready_ = all_assigns_valid;
+  parent_check_constraints_ =
+      CloneCheckConstraintsForChild(check_constraints_, /*child_tid=*/0u);
 
   // Cascade dirty columns into dependent `GENERATED ALWAYS AS (...) STORED`
   // columns BEFORE checking `modifies_partition_key_` so updating a base
@@ -557,8 +578,9 @@ Result<PhysicalUpdate*> PhysicalPartitionUpdate::GetOrCreateChildUpdate(
       src.table, std::move(child_assigns), txn_,
       where_predicate_ ? where_predicate_->Clone() : nullptr, exec_ctx_,
       returning_state_, has_from_clause_, std::move(child_target_slots),
-      extra_returning_col_slots_, CloneCheckConstraints(check_constraints_),
-      catalog_, fk_cascade_exprs_, CloneGeneratedCols(generated_cols_),
+      extra_returning_col_slots_,
+      CloneCheckConstraintsForChild(check_constraints_, child_tid), catalog_,
+      fk_cascade_exprs_, CloneGeneratedCols(generated_cols_),
       RemapInlineIndexesForChild(*src.table, inline_indexes_),
       /*skip_detoast_columns=*/std::vector<uint8_t>{});
   child_upd->SetDeferReturningFinalize(true);
@@ -589,8 +611,8 @@ Result<PhysicalInsert*> PhysicalPartitionUpdate::GetOrCreateChildInsert(
   auto child_ins = std::make_unique<PhysicalInsert>(
       src.table, txn_, catalog_, /*returning_state=*/nullptr,
       /*on_conflict=*/std::nullopt, exec_ctx_,
-      CloneCheckConstraints(check_constraints_), fk_cascade_exprs_,
-      CloneGeneratedCols(generated_cols_),
+      CloneCheckConstraintsForChild(check_constraints_, child_tid),
+      fk_cascade_exprs_, CloneGeneratedCols(generated_cols_),
       RemapInlineIndexesForChild(*src.table, inline_indexes_));
   child_ins->SetDeferReturningFinalize(true);
 
@@ -1159,9 +1181,12 @@ Result<SinkResult> PhysicalPartitionUpdate::Consume(const DataChunk& chunk) {
     }
     const uint32_t dest_tid = dest_res.value();
 
-    if (dest_tid == row_src_tids[r]) {
-      // Row stays inside its source partition: batch contiguous rows for the
-      // same child and delegate to `child_updates_[src_tid]`.
+    if (dest_tid == row_src_tids[r] &&
+        (!has_volatile_assignment_ || prep[r].src->has_incoming_fks)) {
+      // Row stays inside its source partition and assignments are
+      // deterministic (no volatile `nextval()` / `random()` that must not be
+      // evaluated twice): batch contiguous rows and delegate to
+      // `child_updates_[src_tid]`.
       if (!pending_same_rows.empty() && pending_same_tid != dest_tid) {
         if (Status st = flush_pending_same_rows(); !st.ok()) {
           return st;
@@ -1172,19 +1197,22 @@ Result<SinkResult> PhysicalPartitionUpdate::Consume(const DataChunk& chunk) {
       continue;
     }
 
-    // Flush any preceding same-partition run before performing cross-partition
-    // delete so `RETURNING` order stays deterministic and clean.
+    // Flush any preceding same-partition run before performing two-phase
+    // delete+insert so `RETURNING` order stays deterministic and clean.
     if (Status st = flush_pending_same_rows(); !st.ok()) {
       return st;
     }
 
-    // Cross-partition migration (Phase 1): validate parent `CHECK` constraints
-    // on the proposed row, fetch raw source bytes for TOAST blob tombstoning
-    // if needed, delete source PK + inline indexes + TOAST blobs + incoming
-    // FKs, and stage the fully detoasted destination user row for Phase 2.
+    // Two-phase row migration (cross-partition, or volatile `SET` same-
+    // partition row without incoming FKs so volatile expressions execute
+    // strictly once): validate parent-wide `CHECK` constraints before Phase-1
+    // delete (destination child-local `CHECK` constraints are validated by
+    // `dest_ins->InsertMovedRowNoConflict` in Phase 2), tombstone source PK +
+    // inline indexes + TOAST blobs + incoming FKs, and stage the fully
+    // detoasted destination user row for Phase 2.
     if (Status chk_st = detail::EvaluateCheckConstraints(
-            *parent_table_, check_constraints_, user_schema_types_, new_row_buf,
-            exec_ctx_);
+            *parent_table_, parent_check_constraints_, user_schema_types_,
+            new_row_buf, exec_ctx_);
         !chk_st.ok()) {
       return chk_st;
     }

@@ -2138,16 +2138,15 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       return Status::Ok();
     }
 
+    auto existing = txn_->Get(key);
+    if (!existing.ok()) {
+      return existing.status();
+    }
     auto has_local = txn_->HasLocalWrite(key);
     if (!has_local.ok()) {
       return has_local.status();
     }
-    if (has_local.value() ||
-        txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
-      auto existing = txn_->Get(key);
-      if (!existing.ok()) {
-        return existing.status();
-      }
+    if (has_local.value()) {
       if (existing.value().has_value()) {
         return Status::Error(
             SqlState::UNIQUE_VIOLATION,
@@ -2157,11 +2156,19 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       return Status::Ok();
     }
 
+    // Match `KeyExistsForInsertCheck`: check the latest committed version
+    // across ALL isolation levels so concurrent post-snapshot inserts raise
+    // `23505` immediately during the statement (supporting `SAVEPOINT`
+    // rollback cleanly) instead of deferring until `COMMIT`.
     auto latest = txn_->GetLatestCommittedRow(key);
     if (!latest.ok()) {
       return latest.status();
     }
-    if (latest.value().exists && !latest.value().is_tombstone) {
+    const bool live_exists =
+        (latest.value().exists && latest.value().commit_ts > txn_->read_ts())
+            ? !latest.value().is_tombstone
+            : existing.value().has_value();
+    if (live_exists) {
       return Status::Error(
           SqlState::UNIQUE_VIOLATION,
           "duplicate key value violates unique constraint \"" +

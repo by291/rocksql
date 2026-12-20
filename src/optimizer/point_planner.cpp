@@ -550,18 +550,30 @@ ResolveSinglePointPartitionChildFromWhere(const TableCatalogEntry& parent,
         const Value& raw = static_cast<const BoundConstantExpr&>(*rhs).value;
         if (raw.IsNull()) {
           if (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
+            if (bound_key[k] && key_vals[k].has_value()) {
+              return nullptr;  // Contradiction (`k IS NOT DISTINCT FROM NULL` vs non-NULL).
+            }
             bound_key[k] = true;
             key_vals[k] = std::nullopt;
           }
           break;
         }
         const LogicalType& target_t = parent.columns[key_col_indices[k]].type;
+        std::optional<Value> coerced;
         if (raw.Type() == target_t) {
-          bound_key[k] = true;
-          key_vals[k] = raw;
+          coerced = raw;
         } else if (auto cast_r = raw.CastTo(target_t); cast_r.ok()) {
-          bound_key[k] = true;
-          key_vals[k] = std::move(cast_r).value();
+          coerced = std::move(cast_r).value();
+        }
+        if (coerced.has_value()) {
+          if (bound_key[k]) {
+            if (!key_vals[k].has_value() || *key_vals[k] != *coerced) {
+              return nullptr;  // Contradiction (`k = a AND k = b`).
+            }
+          } else {
+            bound_key[k] = true;
+            key_vals[k] = std::move(*coerced);
+          }
         }
         break;
       }
