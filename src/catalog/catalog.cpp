@@ -23,6 +23,7 @@
 
 #include "catalog/catalog_store.hpp"
 #include "catalog/deferred_drop_queue.hpp"
+#include "catalog/pax_segment_ledger.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "catalog/stats_manager.hpp"
@@ -98,6 +99,7 @@ Catalog::Catalog(RocksEngine* engine, bool sync_wal)
     : seq_mgr_(std::make_unique<SequenceManager>(engine, sync_wal)),
       stats_mgr_(std::make_unique<StatsManager>(engine, sync_wal)),
       drop_queue_(std::make_unique<DeferredDropQueue>(engine)),
+      pax_ledger_(std::make_unique<PaxSegmentLedger>(engine, sync_wal)),
       store_(std::make_unique<CatalogStore>(engine, sync_wal, seq_mgr_.get(),
                                             stats_mgr_.get(),
                                             drop_queue_.get())) {}
@@ -115,6 +117,11 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   if (Status st = catalog->store_->LoadFromDisk(); !st.ok()) {
     return st;
   }
+  if (Status st = catalog->pax_ledger_->Load(); !st.ok()) {
+    return st;
+  }
+  catalog->seq_mgr_->HarmonizePaxSegmentIdFloor(
+      catalog->pax_ledger_->MaxSegmentId());
   return catalog;
 }
 
@@ -271,6 +278,10 @@ Result<uint64_t> Catalog::AllocateSidecarArtifactId() {
 
 Result<uint64_t> Catalog::AllocateColumnarReplicaId() {
   return store_->AllocateSidecarArtifactId();
+}
+
+Result<uint64_t> Catalog::AllocatePaxSegmentId() {
+  return seq_mgr_->AllocatePaxSegmentId();
 }
 
 Status Catalog::DropOwnedSequenceInTxn(uint32_t seq_id, Transaction* txn) {

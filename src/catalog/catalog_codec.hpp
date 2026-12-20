@@ -113,4 +113,16 @@ namespace rocksql::catalog_detail {
 [[nodiscard]] Result<CompositeTypeEntry> DeserializeCompositeTypeProto(
     std::string_view raw_bytes, uint32_t expected_type_id);
 
+// Serializes an authoritative `PaxLedgerEntry` to `PaxLedgerEntryPb` bytes.
+[[nodiscard]] Result<std::string> SerializePaxLedgerEntryProto(
+    const PaxLedgerEntry& entry);
+
+// Parses and structurally validates a `PaxLedgerEntryPb` payload, verifying
+// `(artifact_id, segment_id)` matches `(expected_artifact_id,
+// expected_segment_id)` when provided.
+[[nodiscard]] Result<PaxLedgerEntry> DeserializePaxLedgerEntryProto(
+    std::string_view raw_bytes,
+    std::optional<uint64_t> expected_artifact_id = std::nullopt,
+    std::optional<uint64_t> expected_segment_id = std::nullopt);
+
 }  // namespace rocksql::catalog_detail

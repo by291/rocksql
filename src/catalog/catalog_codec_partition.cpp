@@ -18,6 +18,7 @@
 //   so `.pb.h` never escapes `src/catalog/` and `catalog_codec.cpp` stays lean.
 // =============================================================================
 
+#include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_codec_internal.hpp"
 
 #include <cstdint>
@@ -406,6 +407,95 @@ Status ReadPartitionMetadataFromPb(const pb::TableCatalogEntryPb& doc,
   }
 
   return Status::Ok();
+}
+
+Result<std::string> SerializePaxLedgerEntryProto(const PaxLedgerEntry& entry) {
+  if (entry.artifact_id == 0 || entry.segment_id == 0 ||
+      entry.pax_filename.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: cannot serialize PaxLedgerEntry with zero id or empty "
+        "pax_filename");
+  }
+
+  pb::PaxLedgerEntryPb doc;
+  doc.set_artifact_id(entry.artifact_id);
+  doc.set_segment_id(entry.segment_id);
+  doc.set_table_id(entry.table_id);
+  doc.set_storage_id(entry.storage_id);
+  doc.set_pax_filename(entry.pax_filename);
+  doc.set_row_count(entry.row_count);
+  doc.set_file_size_bytes(entry.file_size_bytes);
+  doc.set_created_commit_ts(entry.created_commit_ts);
+  doc.set_retired_commit_ts(entry.retired_commit_ts);
+  doc.set_is_sorted(entry.is_sorted);
+  doc.set_min_order_key(entry.min_order_key);
+  doc.set_max_order_key(entry.max_order_key);
+  doc.set_schema_version(entry.schema_version);
+  doc.set_uses_ledger_commit_ts(entry.uses_ledger_commit_ts);
+  doc.set_order_by_col_id(entry.order_by_col_id);
+
+  std::string out;
+  if (!doc.SerializeToString(&out)) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Catalog: failed to serialize PaxLedgerEntryPb");
+  }
+  return out;
+}
+
+Result<PaxLedgerEntry> DeserializePaxLedgerEntryProto(
+    std::string_view raw_bytes, std::optional<uint64_t> expected_artifact_id,
+    std::optional<uint64_t> expected_segment_id) {
+  pb::PaxLedgerEntryPb doc;
+  if (!doc.ParseFromArray(raw_bytes.data(),
+                          static_cast<int>(raw_bytes.size()))) {
+    return Status::Error(SqlState::DATA_CORRUPTED,
+                         "Catalog: failed to parse PaxLedgerEntryPb");
+  }
+
+  if (doc.artifact_id() == 0 || doc.segment_id() == 0 ||
+      doc.pax_filename().empty()) {
+    return Status::Error(
+        SqlState::DATA_CORRUPTED,
+        "Catalog: corrupt PaxLedgerEntryPb with zero id or empty filename");
+  }
+  if (expected_artifact_id.has_value() &&
+      doc.artifact_id() != *expected_artifact_id) {
+    return Status::Error(
+        SqlState::DATA_CORRUPTED,
+        "Catalog: PaxLedgerEntryPb artifact_id mismatch against cf_sys key");
+  }
+  if (expected_segment_id.has_value() &&
+      doc.segment_id() != *expected_segment_id) {
+    return Status::Error(
+        SqlState::DATA_CORRUPTED,
+        "Catalog: PaxLedgerEntryPb segment_id mismatch against cf_sys key");
+  }
+  if (doc.retired_commit_ts() != 0 &&
+      doc.retired_commit_ts() < doc.created_commit_ts()) {
+    return Status::Error(
+        SqlState::DATA_CORRUPTED,
+        "Catalog: PaxLedgerEntryPb retired_commit_ts precedes "
+        "created_commit_ts");
+  }
+
+  PaxLedgerEntry entry;
+  entry.artifact_id = doc.artifact_id();
+  entry.segment_id = doc.segment_id();
+  entry.table_id = doc.table_id();
+  entry.storage_id = doc.storage_id();
+  entry.pax_filename = doc.pax_filename();
+  entry.row_count = doc.row_count();
+  entry.file_size_bytes = doc.file_size_bytes();
+  entry.created_commit_ts = doc.created_commit_ts();
+  entry.retired_commit_ts = doc.retired_commit_ts();
+  entry.is_sorted = doc.is_sorted();
+  entry.uses_ledger_commit_ts = doc.uses_ledger_commit_ts();
+  entry.order_by_col_id = doc.order_by_col_id();
+  entry.min_order_key = doc.min_order_key();
+  entry.max_order_key = doc.max_order_key();
+  entry.schema_version = doc.schema_version();
+  return entry;
 }
 
 }  // namespace rocksql::catalog_detail

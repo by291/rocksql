@@ -48,6 +48,7 @@ class CatalogView;
 class DeferredDropQueue;
 class EngineTelemetryProvider;
 class LockManager;
+class PaxSegmentLedger;
 class RocksEngine;
 class SequenceManager;
 class SessionActivity;
@@ -254,6 +255,7 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] Result<uint32_t> AllocateIndexId();
   [[nodiscard]] Result<uint64_t> AllocateSidecarArtifactId();
   [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId();
+  [[nodiscard]] Result<uint64_t> AllocatePaxSegmentId();
 
   [[nodiscard]] Status DropOwnedSequenceInTxn(uint32_t seq_id,
                                               Transaction* txn);
@@ -525,6 +527,9 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] DeferredDropQueue* deferred_drop_queue() const noexcept {
     return drop_queue_.get();
   }
+  [[nodiscard]] PaxSegmentLedger* pax_segment_ledger() const noexcept {
+    return pax_ledger_.get();
+  }
   [[nodiscard]] CatalogStore* store() const noexcept { return store_.get(); }
 
  private:
@@ -538,6 +543,7 @@ class Catalog final : public TxnCommitParticipant {
   std::unique_ptr<SequenceManager> seq_mgr_;
   std::unique_ptr<StatsManager> stats_mgr_;
   std::unique_ptr<DeferredDropQueue> drop_queue_;
+  std::unique_ptr<PaxSegmentLedger> pax_ledger_;
   std::unique_ptr<CatalogStore> store_;
 
   SessionRegistry* session_registry_ = nullptr;

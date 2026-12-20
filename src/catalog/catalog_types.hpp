@@ -787,6 +787,32 @@ struct PartitionLifecyclePolicy {
   bool operator==(const PartitionLifecyclePolicy&) const = default;
 };
 
+// Durable authoritative PAX segment ledger entry persisted in `cf_sys` under
+// `pax_seg:<20-digit artifact_id>:<20-digit segment_id>` (Stage 2A).
+//
+// MVCC visibility for a snapshot at `read_ts`:
+//   `created_commit_ts <= read_ts &&
+//    (retired_commit_ts == 0 || retired_commit_ts > read_ts)`.
+struct PaxLedgerEntry {
+  uint64_t artifact_id = 0;
+  uint64_t segment_id = 0;
+  uint32_t table_id = 0;
+  uint32_t storage_id = 0;
+  std::string pax_filename;
+  uint64_t row_count = 0;
+  uint64_t file_size_bytes = 0;
+  uint64_t created_commit_ts = 0;
+  uint64_t retired_commit_ts = 0;
+  bool is_sorted = false;
+  bool uses_ledger_commit_ts = false;
+  uint32_t order_by_col_id = 0;
+  std::string min_order_key;
+  std::string max_order_key;
+  uint32_t schema_version = 1;
+
+  bool operator==(const PaxLedgerEntry&) const = default;
+};
+
 // Persisted physical storage generation superseded by an O(1) `TRUNCATE TABLE`
 // `storage_id` swap. Older MVCC snapshots with `read_ts < replaced_commit_ts`
 // continue reading `storage_id` while `DeferredDropQueue` defers physical

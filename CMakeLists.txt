@@ -259,6 +259,7 @@ add_library(rocksql_storage STATIC
   src/catalog/index_am.cpp
   src/catalog/partition_directory.cpp
   src/catalog/partition_interval_math.cpp
+  src/catalog/pax_segment_ledger.cpp
   src/catalog/sequence_manager.cpp
   src/catalog/stats_manager.cpp
   src/catalog/pg_catalog/registry.cpp
@@ -706,6 +707,7 @@ if(BUILD_TESTING)
     tests/unit/partition_interval_math_test.cpp
     tests/unit/catalog_partition_epoch_test.cpp
     tests/unit/txn_pax_write_buffer_test.cpp
+    tests/unit/pax_segment_ledger_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE

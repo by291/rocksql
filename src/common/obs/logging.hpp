@@ -122,8 +122,9 @@ struct ComponentLevelOverride {
 // forces every future `SqlState` enumerator to be classified deliberately.
 [[nodiscard]] constexpr LogLevel SqlStateLogLevel(SqlState state) noexcept {
   switch (state) {
-    // Internal engine invariant failures -> ERROR.
+    // Internal engine invariant failures and storage corruption -> ERROR.
     case SqlState::INTERNAL_ERROR:
+    case SqlState::DATA_CORRUPTED:
       return LogLevel::ERROR;
 
     // Operational pressure, resource limits, contention, timeouts, protocol

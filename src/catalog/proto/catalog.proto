@@ -690,3 +690,28 @@ message DeferredDropEntryPb {
   repeated uint64 graph_artifact_ids = 7;
   repeated uint64 spatial_artifact_ids = 8;
 }
+
+// Authoritative PAX segment ledger entry (`cf_sys` key
+// `pax_seg:<20-digit artifact_id>:<20-digit segment_id>`).
+// Persisted atomically inside RocksDB Group Commit / Barrier WAL batches so
+// `TIERED` (`COLD`) and `APPEND_ONLY` (`USING pax`) `.pax` files inherit full
+// cross-table ACID durability and `SIGKILL` crash recovery without a second WAL.
+message PaxLedgerEntryPb {
+  uint64 artifact_id = 1;
+  uint64 segment_id = 2;
+  uint32 table_id = 3;
+  uint32 storage_id = 4;
+  string pax_filename = 5;
+  uint64 row_count = 6;
+  uint64 file_size_bytes = 7;
+  uint64 created_commit_ts = 8;
+  uint64 retired_commit_ts = 9;
+  bool is_sorted = 10;
+  bytes min_order_key = 11;
+  bytes max_order_key = 12;
+  uint32 schema_version = 13;
+  bool uses_ledger_commit_ts = 14;
+  // Persistent `ColumnDef::col_id` whose MemComparable ascending bounds are
+  // stored in `min_order_key` / `max_order_key` (`0` when unsorted).
+  uint32 order_by_col_id = 15;
+}

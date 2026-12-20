@@ -121,7 +121,8 @@ enum class SqlState {
   INSUFFICIENT_PRIVILEGE,  // 42501: insufficient_privilege
   PROTOCOL_VIOLATION,      // 08P01: protocol_violation
   FEATURE_NOT_SUPPORTED,   // 0A000: feature_not_supported
-  INTERNAL_ERROR           // XX000: internal_error
+  INTERNAL_ERROR,          // XX000: internal_error
+  DATA_CORRUPTED           // XX001: data_corrupted
 };
 
 // Maps a strongly-typed SqlState enum to its exact 5-character PostgreSQL code.
@@ -319,6 +320,8 @@ enum class SqlState {
       return "0A000";
     case SqlState::INTERNAL_ERROR:
       return "XX000";
+    case SqlState::DATA_CORRUPTED:
+      return "XX001";
   }
 
   return "XX000";

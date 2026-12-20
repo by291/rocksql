@@ -80,6 +80,7 @@ class SequenceManager {
   static constexpr const char* kNextViewIdKey = "seq:next_view_id";
   static constexpr const char* kNextTypeIdKey = "seq:next_type_id";
   static constexpr const char* kNextStatIdKey = "seq:next_stat_id";
+  static constexpr const char* kNextPaxSegmentIdKey = "seq:next_pax_segment_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kSeqValKeyPrefix = "seq_val:";
 
@@ -138,6 +139,14 @@ class SequenceManager {
   [[nodiscard]] Result<uint32_t> AllocateViewId();
   [[nodiscard]] Result<uint32_t> AllocateTypeId();
   [[nodiscard]] Result<uint32_t> AllocateStatId();
+
+  // Allocates the next globally monotonic 64-bit PAX ledger segment ID
+  // (persisted in `cf_sys["seq:next_pax_segment_id"]` in chunks of 64).
+  [[nodiscard]] Result<uint64_t> AllocatePaxSegmentId();
+
+  // Ensures the in-memory `seq:next_pax_segment_id` floor is strictly above
+  // `max_existing_segment_id` recovered from `PaxSegmentLedger::Load()`.
+  void HarmonizePaxSegmentIdFloor(uint64_t max_existing_segment_id) noexcept;
 
   // --- Runtime Operations (`NextVal`, `SetVal`, `AllocateRowId`) -----------
 
@@ -214,6 +223,12 @@ class SequenceManager {
     const char* sys_key = nullptr;
     uint32_t next_id = 1;
     uint32_t persisted_hwm = 0;
+  };
+
+  struct ChunkedIdCounter64 {
+    const char* sys_key = nullptr;
+    uint64_t next_id = 1;
+    uint64_t persisted_hwm = 0;
   };
 
   struct alignas(64) AtomicRowIdSlot {
@@ -395,6 +410,7 @@ class SequenceManager {
   ChunkedIdCounter view_id_counter_{kNextViewIdKey, 1, 0};
   ChunkedIdCounter type_id_counter_{kNextTypeIdKey, 20000, 0};
   ChunkedIdCounter stat_id_counter_{kNextStatIdKey, 1, 0};
+  ChunkedIdCounter64 pax_segment_id_counter_{kNextPaxSegmentIdKey, 1, 0};
 
   std::array<RowIdShard, kNumSlotShards> rowid_shards_;
   std::array<SeqShard, kNumSlotShards> seq_shards_;

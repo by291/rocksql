@@ -32,6 +32,21 @@ bool ParseUnsignedDecimalU32(std::string_view text, uint32_t* out) noexcept {
   return true;
 }
 
+bool ParseUnsignedDecimalU64(std::string_view text, uint64_t* out) noexcept {
+  if (text.empty()) {
+    return false;
+  }
+  uint64_t val = 0;
+  const char* begin = text.data();
+  const char* end = text.data() + text.size();
+  const auto [ptr, ec] = std::from_chars(begin, end, val);
+  if (ec != std::errc{} || ptr != end) {
+    return false;
+  }
+  *out = val;
+  return true;
+}
+
 bool ParseSignedDecimalI64(std::string_view text, int64_t* out) noexcept {
   if (text.empty()) {
     return false;
@@ -408,6 +423,22 @@ Status SequenceManager::LoadFromDisk(
         !st.ok()) {
       return st;
     }
+
+    auto pax_val_res = engine_->GetSys(pax_segment_id_counter_.sys_key);
+    if (!pax_val_res.ok()) {
+      return pax_val_res.status();
+    }
+    uint64_t pax_persisted = 0;
+    if (pax_val_res.value().has_value()) {
+      if (!ParseUnsignedDecimalU64(*pax_val_res.value(), &pax_persisted)) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "SequenceManager: corrupt cf_sys counter '" +
+                                 std::string(pax_segment_id_counter_.sys_key) +
+                                 "'");
+      }
+    }
+    pax_segment_id_counter_.next_id = std::max<uint64_t>(1, pax_persisted);
+    pax_segment_id_counter_.persisted_hwm = pax_persisted;
   }
 
   // Load persisted `_rowid` high-water marks (`cf_sys["seq:rowid:<tid>"]`).
@@ -589,6 +620,46 @@ Result<uint32_t> SequenceManager::AllocateTypeId() {
 
 Result<uint32_t> SequenceManager::AllocateStatId() {
   return AllocateFromCounter(&stat_id_counter_);
+}
+
+void SequenceManager::HarmonizePaxSegmentIdFloor(
+    uint64_t max_existing_segment_id) noexcept {
+  std::lock_guard<std::mutex> lock(id_mu_);
+  if (max_existing_segment_id < std::numeric_limits<uint64_t>::max()) {
+    const uint64_t min_next = max_existing_segment_id + 1;
+    if (pax_segment_id_counter_.next_id < min_next) {
+      pax_segment_id_counter_.next_id = min_next;
+    }
+  }
+}
+
+Result<uint64_t> SequenceManager::AllocatePaxSegmentId() {
+  std::unique_lock<std::mutex> lock(id_mu_);
+  if (pax_segment_id_counter_.next_id ==
+      std::numeric_limits<uint64_t>::max()) {
+    lock.unlock();
+    RSQL_LOG(TXN, ERROR, "oid_exhausted",
+             KV("key", std::string_view(kNextPaxSegmentIdKey)));
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequenceManager exhausted uint64_t counter 'seq:next_pax_segment_id'");
+  }
+
+  const uint64_t assigned = pax_segment_id_counter_.next_id;
+  if (assigned >= pax_segment_id_counter_.persisted_hwm) {
+    const uint64_t remaining = std::numeric_limits<uint64_t>::max() - assigned;
+    const uint64_t new_hwm =
+        assigned + std::min<uint64_t>(kIdChunkSize, remaining);
+    if (Status st = engine_->PutSys(pax_segment_id_counter_.sys_key,
+                                    std::to_string(new_hwm), sync_wal_);
+        !st.ok()) {
+      return st;
+    }
+    pax_segment_id_counter_.persisted_hwm = new_hwm;
+  }
+
+  pax_segment_id_counter_.next_id = assigned + 1;
+  return assigned;
 }
 
 // =============================================================================
