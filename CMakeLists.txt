@@ -724,6 +724,7 @@ if(BUILD_TESTING)
     tests/unit/geometry_ops_test.cpp
     tests/unit/str_tree_test.cpp
     tests/unit/toast_storage_test.cpp
+    tests/unit/kv_store_test.cpp
     tests/unit/partition_directory_test.cpp
     tests/unit/partition_interval_math_test.cpp
     tests/unit/catalog_partition_epoch_test.cpp
@@ -853,6 +854,7 @@ if(BUILD_TESTING)
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
     tests/unit/extended_wire_test.cpp
+    tests/unit/kv_wire_test.cpp
     tests/unit/asio_server_test.cpp
     tests/unit/resource_scheduler_test.cpp
     tests/unit/temp_block_manager_test.cpp
@@ -925,6 +927,7 @@ if(BUILD_TESTING)
     tests/unit/trigram_query_test.cpp
     tests/unit/timeseries_functions_test.cpp
     tests/unit/cagg_unit_test.cpp
+    tests/unit/kv_sql_unit_test.cpp
   )
   target_link_libraries(rocksql_engine_unit_tests
     PRIVATE
@@ -1027,6 +1030,7 @@ if(BUILD_TESTING)
     tests/integration/timeseries_stage3a_test.cpp
     tests/integration/timeseries_stage3b_test.cpp
     tests/integration/timeseries_stage3c_test.cpp
+    tests/integration/kv_engine_integration_test.cpp
     tests/integration/graph_index_lifecycle_integration_test.cpp
     tests/integration/graph_sql_query_integration_test.cpp
     tests/integration/htap_columnar_benchmark_test.cpp

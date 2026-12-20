@@ -3659,3 +3659,104 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggMidCreateWithDataRecoversCleanly) {
               expected_sum);
   }
 }
+
+// =============================================================================
+// 11. Low-Latency KV Engine (`cf_kv`) SIGKILL Crash-Recovery Durability Test
+// =============================================================================
+//
+// Verifies that committed `Put`, `IncrBy`, `CompareAndSwap`, `DeletePrefix`,
+// and live TTL deadlines survive an ungraceful `SIGKILL` when `kv_sync_wal =
+// true`, while already-expired TTL entries remain invisible upon restart.
+// =============================================================================
+TEST(SigkillCrashRecoveryTest, SigkillKvSyncWalDurabilityAndTtlSurviveCrash) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.kv_sync_wal = true;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("KV Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    // Commit durable KV mutations across namespaces + TTLs + DeletePrefix.
+    ChildMustExec(sess.get(), "SELECT rocksql_kv_put('dur', 'k_keep', 'alive')");
+    ChildMustExec(sess.get(),
+                  "SELECT rocksql_kv_put('dur', 'k_ttl_long', 'long', 3600000)");
+    ChildMustExec(sess.get(),
+                  "SELECT rocksql_kv_put('dur', 'k_ttl_short', 'gone', 1)");
+    ChildMustExec(sess.get(), "SELECT rocksql_kv_incr('dur', 'counter', 100)");
+    ChildMustExec(
+        sess.get(),
+        "SELECT rocksql_kv_cas('dur', 'lock', NULL, 'owner1', 3600000)");
+    ChildMustExec(sess.get(), "SELECT rocksql_kv_put('wipe', 'tmp:1', 'x')");
+    ChildMustExec(sess.get(), "SELECT rocksql_kv_del_prefix('wipe', 'tmp:')");
+
+    // Ensure the 1 ms TTL key has expired before signaling parent for SIGKILL.
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const uint8_t ready = 1;
+    (void)WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready));
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_kv_durability");
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillKvSyncWalDurabilityAndTtlSurviveCrash",
+                          tmp.path, "run"));
+
+  uint8_t ready = 0;
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
+            PipeReadStatus::OK);
+  child.SendSigkill();
+  child.ExpectDiedFromSigkill();
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.kv_sync_wal = true;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  EXPECT_EQ(
+      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'k_keep')")
+          .rows[0][0]
+          .GetText(),
+      "alive");
+  EXPECT_EQ(
+      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'k_ttl_long')")
+          .rows[0][0]
+          .GetText(),
+      "long");
+  EXPECT_GT(
+      MustExecOne(sess.get(), "SELECT rocksql_kv_ttl('dur', 'k_ttl_long')")
+          .rows[0][0]
+          .GetInt8(),
+      0);
+  EXPECT_TRUE(
+      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'k_ttl_short')")
+          .rows[0][0]
+          .IsNull());
+  EXPECT_EQ(
+      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'counter')")
+          .rows[0][0]
+          .GetText(),
+      "100");
+  EXPECT_EQ(
+      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'lock')")
+          .rows[0][0]
+          .GetText(),
+      "owner1");
+  EXPECT_TRUE(
+      MustExecOne(sess.get(), "SELECT rocksql_kv_get('wipe', 'tmp:1')")
+          .rows[0][0]
+          .IsNull());
+}
