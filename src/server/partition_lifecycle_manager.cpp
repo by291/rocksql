@@ -578,11 +578,59 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
           "failed to begin autonomous transaction for auto-partition creation");
     }
 
-    if (Status mdl_st = AcquireCanonicalMdlTargets(
-            *lock_mgr, mdl_targets, auto_guard.txn->txn_id(), session_pid,
-            LockWaitPolicy::BLOCK, lock_timeout_ms, activity,
-            /*delegating_owner_id=*/caller_txn->txn_id());
-        !mdl_st.ok()) {
+    bool peer_already_created = false;
+    bool acquired_parent_sue = false;
+    Status mdl_st = Status::Ok();
+    for (const MdlLockTarget& target : mdl_targets) {
+      // Once `SUE(parent)` is held, short-circuit BEFORE requesting
+      // `ACCESS_EXCLUSIVE` on the candidate child (or cloned child index) if a
+      // racing peer already committed a matching partition while we waited on
+      // `SUE(parent)`. Avoiding `AE(existing_child)` prevents spurious 3-hop
+      // deadlocks against post-creation writers holding `RE(existing_child)`.
+      const bool is_candidate_child_target =
+          (target.domain == MdlObjectDomain::TABLE &&
+           target.name == child_name) ||
+          (target.domain == MdlObjectDomain::INDEX &&
+           target.name.starts_with(child_name + "_"));
+      if (acquired_parent_sue && is_candidate_child_target) {
+        if (auto dir_mid = catalog->GetPartitionDirectory(parent_table_id);
+            dir_mid != nullptr && dir_mid->RouteRow(enc_probe) != 0) {
+          peer_already_created = true;
+          break;
+        }
+      }
+
+      const std::string key = EncodeMdlKeyForTarget(target);
+      auto acq = lock_mgr->Acquire(
+          auto_guard.txn->txn_id(), session_pid, /*table_id=*/0, key,
+          target.mode, LockWaitPolicy::BLOCK, activity, lock_timeout_ms,
+          target.kind, /*delegating_owner_id=*/caller_txn->txn_id());
+      if (!acq.ok()) {
+        mdl_st = acq.status();
+        break;
+      }
+
+      if (target.domain == MdlObjectDomain::TABLE &&
+          target.name == peeked_parent->table_name) {
+        acquired_parent_sue = true;
+      }
+    }
+
+    if (peer_already_created) {
+      auto_guard.ReleaseNow();
+      continue;
+    }
+    if (!mdl_st.ok()) {
+      auto_guard.ReleaseNow();
+      // If a concurrent peer finished creating the target partition while we
+      // contended on `child_name`, retry once to adopt the existing partition
+      // instead of propagating a spurious `40P01`.
+      if (mdl_st.sql_state() == SqlState::DEADLOCK_DETECTED) {
+        if (auto dir_after = catalog->GetPartitionDirectory(parent_table_id);
+            dir_after != nullptr && dir_after->RouteRow(enc_probe) != 0) {
+          continue;
+        }
+      }
       return mdl_st;
     }
 

@@ -917,47 +917,68 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
 
   // If a created, altered, or dropped child table changed its outgoing foreign
-  // keys, bump each referenced live parent table's schema epoch so cached DML
-  // plans on the parent refresh their pre-bound FK cascade metadata.
+  // keys, bump each referenced live parent table's epoch so cached DML plans
+  // on the parent refresh their pre-bound FK cascade metadata.
+  //
+  // For inherited outgoing FKs on declarative child partitions (`is_inherited
+  // == true`), bump `topology_epoch` (never `schema_epoch`) so `PlanCache` on
+  // the referenced table still refreshes while in-flight `REPEATABLE READ`
+  // writers (including autonomous on-demand auto-partition `INSERT`s) never
+  // hit spurious `40001 SERIALIZATION_FAILURE` on `VerifyOutgoingFks`.
+  ankerl::unordered_dense::set<uint32_t> topo_bumped_fk_targets;
   auto bump_fk_targets_if_changed = [&](uint32_t child_tid) {
     const auto old_it = committed->tables_by_id.find(child_tid);
     const auto new_it = next_snap->tables_by_id.find(child_tid);
+    const TableCatalogEntry* old_tbl =
+        (old_it != committed->tables_by_id.end()) ? old_it->second.get()
+                                                  : nullptr;
+    const TableCatalogEntry* new_tbl =
+        (new_it != next_snap->tables_by_id.end()) ? new_it->second.get()
+                                                  : nullptr;
     const std::vector<ForeignKeyConstraintDef>* old_fks =
-        (old_it != committed->tables_by_id.end() && old_it->second != nullptr)
-            ? &old_it->second->foreign_keys
-            : nullptr;
+        (old_tbl != nullptr) ? &old_tbl->foreign_keys : nullptr;
     const std::vector<ForeignKeyConstraintDef>* new_fks =
-        (new_it != next_snap->tables_by_id.end() && new_it->second != nullptr)
-            ? &new_it->second->foreign_keys
-            : nullptr;
+        (new_tbl != nullptr) ? &new_tbl->foreign_keys : nullptr;
     const bool fks_unchanged =
         (old_fks == nullptr && new_fks == nullptr) ||
         (old_fks != nullptr && new_fks != nullptr && *old_fks == *new_fks);
     if (fks_unchanged) {
       return;
     }
-    auto bump_parent = [&](uint32_t parent_tid) {
-      if (parent_tid == child_tid || bumped_table_ids.contains(parent_tid) ||
+
+    const bool child_is_partition =
+        (old_tbl != nullptr && old_tbl->IsPartitionChild()) ||
+        (new_tbl != nullptr && new_tbl->IsPartitionChild());
+
+    auto bump_parent = [&](uint32_t parent_tid, bool is_inherited_fk) {
+      if (parent_tid == child_tid ||
           !next_snap->tables_by_id.contains(parent_tid)) {
         return;
       }
-      const auto ep_it = next_snap->table_epochs.find(parent_tid);
+      auto ep_it = next_snap->table_epochs.find(parent_tid);
       if (ep_it == next_snap->table_epochs.end()) {
-        next_snap->table_epochs.emplace(parent_tid,
-                                        TableEpochState{1u, 1u, 1u, 1u});
-      } else {
+        ep_it = next_snap->table_epochs
+                    .emplace(parent_tid, TableEpochState{1u, 1u, 1u, 1u})
+                    .first;
+      }
+      if (child_is_partition && is_inherited_fk) {
+        if (topo_bumped_fk_targets.insert(parent_tid).second) {
+          ++ep_it->second.topology_epoch;
+        }
+        return;
+      }
+      if (bumped_table_ids.insert(parent_tid).second) {
         ++ep_it->second.schema_epoch;
       }
-      bumped_table_ids.insert(parent_tid);
     };
     if (old_fks != nullptr) {
       for (const ForeignKeyConstraintDef& fk : *old_fks) {
-        bump_parent(fk.ref_table_id);
+        bump_parent(fk.ref_table_id, fk.is_inherited);
       }
     }
     if (new_fks != nullptr) {
       for (const ForeignKeyConstraintDef& fk : *new_fks) {
-        bump_parent(fk.ref_table_id);
+        bump_parent(fk.ref_table_id, fk.is_inherited);
       }
     }
   };
