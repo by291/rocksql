@@ -95,7 +95,20 @@ class KeyCodec {
   static constexpr char kMetaViewKind = 'V';
   static constexpr char kMetaTypeKind = 'Y';
   static constexpr char kMetaSequenceKind = 'Q';
+  static constexpr char kMetaMatviewKind = 'M';
   static constexpr size_t kMetaKeyBytes = 6;
+
+  // `cf_sys` prefixes & fixed byte widths for Stage 3C Continuous Aggregate
+  // dirty-bucket tracking and Stage 1C raw-TTL upper-bound clamping.
+  static constexpr std::string_view kCaggDirtyPrefix = "cagg_dirty:";
+  static constexpr size_t kCaggDirtyKeyBytes = 23;   // 11 + 4B BE + 8B BE
+  static constexpr size_t kCaggDirtyValBytes = 17;   // 1B flags + 8B LE + 8B LE
+  static constexpr uint8_t kCaggDirtyFlagFullResync = 0x01;
+
+  static constexpr std::string_view kTtlDroppedUpperPrefix =
+      "ttl_dropped_upper:";
+  static constexpr size_t kTtlDroppedUpperKeyBytes = 22;  // 18 + 4B BE
+  static constexpr size_t kTtlDroppedUpperValBytes = 9;   // 1B tag + 8B LE
 
   static constexpr uint8_t kNonNullMarker = 0x00;
   static constexpr uint8_t kNullMarker = 0x01;
@@ -466,6 +479,45 @@ class KeyCodec {
   [[nodiscard]] static std::string EncodeMetaSequenceKey(uint32_t seq_id) {
     return EncodeMetaKey(kMetaSequenceKind, seq_id);
   }
+  [[nodiscard]] static std::string EncodeMetaMatviewKey(uint32_t matview_id) {
+    return EncodeMetaKey(kMetaMatviewKind, matview_id);
+  }
+
+  // --- Continuous Aggregate & Raw-TTL `cf_sys` Keys (Stage 3C) -------------
+
+  // Encodes `"cagg_dirty:" + [cagg_id: 4B BE] + [commit_ts: 8B BE]`.
+  [[nodiscard]] static std::string EncodeCaggDirtyKey(uint32_t cagg_id,
+                                                      uint64_t commit_ts);
+
+  // Encodes the 15-byte prefix `"cagg_dirty:" + [cagg_id: 4B BE]` for scanning
+  // all pending dirty ranges of one Continuous Aggregate in ascending
+  // `commit_ts` order.
+  [[nodiscard]] static std::string EncodeCaggDirtyPrefix(uint32_t cagg_id);
+
+  // Decodes a 23-byte `cagg_dirty:` key into `(cagg_id, commit_ts)`.
+  [[nodiscard]] static bool DecodeCaggDirtyKey(std::string_view key,
+                                               uint32_t* cagg_id_out,
+                                               uint64_t* commit_ts_out) noexcept;
+
+  // Encodes/decodes the 17-byte `cagg_dirty:` payload:
+  // `[flags: 1B][min_ts: 8B LE][max_ts: 8B LE]`.
+  [[nodiscard]] static std::string EncodeCaggDirtyValue(int64_t min_ts,
+                                                        int64_t max_ts,
+                                                        bool full_resync);
+  [[nodiscard]] static bool DecodeCaggDirtyValue(std::string_view val,
+                                                 int64_t* min_ts_out,
+                                                 int64_t* max_ts_out,
+                                                 bool* full_resync_out) noexcept;
+
+  // Encodes `"ttl_dropped_upper:" + [parent_table_id: 4B BE]` and its 9-byte
+  // payload `[type_tag: 1B (0=TIMESTAMP, 1=TIMESTAMPTZ, 2=INT8)][upper: 8B LE]`.
+  [[nodiscard]] static std::string EncodeTtlDroppedUpperKey(
+      uint32_t parent_table_id);
+  [[nodiscard]] static std::string EncodeTtlDroppedUpperValue(uint8_t type_tag,
+                                                              int64_t upper);
+  [[nodiscard]] static bool DecodeTtlDroppedUpperValue(
+      std::string_view val, uint8_t* type_tag_out,
+      int64_t* upper_out) noexcept;
 
   // Returns the 1-byte `cf_meta` prefix `"\x03"` and its exclusive upper bound
   // `"\x04"` for full transactional-catalog prefix scans.

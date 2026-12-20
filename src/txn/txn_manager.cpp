@@ -485,6 +485,7 @@ void TxnManager::CompleteCommittedTransaction(Transaction* txn) {
   txn->write_buffer_.Clear();
   txn->ddl_journal_.Clear();
   txn->pax_write_buffer_.Clear();
+  txn->cagg_dirty_tracker_.Clear();
   txn->state_ = Transaction::State::COMMITTED;
   // Row locks and MDL locks MUST be released strictly AFTER
   // `watermark_->Complete()`, `SsiManager::FinalizeCommit*()`, and catalog
@@ -534,7 +535,8 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
                          "TxnManager::Commit called on non-active transaction");
   }
   if (txn->write_buffer_.HasUncommittedStatementWrites() ||
-      txn->pax_write_buffer_.HasUncommittedStatementOps()) {
+      txn->pax_write_buffer_.HasUncommittedStatementOps() ||
+      txn->cagg_dirty_tracker_.HasUncommittedStatementEntries()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "TxnManager::Commit called with uncommitted statement writes");
@@ -542,21 +544,24 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
 
   const bool has_ddl = txn->HasMetaWrites() || !txn->ddl_journal_.Empty();
   const bool has_pax_dml = !txn->pax_write_buffer_.Empty();
+  const bool has_cagg_dirty = !txn->cagg_dirty_tracker_.Empty();
 
-  // Defense-in-depth: refuse to persist writes, PAX segment ops, or DDL side
-  // effects for a `READ_ONLY` transaction even if a mutation bypassed Session
-  // checks.
-  if (txn->is_read_only() &&
-      (!txn->write_buffer_.Empty() || has_pax_dml || has_ddl)) {
+  // Defense-in-depth: refuse to persist writes, PAX segment ops, CAGG dirty
+  // markers, or DDL side effects for a `READ_ONLY` transaction even if a
+  // mutation bypassed Session checks.
+  if (txn->is_read_only() && (!txn->write_buffer_.Empty() || has_pax_dml ||
+                              has_cagg_dirty || has_ddl)) {
     return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
                          "cannot execute COMMIT with buffered writes in a "
                          "read-only transaction");
   }
 
   // Read-only / net-empty fast path: skip commit pipeline, timestamp
-  // increment, and WAL write when no buffered writes, PAX segment ops, or DDL
-  // journal entries exist, while checking SSI read-only Pattern B anomalies.
-  if (txn->write_buffer_.Empty() && !has_pax_dml && !has_ddl) {
+  // increment, and WAL write when no buffered writes, PAX segment ops, CAGG
+  // dirty markers, or DDL journal entries exist, while checking SSI read-only
+  // Pattern B anomalies.
+  if (txn->write_buffer_.Empty() && !has_pax_dml && !has_cagg_dirty &&
+      !has_ddl) {
     return ExecuteReadOnlyCommitFastPath(txn);
   }
 
@@ -626,6 +631,7 @@ void TxnManager::Abort(Transaction* txn) {
 
   txn->write_buffer_.Clear();
   txn->ddl_journal_.Clear();
+  txn->cagg_dirty_tracker_.Clear();
   txn->state_ = Transaction::State::ABORTED;
   // Clear SSI tracking BEFORE releasing row locks (mirroring Commit()'s
   // FinalizeCommit -> ReleaseAll ordering) so woken row-lock waiters never

@@ -1171,6 +1171,122 @@ bool KeyCodec::DecodeMetaKey(std::string_view key, char* kind_out,
   return true;
 }
 
+std::string KeyCodec::EncodeCaggDirtyKey(uint32_t cagg_id, uint64_t commit_ts) {
+  std::string key;
+  key.reserve(kCaggDirtyKeyBytes);
+  key.append(kCaggDirtyPrefix);
+  AppendUint32BE(cagg_id, &key);
+  AppendUint64BE(commit_ts, &key);
+  return key;
+}
+
+std::string KeyCodec::EncodeCaggDirtyPrefix(uint32_t cagg_id) {
+  std::string key;
+  key.reserve(kCaggDirtyPrefix.size() + 4u);
+  key.append(kCaggDirtyPrefix);
+  AppendUint32BE(cagg_id, &key);
+  return key;
+}
+
+bool KeyCodec::DecodeCaggDirtyKey(std::string_view key, uint32_t* cagg_id_out,
+                                  uint64_t* commit_ts_out) noexcept {
+  if (key.size() != kCaggDirtyKeyBytes || !key.starts_with(kCaggDirtyPrefix)) {
+    return false;
+  }
+
+  if (cagg_id_out != nullptr) {
+    *cagg_id_out = ReadUint32BE(key.data() + kCaggDirtyPrefix.size());
+  }
+  if (commit_ts_out != nullptr) {
+    *commit_ts_out = ReadUint64BE(key.data() + kCaggDirtyPrefix.size() + 4u);
+  }
+  return true;
+}
+
+std::string KeyCodec::EncodeCaggDirtyValue(int64_t min_ts, int64_t max_ts,
+                                           bool full_resync) {
+  std::string out;
+  out.resize(kCaggDirtyValBytes);
+  out[0] = static_cast<char>(full_resync ? kCaggDirtyFlagFullResync : 0u);
+
+  const uint64_t min_u = static_cast<uint64_t>(min_ts);
+  const uint64_t max_u = static_cast<uint64_t>(max_ts);
+  for (size_t i = 0; i < 8u; ++i) {
+    out[1u + i] = static_cast<char>((min_u >> (i * 8u)) & 0xFFu);
+    out[9u + i] = static_cast<char>((max_u >> (i * 8u)) & 0xFFu);
+  }
+  return out;
+}
+
+bool KeyCodec::DecodeCaggDirtyValue(std::string_view val, int64_t* min_ts_out,
+                                    int64_t* max_ts_out,
+                                    bool* full_resync_out) noexcept {
+  if (val.size() != kCaggDirtyValBytes) {
+    return false;
+  }
+
+  const uint8_t flags = static_cast<uint8_t>(val[0]);
+  uint64_t min_u = 0;
+  uint64_t max_u = 0;
+  for (size_t i = 0; i < 8u; ++i) {
+    min_u |= static_cast<uint64_t>(static_cast<uint8_t>(val[1u + i]))
+             << (i * 8u);
+    max_u |= static_cast<uint64_t>(static_cast<uint8_t>(val[9u + i]))
+             << (i * 8u);
+  }
+
+  if (min_ts_out != nullptr) {
+    *min_ts_out = static_cast<int64_t>(min_u);
+  }
+  if (max_ts_out != nullptr) {
+    *max_ts_out = static_cast<int64_t>(max_u);
+  }
+  if (full_resync_out != nullptr) {
+    *full_resync_out = (flags & kCaggDirtyFlagFullResync) != 0u;
+  }
+  return true;
+}
+
+std::string KeyCodec::EncodeTtlDroppedUpperKey(uint32_t parent_table_id) {
+  std::string key;
+  key.reserve(kTtlDroppedUpperKeyBytes);
+  key.append(kTtlDroppedUpperPrefix);
+  AppendUint32BE(parent_table_id, &key);
+  return key;
+}
+
+std::string KeyCodec::EncodeTtlDroppedUpperValue(uint8_t type_tag,
+                                                 int64_t upper) {
+  std::string out;
+  out.resize(kTtlDroppedUpperValBytes);
+  out[0] = static_cast<char>(type_tag);
+  const uint64_t u = static_cast<uint64_t>(upper);
+  for (size_t i = 0; i < 8u; ++i) {
+    out[1u + i] = static_cast<char>((u >> (i * 8u)) & 0xFFu);
+  }
+  return out;
+}
+
+bool KeyCodec::DecodeTtlDroppedUpperValue(std::string_view val,
+                                          uint8_t* type_tag_out,
+                                          int64_t* upper_out) noexcept {
+  if (val.size() != kTtlDroppedUpperValBytes) {
+    return false;
+  }
+
+  uint64_t u = 0;
+  for (size_t i = 0; i < 8u; ++i) {
+    u |= static_cast<uint64_t>(static_cast<uint8_t>(val[1u + i])) << (i * 8u);
+  }
+  if (type_tag_out != nullptr) {
+    *type_tag_out = static_cast<uint8_t>(val[0]);
+  }
+  if (upper_out != nullptr) {
+    *upper_out = static_cast<int64_t>(u);
+  }
+  return true;
+}
+
 std::string KeyCodec::PrefixUpperBound(std::string_view prefix) {
   // Scan backwards for the rightmost byte strictly less than 0xFF.
   // Truncating after that index and incrementing that byte yields the exact

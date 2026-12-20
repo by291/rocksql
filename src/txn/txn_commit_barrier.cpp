@@ -616,7 +616,7 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     publish_pax_cb = publish_pax_ledger_cb_;
   }
 
-  StorageWriteBatch pax_final_batch = engine_->NewWriteBatch();
+  StorageWriteBatch final_sys_batch = engine_->NewWriteBatch();
   if (!pax_ops.empty()) {
     if (!stage_pax_cb) {
       ReleaseOrHandoffLeader();
@@ -624,7 +624,7 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
           SqlState::INTERNAL_ERROR,
           "TxnManager::Commit: PAX ledger stage callback is not installed");
     }
-    if (Status pax_st = stage_pax_cb(pax_ops, commit_ts, &pax_final_batch);
+    if (Status pax_st = stage_pax_cb(pax_ops, commit_ts, &final_sys_batch);
         !pax_st.ok()) {
       ReleaseOrHandoffLeader();
       return pax_st;
@@ -644,7 +644,19 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     }
   }
 
-  if (!staged.has_surviving_data_writes && pax_ops.empty()) {
+  // Stage Continuous Aggregate dirty-bucket markers strictly into
+  // `final_sys_batch` so they commit atomically in the final chunk alongside
+  // `meta:last_commit_ts` (never in intermediate spill chunks).
+  const std::vector<CaggDirtyEntry> cagg_dirty =
+      txn->cagg_dirty_tracker_.BuildMergedEntries();
+  for (const CaggDirtyEntry& e : cagg_dirty) {
+    final_sys_batch.PutSys(
+        KeyCodec::EncodeCaggDirtyKey(e.cagg_id, commit_ts),
+        KeyCodec::EncodeCaggDirtyValue(e.min_ts, e.max_ts, e.full_resync));
+  }
+
+  if (!staged.has_surviving_data_writes && pax_ops.empty() &&
+      cagg_dirty.empty()) {
     ReleaseOrHandoffLeader();
     return ExecuteReadOnlyCommitFastPath(txn);
   }
@@ -685,9 +697,10 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
   assert(alloc_res.value() == commit_ts);
 
   size_t flushed_intermediate_chunks = 0;
+  const bool has_final_sys_batch = !pax_ops.empty() || !cagg_dirty.empty();
   Status stream_st = CommitChunkedWriteStream(
       *txn, commit_ts, /*ddl_journal=*/nullptr,
-      pax_ops.empty() ? nullptr : &pax_final_batch,
+      has_final_sys_batch ? &final_sys_batch : nullptr,
       &flushed_intermediate_chunks,
       pax_ops.empty() ? nullptr : &txn->pax_submitted_to_wal_);
 
@@ -1225,13 +1238,34 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     }
   }
 
+  // Stage surviving Continuous Aggregate dirty-bucket markers (excluding any
+  // `cagg_id` dropped inside this same DDL transaction).
+  const std::vector<CaggDirtyEntry> raw_cagg_dirty =
+      txn->cagg_dirty_tracker_.BuildMergedEntries();
+  bool has_surviving_cagg_dirty = false;
+  if (!raw_cagg_dirty.empty()) {
+    const auto& dropped_mvs = journal.dropped_matview_ids();
+    for (const CaggDirtyEntry& e : raw_cagg_dirty) {
+      const bool dropped_in_txn =
+          std::find(dropped_mvs.begin(), dropped_mvs.end(), e.cagg_id) !=
+          dropped_mvs.end();
+      if (dropped_in_txn) {
+        continue;
+      }
+      batch.PutSys(
+          KeyCodec::EncodeCaggDirtyKey(e.cagg_id, commit_ts),
+          KeyCodec::EncodeCaggDirtyValue(e.min_ts, e.max_ts, e.full_resync));
+      has_surviving_cagg_dirty = true;
+    }
+  }
+
   // Helper executed under `[Stage 1 Leader Role]` (and any sorted
   // `SequenceManager` slot locks held by `participant`) once all `cf_meta` and
   // `cf_sys` mutations have been validated and staged into `batch`.
   bool did_durable_write = false;
   auto write_and_publish_fn = [&](bool has_surviving_ddl_writes) -> Status {
     if (!staged.has_surviving_data_writes && !has_surviving_ddl_writes &&
-        merged_pax_ops.empty()) {
+        merged_pax_ops.empty() && !has_surviving_cagg_dirty) {
       return Status::Ok();
     }
 

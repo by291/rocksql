@@ -49,6 +49,7 @@
 #include "storage/toast_codec.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_mode.hpp"
+#include "txn/txn_cagg_dirty_tracker.hpp"
 #include "txn/txn_ddl_journal.hpp"
 #include "txn/txn_pax_write_buffer.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -253,6 +254,17 @@ class Transaction {
     return pax_write_buffer_;
   }
 
+  // --- Continuous Aggregate Dirty-Bucket Tracking (Stage 3C) ---------------
+  // Records touched source timestamps or `full_resync` markers into the
+  // savepoint-aware statement tier, persisted atomically to
+  // `cf_sys["cagg_dirty:<cagg_id>:<commit_ts>"]` across all 3 commit paths.
+  [[nodiscard]] TxnCaggDirtyTracker& cagg_dirty_tracker() noexcept {
+    return cagg_dirty_tracker_;
+  }
+  [[nodiscard]] const TxnCaggDirtyTracker& cagg_dirty_tracker() const noexcept {
+    return cagg_dirty_tracker_;
+  }
+
   // --- Adopted Autonomous Auto-Partitions (Stage 1C) -------------------------
   // Records a child partition `table_id` created (or discovered post-snapshot)
   // via autonomous on-demand auto-partitioning so this transaction's
@@ -346,7 +358,8 @@ class Transaction {
   // have not yet been promoted by `CommitStatement()`.
   [[nodiscard]] bool has_uncommitted_statement_writes() const noexcept {
     return write_buffer_.HasUncommittedStatementWrites() ||
-           pax_write_buffer_.HasUncommittedStatementOps();
+           pax_write_buffer_.HasUncommittedStatementOps() ||
+           cagg_dirty_tracker_.HasUncommittedStatementEntries();
   }
 
   [[nodiscard]] const TxnBufferConfig& spill_config() const noexcept {
@@ -625,6 +638,7 @@ class Transaction {
   TxnWriteBuffer write_buffer_;
   TxnDdlJournal ddl_journal_;
   TxnPaxWriteBuffer pax_write_buffer_;
+  TxnCaggDirtyTracker cagg_dirty_tracker_;
 
   // Thread-safe physical `storage_id` -> logical `table_id` map populated
   // lazily only when this transaction touches a truncated table

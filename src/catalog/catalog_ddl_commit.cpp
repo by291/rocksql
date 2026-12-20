@@ -1086,7 +1086,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       !final_meta_ops.empty() || !merged_drop_ranges.empty() ||
       !merged_retired_sidecars.empty() || !table_effects.empty() ||
       !surviving_rowid_hwms.empty() || !seq_ops.empty() ||
-      !ddl_journal.sys_deletes().empty();
+      !ddl_journal.sys_deletes().empty() || !ddl_journal.sys_puts().empty();
   *has_surviving_ddl_writes_out = has_surviving_ddl_writes;
 
   if (!has_surviving_ddl_writes) {
@@ -1135,9 +1135,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
 
   // Stage explicit non-UDT `cf_sys` deletions (e.g., clearing a Phase-1 thaw
-  // staging marker `thaw_staging:<S_hot>` atomically with the `cf_meta` swap).
+  // staging marker `thaw_staging:<S_hot>` or covered `cagg_dirty:` markers
+  // atomically with the `cf_meta` update) and explicit `cf_sys` puts (e.g.,
+  // monotonic `ttl_dropped_upper:<parent_tid>` on TTL partition drops).
   for (const std::string& sys_key : ddl_journal.sys_deletes()) {
     batch->DeleteSys(sys_key);
+  }
+  for (const auto& [sys_key, sys_val] : ddl_journal.sys_puts()) {
+    batch->PutSys(sys_key, sys_val);
   }
 
   // Stage deferred physical drop record in `cf_sys["gc_drop:<id>"]` whenever

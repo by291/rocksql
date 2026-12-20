@@ -412,6 +412,12 @@ Status SequenceManager::LoadFromDisk(
         !st.ok()) {
       return st;
     }
+    if (Status st = load_id_counter(
+            &matview_id_counter_,
+            std::max<uint32_t>(1, floors.max_matview_id + 1));
+        !st.ok()) {
+      return st;
+    }
     if (Status st =
             load_id_counter(&type_id_counter_,
                             std::max<uint32_t>(20000, floors.max_type_id + 1));
@@ -612,6 +618,10 @@ Result<uint32_t> SequenceManager::AllocateSchemaId() {
 
 Result<uint32_t> SequenceManager::AllocateViewId() {
   return AllocateFromCounter(&view_id_counter_);
+}
+
+Result<uint32_t> SequenceManager::AllocateMatviewId() {
+  return AllocateFromCounter(&matview_id_counter_);
 }
 
 Result<uint32_t> SequenceManager::AllocateTypeId() {

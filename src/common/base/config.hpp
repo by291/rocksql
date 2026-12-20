@@ -106,6 +106,11 @@ inline constexpr uint64_t kDefaultPaxCompactionMinSegments = 8;
 inline constexpr bool kDefaultPaxEnableTsCodecs = true;
 inline constexpr uint64_t kMaxPaxCompactionMinSegments = 1024;
 
+// Stage 3C Continuous Aggregate background refresh polling interval defaults
+// and bounds (`0` disables background CAGG polling).
+inline constexpr int64_t kDefaultCaggRefreshIntervalMs = 5000;
+inline constexpr int64_t kMaxCaggRefreshIntervalMs = 3'600'000;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.
@@ -425,6 +430,10 @@ struct DbConfig {
   uint64_t pax_staging_flush_interval_ms = kDefaultPaxStagingFlushIntervalMs;
   uint64_t pax_compaction_min_segments = kDefaultPaxCompactionMinSegments;
   bool pax_enable_ts_codecs = kDefaultPaxEnableTsCodecs;
+
+  // Stage 3C Continuous Aggregate background refresh polling cadence in
+  // milliseconds (`0` disables background CAGG refresh thread).
+  int64_t cagg_refresh_interval_ms = kDefaultCaggRefreshIntervalMs;
 
   // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`.
   uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;

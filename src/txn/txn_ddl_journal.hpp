@@ -99,12 +99,17 @@ class TxnDdlJournal {
   //     bumps `topology_epoch` only (invalidates PlanCache without `40001`).
   //   - `storage_gen_mutated`: `APPEND_ONLY` `S_stage` flush swap -> bumps
   //     `storage_gen_epoch` only (transparent to snapshot writers).
+  //   - `cagg_mutated`: `CREATE`/`DROP MATERIALIZED VIEW` dependent on this
+  //     source table -> bumps in-memory `cagg_epoch` only (invalidates cached
+  //     `DELETE` plans on `source_table` without mutating `source_table`'s
+  //     `cf_meta` or `schema_epoch`).
   struct TableEpochMutation {
     uint32_t table_id = 0;
     bool schema_mutated = false;
     bool replica_mutated = false;
     bool topology_mutated = false;
     bool storage_gen_mutated = false;
+    bool cagg_mutated = false;
   };
 
   // Staged runtime state for an uncommitted sequence created in this
@@ -126,7 +131,8 @@ class TxnDdlJournal {
            table_write_effects_.empty() && table_epoch_mutations_.empty() &&
            truncated_table_ids_.empty() && staged_seq_runtimes_.empty() &&
            sidecar_ops_.empty() && pax_segment_ops_.empty() &&
-           sys_deletes_.empty() && staged_rowid_next_.empty();
+           sys_deletes_.empty() && sys_puts_.empty() &&
+           dropped_matview_ids_.empty() && staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -231,9 +237,11 @@ class TxnDdlJournal {
   void RecordTableEpochMutation(uint32_t table_id, bool schema_mutated,
                                 bool replica_mutated,
                                 bool topology_mutated = false,
-                                bool storage_gen_mutated = false) {
+                                bool storage_gen_mutated = false,
+                                bool cagg_mutated = false) {
     if (table_id == 0 || (!schema_mutated && !replica_mutated &&
-                          !topology_mutated && !storage_gen_mutated)) {
+                          !topology_mutated && !storage_gen_mutated &&
+                          !cagg_mutated)) {
       return;
     }
     const size_t floor =
@@ -246,12 +254,13 @@ class TxnDdlJournal {
         cur.topology_mutated = cur.topology_mutated || topology_mutated;
         cur.storage_gen_mutated =
             cur.storage_gen_mutated || storage_gen_mutated;
+        cur.cagg_mutated = cur.cagg_mutated || cagg_mutated;
         return;
       }
     }
-    table_epoch_mutations_.push_back(
-        TableEpochMutation{table_id, schema_mutated, replica_mutated,
-                           topology_mutated, storage_gen_mutated});
+    table_epoch_mutations_.push_back(TableEpochMutation{
+        table_id, schema_mutated, replica_mutated, topology_mutated,
+        storage_gen_mutated, cagg_mutated});
   }
 
   // Records logical `table_id` as truncated within this transaction (coalesced
@@ -482,6 +491,35 @@ class TxnDdlJournal {
     return sys_deletes_;
   }
 
+  // Records a non-UDT `cf_sys` key put to be staged atomically inside
+  // `CatalogStore::ValidateStageAndCommitDdl()` (e.g., persisting monotonic
+  // `ttl_dropped_upper:<parent_tid>` in the exact batch as a TTL partition
+  // drop).
+  void RecordSysPut(std::string key, std::string value) {
+    if (!key.empty()) {
+      sys_puts_.emplace_back(std::move(key), std::move(value));
+    }
+  }
+
+  [[nodiscard]] const std::vector<std::pair<std::string, std::string>>&
+  sys_puts() const noexcept {
+    return sys_puts_;
+  }
+
+  // Records a Continuous Aggregate `matview_id` dropped inside this
+  // transaction so `ExecuteBarrierDdlCommit` skips staging any same-txn
+  // `cagg_dirty:<mv_id>:*` entries for it.
+  void RecordDroppedMatviewId(uint32_t matview_id) {
+    if (matview_id != 0) {
+      dropped_matview_ids_.push_back(matview_id);
+    }
+  }
+
+  [[nodiscard]] const std::vector<uint32_t>& dropped_matview_ids()
+      const noexcept {
+    return dropped_matview_ids_;
+  }
+
   [[nodiscard]] const std::vector<std::pair<uint32_t, int64_t>>&
   staged_rowid_next() const noexcept {
     return staged_rowid_next_;
@@ -500,6 +538,8 @@ class TxnDdlJournal {
         sidecar_ops_.size(),
         pax_segment_ops_.size(),
         sys_deletes_.size(),
+        sys_puts_.size(),
+        dropped_matview_ids_.size(),
     });
   }
 
@@ -530,6 +570,8 @@ class TxnDdlJournal {
     sidecar_ops_.resize(wm.sidecar_ops_len);
     pax_segment_ops_.resize(wm.pax_segment_ops_len);
     sys_deletes_.resize(wm.sys_deletes_len);
+    sys_puts_.resize(wm.sys_puts_len);
+    dropped_matview_ids_.resize(wm.dropped_matview_ids_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
     // inner savepoints created after it.
     savepoints_.resize(sp_idx + 1);
@@ -567,6 +609,8 @@ class TxnDdlJournal {
     sidecar_ops_.clear();
     pax_segment_ops_.clear();
     sys_deletes_.clear();
+    sys_puts_.clear();
+    dropped_matview_ids_.clear();
     staged_rowid_next_.clear();
     savepoints_.clear();
   }
@@ -582,6 +626,8 @@ class TxnDdlJournal {
     size_t sidecar_ops_len = 0;
     size_t pax_segment_ops_len = 0;
     size_t sys_deletes_len = 0;
+    size_t sys_puts_len = 0;
+    size_t dropped_matview_ids_len = 0;
   };
 
   std::vector<DeferredDropOp> deferred_drops_;
@@ -593,6 +639,8 @@ class TxnDdlJournal {
   std::vector<SidecarDdlOp> sidecar_ops_;
   std::vector<StagedPaxSegmentOp> pax_segment_ops_;
   std::vector<std::string> sys_deletes_;
+  std::vector<std::pair<std::string, std::string>> sys_puts_;
+  std::vector<uint32_t> dropped_matview_ids_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
   std::vector<Watermark> savepoints_;
 };

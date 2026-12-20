@@ -283,6 +283,27 @@ struct CopyStatsSnapshot {
   uint64_t total_bytes_out = 0;
 };
 
+// Point-in-time Continuous Aggregate observability row exposed by
+// `pg_catalog.rocksql_continuous_aggregates` (footer-only + `cf_sys` prefix
+// count; zero data-page I/O).
+struct ContinuousAggTelemetryRow {
+  std::string schema_name;
+  std::string view_name;
+  std::string source_table;
+  std::string bucket_width;
+  bool realtime = true;
+  bool is_populated = false;
+  bool has_watermark = false;
+  std::string materialized_watermark;
+  int64_t pending_dirty_ranges = 0;
+  int64_t refresh_interval_ms = 0;
+  int64_t refresh_lag_ms = 0;
+  int64_t last_refresh_commit_ts = 0;
+  int64_t backing_partitions = 0;
+  int64_t backing_pax_segments = 0;
+  int64_t backing_pax_bytes = 0;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
 // before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
@@ -339,6 +360,11 @@ class EngineTelemetryProvider {
   }
 
   [[nodiscard]] virtual CopyStatsSnapshot GetCopyStats() const { return {}; }
+
+  [[nodiscard]] virtual std::vector<ContinuousAggTelemetryRow>
+  GetContinuousAggStats() const {
+    return {};
+  }
 };
 
 }  // namespace rocksql

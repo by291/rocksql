@@ -78,6 +78,7 @@ class SequenceManager {
   static constexpr const char* kNextSeqIdKey = "seq:next_seq_id";
   static constexpr const char* kNextSchemaIdKey = "seq:next_schema_id";
   static constexpr const char* kNextViewIdKey = "seq:next_view_id";
+  static constexpr const char* kNextMatviewIdKey = "seq:next_matview_id";
   static constexpr const char* kNextTypeIdKey = "seq:next_type_id";
   static constexpr const char* kNextStatIdKey = "seq:next_stat_id";
   static constexpr const char* kNextPaxSegmentIdKey = "seq:next_pax_segment_id";
@@ -120,6 +121,7 @@ class SequenceManager {
     uint32_t max_seq_id = 0;
     uint32_t max_schema_id = 1;  // `public` occupies fixed `schema_id = 1`
     uint32_t max_view_id = 0;
+    uint32_t max_matview_id = 0;
     uint32_t max_type_id = 0;
     uint32_t max_stat_id = 0;
   };
@@ -137,6 +139,7 @@ class SequenceManager {
   [[nodiscard]] Result<uint32_t> AllocateSeqId();
   [[nodiscard]] Result<uint32_t> AllocateSchemaId();
   [[nodiscard]] Result<uint32_t> AllocateViewId();
+  [[nodiscard]] Result<uint32_t> AllocateMatviewId();
   [[nodiscard]] Result<uint32_t> AllocateTypeId();
   [[nodiscard]] Result<uint32_t> AllocateStatId();
 
@@ -417,6 +420,7 @@ class SequenceManager {
   ChunkedIdCounter seq_id_counter_{kNextSeqIdKey, 1, 0};
   ChunkedIdCounter schema_id_counter_{kNextSchemaIdKey, 2, 0};
   ChunkedIdCounter view_id_counter_{kNextViewIdKey, 1, 0};
+  ChunkedIdCounter matview_id_counter_{kNextMatviewIdKey, 1, 0};
   ChunkedIdCounter type_id_counter_{kNextTypeIdKey, 20000, 0};
   ChunkedIdCounter stat_id_counter_{kNextStatIdKey, 1, 0};
   ChunkedIdCounter64 pax_segment_id_counter_{kNextPaxSegmentIdKey, 1, 0};

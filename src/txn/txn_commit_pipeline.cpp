@@ -982,6 +982,17 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       }
     }
 
+    // Stage coalesced Continuous Aggregate dirty-bucket markers into `cf_sys`
+    // under the active per-txn `SavePoint` strictly BEFORE SSI validation so
+    // any SSI conflict rolls back the `cagg_dirty:` puts automatically.
+    const std::vector<CaggDirtyEntry> cagg_dirty =
+        r->txn->cagg_dirty_tracker_.BuildMergedEntries();
+    for (const CaggDirtyEntry& e : cagg_dirty) {
+      merged_batch.PutSys(
+          KeyCodec::EncodeCaggDirtyKey(e.cagg_id, candidate_ts),
+          KeyCodec::EncodeCaggDirtyValue(e.min_ts, e.max_ts, e.full_resync));
+    }
+
     SsiPreparedCommit ssi_prepared;
     if (track_ssi) {
       if (Status ssi_st = ssi_manager_->ValidateCommit(

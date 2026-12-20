@@ -292,6 +292,7 @@ Status Transaction::CommitStatement() {
     return st;
   }
   pax_write_buffer_.CommitStatement();
+  cagg_dirty_tracker_.CommitStatement();
   if (lock_manager_) {
     lock_manager_->CommitStatement(txn_id_);
   }
@@ -302,6 +303,7 @@ void Transaction::RollbackStatement() {
   write_buffer_.RollbackStatement();
   std::vector<std::string> orphan_pax_paths;
   pax_write_buffer_.RollbackStatement(&orphan_pax_paths);
+  cagg_dirty_tracker_.RollbackStatement();
   if (lock_manager_) {
     lock_manager_->RollbackStatement(txn_id_);
   }
@@ -324,6 +326,7 @@ void Transaction::Savepoint(std::string name) {
   write_buffer_.Savepoint(std::move(name));
   ddl_journal_.PushSavepoint();
   pax_write_buffer_.PushSavepoint();
+  cagg_dirty_tracker_.PushSavepoint();
   if (lock_manager_) {
     lock_manager_->Savepoint(txn_id_);
   }
@@ -339,6 +342,7 @@ Status Transaction::RollbackToSavepoint(std::string_view name) {
   if (sp_idx.has_value()) {
     ddl_journal_.RollbackToSavepoint(*sp_idx, &orphan_pax_paths);
     pax_write_buffer_.RollbackToSavepoint(*sp_idx, &orphan_pax_paths);
+    cagg_dirty_tracker_.RollbackToSavepoint(*sp_idx);
   }
   if (lock_manager_ && sp_idx.has_value()) {
     lock_manager_->RollbackToSavepoint(txn_id_, *sp_idx);
@@ -359,6 +363,7 @@ Status Transaction::ReleaseSavepoint(std::string_view name) {
   if (sp_idx.has_value()) {
     ddl_journal_.ReleaseSavepoint(*sp_idx);
     pax_write_buffer_.ReleaseSavepoint(*sp_idx);
+    cagg_dirty_tracker_.ReleaseSavepoint(*sp_idx);
   }
   if (lock_manager_ && sp_idx.has_value()) {
     lock_manager_->ReleaseSavepoint(txn_id_, *sp_idx);
