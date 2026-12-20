@@ -86,6 +86,10 @@ _SPATIAL_SUITES: tuple[tuple[str, str], ...] = (
     ("spatial_htap", "rocksql_bench_spatial_htap"),
 )
 
+_COLUMNAR_SUITES: tuple[tuple[str, str], ...] = (
+    ("partition_columnar", "rocksql_bench_partition_columnar"),
+)
+
 _MICRO_SCALE_SETTINGS: dict[str, tuple[str, int]] = {
     "quick": ("0.1s", 3),
     "standard": ("0.5s", 5),
@@ -170,6 +174,8 @@ def _required_binaries_for_suite(suite: str) -> list[str]:
         bins.extend(binary for _, binary in _DOCUMENT_SUITES)
     if suite == "spatial":
         bins.extend(binary for _, binary in _SPATIAL_SUITES)
+    if suite == "columnar":
+        bins.extend(binary for _, binary in _COLUMNAR_SUITES)
     if suite in ("macro", "all"):
         bins.append("rocksql_bench_macro")
     if suite in ("wire", "all"):
@@ -763,6 +769,18 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                         suites=_SPATIAL_SUITES,
                     )
                 )
+            if args.suite == "columnar":
+                all_benchmarks.extend(
+                    _run_micro_suite(
+                        build_dir=build_dir,
+                        scale=args.scale,
+                        filter_regex=filter_regex,
+                        repeat=args.repeat,
+                        scratch_dir=scratch_dir,
+                        guardrails=guardrails,
+                        suites=_COLUMNAR_SUITES,
+                    )
+                )
 
             if args.suite in ("macro", "all"):
                 all_benchmarks.extend(
@@ -1095,7 +1113,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument(
         "--suite",
-        choices=("micro", "document", "spatial", "macro", "wire", "all"),
+        choices=("micro", "document", "spatial", "columnar", "macro", "wire", "all"),
         default="all",
         help="Benchmark layer(s) to run (default: all)",
     )

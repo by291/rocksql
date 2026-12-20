@@ -1196,6 +1196,19 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   target_compile_options(rocksql_bench_spatial_htap PRIVATE -Wall -Wextra -Wpedantic)
 
   # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Declarative Partitioning & Three-Mode Columnar Storage
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_partition_columnar
+    benchmarks/micro/bench_partition_columnar_modes.cpp
+  )
+  target_link_libraries(rocksql_bench_partition_columnar
+    PRIVATE
+      rocksql_server
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_partition_columnar PRIVATE -Wall -Wextra -Wpedantic)
+
+  # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner
   # ---------------------------------------------------------------------------
   add_executable(rocksql_bench_macro
@@ -1228,6 +1241,7 @@ if(ROCKSQL_BUILD_BENCHMARKS)
     rocksql_bench_graph_csr
     rocksql_bench_document_db
     rocksql_bench_spatial_htap
+    rocksql_bench_partition_columnar
     rocksql_bench_macro
   )
 endif()
