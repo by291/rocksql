@@ -560,6 +560,7 @@ add_library(rocksql_frontend STATIC
   src/optimizer/rewrites/predicate_pushdown.cpp
   src/optimizer/rewrites/runtime_filter_pushdown.cpp
   src/optimizer/rewrites/subquery_extract.cpp
+  src/optimizer/rewrites/time_bucket_pushdown.cpp
   src/optimizer/cbo/cost_model_logical.cpp
   src/optimizer/cbo/cost_model_physical.cpp
   src/optimizer/cbo/join_hypergraph.cpp

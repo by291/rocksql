@@ -204,5 +204,133 @@ TEST(TimeSeriesFunctionsTest, DateBinAndTimeBucketAllOverloadsAndNamedArgs) {
   EXPECT_EQ(sp_bad.status().sql_state(), SqlState::SYNTAX_ERROR);
 }
 
+TEST(TimeBucketPushdownTest, PartitionPruningJoinHavingCalendarOffsetAndDst) {
+  TimeSeriesFuncEnv env("bucket_pushdown");
+
+  ASSERT_TRUE(env.session
+                  ->Execute(
+                      "CREATE TABLE metrics ("
+                      "  ts TIMESTAMPTZ NOT NULL,"
+                      "  dev INT NOT NULL,"
+                      "  val DOUBLE PRECISION"
+                      ") PARTITION BY RANGE (ts)")
+                  .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE metrics_2026_01 PARTITION OF metrics "
+              "FOR VALUES FROM ('2026-01-01 00:00:00+00') TO ('2026-02-01 "
+              "00:00:00+00')")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE metrics_2026_02 PARTITION OF metrics "
+              "FOR VALUES FROM ('2026-02-01 00:00:00+00') TO ('2026-03-01 "
+              "00:00:00+00')")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE metrics_2026_03 PARTITION OF metrics "
+              "FOR VALUES FROM ('2026-03-01 00:00:00+00') TO ('2026-04-01 "
+              "00:00:00+00')")
+          .ok());
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO metrics VALUES "
+              "('2026-01-15 10:05:00+00', 1, 10.0),"
+              "('2026-02-15 10:05:00+00', 1, 20.0),"
+              "('2026-03-01 12:00:00+00', 1, 30.0),"
+              "('2026-03-08 15:00:00+00', 2, 40.0),"
+              "('2026-03-20 10:05:00+00', 2, 50.0)")
+          .ok());
+
+  // 1. Single-table range query prunes 2/3 partitions via derived `ts >= ...`
+  //    and `ts < ...` bounds!
+  auto exp1 = env.session->Execute(
+      "EXPLAIN SELECT count(*) FROM metrics "
+      "WHERE time_bucket('15 minutes', ts) >= '2026-02-01 00:00:00+00' "
+      "AND time_bucket('15 minutes', ts) < '2026-03-01 00:00:00+00'");
+  ASSERT_TRUE(exp1.ok()) << exp1.status().message();
+  std::string exp1_text;
+  for (const auto& r : exp1.value()[0].rows) {
+    exp1_text += r[0].GetText() + "\n";
+  }
+  EXPECT_NE(exp1_text.find("metrics_2026_02"), std::string::npos) << exp1_text;
+  EXPECT_EQ(exp1_text.find("metrics_2026_01"), std::string::npos) << exp1_text;
+  EXPECT_EQ(exp1_text.find("metrics_2026_03"), std::string::npos) << exp1_text;
+
+  auto q1 = env.session->Execute(
+      "SELECT count(*) FROM metrics "
+      "WHERE time_bucket('15 minutes', ts) >= '2026-02-01 00:00:00+00' "
+      "AND time_bucket('15 minutes', ts) < '2026-03-01 00:00:00+00'");
+  ASSERT_TRUE(q1.ok()) << q1.status().message();
+  EXPECT_EQ(q1.value()[0].rows[0][0].GetInt8(), 1);
+
+  // 2. Unaligned exact `=` folds to empty result cleanly.
+  auto q_unaligned = env.session->Execute(
+      "SELECT count(*) FROM metrics "
+      "WHERE time_bucket('1 hour', ts) = '2026-02-15 10:15:00+00'");
+  ASSERT_TRUE(q_unaligned.ok()) << q_unaligned.status().message();
+  EXPECT_EQ(q_unaligned.value()[0].rows[0][0].GetInt8(), 0);
+
+  // 3. Calendar month + 30-day offset: bucket 0 is 2026-01-31..2026-03-03,
+  //    so `2026-03-01 12:00:00+00` MUST NOT be falsely pruned!
+  auto q_cal_off = env.session->Execute(
+      "SELECT val FROM metrics "
+      "WHERE time_bucket('1 month', ts, \"offset\" => '30 days') = "
+      "'2026-01-31 00:00:00+00' ORDER BY val");
+  ASSERT_TRUE(q_cal_off.ok()) << q_cal_off.status().message();
+  ASSERT_EQ(q_cal_off.value()[0].rows.size(), 2u);
+  EXPECT_DOUBLE_EQ(q_cal_off.value()[0].rows[0][0].GetFloat8(), 20.0);
+  EXPECT_DOUBLE_EQ(q_cal_off.value()[0].rows[1][0].GetFloat8(), 30.0);
+
+  // 4. DST named timezone (`America/New_York`) across spring-forward day
+  //    (2026-03-08 00:00 EST = 2026-03-08 05:00 UTC) preserves matching rows.
+  auto q_dst = env.session->Execute(
+      "SELECT val FROM metrics "
+      "WHERE time_bucket('1 day', ts, 'America/New_York') = "
+      "'2026-03-08 05:00:00+00'");
+  ASSERT_TRUE(q_dst.ok()) << q_dst.status().message();
+  ASSERT_EQ(q_dst.value()[0].rows.size(), 1u);
+  EXPECT_DOUBLE_EQ(q_dst.value()[0].rows[0][0].GetFloat8(), 40.0);
+
+  // 5. JOIN + HAVING pushdown: derived bounds push past JOIN and HAVING.
+  ASSERT_TRUE(
+      env.session
+          ->Execute("CREATE TABLE devs (id INT PRIMARY KEY, name TEXT)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute("INSERT INTO devs VALUES (1, 'd1'), (2, 'd2')")
+          .ok());
+
+  auto q_join = env.session->Execute(
+      "SELECT d.name, count(*) FROM metrics m JOIN devs d ON m.dev = d.id "
+      "WHERE date_bin('1 hour', m.ts, '2026-01-01 00:00:00+00') = "
+      "'2026-03-20 10:00:00+00' GROUP BY d.name");
+  ASSERT_TRUE(q_join.ok()) << q_join.status().message();
+  ASSERT_EQ(q_join.value()[0].rows.size(), 1u);
+  EXPECT_EQ(q_join.value()[0].rows[0][0].GetText(), "d2");
+  EXPECT_EQ(q_join.value()[0].rows[0][1].GetInt8(), 1);
+
+  auto exp_having = env.session->Execute(
+      "EXPLAIN SELECT time_bucket('1 hour', ts) AS b, count(*) "
+      "FROM metrics GROUP BY b "
+      "HAVING time_bucket('1 hour', ts) >= '2026-03-01 00:00:00+00'");
+  ASSERT_TRUE(exp_having.ok()) << exp_having.status().message();
+  std::string exp_h_text;
+  for (const auto& r : exp_having.value()[0].rows) {
+    exp_h_text += r[0].GetText() + "\n";
+  }
+  EXPECT_NE(exp_h_text.find("metrics_2026_03"), std::string::npos)
+      << exp_h_text;
+  EXPECT_EQ(exp_h_text.find("metrics_2026_01"), std::string::npos)
+      << exp_h_text;
+}
+
 }  // namespace
 }  // namespace rocksql

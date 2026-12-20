@@ -57,6 +57,7 @@
 #include "optimizer/rewrites/outer_join_simplify.hpp"
 #include "optimizer/rewrites/partition_pruning.hpp"
 #include "optimizer/rewrites/partitioned_topn.hpp"
+#include "optimizer/rewrites/time_bucket_pushdown.hpp"
 
 namespace rocksql {
 namespace {
@@ -229,6 +230,25 @@ std::unique_ptr<LogicalPlanNode> RunStage2RewriteIteration(
     if (plan == nullptr) {
       RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
                KV("pass", "outer_join_simplification"));
+      return nullptr;
+    }
+    if (pass_changed) {
+      iter_changed = true;
+      feat_dirty = true;
+    }
+  }
+
+  // Pass 2.15: Monotonic `time_bucket` / `date_bin` range derivation. Runs
+  // strictly BEFORE `PushDownPredicatesInPlan` and gated on `has_filter` (so
+  // single-table `Filter(Get)`, joins, `UNION ALL` views, and pushed `HAVING`
+  // filters all receive pure fault-free `col >= ... AND col < ...` bounds
+  // that trigger Partition Pruning and PAX ZoneMap pruning cleanly).
+  if (ensure_feat().has_filter) {
+    bool pass_changed = false;
+    plan = DeriveTimeBucketRangeConjuncts(std::move(plan), &pass_changed);
+    if (plan == nullptr) {
+      RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+               KV("pass", "time_bucket_pushdown"));
       return nullptr;
     }
     if (pass_changed) {
