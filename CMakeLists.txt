@@ -151,6 +151,7 @@ add_library(rocksql_common STATIC
   src/common/types/jsonpath_parser.cpp
   src/common/types/sql_json_convert.cpp
   src/common/types/str_tree.cpp
+  src/common/types/time_bucket_math.cpp
   src/common/types/timezone.cpp
   src/common/types/type.cpp
   src/common/types/value.cpp
@@ -811,6 +812,7 @@ if(BUILD_TESTING)
     tests/unit/partition_parser_test.cpp
     tests/unit/partition_binder_test.cpp
     tests/unit/partition_pruning_test.cpp
+    tests/unit/time_bucket_math_test.cpp
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE

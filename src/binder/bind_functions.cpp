@@ -212,6 +212,12 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
   // arity errors surface ahead of bogus argument binding errors. Empty `()`
   // falls through to `resolve` with zero bound arguments so specialized forms
   // (`ROW()`, `struct_pack()`) retain their exact PostgreSQL diagnostics.
+  if (!fc.arg_names.empty() && !fn.accepts_named_args) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "named arguments are not supported for function {}", fc.func_name);
+  }
+
   const size_t nargs = fc.args.size();
   if (nargs > 0 && (nargs < fn.min_args || nargs > fn.max_args)) {
     std::string expected_str = (fn.min_args == fn.max_args)
@@ -268,6 +274,33 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
     return st;
   }
 
+  // Canonicalize named/reordered arguments into positional evaluation slots
+  // when the resolver returned an explicit permutation.
+  if (!resolved.arg_permutation.empty()) {
+    if (resolved.arg_permutation.size() != bound_args.size()) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "ScalarFunction '{}' returned invalid arg_permutation length",
+          fn.name);
+    }
+
+    std::vector<std::unique_ptr<BoundExpr>> reordered(bound_args.size());
+    std::vector<bool> used(bound_args.size(), false);
+    for (size_t i = 0; i < resolved.arg_permutation.size(); ++i) {
+      const size_t src = resolved.arg_permutation[i];
+      if (src >= bound_args.size() || used[src]) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "ScalarFunction '{}' returned out-of-range or duplicate "
+            "arg_permutation index",
+            fn.name);
+      }
+      used[src] = true;
+      reordered[i] = std::move(bound_args[src]);
+    }
+    bound_args = std::move(reordered);
+  }
+
   const ScalarFunction* target_fn = &fn;
   if (resolved.redirect_scalar.has_value()) {
     target_fn =
@@ -299,6 +332,13 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
 Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
     const AggregateFunction& agg_fn, const ast::FuncCallExpr& fc,
     const BindContext& ctx, const LogicalType& expected_type) {
+  if (!fc.arg_names.empty()) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "named arguments are not supported for aggregate function {}",
+        fc.func_name);
+  }
+
   if (fc.agg_star) {
     if (!agg_fn.allow_star || !fc.args.empty()) {
       return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
@@ -387,6 +427,11 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
 
 Result<std::unique_ptr<BoundExpr>> BindNullIf(const ast::FuncCallExpr& fc,
                                               const BindContext& ctx) {
+  if (!fc.arg_names.empty()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "named arguments are not supported for function nullif");
+  }
   if (fc.args.size() != 2) {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function nullif requires exactly 2 arguments");
@@ -1001,6 +1046,12 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(
   // Tier 0: Window function calls (`func(...) OVER (...)`), plus dedicated
   // window functions called without `OVER` (`42P20`).
   if (fc.over != nullptr) {
+    if (!fc.arg_names.empty()) {
+      return Status::Errorf(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "named arguments are not supported for window function {}",
+          fc.func_name);
+    }
     return BindWindowCall(fc, ctx, expected_type);
   }
   if (LookupDedicatedWindowFunc(fc.func_name).has_value()) {

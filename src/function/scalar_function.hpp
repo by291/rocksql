@@ -126,6 +126,11 @@ struct ScalarFunction {
   // evaluate to SQL `NULL` (never `TRUE`, `FALSE`, or a non-NULL value).
   // Used by Outer Join Simplification's 3VL null-rejection analyzer.
   bool is_strict = false;
+
+  // Opt-in flag allowing PostgreSQL named-argument syntax (`name => expr` /
+  // `name := expr`) for this scalar function. Functions leaving this `false`
+  // reject named arguments cleanly at bind time with `0A000`.
+  bool accepts_named_args = false;
 };
 
 }  // namespace rocksql

@@ -148,6 +148,14 @@ struct FunctionBindResult {
   // must have the same length as `input.args`).
   std::vector<BoundArgAction> arg_actions;
 
+  // Optional canonical argument reordering applied by `Binder` AFTER
+  // `arg_actions` (empty = identity). When non-empty, its length MUST equal
+  // `input.args.size()` and `new_args[i]` is taken from
+  // `old_args[arg_permutation[i]]`, letting functions with named arguments
+  // (`time_bucket`, `date_bin`, etc.) normalize arguments into canonical
+  // positional slots before `ExpressionExecutor` evaluation and optimization.
+  std::vector<size_t> arg_permutation;
+
   // Optional canonical scalar function name in `FunctionRegistry` to construct
   // the `BoundScalarFuncExpr` against instead of `self` (e.g., `struct_pack`
   // -> `__make_struct`, `__struct_field_by_name` -> `__struct_field`).

@@ -1211,40 +1211,44 @@ Result<std::unique_ptr<ast::Expr>> ParseFuncCall(const PgQuery__FuncCall& fc) {
     }
     args.reserve(raw_args.size());
     bool saw_named = false;
-    bool saw_positional = false;
+
     for (const PgQuery__Node* a_node : raw_args) {
       if (a_node != nullptr &&
           a_node->node_case == PG_QUERY__NODE__NODE_NAMED_ARG_EXPR &&
           a_node->named_arg_expr != nullptr) {
-        if (func_name != "struct_pack") {
-          return Unsupported("named function arguments");
-        }
         saw_named = true;
         const std::string_view aname = PbStr(a_node->named_arg_expr->name);
         if (aname.empty()) {
           return Status::Error(SqlState::SYNTAX_ERROR,
-                               "struct_pack field name cannot be empty");
+                               "named argument name cannot be empty");
         }
+
         auto a_res = ParseExpr(a_node->named_arg_expr->arg);
-        if (!a_res.ok())
+        if (!a_res.ok()) {
           return a_res.status();
+        }
         args.push_back(std::move(a_res.value()));
         arg_names.emplace_back(aname);
       } else {
-        saw_positional = true;
+        // PostgreSQL grammar forbids positional arguments after any named
+        // argument (`foo(a => 1, 2)` is a syntax error).
+        if (saw_named) {
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               "positional argument cannot follow named "
+                               "argument");
+        }
+
         auto a_res = ParseExpr(a_node);
-        if (!a_res.ok())
+        if (!a_res.ok()) {
           return a_res.status();
+        }
         args.push_back(std::move(a_res.value()));
         arg_names.emplace_back();
       }
     }
+
     if (!saw_named) {
       arg_names.clear();
-    } else if (saw_positional) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "struct_pack cannot mix named and positional arguments");
     }
   }
 

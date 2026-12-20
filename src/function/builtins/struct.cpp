@@ -379,6 +379,7 @@ void RegisterStructBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintStructPack,
       .resolve = &ResolveStructPack,
       .eval = &EvalMakeStruct,
+      .accepts_named_args = true,
   });
 
   registry.RegisterScalar(ScalarFunction{
