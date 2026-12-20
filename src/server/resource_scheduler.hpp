@@ -62,6 +62,7 @@ struct ResourceSchedulerSnapshot {
   bool auto_analyze_thread_running = false;
   bool partition_maintenance_thread_running = false;
   bool append_only_maintenance_thread_running = false;
+  bool cagg_refresh_thread_running = false;
 };
 
 class ResourceScheduler {
@@ -88,7 +89,8 @@ class ResourceScheduler {
                         std::function<void()> auto_analyze_tick_fn,
                         std::function<void()> health_tick_fn = {},
                         std::function<void()> partition_maint_tick_fn = {},
-                        std::function<void()> append_only_maint_tick_fn = {});
+                        std::function<void()> append_only_maint_tick_fn = {},
+                        std::function<void()> cagg_refresh_tick_fn = {});
 
   // Executes `fn` serialized against periodic background GC sweeps under
   // `gc_run_mu_`.
@@ -122,6 +124,14 @@ class ResourceScheduler {
     return std::forward<Fn>(fn)();
   }
 
+  // Executes `fn` serialized against periodic background Continuous Aggregate
+  // refresh passes under `cagg_refresh_run_mu_`.
+  template <typename Fn>
+  decltype(auto) RunCaggRefreshSerialized(Fn&& fn) {
+    std::lock_guard<std::mutex> lock(cagg_refresh_run_mu_);
+    return std::forward<Fn>(fn)();
+  }
+
   // Synchronously triggers the registered GC callback once under `gc_run_mu_`.
   void RunGcNow();
 
@@ -139,6 +149,16 @@ class ResourceScheduler {
   // once under `append_only_maint_run_mu_`, dispatched onto
   // `CooperativeScheduler` at `WorkloadTier::L2_OLAP`.
   void RunAppendOnlyMaintenanceNow();
+
+  // Synchronously triggers the registered Continuous Aggregate refresh
+  // callback once under `cagg_refresh_run_mu_`, dispatched onto
+  // `CooperativeScheduler` at `WorkloadTier::L2_OLAP`.
+  void RunCaggRefreshNow();
+
+  // Live-updates the background Continuous Aggregate refresh polling cadence
+  // (`0` pauses background polling; `> 0` wakes or lazily starts
+  // `cagg_refresh_thread_`).
+  void SetCaggRefreshIntervalMs(uint64_t interval_ms);
 
   // Live-updates the shared `CooperativeScheduler` limits and stored policy
   // snapshot (used when `PgServer::Start()` applies explicit non-zero
@@ -168,6 +188,10 @@ class ResourceScheduler {
       const noexcept {
     return &append_only_maint_stop_;
   }
+  [[nodiscard]] const std::atomic<bool>* cagg_refresh_stop_flag()
+      const noexcept {
+    return &cagg_refresh_stop_;
+  }
 
   [[nodiscard]] ResourceSchedulerSnapshot GetSnapshot() const noexcept;
 
@@ -177,12 +201,14 @@ class ResourceScheduler {
   void HealthLoop();
   void PartitionMaintenanceLoop();
   void AppendOnlyMaintenanceLoop();
+  void CaggRefreshLoop();
 
   void StopGcThread();
   void StopAutoAnalyzeThread();
   void StopHealthThread();
   void StopPartitionMaintenanceThread();
   void StopAppendOnlyMaintenanceThread();
+  void StopCaggRefreshThread();
 
   DbConfig config_;
 
@@ -242,6 +268,18 @@ class ResourceScheduler {
   std::function<void()> append_only_maint_tick_fn_;
   std::thread append_only_maint_thread_;
   std::atomic<bool> append_only_maint_thread_running_{false};
+
+  // Background `ContinuousAggManager` refresh loop synchronization, live
+  // interval override (`rocksql.cagg_refresh_interval_ms`), & stop flag.
+  std::mutex cagg_refresh_cv_mu_;
+  std::condition_variable cagg_refresh_cv_;
+  std::atomic<bool> cagg_refresh_stop_{false};
+  std::atomic<uint64_t> cagg_refresh_interval_ms_{0};
+  uint64_t cagg_refresh_interval_gen_ = 0;
+  std::mutex cagg_refresh_run_mu_;
+  std::function<void()> cagg_refresh_tick_fn_;
+  std::thread cagg_refresh_thread_;
+  std::atomic<bool> cagg_refresh_thread_running_{false};
 };
 
 }  // namespace rocksql

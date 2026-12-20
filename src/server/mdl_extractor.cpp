@@ -218,6 +218,73 @@ class MdlCollector {
         return;
       }
 
+      case ast::StmtKind::CREATE_MATERIALIZED_VIEW: {
+        const auto& s = static_cast<const ast::CreateMaterializedViewStmt&>(stmt);
+        const std::string target_schema = ResolveCreationSchema(s.schema_name);
+        AddSchemaTarget(target_schema, RowLockMode::SHARE);
+        AddSchemaTarget(Catalog::kInternalSchemaName, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  target_schema, s.mv_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        if (s.query != nullptr) {
+          CteNameSet empty_ctes;
+          WalkSelect(*s.query, empty_ctes);
+        }
+        return;
+      }
+
+      case ast::StmtKind::REFRESH_MATERIALIZED_VIEW: {
+        const auto& s =
+            static_cast<const ast::RefreshMaterializedViewStmt&>(stmt);
+        const std::string target_schema =
+            ResolveLookupSchema(s.schema_name, s.mv_name);
+        AddSchemaTarget(target_schema, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  target_schema, s.mv_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        return;
+      }
+
+      case ast::StmtKind::ALTER_MATERIALIZED_VIEW: {
+        const auto& s = static_cast<const ast::AlterMaterializedViewStmt&>(stmt);
+        const std::string target_schema =
+            ResolveLookupSchema(s.schema_name, s.mv_name);
+        AddSchemaTarget(target_schema, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  target_schema, s.mv_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        return;
+      }
+
+      case ast::StmtKind::RENAME_MATERIALIZED_VIEW: {
+        const auto& s =
+            static_cast<const ast::RenameMaterializedViewStmt&>(stmt);
+        const std::string target_schema =
+            ResolveLookupSchema(s.schema_name, s.mv_name);
+        AddSchemaTarget(target_schema, RowLockMode::SHARE);
+        AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                  target_schema, s.mv_name, RowLockMode::EXCLUSIVE,
+                  /*check_virtual_unqualified=*/false);
+        if (!s.new_name.empty()) {
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    target_schema, s.new_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
+      case ast::StmtKind::DROP_MATERIALIZED_VIEW: {
+        const auto& s = static_cast<const ast::DropMaterializedViewStmt&>(stmt);
+        for (const ast::TableRef& ref : s.targets) {
+          const std::string target_schema =
+              ResolveLookupSchema(ref.schema_name, ref.table_name);
+          AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                    target_schema, ref.table_name, RowLockMode::EXCLUSIVE,
+                    /*check_virtual_unqualified=*/false);
+        }
+        return;
+      }
+
       case ast::StmtKind::CREATE_TABLE: {
         const auto& s = static_cast<const ast::CreateTableStmt&>(stmt);
         const std::string target_schema = ResolveCreationSchema(s.schema_name);

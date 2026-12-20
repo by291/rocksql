@@ -1514,8 +1514,10 @@ Status ExecuteDetachPartitionInTxn(const TableCatalogEntry& parent,
   txn->ddl_journal().RecordTableEpochMutation(
       parent.table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
       /*topology_mutated=*/true, /*storage_gen_mutated=*/false);
-  detail::RecordCaggDirtyPartitionBound(txn, catalog, parent,
-                                        child->partition_bound);
+  // Intentionally do NOT emit a CAGG dirty marker on `DETACH PARTITION`:
+  // archival partition detachment preserves already-materialized rollups in
+  // `pg_rocksql_internal.__cagg_<mv_id>` (operators wanting to recompute a
+  // detached range can invoke `rocksql_refresh_continuous_aggregate`).
   return Status::Ok();
 }
 

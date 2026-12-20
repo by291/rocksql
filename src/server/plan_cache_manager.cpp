@@ -579,6 +579,12 @@ class AstDependencyCollector {
     }
   }
 
+  void AddMatviewId(uint32_t matview_id) {
+    if (matview_id != 0) {
+      matview_ids_.insert(matview_id);
+    }
+  }
+
   void SetRequireExactDdlEpoch() noexcept { require_exact_ddl_epoch_ = true; }
 
   // Expands transitive FK parents and children for a DML target table so
@@ -661,9 +667,38 @@ class AstDependencyCollector {
           view_queue.push_back(dep_vid);
         }
       }
+      for (uint32_t dep_mvid : v.dep_matview_ids) {
+        matview_ids_.insert(dep_mvid);
+      }
       if (!v.dep_type_ids.empty()) {
         require_exact_ddl_epoch_ = true;
       }
+    }
+
+    // Expand every referenced Continuous Aggregate into its source and hidden
+    // backing tables (including partitioned child topologies) so DDL,
+    // partition additions, or refresh watermark advances invalidate cleanly.
+    for (uint32_t mvid : matview_ids_) {
+      auto mv_res = cat_.GetMaterializedViewById(mvid);
+      if (!mv_res.ok() || mv_res.value() == nullptr) {
+        continue;
+      }
+      const MaterializedViewCatalogEntry& mv = *mv_res.value();
+      auto add_with_children = [&](uint32_t tid) {
+        if (tid == 0) {
+          return;
+        }
+        table_ids_.insert(tid);
+        if (auto t_res = cat_.GetTableById(tid);
+            t_res.ok() && t_res.value() != nullptr &&
+            t_res.value()->IsPartitionedParent()) {
+          for (uint32_t cid : cat_.GetChildPartitionIds(tid)) {
+            table_ids_.insert(cid);
+          }
+        }
+      };
+      add_with_children(mv.source_table_id);
+      add_with_children(mv.backing_table_id);
     }
 
     PlanDependencySet deps;
@@ -680,8 +715,10 @@ class AstDependencyCollector {
         const uint64_t replica_epoch = cat_.GetTableReplicaEpoch(tid);
         const uint64_t topology_epoch = cat_.GetTableTopologyEpoch(tid);
         const uint64_t storage_gen_epoch = cat_.GetTableStorageGenEpoch(tid);
+        const uint64_t cagg_epoch = cat_.GetTableCaggEpoch(tid);
         deps.tables.push_back(TableEpochDep{tid, schema_epoch, replica_epoch,
-                                            topology_epoch, storage_gen_epoch});
+                                            topology_epoch, storage_gen_epoch,
+                                            cagg_epoch});
       }
     }
     std::sort(deps.tables.begin(), deps.tables.end(),
@@ -699,6 +736,19 @@ class AstDependencyCollector {
     std::sort(deps.views.begin(), deps.views.end(),
               [](const ViewEpochDep& a, const ViewEpochDep& b) {
                 return a.view_id < b.view_id;
+              });
+
+    deps.matviews.reserve(matview_ids_.size());
+    for (uint32_t mvid : matview_ids_) {
+      const MatviewEpochState epochs = cat_.GetMatviewEpochs(mvid);
+      if (epochs.schema_epoch != 0) {
+        deps.matviews.push_back(MatviewEpochDep{mvid, epochs.schema_epoch,
+                                                epochs.watermark_epoch});
+      }
+    }
+    std::sort(deps.matviews.begin(), deps.matviews.end(),
+              [](const MatviewEpochDep& a, const MatviewEpochDep& b) {
+                return a.matview_id < b.matview_id;
               });
 
     deps.unqualified_names = std::move(unqualified_names_);
@@ -736,6 +786,10 @@ class AstDependencyCollector {
                      rel.view != nullptr) {
             udep.resolved_id = rel.view->view_id;
             view_ids_.insert(rel.view->view_id);
+          } else if (rel.kind == ResolvedRelationKind::MATVIEW &&
+                     rel.matview != nullptr) {
+            udep.resolved_id = rel.matview->matview_id;
+            matview_ids_.insert(rel.matview->matview_id);
           } else if (rel.kind == ResolvedRelationKind::SEQUENCE &&
                      rel.sequence.has_value()) {
             udep.resolved_id = rel.sequence->seq_id;
@@ -757,6 +811,9 @@ class AstDependencyCollector {
     } else if (auto v_res = cat_.GetView(schema_name, rel_name);
                v_res.ok() && v_res.value() != nullptr) {
       view_ids_.insert(v_res.value()->view_id);
+    } else if (auto mv_res = cat_.GetMaterializedView(schema_name, rel_name);
+               mv_res.ok() && mv_res.value() != nullptr) {
+      matview_ids_.insert(mv_res.value()->matview_id);
     }
   }
 
@@ -966,6 +1023,7 @@ class AstDependencyCollector {
   CatalogView cat_;
   ankerl::unordered_dense::set<uint32_t> table_ids_;
   ankerl::unordered_dense::set<uint32_t> view_ids_;
+  ankerl::unordered_dense::set<uint32_t> matview_ids_;
   ankerl::unordered_dense::set<std::string> seen_unqualified_;
   std::vector<UnqualifiedNameDep> unqualified_names_;
   bool require_exact_ddl_epoch_ = false;
@@ -979,6 +1037,7 @@ uint64_t EstimateDepsBytes(const PlanDependencySet& deps) noexcept {
   uint64_t bytes = sizeof(PlanDependencySet);
   bytes += deps.tables.size() * sizeof(TableEpochDep);
   bytes += deps.views.size() * sizeof(ViewEpochDep);
+  bytes += deps.matviews.size() * sizeof(MatviewEpochDep);
   for (const UnqualifiedNameDep& u : deps.unqualified_names) {
     bytes += sizeof(UnqualifiedNameDep) + u.rel_name.size() +
              u.resolved_schema.size();
@@ -1124,7 +1183,8 @@ bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
         cat.GetTableSchemaEpoch(dep.table_id) != dep.schema_epoch ||
         cat.GetTableReplicaEpoch(dep.table_id) != dep.replica_epoch ||
         cat.GetTableTopologyEpoch(dep.table_id) != dep.topology_epoch ||
-        cat.GetTableStorageGenEpoch(dep.table_id) != dep.storage_gen_epoch) {
+        cat.GetTableStorageGenEpoch(dep.table_id) != dep.storage_gen_epoch ||
+        cat.GetTableCaggEpoch(dep.table_id) != dep.cagg_epoch) {
       return false;
     }
   }
@@ -1132,6 +1192,14 @@ bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
   for (const ViewEpochDep& dep : deps->views) {
     if (dep.schema_epoch == 0 ||
         cat.GetViewSchemaEpoch(dep.view_id) != dep.schema_epoch) {
+      return false;
+    }
+  }
+
+  for (const MatviewEpochDep& dep : deps->matviews) {
+    const MatviewEpochState cur = cat.GetMatviewEpochs(dep.matview_id);
+    if (dep.schema_epoch == 0 || cur.schema_epoch != dep.schema_epoch ||
+        cur.watermark_epoch != dep.watermark_epoch) {
       return false;
     }
   }
@@ -1151,6 +1219,9 @@ bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
       cur_id = rel.table->table_id;
     } else if (rel.kind == ResolvedRelationKind::VIEW && rel.view != nullptr) {
       cur_id = rel.view->view_id;
+    } else if (rel.kind == ResolvedRelationKind::MATVIEW &&
+               rel.matview != nullptr) {
+      cur_id = rel.matview->matview_id;
     } else if (rel.kind == ResolvedRelationKind::SEQUENCE &&
                rel.sequence.has_value()) {
       cur_id = rel.sequence->seq_id;
@@ -1247,6 +1318,9 @@ std::optional<PlanDependencySet> PlanCacheManager::TryBuildMdlDependencySet(
     } else if (auto v_res = cat.GetView(sch, t.name);
                v_res.ok() && v_res.value() != nullptr) {
       collector.AddViewId(v_res.value()->view_id);
+    } else if (auto mv_res = cat.GetMaterializedView(sch, t.name);
+               mv_res.ok() && mv_res.value() != nullptr) {
+      collector.AddMatviewId(mv_res.value()->matview_id);
     } else {
       // Locked relation does not currently exist (e.g., dropped table error
       // path): do not cache MDL targets for missing relations.

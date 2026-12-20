@@ -54,7 +54,8 @@ void ResourceScheduler::StartMaintenance(
     std::function<void()> auto_analyze_tick_fn,
     std::function<void()> health_tick_fn,
     std::function<void()> partition_maint_tick_fn,
-    std::function<void()> append_only_maint_tick_fn) {
+    std::function<void()> append_only_maint_tick_fn,
+    std::function<void()> cagg_refresh_tick_fn) {
   std::lock_guard<std::mutex> lock(lifecycle_mu_);
   if (stopped_ || maintenance_started_) {
     return;
@@ -65,9 +66,12 @@ void ResourceScheduler::StartMaintenance(
   health_tick_fn_ = std::move(health_tick_fn);
   partition_maint_tick_fn_ = std::move(partition_maint_tick_fn);
   append_only_maint_tick_fn_ = std::move(append_only_maint_tick_fn);
+  cagg_refresh_tick_fn_ = std::move(cagg_refresh_tick_fn);
   maintenance_started_ = true;
 
   const ConcurrencyPolicy cur_policy = policy();
+  cagg_refresh_interval_ms_.store(cur_policy.cagg_refresh_interval_ms,
+                                  std::memory_order_release);
   if (cur_policy.gc_interval_ms > 0 && gc_tick_fn_) {
     gc_thread_running_.store(true, std::memory_order_release);
     gc_thread_ = std::thread([this]() { GcLoop(); });
@@ -94,6 +98,11 @@ void ResourceScheduler::StartMaintenance(
     append_only_maint_thread_running_.store(true, std::memory_order_release);
     append_only_maint_thread_ =
         std::thread([this]() { AppendOnlyMaintenanceLoop(); });
+  }
+
+  if (cur_policy.cagg_refresh_interval_ms > 0 && cagg_refresh_tick_fn_) {
+    cagg_refresh_thread_running_.store(true, std::memory_order_release);
+    cagg_refresh_thread_ = std::thread([this]() { CaggRefreshLoop(); });
   }
 }
 
@@ -309,6 +318,92 @@ void ResourceScheduler::RunAppendOnlyMaintenanceNow() {
   }
 }
 
+void ResourceScheduler::RunCaggRefreshNow() {
+  std::unique_lock<std::mutex> lock(cagg_refresh_run_mu_);
+  if (!cagg_refresh_tick_fn_ ||
+      cagg_refresh_stop_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
+    return;
+  }
+
+  struct CaggRefreshCompletion {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  auto completion = std::make_shared<CaggRefreshCompletion>();
+  const uint64_t fair_key = scheduler_->NextFairKey();
+
+  const auto submit_st = scheduler_->TrySubmit(
+      WorkloadTier::L2_OLAP,
+      [this, completion]() {
+        struct DoneGuard {
+          std::shared_ptr<CaggRefreshCompletion> st;
+          ~DoneGuard() noexcept {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->done = true;
+            st->cv.notify_all();
+          }
+        } guard{completion};
+
+        if (!cagg_refresh_stop_.load(std::memory_order_acquire)) {
+          cagg_refresh_tick_fn_();
+        }
+      },
+      fair_key, /*bypass_queue_cap=*/true);
+
+  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+    const bool stopping =
+        cagg_refresh_stop_.load(std::memory_order_acquire) ||
+        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
+    lock.unlock();
+    if (!stopping) {
+      RSQL_LOG_EVERY_N_MS(
+          GOVERNANCE, WARN, 5000, "cagg_refresh_submit_dropped",
+          KV("reason",
+             submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL
+                 ? "queue_full"
+                 : "rejected"));
+    }
+    return;
+  }
+
+  std::unique_lock<std::mutex> lk(completion->mu);
+  while (!completion->done) {
+    lk.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      lk.lock();
+      completion->cv.wait(lk, [&]() { return completion->done; });
+      lk.unlock();
+    }
+    lk.lock();
+  }
+}
+
+void ResourceScheduler::SetCaggRefreshIntervalMs(uint64_t interval_ms) {
+  std::lock_guard<std::mutex> lifecycle_lk(lifecycle_mu_);
+  {
+    std::lock_guard<std::mutex> p_lk(policy_mu_);
+    policy_.cagg_refresh_interval_ms = interval_ms;
+  }
+  {
+    std::lock_guard<std::mutex> cv_lk(cagg_refresh_cv_mu_);
+    cagg_refresh_interval_ms_.store(interval_ms, std::memory_order_release);
+    ++cagg_refresh_interval_gen_;
+  }
+  cagg_refresh_cv_.notify_all();
+
+  if (interval_ms > 0 && maintenance_started_ && !stopped_ &&
+      cagg_refresh_tick_fn_ && !cagg_refresh_thread_.joinable()) {
+    cagg_refresh_thread_running_.store(true, std::memory_order_release);
+    cagg_refresh_thread_ = std::thread([this]() { CaggRefreshLoop(); });
+  }
+}
+
 void ResourceScheduler::ReconfigureLimits(
     const ConcurrencyPolicy& updated_policy) {
   {
@@ -359,16 +454,22 @@ void ResourceScheduler::Stop() {
     std::lock_guard<std::mutex> ao_lock(append_only_maint_cv_mu_);
     append_only_maint_stop_.store(true, std::memory_order_release);
   }
+  {
+    std::lock_guard<std::mutex> cg_lock(cagg_refresh_cv_mu_);
+    cagg_refresh_stop_.store(true, std::memory_order_release);
+  }
   auto_analyze_cv_.notify_all();
   gc_cv_.notify_all();
   health_cv_.notify_all();
   partition_maint_cv_.notify_all();
   append_only_maint_cv_.notify_all();
+  cagg_refresh_cv_.notify_all();
 
   // Join all background maintenance threads strictly BEFORE stopping
   // `scheduler_` so any active `L2_OLAP` task observes its stop flag and
   // completes cleanly before worker threads tear down.
   StopHealthThread();
+  StopCaggRefreshThread();
   StopAppendOnlyMaintenanceThread();
   StopPartitionMaintenanceThread();
   StopAutoAnalyzeThread();
@@ -399,6 +500,8 @@ ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
       partition_maint_thread_running_.load(std::memory_order_acquire);
   snap.append_only_maintenance_thread_running =
       append_only_maint_thread_running_.load(std::memory_order_acquire);
+  snap.cagg_refresh_thread_running =
+      cagg_refresh_thread_running_.load(std::memory_order_acquire);
   return snap;
 }
 
@@ -624,6 +727,71 @@ void ResourceScheduler::StopAppendOnlyMaintenanceThread() {
     append_only_maint_thread_.join();
   }
   append_only_maint_thread_running_.store(false, std::memory_order_release);
+}
+
+void ResourceScheduler::CaggRefreshLoop() {
+  while (true) {
+    bool should_run = false;
+    {
+      std::unique_lock<std::mutex> lock(cagg_refresh_cv_mu_);
+      const uint64_t interval_ms =
+          cagg_refresh_interval_ms_.load(std::memory_order_acquire);
+      const uint64_t seen_gen = cagg_refresh_interval_gen_;
+      if (interval_ms == 0) {
+        cagg_refresh_cv_.wait(lock, [this, seen_gen]() {
+          return cagg_refresh_stop_.load(std::memory_order_acquire) ||
+                 cagg_refresh_interval_gen_ != seen_gen;
+        });
+        if (cagg_refresh_stop_.load(std::memory_order_acquire)) {
+          break;
+        }
+        continue;
+      }
+
+      const auto interval = std::chrono::milliseconds(
+          std::min(interval_ms, kMaxMaintenanceWaitIntervalMs));
+      const bool woke_early =
+          cagg_refresh_cv_.wait_for(lock, interval, [this, seen_gen]() {
+            return cagg_refresh_stop_.load(std::memory_order_acquire) ||
+                   cagg_refresh_interval_gen_ != seen_gen;
+          });
+      if (cagg_refresh_stop_.load(std::memory_order_acquire)) {
+        break;
+      }
+      should_run = !woke_early;
+    }
+
+    if (!should_run) {
+      continue;
+    }
+
+    try {
+      RunCaggRefreshNow();
+    } catch (const std::exception& ex) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "cagg_refresh"),
+               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+    } catch (...) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "cagg_refresh"), KV("msg", "unknown exception"));
+    }
+  }
+
+  cagg_refresh_thread_running_.store(false, std::memory_order_release);
+}
+
+void ResourceScheduler::StopCaggRefreshThread() {
+  {
+    std::lock_guard<std::mutex> lock(cagg_refresh_cv_mu_);
+    cagg_refresh_stop_.store(true, std::memory_order_release);
+  }
+
+  cagg_refresh_cv_.notify_all();
+
+  if (cagg_refresh_thread_.joinable()) {
+    cagg_refresh_thread_.join();
+  }
+  cagg_refresh_thread_running_.store(false, std::memory_order_release);
 }
 
 }  // namespace rocksql

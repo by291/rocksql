@@ -42,17 +42,18 @@ namespace ast {
 struct Statement;
 }  // namespace ast
 
-// Per-table 4-epoch dependency tracked on cached plans and MDL target lists.
+// Per-table 5-epoch dependency tracked on cached plans and MDL target lists.
 // Unrelated table DDL leaves all epochs untouched; replica reloptions, parent
-// partition topology mutations, and `APPEND_ONLY` staging swaps bump their
-// respective isolated epochs so cached plans invalidate without bumping
-// `schema_epoch`.
+// partition topology mutations, `APPEND_ONLY` staging swaps, and dependent
+// Continuous Aggregate lifecycle (`cagg_epoch`) bump their respective isolated
+// epochs so cached plans invalidate without bumping `schema_epoch`.
 struct TableEpochDep {
   uint32_t table_id = 0;
   uint64_t schema_epoch = 0;
   uint64_t replica_epoch = 0;
   uint64_t topology_epoch = 0;
   uint64_t storage_gen_epoch = 0;
+  uint64_t cagg_epoch = 0;
 
   bool operator==(const TableEpochDep&) const = default;
 };
@@ -64,6 +65,19 @@ struct ViewEpochDep {
   uint64_t schema_epoch = 0;
 
   bool operator==(const ViewEpochDep&) const = default;
+};
+
+// Per-Continuous-Aggregate epoch dependency tracked on cached plans and MDL
+// target lists (both direct references and views over materialized views).
+// `watermark_epoch` advances on every incremental refresh so `realtime = on`
+// fusion plans immediately re-bind with the updated watermark `W` without
+// invalidating unrelated queries.
+struct MatviewEpochDep {
+  uint32_t matview_id = 0;
+  uint64_t schema_epoch = 0;
+  uint64_t watermark_epoch = 0;
+
+  bool operator==(const MatviewEpochDep&) const = default;
 };
 
 // Tracks an unqualified relation name referenced by a statement together with
@@ -92,6 +106,7 @@ struct PlanDependencySet {
 
   std::vector<TableEpochDep> tables;
   std::vector<ViewEpochDep> views;
+  std::vector<MatviewEpochDep> matviews;
   std::vector<UnqualifiedNameDep> unqualified_names;
 
   // True when the statement references objects without individual schema

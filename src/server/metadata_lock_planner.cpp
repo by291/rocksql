@@ -57,13 +57,17 @@ void AppendSchemaShareMdlForObjects(std::vector<MdlLockTarget>* targets) {
 }
 
 // Expands every `TABLE` MDL target in `*targets` that currently resolves to a
-// `ViewCatalogEntry` into its transitive `dep_view_ids` and `dep_table_ids`
-// (`SHARE` on `TABLE` + `SHARE` on each schema) so view expansion never races
-// with concurrent `DROP`/`ALTER` on underlying views or base tables.
+// `ViewCatalogEntry` or `MaterializedViewCatalogEntry` into its transitive
+// `dep_view_ids`, `dep_matview_ids`, `dep_table_ids`, and Continuous Aggregate
+// `(source_table, backing_table)` relations (`ACCESS_SHARE` / `SHARE` on
+// `TABLE`) so view / matview expansion never races with concurrent `DROP` /
+// `ALTER` on underlying views, matviews, backing tables, or base tables.
 void ExpandViewReadClosure(const CatalogView& cat,
                            std::vector<MdlLockTarget>* targets) {
   std::unordered_set<uint32_t> visited_vids;
+  std::unordered_set<uint32_t> visited_mvids;
   std::vector<uint32_t> view_queue;
+  std::vector<uint32_t> mv_queue;
 
   for (const MdlLockTarget& t : *targets) {
     if (t.domain != MdlObjectDomain::TABLE || t.name.empty()) {
@@ -75,6 +79,10 @@ void ExpandViewReadClosure(const CatalogView& cat,
     if (auto vres = cat.GetView(sch, t.name);
         vres.ok() && visited_vids.insert(vres.value()->view_id).second) {
       view_queue.push_back(vres.value()->view_id);
+    } else if (auto mvres = cat.GetMaterializedView(sch, t.name);
+               mvres.ok() && mvres.value() != nullptr &&
+               visited_mvids.insert(mvres.value()->matview_id).second) {
+      mv_queue.push_back(mvres.value()->matview_id);
     }
   }
 
@@ -105,20 +113,96 @@ void ExpandViewReadClosure(const CatalogView& cat,
         }
       }
     }
+
+    for (uint32_t dep_mvid : v.dep_matview_ids) {
+      if (visited_mvids.insert(dep_mvid).second) {
+        if (auto mv_res = cat.GetMaterializedViewById(dep_mvid);
+            mv_res.ok() && mv_res.value() != nullptr) {
+          targets->emplace_back(LockResourceKind::RELATION,
+                                mv_res.value()->schema_name,
+                                mv_res.value()->view_name,
+                                RowLockMode::ACCESS_SHARE,
+                                MdlObjectDomain::TABLE);
+          mv_queue.push_back(dep_mvid);
+        }
+      }
+    }
+  }
+
+  // Expand every referenced Continuous Aggregate into `ACCESS_SHARE` on its
+  // source table and its hidden `pg_rocksql_internal.__cagg_<mv_id>` backing
+  // table. `ExpandPartitionReadClosure` immediately after expands all concrete
+  // child partitions of both parents.
+  for (uint32_t mvid : mv_queue) {
+    auto mv_res = cat.GetMaterializedViewById(mvid);
+    if (!mv_res.ok() || mv_res.value() == nullptr) {
+      continue;
+    }
+    const MaterializedViewCatalogEntry& mv = *mv_res.value();
+    if (auto src_res = cat.GetTableById(mv.source_table_id);
+        src_res.ok() && src_res.value() != nullptr) {
+      targets->emplace_back(LockResourceKind::RELATION,
+                            src_res.value()->schema_name,
+                            src_res.value()->table_name,
+                            RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE);
+    }
+    if (auto back_res = cat.GetTableById(mv.backing_table_id);
+        back_res.ok() && back_res.value() != nullptr) {
+      targets->emplace_back(LockResourceKind::RELATION,
+                            back_res.value()->schema_name,
+                            back_res.value()->table_name,
+                            RowLockMode::ACCESS_SHARE, MdlObjectDomain::TABLE);
+    }
   }
 }
 
-// Expands transitive dependent views (via `ListDependentViewsOfTable` and
-// `ListDependentViewsOfView`) for `root_tids` and `root_vids`, appending
-// `TABLE` targets with `dep_mode` (`EXCLUSIVE` for `CASCADE`, `SHARE` for
-// `RESTRICT`).
+// Appends MDL targets for a Continuous Aggregate's hidden backing table (and
+// all of its concrete child partitions) under `backing_mode`.
+void AppendMatviewBackingTableMdl(const CatalogView& cat,
+                                  const MaterializedViewCatalogEntry& mv,
+                                  RowLockMode backing_mode,
+                                  std::vector<MdlLockTarget>* targets) {
+  auto back_res = cat.GetTableById(mv.backing_table_id);
+  if (!back_res.ok() || back_res.value() == nullptr) {
+    return;
+  }
+  const TableCatalogEntry& back = *back_res.value();
+  targets->emplace_back(LockResourceKind::RELATION, back.schema_name,
+                        back.table_name, backing_mode, MdlObjectDomain::TABLE);
+  if (back.IsPartitionedParent()) {
+    for (uint32_t cid : cat.GetChildPartitionIds(back.table_id)) {
+      if (auto c_res = cat.GetTableById(cid);
+          c_res.ok() && c_res.value() != nullptr) {
+        targets->emplace_back(LockResourceKind::RELATION,
+                              c_res.value()->schema_name,
+                              c_res.value()->table_name, backing_mode,
+                              MdlObjectDomain::TABLE);
+      }
+    }
+  }
+}
+
+// Expands transitive dependent views and Continuous Aggregates (via
+// `ListDependentViewsOfTable`, `ListDependentMatviewsOfTable`,
+// `ListDependentViewsOfMatview`, and `ListDependentViewsOfView`) for
+// `root_tids`, `root_vids`, and `root_mvids`, appending `TABLE` targets with
+// `dep_mode` (`EXCLUSIVE` for `CASCADE`, `SHARE` for `RESTRICT`).
 void ExpandDependentViewsClosure(const CatalogView& cat,
                                  const std::vector<uint32_t>& root_tids,
                                  const std::vector<uint32_t>& root_vids,
                                  RowLockMode dep_mode,
-                                 std::vector<MdlLockTarget>* targets) {
+                                 std::vector<MdlLockTarget>* targets,
+                                 const std::vector<uint32_t>& root_mvids = {}) {
   std::unordered_set<uint32_t> visited_vids;
+  std::unordered_set<uint32_t> visited_mvids;
   std::vector<uint32_t> queue;
+  std::vector<uint32_t> mv_ids;
+
+  for (uint32_t mvid : root_mvids) {
+    if (visited_mvids.insert(mvid).second) {
+      mv_ids.push_back(mvid);
+    }
+  }
 
   for (uint32_t tid : root_tids) {
     for (const auto& dep_v : cat.ListDependentViewsOfTable(tid)) {
@@ -129,7 +213,33 @@ void ExpandDependentViewsClosure(const CatalogView& cat,
         queue.push_back(dep_v->view_id);
       }
     }
+    for (const auto& dep_mv : cat.ListDependentMatviewsOfTable(tid)) {
+      if (dep_mv != nullptr &&
+          visited_mvids.insert(dep_mv->matview_id).second) {
+        targets->emplace_back(LockResourceKind::RELATION, dep_mv->schema_name,
+                              dep_mv->view_name, dep_mode,
+                              MdlObjectDomain::TABLE);
+        mv_ids.push_back(dep_mv->matview_id);
+        if (dep_mode == RowLockMode::EXCLUSIVE ||
+            dep_mode == RowLockMode::ACCESS_EXCLUSIVE) {
+          AppendMatviewBackingTableMdl(cat, *dep_mv,
+                                       RowLockMode::ACCESS_EXCLUSIVE, targets);
+        }
+      }
+    }
   }
+
+  for (uint32_t mvid : mv_ids) {
+    for (const auto& dep_v : cat.ListDependentViewsOfMatview(mvid)) {
+      if (dep_v != nullptr && visited_vids.insert(dep_v->view_id).second) {
+        targets->emplace_back(LockResourceKind::RELATION, dep_v->schema_name,
+                              dep_v->view_name, dep_mode,
+                              MdlObjectDomain::TABLE);
+        queue.push_back(dep_v->view_id);
+      }
+    }
+  }
+
   for (uint32_t vid : root_vids) {
     for (const auto& dep_v : cat.ListDependentViewsOfView(vid)) {
       if (dep_v != nullptr && visited_vids.insert(dep_v->view_id).second) {
@@ -842,6 +952,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             std::vector<MdlLockTarget> targets;
             std::vector<uint32_t> root_tids;
             std::vector<uint32_t> root_vids;
+            std::vector<uint32_t> root_mvids;
             std::unordered_set<uint32_t> root_type_ids;
 
             for (const std::string& sch : s.schema_names) {
@@ -871,6 +982,19 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                                      RowLockMode::EXCLUSIVE,
                                      MdlObjectDomain::TABLE);
                 root_vids.push_back(view->view_id);
+              }
+              for (const auto& mv : cat.ListMaterializedViewsInSchema(sch)) {
+                if (mv == nullptr) {
+                  continue;
+                }
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     mv->schema_name, mv->view_name,
+                                     RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
+                root_mvids.push_back(mv->matview_id);
+                AppendMatviewBackingTableMdl(cat, *mv,
+                                             RowLockMode::ACCESS_EXCLUSIVE,
+                                             &targets);
               }
               for (const SequenceCatalogEntry& seq :
                    cat.ListSequencesInSchema(sch)) {
@@ -907,7 +1031,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             }
 
             ExpandDependentViewsClosure(cat, root_tids, root_vids, dep_mode,
-                                        &targets);
+                                        &targets, root_mvids);
             expand_dependent_types_and_views(cat, std::move(root_type_ids),
                                              dep_mode, &targets);
             AppendSchemaShareMdlForObjects(&targets);
@@ -929,6 +1053,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                                    MdlObjectDomain::SCHEMA);
               std::vector<uint32_t> root_tids;
               std::vector<uint32_t> root_vids;
+              std::vector<uint32_t> root_mvids;
               std::unordered_set<uint32_t> root_type_ids;
               for (const auto& tbl : cat.ListTablesInSchema(s.old_name)) {
                 targets.emplace_back(LockResourceKind::RELATION,
@@ -943,6 +1068,17 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                                      RowLockMode::EXCLUSIVE,
                                      MdlObjectDomain::TABLE);
                 root_vids.push_back(view->view_id);
+              }
+              for (const auto& mv :
+                   cat.ListMaterializedViewsInSchema(s.old_name)) {
+                if (mv == nullptr) {
+                  continue;
+                }
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     mv->schema_name, mv->view_name,
+                                     RowLockMode::EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
+                root_mvids.push_back(mv->matview_id);
               }
               for (const SequenceCatalogEntry& seq :
                    cat.ListSequencesInSchema(s.old_name)) {
@@ -983,7 +1119,8 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 }
               }
               ExpandDependentViewsClosure(cat, root_tids, root_vids,
-                                          RowLockMode::SHARE, &targets);
+                                          RowLockMode::SHARE, &targets,
+                                          root_mvids);
               expand_dependent_types_and_views(cat, std::move(root_type_ids),
                                                RowLockMode::SHARE, &targets);
             }
@@ -1102,6 +1239,177 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             return targets;
           },
           "ALTER VIEW", ctx, /*out_locked=*/nullptr, out_verified_ddl_epoch);
+    }
+
+    if (stmt.kind == ast::StmtKind::CREATE_MATERIALIZED_VIEW) {
+      const auto& s =
+          static_cast<const ast::CreateMaterializedViewStmt&>(stmt);
+      return AcquireClosureMdl(
+          owner_id,
+          [&](const CatalogView& cat) {
+            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
+            const std::string mv_schema =
+                s.schema_name.empty()
+                    ? (cat.ResolveCreationSchema("").ok()
+                           ? cat.ResolveCreationSchema("").value()
+                           : std::string(Catalog::kDefaultSchema))
+                    : s.schema_name;
+
+            // Serialize lazy first-time `pg_rocksql_internal` creation under
+            // `EXCLUSIVE` schema MDL when the schema does not exist yet.
+            if (!cat.SchemaExists(Catalog::kInternalSchemaName)) {
+              targets.emplace_back(LockResourceKind::OBJECT,
+                                   Catalog::kInternalSchemaName, "",
+                                   RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::SCHEMA);
+            }
+
+            // Upgrade referenced base source table(s) (and their child
+            // partitions) to `SHARE_ROW_EXCLUSIVE` so every in-flight DML
+            // drains cleanly before the Continuous Aggregate starts tracking
+            // dirty buckets.
+            const size_t base_count = targets.size();
+            for (size_t i = 0; i < base_count; ++i) {
+              MdlLockTarget& t = targets[i];
+              if (t.domain != MdlObjectDomain::TABLE || t.name.empty()) {
+                continue;
+              }
+              const std::string_view sch =
+                  t.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
+                                   : std::string_view{t.schema};
+              if (sch == mv_schema && t.name == s.mv_name) {
+                continue;
+              }
+              if (t.mode == RowLockMode::ACCESS_SHARE ||
+                  t.mode == RowLockMode::SHARE) {
+                t.mode = RowLockMode::SHARE_ROW_EXCLUSIVE;
+                if (auto tbl_res = cat.GetTable(sch, t.name);
+                    tbl_res.ok() && tbl_res.value() != nullptr &&
+                    tbl_res.value()->IsPartitionedParent()) {
+                  for (uint32_t cid :
+                       cat.GetChildPartitionIds(tbl_res.value()->table_id)) {
+                    if (auto c_res = cat.GetTableById(cid);
+                        c_res.ok() && c_res.value() != nullptr) {
+                      targets.emplace_back(
+                          LockResourceKind::RELATION,
+                          c_res.value()->schema_name,
+                          c_res.value()->table_name,
+                          RowLockMode::SHARE_ROW_EXCLUSIVE,
+                          MdlObjectDomain::TABLE);
+                    }
+                  }
+                }
+              }
+            }
+
+            ExpandViewReadClosure(cat, &targets);
+            ExpandPartitionReadClosure(cat, &targets);
+            AppendSchemaShareMdlForObjects(&targets);
+            return targets;
+          },
+          "CREATE MATERIALIZED VIEW", ctx, /*out_locked=*/nullptr,
+          out_verified_ddl_epoch);
+    }
+
+    if (stmt.kind == ast::StmtKind::REFRESH_MATERIALIZED_VIEW) {
+      // `ContinuousAggManager` manages per-chunk canonical `AcquireClosureMdl`
+      // strictly outside explicit user transactions so each chunk acquires a
+      // fresh snapshot and releases locks between chunks.
+      if (out_verified_ddl_epoch != nullptr) {
+        const CatalogView cat_view =
+            ctx.catalog_view ? ctx.catalog_view : catalog_->View();
+        *out_verified_ddl_epoch = cat_view.ddl_epoch();
+      }
+      return AcquireMdlTargets(owner_id, {}, ctx);
+    }
+
+    if (stmt.kind == ast::StmtKind::ALTER_MATERIALIZED_VIEW) {
+      const auto& s = static_cast<const ast::AlterMaterializedViewStmt&>(stmt);
+      return AcquireClosureMdl(
+          owner_id,
+          [&](const CatalogView& cat) {
+            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
+            const std::string resolved_schema =
+                ResolveRelationLookupSchema(cat, s.schema_name, s.mv_name);
+            if (auto mv_res =
+                    cat.GetMaterializedView(resolved_schema, s.mv_name);
+                mv_res.ok() && mv_res.value() != nullptr) {
+              AppendMatviewBackingTableMdl(
+                  cat, *mv_res.value(), RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                  &targets);
+            }
+            AppendSchemaShareMdlForObjects(&targets);
+            return targets;
+          },
+          "ALTER MATERIALIZED VIEW", ctx, /*out_locked=*/nullptr,
+          out_verified_ddl_epoch);
+    }
+
+    if (stmt.kind == ast::StmtKind::RENAME_MATERIALIZED_VIEW) {
+      const auto& s =
+          static_cast<const ast::RenameMaterializedViewStmt&>(stmt);
+      return AcquireClosureMdl(
+          owner_id,
+          [&](const CatalogView& cat) {
+            std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
+            const std::string resolved_schema =
+                ResolveRelationLookupSchema(cat, s.schema_name, s.mv_name);
+            if (auto mv_res =
+                    cat.GetMaterializedView(resolved_schema, s.mv_name);
+                mv_res.ok() && mv_res.value() != nullptr) {
+              ExpandDependentViewsClosure(cat, {}, {}, RowLockMode::SHARE,
+                                          &targets,
+                                          {mv_res.value()->matview_id});
+            }
+            AppendSchemaShareMdlForObjects(&targets);
+            return targets;
+          },
+          "RENAME MATERIALIZED VIEW", ctx, /*out_locked=*/nullptr,
+          out_verified_ddl_epoch);
+    }
+
+    if (stmt.kind == ast::StmtKind::DROP_MATERIALIZED_VIEW) {
+      const auto& s = static_cast<const ast::DropMaterializedViewStmt&>(stmt);
+      const RowLockMode dep_mode =
+          s.cascade ? RowLockMode::EXCLUSIVE : RowLockMode::SHARE;
+      return AcquireClosureMdl(
+          owner_id,
+          [&](const CatalogView& cat) {
+            std::vector<MdlLockTarget> targets;
+            std::vector<uint32_t> root_mvids;
+            for (const ast::TableRef& ref : s.targets) {
+              if (ref.schema_name == Catalog::kPgCatalogSchema ||
+                  ref.table_name.empty()) {
+                continue;
+              }
+              const std::string resolved_schema = ResolveRelationLookupSchema(
+                  cat, ref.schema_name, ref.table_name);
+              targets.emplace_back(LockResourceKind::RELATION, resolved_schema,
+                                   ref.table_name, RowLockMode::EXCLUSIVE,
+                                   MdlObjectDomain::TABLE);
+              if (auto mv_res =
+                      cat.GetMaterializedView(resolved_schema, ref.table_name);
+                  mv_res.ok() && mv_res.value() != nullptr) {
+                const MaterializedViewCatalogEntry& mv = *mv_res.value();
+                root_mvids.push_back(mv.matview_id);
+                AppendMatviewBackingTableMdl(
+                    cat, mv, RowLockMode::ACCESS_EXCLUSIVE, &targets);
+                if (auto src_res = cat.GetTableById(mv.source_table_id);
+                    src_res.ok() && src_res.value() != nullptr) {
+                  targets.emplace_back(
+                      LockResourceKind::RELATION, src_res.value()->schema_name,
+                      src_res.value()->table_name, RowLockMode::ACCESS_SHARE,
+                      MdlObjectDomain::TABLE);
+                }
+              }
+            }
+            ExpandDependentViewsClosure(cat, {}, {}, dep_mode, &targets,
+                                        root_mvids);
+            AppendSchemaShareMdlForObjects(&targets);
+            return targets;
+          },
+          "DROP MATERIALIZED VIEW", ctx, /*out_locked=*/nullptr,
+          out_verified_ddl_epoch);
     }
 
     if (stmt.kind == ast::StmtKind::DROP_INDEX) {

@@ -1888,6 +1888,41 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
+  d.push_back(GucDescriptor{
+      "rocksql.cagg_refresh_interval_ms",
+      GucMutability::GLOBAL_ADMIN,
+      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
+         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
+        int64_t val =
+            (ctx.db_config != nullptr)
+                ? ctx.db_config->cagg_refresh_interval_ms
+                : ctx.config->reset_baseline().cagg_refresh_interval_ms;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              "rocksql.cagg_refresh_interval_ms", stmt.value_text,
+              /*min_val=*/0u,
+              static_cast<uint64_t>(kMaxCaggRefreshIntervalMs));
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = static_cast<int64_t>(parsed.value());
+        }
+        ctx.config->mutable_session().cagg_refresh_interval_ms = val;
+        ctx.config->mutable_effective().cagg_refresh_interval_ms = val;
+        if (ctx.on_cagg_refresh_interval_ms_changed) {
+          ctx.on_cagg_refresh_interval_ms_changed(val);
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        const int64_t live =
+            ctx.live_cagg_refresh_interval_ms.has_value()
+                ? *ctx.live_cagg_refresh_interval_ms
+                : ctx.config->effective().cagg_refresh_interval_ms;
+        return std::to_string(live);
+      },
+  });
+
   // --- 7. Read-Only Internal GUCs (7) --------------------------------------
   d.push_back(GucDescriptor{
       "server_version",

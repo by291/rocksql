@@ -117,6 +117,10 @@ struct SessionGucs {
   // (`rocksql.max_gapfill_buckets`, `USERSET`).
   uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;
 
+  // Stage 3C Continuous Aggregate background refresh cadence
+  // (`rocksql.cagg_refresh_interval_ms`, `GLOBAL_ADMIN`).
+  int64_t cagg_refresh_interval_ms = 0;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -147,7 +151,8 @@ struct SessionGucs {
            pax_staging_flush_interval_ms == o.pax_staging_flush_interval_ms &&
            pax_compaction_min_segments == o.pax_compaction_min_segments &&
            pax_enable_ts_codecs == o.pax_enable_ts_codecs &&
-           max_gapfill_buckets == o.max_gapfill_buckets;
+           max_gapfill_buckets == o.max_gapfill_buckets &&
+           cagg_refresh_interval_ms == o.cagg_refresh_interval_ms;
   }
 };
 
@@ -195,6 +200,7 @@ class SessionConfig {
       base.pax_compaction_min_segments = db_cfg->pax_compaction_min_segments;
       base.pax_enable_ts_codecs = db_cfg->pax_enable_ts_codecs;
       base.max_gapfill_buckets = db_cfg->max_gapfill_buckets;
+      base.cagg_refresh_interval_ms = db_cfg->cagg_refresh_interval_ms;
     }
 
     if (!startup_timezone.empty()) {

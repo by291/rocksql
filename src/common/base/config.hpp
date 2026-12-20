@@ -432,8 +432,10 @@ struct DbConfig {
   bool pax_enable_ts_codecs = kDefaultPaxEnableTsCodecs;
 
   // Stage 3C Continuous Aggregate background refresh polling cadence in
-  // milliseconds (`0` disables background CAGG refresh thread).
-  int64_t cagg_refresh_interval_ms = kDefaultCaggRefreshIntervalMs;
+  // milliseconds (`0` disables background CAGG refresh thread in embedded
+  // `DbConfig{}` so unit tests remain deterministic; standalone server
+  // defaults to `kDefaultCaggRefreshIntervalMs`).
+  int64_t cagg_refresh_interval_ms = 0;
 
   // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`.
   uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;

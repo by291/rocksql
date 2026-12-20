@@ -52,6 +52,7 @@ struct ConcurrencyPolicy {
   uint64_t auto_analyze_interval_ms = 0;
   uint64_t partition_maintenance_interval_ms = 0;
   uint64_t append_only_maintenance_interval_ms = 0;
+  uint64_t cagg_refresh_interval_ms = 0;
 
   // Resolves baseline concurrent compute cores (`0` => `max(4, hw_threads)`).
   [[nodiscard]] static uint32_t ResolveComputeCores(
@@ -149,6 +150,10 @@ struct ConcurrencyPolicy {
         cfg.partition_maintenance_interval_ms;
     policy.append_only_maintenance_interval_ms =
         cfg.append_only_maintenance_interval_ms;
+    policy.cagg_refresh_interval_ms =
+        (cfg.cagg_refresh_interval_ms > 0)
+            ? static_cast<uint64_t>(cfg.cagg_refresh_interval_ms)
+            : 0u;
 
     return policy;
   }
