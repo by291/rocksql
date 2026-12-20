@@ -910,6 +910,7 @@ if(BUILD_TESTING)
     tests/unit/radix_dag_gather_parallel_test.cpp
     tests/unit/range_asof_join_rf_test.cpp
     tests/unit/columnar_pax_test.cpp
+    tests/unit/pax_ts_codecs_test.cpp
     tests/unit/columnar_manager_test.cpp
     tests/unit/copy_codecs_test.cpp
     tests/unit/jieba_tokenizer_test.cpp
