@@ -2907,4 +2907,133 @@ TEST(LockManagerTest, ShardedStatsExactUnderMultiThreadContention) {
   }
 }
 
+TEST(LockManagerTest, OwnerHoldsConflictingModeCoversFastPathAndHeldLocks) {
+  LockManager lm;
+  const std::string parent_key = LockManager::EncodeTableMdlKey("public", "p");
+  const std::string strong_key = LockManager::EncodeTableMdlKey("public", "s");
+  constexpr uint64_t kTxnA = 5001;
+
+  // Fast-path weak lock (`ROW_EXCLUSIVE` lives in `fp_slots_`).
+  ASSERT_TRUE(lm.Acquire(kTxnA, 1, 10, parent_key, RowLockMode::ROW_EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .ok());
+  EXPECT_FALSE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
+                                            parent_key,
+                                            RowLockMode::SHARE_UPDATE_EXCLUSIVE));
+  EXPECT_TRUE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
+                                           parent_key,
+                                           RowLockMode::ACCESS_EXCLUSIVE));
+
+  // Strong lock (`SHARE_ROW_EXCLUSIVE` lives in `held_locks`).
+  ASSERT_TRUE(lm.Acquire(kTxnA, 1, 11, strong_key,
+                         RowLockMode::SHARE_ROW_EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .ok());
+  EXPECT_TRUE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
+                                           strong_key,
+                                           RowLockMode::SHARE_UPDATE_EXCLUSIVE));
+  EXPECT_FALSE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
+                                            strong_key,
+                                            RowLockMode::ACCESS_SHARE));
+
+  lm.ReleaseAll(kTxnA);
+  EXPECT_FALSE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
+                                            parent_key,
+                                            RowLockMode::ACCESS_EXCLUSIVE));
+}
+
+TEST(LockManagerTest, DelegatedWfgDetectsCrossOwnerFifoDeadlock) {
+  LockManager lm;
+  const std::string parent_key =
+      LockManager::EncodeTableMdlKey("public", "events");
+  constexpr uint64_t kTxnA = 6001;
+  constexpr uint64_t kTxnB = 6002;
+  constexpr uint64_t kAutoOwner = 6003;
+
+  // Txn A holds weak `ROW_EXCLUSIVE(parent)` (fast-path).
+  ASSERT_TRUE(lm.Acquire(kTxnA, 1, 10, parent_key, RowLockMode::ROW_EXCLUSIVE,
+                         LockWaitPolicy::BLOCK, nullptr, 0,
+                         LockResourceKind::RELATION)
+                  .ok());
+
+  // Txn B (`DROP/ALTER TABLE parent`) queues for `ACCESS_EXCLUSIVE(parent)`.
+  std::atomic<bool> b_acquired{false};
+  std::thread t_b([&]() {
+    auto res = lm.Acquire(kTxnB, 2, 10, parent_key,
+                          RowLockMode::ACCESS_EXCLUSIVE, LockWaitPolicy::BLOCK,
+                          nullptr, 5000, LockResourceKind::RELATION);
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    b_acquired.store(res.ok(), std::memory_order_release);
+    lm.ReleaseAll(kTxnB);
+  });
+
+  while (!lm.HasWaiterOnKey(parent_key)) {
+    std::this_thread::yield();
+  }
+
+  // Autonomous DDL owner delegated by Txn A requests `SUE(parent)`: under FIFO
+  // fairness it must queue behind Txn B (`auto -> B -> A`), which completes a
+  // cross-owner cycle (`A -> auto -> B -> A`) and fails immediately (`40P01`)!
+  const auto t0 = std::chrono::steady_clock::now();
+  auto auto_res = lm.Acquire(kAutoOwner, 1, 10, parent_key,
+                             RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                             LockWaitPolicy::BLOCK, nullptr, 5000,
+                             LockResourceKind::RELATION, kTxnA);
+  const auto elapsed = std::chrono::steady_clock::now() - t0;
+
+  EXPECT_FALSE(auto_res.ok());
+  EXPECT_EQ(auto_res.status().sql_state(), SqlState::DEADLOCK_DETECTED);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(1000));
+
+  // Releasing Txn A unblocks Txn B cleanly.
+  lm.ReleaseAll(kTxnA);
+  t_b.join();
+  EXPECT_TRUE(b_acquired.load(std::memory_order_acquire));
+  EXPECT_TRUE(lm.Snapshot().empty());
+}
+
+TEST(LockManagerTest, DowngradeAndCoGrantPinsChildAcrossReleaseAndRollback) {
+  LockManager lm;
+  const std::string child_key =
+      LockManager::EncodeTableMdlKey("public", "events__p_20260315");
+  constexpr uint64_t kAutoOwner = 7001;
+  constexpr uint64_t kCallerTxn = 7002;
+  constexpr uint64_t kDropperTxn = 7003;
+
+  // Autonomous owner creates child under `ACCESS_EXCLUSIVE`.
+  ASSERT_TRUE(lm.Acquire(kAutoOwner, 1, 42, child_key,
+                         RowLockMode::ACCESS_EXCLUSIVE, LockWaitPolicy::BLOCK,
+                         nullptr, 0, LockResourceKind::RELATION)
+                  .ok());
+
+  const size_t caller_mark = lm.CaptureUndoMark(kCallerTxn);
+  ASSERT_TRUE(lm.DowngradeAndCoGrant(kAutoOwner, kCallerTxn, 1, 42,
+                                     LockResourceKind::RELATION, child_key,
+                                     RowLockMode::ROW_EXCLUSIVE)
+                  .ok());
+
+  // Releasing `kAutoOwner` must leave `kCallerTxn` holding `ROW_EXCLUSIVE`,
+  // blocking a concurrent `NOWAIT` `ACCESS_EXCLUSIVE` (`DROP TABLE`).
+  lm.ReleaseAll(kAutoOwner);
+  auto drop_blocked = lm.Acquire(kDropperTxn, 2, 42, child_key,
+                                 RowLockMode::ACCESS_EXCLUSIVE,
+                                 LockWaitPolicy::NOWAIT, nullptr, 0,
+                                 LockResourceKind::RELATION);
+  EXPECT_FALSE(drop_blocked.ok());
+  EXPECT_EQ(drop_blocked.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
+
+  // Rolling back `kCallerTxn` to `caller_mark` releases the co-granted lock so
+  // `kDropperTxn` immediately succeeds.
+  lm.RollbackToUndoMark(kCallerTxn, caller_mark);
+  auto drop_ok = lm.Acquire(kDropperTxn, 2, 42, child_key,
+                            RowLockMode::ACCESS_EXCLUSIVE,
+                            LockWaitPolicy::NOWAIT, nullptr, 0,
+                            LockResourceKind::RELATION);
+  EXPECT_TRUE(drop_ok.ok()) << drop_ok.status().message();
+  lm.ReleaseAll(kDropperTxn);
+  EXPECT_TRUE(lm.Snapshot().empty());
+}
+
 }  // namespace

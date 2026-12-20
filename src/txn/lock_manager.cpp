@@ -324,20 +324,28 @@ bool LockManager::BlockersMatchLocked(const LockBucket& bucket, uint64_t txn_id,
 }
 
 bool LockManager::HasCycleLocked(const State& state, uint64_t start_waiter,
-                                 const TxnIdSet& direct_blockers) {
+                                 const TxnIdSet& direct_blockers,
+                                 uint64_t delegating_owner_id) {
   if (direct_blockers.empty()) {
     return false;
   }
 
+  auto matches_target = [start_waiter, delegating_owner_id](uint64_t node) {
+    return node == start_waiter ||
+           (delegating_owner_id != 0 && node == delegating_owner_id);
+  };
+
   // Iterative DFS over `state.wait_for` (caller holds `state.wfg_mu`): adding
-  // edges `start_waiter -> b` creates a cycle iff `start_waiter` is reachable
-  // from at least one `b` in `direct_blockers`.
+  // edges `start_waiter -> b` (and virtual edge `delegating_owner_id ->
+  // start_waiter` when delegated) creates a cycle iff either `start_waiter` or
+  // `delegating_owner_id` is reachable from at least one `b` in
+  // `direct_blockers`.
   std::vector<uint64_t> stack;
   TxnIdSet visited;
   stack.reserve(direct_blockers.size());
 
   for (uint64_t blocker : direct_blockers) {
-    if (blocker == start_waiter) {
+    if (matches_target(blocker)) {
       return true;
     }
     if (visited.insert(blocker).second) {
@@ -355,7 +363,7 @@ bool LockManager::HasCycleLocked(const State& state, uint64_t start_waiter,
     }
 
     for (uint64_t next : it->second) {
-      if (next == start_waiter) {
+      if (matches_target(next)) {
         return true;
       }
       if (visited.insert(next).second) {
@@ -1107,8 +1115,8 @@ void LockManager::TryEscalateTableDataLock(uint64_t txn_id,
 Result<LockAcquireOutcome> LockManager::Acquire(
     uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
     std::string_view logical_key, RowLockMode mode, LockWaitPolicy wait_policy,
-    SessionActivity* activity, uint64_t lock_timeout_ms,
-    LockResourceKind kind) {
+    SessionActivity* activity, uint64_t lock_timeout_ms, LockResourceKind kind,
+    uint64_t delegating_owner_id) {
   const size_t threshold = state_->config.row_lock_escalation_threshold;
 
   // Non-TUPLE locks (MDL / OBJECT / RELATION) or TUPLE locks without escalation
@@ -1119,7 +1127,8 @@ Result<LockAcquireOutcome> LockManager::Acquire(
                            /*record_undo=*/true, /*intent_table_id=*/0,
                            /*prev_intent_mask=*/0,
                            /*should_escalate_out=*/nullptr,
-                           /*escalate_target_out=*/nullptr);
+                           /*escalate_target_out=*/nullptr,
+                           delegating_owner_id);
   }
 
   // ---------------------------------------------------------------------------
@@ -1212,7 +1221,8 @@ Result<LockAcquireOutcome> LockManager::Acquire(
         txn_id, session_pid, table_id, table_data_key, intent_mode, wait_policy,
         activity, lock_timeout_ms, LockResourceKind::RELATION,
         /*record_undo=*/false, /*intent_table_id=*/0, /*prev_intent_mask=*/0,
-        /*should_escalate_out=*/nullptr, /*escalate_target_out=*/nullptr);
+        /*should_escalate_out=*/nullptr, /*escalate_target_out=*/nullptr,
+        delegating_owner_id);
     if (!intent_res.ok() || intent_res.value() == LockAcquireOutcome::SKIPPED) {
       return intent_res;
     }
@@ -1235,7 +1245,7 @@ Result<LockAcquireOutcome> LockManager::Acquire(
       lock_timeout_ms, LockResourceKind::TUPLE, /*record_undo=*/true,
       /*intent_table_id=*/intent_acquired_here ? table_id : 0,
       /*prev_intent_mask=*/prev_intent_mask, &should_escalate,
-      &escalate_target_mode);
+      &escalate_target_mode, delegating_owner_id);
 
   if (!tuple_res.ok() || tuple_res.value() == LockAcquireOutcome::SKIPPED) {
     // Unwind any Step-2 intent acquired/upgraded for this failed or skipped
@@ -1275,7 +1285,8 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
     std::string_view logical_key, RowLockMode mode, LockWaitPolicy wait_policy,
     SessionActivity* activity, uint64_t lock_timeout_ms, LockResourceKind kind,
     bool record_undo, uint32_t intent_table_id, uint8_t prev_intent_mask,
-    bool* should_escalate_out, RowLockMode* escalate_target_out) {
+    bool* should_escalate_out, RowLockMode* escalate_target_out,
+    uint64_t delegating_owner_id) {
   const size_t txn_shard_idx = TxnShardIndex(txn_id);
   const size_t key_shard_idx = KeyShardIndex(logical_key);
   TxnShard& txn_shard = state_->txn_shards[txn_shard_idx];
@@ -1521,7 +1532,7 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
 
   recorded_blockers =
       ComputeDirectBlockersLocked(initial_it->second, txn_id, mode);
-  if (HasCycleLocked(*state_, txn_id, recorded_blockers)) {
+  if (HasCycleLocked(*state_, txn_id, recorded_blockers, delegating_owner_id)) {
     const uint64_t first_blocker =
         recorded_blockers.empty() ? 0u : *recorded_blockers.begin();
     const size_t blocker_count = recorded_blockers.size();
@@ -1562,6 +1573,22 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
   initial_it->second.waiters.push_back(
       WaitEntry{txn_id, session_pid, mode, wait_start_pg_usecs});
   state_->wait_for[txn_id] = recorded_blockers;
+  if (delegating_owner_id != 0 && delegating_owner_id != txn_id) {
+    state_->wait_for[delegating_owner_id].insert(txn_id);
+  }
+
+  auto erase_delegated_edge_locked = [&]() {
+    if (delegating_owner_id == 0 || delegating_owner_id == txn_id) {
+      return;
+    }
+    if (auto del_it = state_->wait_for.find(delegating_owner_id);
+        del_it != state_->wait_for.end()) {
+      del_it->second.erase(txn_id);
+      if (del_it->second.empty()) {
+        state_->wait_for.erase(del_it);
+      }
+    }
+  };
 
   TxnLockState& wait_txn = txn_shard.txns[txn_id];
   if (session_pid != 0) {
@@ -1577,6 +1604,7 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
   auto cleanup_waiter_locked = [&](bool* need_notify_others) {
     *need_notify_others = false;
     state_->wait_for.erase(txn_id);
+    erase_delegated_edge_locked();
 
     if (const auto txn_it = txn_shard.txns.find(txn_id);
         txn_it != txn_shard.txns.end()) {
@@ -1680,6 +1708,7 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
     const auto it = key_shard.table.find(logical_key);
     if (it == key_shard.table.end()) {
       state_->wait_for.erase(txn_id);
+      erase_delegated_edge_locked();
       if (const auto txn_it = txn_shard.txns.find(txn_id);
           txn_it != txn_shard.txns.end()) {
         txn_it->second.waiting_key.clear();
@@ -1697,6 +1726,7 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
       std::erase_if(it->second.waiters,
                     [&](const WaitEntry& w) { return w.txn_id == txn_id; });
       state_->wait_for.erase(txn_id);
+      erase_delegated_edge_locked();
       if (const auto txn_it = txn_shard.txns.find(txn_id);
           txn_it != txn_shard.txns.end()) {
         txn_it->second.waiting_key.clear();
@@ -1744,7 +1774,8 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
 
     // Still blocked: recompute direct blockers and check for dynamic cycles.
     recorded_blockers = ComputeDirectBlockersLocked(it->second, txn_id, mode);
-    if (HasCycleLocked(*state_, txn_id, recorded_blockers)) {
+    if (HasCycleLocked(*state_, txn_id, recorded_blockers,
+                       delegating_owner_id)) {
       const uint64_t first_blocker =
           recorded_blockers.empty() ? 0u : *recorded_blockers.begin();
       const size_t blocker_count = recorded_blockers.size();
@@ -2215,6 +2246,166 @@ std::vector<LockSnapshotEntry> LockManager::Snapshot() const {
     result.push_back(item.entry);
   }
   return result;
+}
+
+bool LockManager::OwnerHoldsConflictingMode(uint64_t owner_id,
+                                            LockResourceKind kind,
+                                            std::string_view logical_key,
+                                            RowLockMode requested_mode) const {
+  if (owner_id == 0) {
+    return false;
+  }
+
+  const uint8_t conflict_mask = LockConflictMask(requested_mode);
+  const TxnShard& txn_shard = state_->txn_shards[TxnShardIndex(owner_id)];
+  std::lock_guard<std::mutex> txn_lock(txn_shard.mu);
+
+  const auto txn_it = txn_shard.txns.find(owner_id);
+  if (txn_it == txn_shard.txns.end()) {
+    return false;
+  }
+
+  const TxnLockState& txn = txn_it->second;
+  if (auto fp_idx = txn.FindFastPathSlotIndex(logical_key);
+      fp_idx.has_value()) {
+    const FastPathSlot& slot = txn.fp_slots_[*fp_idx];
+    if (slot.kind == kind && (slot.mode_mask & conflict_mask) != 0) {
+      return true;
+    }
+  }
+
+  if (const auto held_it = txn.held_locks.find(logical_key);
+      held_it != txn.held_locks.end()) {
+    if (held_it->second.kind == kind &&
+        (held_it->second.mode_mask & conflict_mask) != 0) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+Status LockManager::DowngradeAndCoGrant(
+    uint64_t from_owner_id, uint64_t to_owner_id, uint32_t to_session_pid,
+    uint32_t table_id, LockResourceKind kind, std::string_view logical_key,
+    RowLockMode co_mode) {
+  if (from_owner_id == 0 || to_owner_id == 0 ||
+      from_owner_id == to_owner_id) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "DowngradeAndCoGrant requires distinct owners");
+  }
+  if (!IsWeakFastPathMode(co_mode)) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "DowngradeAndCoGrant target mode must be weak");
+  }
+
+  const size_t from_shard_idx = TxnShardIndex(from_owner_id);
+  const size_t to_shard_idx = TxnShardIndex(to_owner_id);
+  const size_t key_shard_idx = KeyShardIndex(logical_key);
+  TxnShard& from_shard = state_->txn_shards[from_shard_idx];
+  TxnShard& to_shard = state_->txn_shards[to_shard_idx];
+  KeyShard& key_shard = state_->key_shards[key_shard_idx];
+
+  std::vector<size_t> strong_decrements;
+  std::vector<ContendedKeyRef> contended_keys;
+
+  {
+    // Obey strict L1(asc) -> L2 lock hierarchy across both TxnShards.
+    std::unique_lock<std::mutex> lk1(
+        state_->txn_shards[std::min(from_shard_idx, to_shard_idx)].mu);
+    std::unique_lock<std::mutex> lk2;
+    if (from_shard_idx != to_shard_idx) {
+      lk2 = std::unique_lock<std::mutex>(
+          state_->txn_shards[std::max(from_shard_idx, to_shard_idx)].mu);
+    }
+    std::lock_guard<std::mutex> key_lock(key_shard.mu);
+
+    const uint8_t ae_bit = LockModeBit(RowLockMode::ACCESS_EXCLUSIVE);
+    const auto from_txn_it = from_shard.txns.find(from_owner_id);
+    if (from_txn_it == from_shard.txns.end()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "DowngradeAndCoGrant source owner holds no locks");
+    }
+
+    TxnLockState& from_txn = from_txn_it->second;
+    const auto from_held_it = from_txn.held_locks.find(logical_key);
+    const auto bucket_it = key_shard.table.find(logical_key);
+    if (from_held_it == from_txn.held_locks.end() ||
+        (from_held_it->second.mode_mask & ae_bit) == 0 ||
+        bucket_it == key_shard.table.end()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "DowngradeAndCoGrant requires source owner to hold ACCESS_EXCLUSIVE");
+    }
+
+    LockBucket& bucket = bucket_it->second;
+    const auto from_holder_it = bucket.holders.find(from_owner_id);
+    if (from_holder_it == bucket.holders.end() ||
+        (from_holder_it->second.mode_mask & ae_bit) == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "DowngradeAndCoGrant source holder missing ACCESS_EXCLUSIVE");
+    }
+
+    // Materialize any fast-path slot on `to_owner_id` so the key never exists
+    // simultaneously in `fp_slots_` and `held_locks`.
+    TxnLockState& to_txn = to_shard.txns[to_owner_id];
+    if (to_session_pid != 0) {
+      to_txn.session_pid = to_session_pid;
+    }
+    if (auto fp_idx = to_txn.FindFastPathSlotIndex(logical_key);
+        fp_idx.has_value()) {
+      TransferSingleFastPathSlotLocked(to_shard, to_txn, to_owner_id, *fp_idx,
+                                       key_shard);
+    }
+
+    // 1. Downgrade `from_owner_id` from ACCESS_EXCLUSIVE -> `co_mode`.
+    const uint8_t co_bit = LockModeBit(co_mode);
+    from_held_it->second.mode_mask = co_bit;
+    from_holder_it->second.mode_mask = co_bit;
+    if (from_held_it->second.has_strong_ref) {
+      from_held_it->second.has_strong_ref = false;
+      RecordStrongBucketDecrementLocked(
+          from_txn, StrongLockBucketIndex(logical_key), &strong_decrements);
+    }
+
+    // 2. Co-grant `co_mode` to `to_owner_id` with undo-log tracking so
+    //    `RollbackToUndoMark` / `RollbackStatement` / `ReleaseAll` unwinds it.
+    if (bucket.table_id == 0 && table_id != 0) {
+      bucket.table_id = table_id;
+    }
+    auto& to_held = to_txn.held_locks[std::string(logical_key)];
+    const uint8_t prev_mask = to_held.mode_mask;
+    if (prev_mask == 0) {
+      to_held.kind = kind;
+      to_held.table_id = table_id;
+    } else if (to_held.table_id == 0 && table_id != 0) {
+      to_held.table_id = table_id;
+    }
+
+    if ((prev_mask & LockDominatedByMask(co_mode)) == 0) {
+      const uint8_t new_mask = static_cast<uint8_t>(prev_mask | co_bit);
+      to_held.mode_mask = new_mask;
+      auto& to_holder = bucket.holders[to_owner_id];
+      to_holder.mode_mask = new_mask;
+      if (to_holder.session_pid == 0 && to_session_pid != 0) {
+        to_holder.session_pid = to_session_pid;
+      }
+      to_txn.undo_log.push_back(
+          LockUndoEntry{.key = std::string(logical_key), .prev_mask = prev_mask});
+    }
+
+    if (!bucket.waiters.empty()) {
+      contended_keys.push_back(
+          ContendedKeyRef{std::string(logical_key), key_shard_idx});
+    }
+  }
+
+  ApplyStrongBucketDecrements(*state_, strong_decrements);
+  if (!contended_keys.empty()) {
+    RefreshWfgAndNotifyContended(std::move(contended_keys));
+  }
+  return Status::Ok();
 }
 
 bool LockManager::HasWaiterOnKey(std::string_view logical_key) const {

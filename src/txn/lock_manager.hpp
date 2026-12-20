@@ -188,12 +188,37 @@ class LockManager {
   // Acquires a row or metadata lock in `mode` on `logical_key` (belonging to
   // `table_id`, or `0` for not-yet-resolved/not-yet-created MDL targets) on
   // behalf of `txn_id`.
+  //
+  // When `delegating_owner_id != 0` (used by autonomous short DDL transactions
+  // spawned synchronously on behalf of an active caller transaction, such as
+  // on-demand auto-partition creation), Wait-For Graph cycle detection treats
+  // the synchronous delegation edge `delegating_owner_id -> txn_id` as active
+  // so both direct self-conflicts and multi-hop cross-owner FIFO deadlocks
+  // fail immediately with `40P01 DEADLOCK_DETECTED`.
   [[nodiscard]] Result<LockAcquireOutcome> Acquire(
       uint64_t txn_id, uint32_t session_pid, uint32_t table_id,
       std::string_view logical_key, RowLockMode mode,
       LockWaitPolicy wait_policy, SessionActivity* activity = nullptr,
       uint64_t lock_timeout_ms = 0,
-      LockResourceKind kind = LockResourceKind::TUPLE);
+      LockResourceKind kind = LockResourceKind::TUPLE,
+      uint64_t delegating_owner_id = 0);
+
+  // Returns true iff `owner_id` currently holds any lock mode on `logical_key`
+  // (in either fast-path `fp_slots_` or materialized `held_locks`) that
+  // conflicts with `requested_mode`. Acquires only `TxnShard::mu` (L1).
+  [[nodiscard]] bool OwnerHoldsConflictingMode(
+      uint64_t owner_id, LockResourceKind kind, std::string_view logical_key,
+      RowLockMode requested_mode) const;
+
+  // Atomically downgrades `from_owner_id`'s existing `ACCESS_EXCLUSIVE` lock on
+  // `logical_key` to weak `co_mode` (`ACCESS_SHARE` or `ROW_EXCLUSIVE`) and
+  // co-grants `co_mode` to `to_owner_id` inside one strict `L1(asc) -> L2`
+  // critical section (with undo entry recorded on `to_owner_id`). Never blocks
+  // and never deadlocks regardless of alphabetical lock ordering.
+  [[nodiscard]] Status DowngradeAndCoGrant(
+      uint64_t from_owner_id, uint64_t to_owner_id, uint32_t to_session_pid,
+      uint32_t table_id, LockResourceKind kind, std::string_view logical_key,
+      RowLockMode co_mode);
 
   // Advances `stmt_undo_mark` to the current end of `undo_log` (reclaiming
   // `undo_log` memory immediately when no savepoints are active).
@@ -504,7 +529,8 @@ class LockManager {
 
   [[nodiscard]] static bool HasCycleLocked(const State& state,
                                            uint64_t start_waiter,
-                                           const TxnIdSet& direct_blockers);
+                                           const TxnIdSet& direct_blockers,
+                                           uint64_t delegating_owner_id = 0);
 
   // Moves one fast-path slot belonging to `txn` into `txn.held_locks` and
   // `key_shard.table` (caller holds `TxnShard::mu` L1 and `KeyShard::mu` L2).
@@ -563,7 +589,8 @@ class LockManager {
       LockWaitPolicy wait_policy, SessionActivity* activity,
       uint64_t lock_timeout_ms, LockResourceKind kind, bool record_undo,
       uint32_t intent_table_id, uint8_t prev_intent_mask,
-      bool* should_escalate_out, RowLockMode* escalate_target_out);
+      bool* should_escalate_out, RowLockMode* escalate_target_out,
+      uint64_t delegating_owner_id = 0);
 
   // Attempts a non-blocking row-to-table data-lock escalation for
   // `(txn_id, table_id)` strictly obeying multi-pass `L1(asc) -> L2(asc)`
