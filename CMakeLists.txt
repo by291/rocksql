@@ -258,6 +258,7 @@ add_library(rocksql_storage STATIC
   src/catalog/deferred_drop_queue.cpp
   src/catalog/index_am.cpp
   src/catalog/partition_directory.cpp
+  src/catalog/partition_interval_math.cpp
   src/catalog/sequence_manager.cpp
   src/catalog/stats_manager.cpp
   src/catalog/pg_catalog/registry.cpp
@@ -701,6 +702,7 @@ if(BUILD_TESTING)
     tests/unit/str_tree_test.cpp
     tests/unit/toast_storage_test.cpp
     tests/unit/partition_directory_test.cpp
+    tests/unit/partition_interval_math_test.cpp
     tests/unit/catalog_partition_epoch_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
