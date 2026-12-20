@@ -304,4 +304,12 @@ struct AnalyzeRunOptions {
     Catalog& catalog, TxnManager& txn_mgr, const TableCatalogEntry& table,
     const AnalyzeRunOptions& opts = {});
 
+// Aggregates child partition `TableStats` into parent-level persistent
+// `TableStats` (resolving shifted child `col_id`s by column ordinal, merging
+// row counts, null fractions, avg widths, NDV, min/max, weighted MCVs, and
+// equi-depth histograms) and publishes them via `Catalog::UpdateTableStats()`.
+[[nodiscard]] Result<TableStats> AggregatePartitionParentStats(
+    Catalog& catalog, const TableCatalogEntry& parent,
+    bool force_bump_version = true, Transaction* caller_txn = nullptr);
+
 }  // namespace rocksql

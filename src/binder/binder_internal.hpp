@@ -556,8 +556,6 @@ BindCreatePartitionChildTable(const ast::CreateTableStmt& stmt,
 [[nodiscard]] Status ValidateCreateTableAccessMethodAndOptions(
     std::string_view access_method, const ast::TableStorageOptions& raw_options,
     const TableCatalogEntry* parent_defaults, CreateTableRequest* req);
-[[nodiscard]] Status RejectPartitionedParentDirectAccess(
-    const TableCatalogEntry& table);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropTable(
     const ast::DropTableStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindTruncate(

@@ -35,6 +35,7 @@
 #include "binder/binder.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
+#include "catalog/partition_directory.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/base/status.hpp"
 #include "ddl/ddl_context.hpp"
@@ -346,15 +347,46 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
                            "Session::ExecuteAnalyze expected BoundAnalyze");
     }
     const auto& bound = static_cast<const BoundAnalyze&>(*bound_res.value());
-    if (bound.table.has_value()) {
-      if (Status st = analyze_one_table(*bound.table); !st.ok()) {
-        return st;
+    if (bound.table.has_value() && *bound.table != nullptr) {
+      const std::shared_ptr<const TableCatalogEntry>& target = *bound.table;
+      if (target->IsPartitionedParent()) {
+        // Named `ANALYZE parent`: `MetadataLockPlanner` already holds
+        // `SHARE_UPDATE_EXCLUSIVE` on `parent` and every attached child.
+        // Analyze every concrete child partition first, then aggregate their
+        // statistics into parent-level persistent `TableStats`.
+        auto dir = analyze_cat_view.GetPartitionDirectory(target->table_id);
+        if (dir != nullptr) {
+          for (uint32_t child_tid : dir->all_child_ids()) {
+            if (Status st = analyze_ctx.CheckCancelled(); !st.ok()) {
+              return st;
+            }
+            auto child_res = analyze_cat_view.GetTableById(child_tid);
+            if (!child_res.ok() || !child_res.value()) {
+              continue;
+            }
+            if (Status st = analyze_one_table(child_res.value()); !st.ok()) {
+              return st;
+            }
+          }
+        }
+        auto agg_res = AggregatePartitionParentStats(
+            *catalog, *target, /*force_bump_version=*/true, active_txn());
+        if (!agg_res.ok()) {
+          return agg_res.status();
+        }
+        ++analyzed_tables;
+      } else {
+        if (Status st = analyze_one_table(target); !st.ok()) {
+          return st;
+        }
       }
     }
   } else {
     // Bare `ANALYZE;`: snapshot persistent user tables and process ONE table
     // at a time with per-table dynamic `SCHEMA(ACCESS_SHARE)` +
     // `TABLE(SHARE_UPDATE_EXCLUSIVE)` MDL and per-table short MVCC snapshots.
+    // Analyze all concrete tables first, then re-aggregate partitioned parents
+    // from their children's refreshed `TableStats`.
     std::vector<std::shared_ptr<const TableCatalogEntry>> candidates =
         analyze_cat_view.ListTables();
     std::sort(candidates.begin(), candidates.end(),
@@ -372,19 +404,26 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
                 return a->table_id < b->table_id;
               });
 
-    if (candidates.empty()) {
+    std::vector<uint32_t> concrete_tids;
+    std::vector<uint32_t> parent_tids;
+    for (const auto& candidate : candidates) {
+      if (!candidate || candidate->schema_name == Catalog::kPgCatalogSchema) {
+        continue;
+      }
+      if (candidate->IsPartitionedParent()) {
+        parent_tids.push_back(candidate->table_id);
+      } else {
+        concrete_tids.push_back(candidate->table_id);
+      }
+    }
+
+    if (concrete_tids.empty() && parent_tids.empty()) {
       if (Status st = analyze_ctx.CheckCancelled(); !st.ok()) {
         return st;
       }
     }
 
-    for (const auto& candidate : candidates) {
-      if (!candidate || candidate->schema_name == Catalog::kPgCatalogSchema) {
-        continue;
-      }
-
-      const uint32_t tid = candidate->table_id;
-
+    auto run_with_table_mdl = [&](uint32_t tid, bool is_parent_agg) -> Status {
       // Retry once if a concurrent `ALTER TABLE RENAME` or `SET SCHEMA`
       // shifted `(schema_name, table_name)` between the lock-free peek and
       // MDL acquisition so we always analyze under the live identity lock.
@@ -434,10 +473,36 @@ Result<QueryResult> Session::ExecuteAnalyze(const ast::Statement& stmt) {
           continue;
         }
 
-        if (Status st = analyze_one_table(verified_table); !st.ok()) {
-          return st;
+        if (is_parent_agg) {
+          if (verified_table->IsPartitionedParent()) {
+            auto agg_res = AggregatePartitionParentStats(
+                *catalog, *verified_table, /*force_bump_version=*/true,
+                active_txn());
+            if (!agg_res.ok()) {
+              return agg_res.status();
+            }
+            ++analyzed_tables;
+          }
+        } else if (!verified_table->IsPartitionedParent()) {
+          if (Status st = analyze_one_table(verified_table); !st.ok()) {
+            return st;
+          }
         }
         break;
+      }
+      return Status::Ok();
+    };
+
+    for (uint32_t tid : concrete_tids) {
+      if (Status st = run_with_table_mdl(tid, /*is_parent_agg=*/false);
+          !st.ok()) {
+        return st;
+      }
+    }
+    for (uint32_t pid : parent_tids) {
+      if (Status st = run_with_table_mdl(pid, /*is_parent_agg=*/true);
+          !st.ok()) {
+        return st;
       }
     }
   }

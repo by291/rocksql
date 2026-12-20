@@ -4,6 +4,8 @@
 
 #include "server/database.hpp"
 
+#include <ankerl/unordered_dense.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -1231,6 +1233,9 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
       resource_scheduler_->auto_analyze_stop_flag();
   const auto t0 = std::chrono::steady_clock::now();
 
+  ankerl::unordered_dense::set<uint32_t> affected_parent_set;
+  std::vector<uint32_t> affected_parent_ids;
+
   for (uint32_t tid : due_tables) {
     if (stop_flag->load(std::memory_order_relaxed)) {
       break;
@@ -1245,7 +1250,8 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     }
     const std::string schema_name = peek_res.value()->schema_name;
     const std::string table_name = peek_res.value()->table_name;
-    if (schema_name == Catalog::kPgCatalogSchema) {
+    if (schema_name == Catalog::kPgCatalogSchema ||
+        peek_res.value()->IsPartitionedParent()) {
       continue;
     }
 
@@ -1366,6 +1372,89 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
     }
 
     ++summary.tables_analyzed;
+
+    if (table->IsPartitionChild() && table->parent_table_id != 0 &&
+        affected_parent_set.insert(table->parent_table_id).second) {
+      affected_parent_ids.push_back(table->parent_table_id);
+    }
+  }
+
+  // Re-aggregate parent-level statistics for every partitioned parent whose
+  // concrete child(ren) were refreshed in this `AUTO-ANALYZE` batch. Uses
+  // non-blocking `NOWAIT` MDL so background re-aggregation never blocks DDL.
+  for (uint32_t pid : affected_parent_ids) {
+    if (stop_flag->load(std::memory_order_relaxed)) {
+      break;
+    }
+    auto peek_res = catalog_->GetTableById(pid);
+    if (!peek_res.ok() || !peek_res.value() ||
+        !peek_res.value()->IsPartitionedParent()) {
+      continue;
+    }
+    const std::string p_schema = peek_res.value()->schema_name;
+    const std::string p_name = peek_res.value()->table_name;
+
+    const uint64_t owner_id = txn_manager_->AllocateLockOwnerId();
+    struct ScopedOwnerRelease {
+      LockManager* mgr = nullptr;
+      uint64_t id = 0;
+      ~ScopedOwnerRelease() {
+        if (mgr != nullptr) {
+          mgr->ReleaseAll(id);
+        }
+      }
+    } owner_guard{lock_mgr, owner_id};
+
+    if (lock_mgr != nullptr) {
+      const std::string sch_key = LockManager::EncodeSchemaMdlKey(p_schema);
+      auto sch_lock = lock_mgr->Acquire(
+          owner_id, /*session_pid=*/0, /*table_id=*/0, sch_key,
+          RowLockMode::ACCESS_SHARE, LockWaitPolicy::NOWAIT,
+          /*activity=*/nullptr, /*lock_timeout_ms=*/0,
+          LockResourceKind::OBJECT);
+      if (!sch_lock.ok()) {
+        if (sch_lock.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
+          ++summary.tables_skipped_locked;
+          continue;
+        }
+        return sch_lock.status();
+      }
+
+      const std::string tbl_key =
+          LockManager::EncodeTableMdlKey(p_schema, p_name);
+      auto tbl_lock = lock_mgr->Acquire(
+          owner_id, /*session_pid=*/0, pid, tbl_key,
+          RowLockMode::SHARE_UPDATE_EXCLUSIVE, LockWaitPolicy::NOWAIT,
+          /*activity=*/nullptr, /*lock_timeout_ms=*/0,
+          LockResourceKind::RELATION);
+      if (!tbl_lock.ok()) {
+        if (tbl_lock.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
+          ++summary.tables_skipped_locked;
+          continue;
+        }
+        return tbl_lock.status();
+      }
+    }
+
+    auto verified_res = catalog_->GetTableById(pid);
+    if (!verified_res.ok() || !verified_res.value()) {
+      continue;
+    }
+    const std::shared_ptr<const TableCatalogEntry>& parent =
+        verified_res.value();
+    if (!parent->IsPartitionedParent() || parent->schema_name != p_schema ||
+        parent->table_name != p_name) {
+      continue;
+    }
+
+    auto agg_res = AggregatePartitionParentStats(
+        *catalog_, *parent, /*force_bump_version=*/false,
+        /*caller_txn=*/nullptr);
+    if (!agg_res.ok()) {
+      RSQL_LOG(GOVERNANCE, WARN, "auto_analyze_partition_parent_failed",
+               KV("table_id", pid), KV("table", parent->table_name),
+               KV("reason", agg_res.status().message()));
+    }
   }
 
   // Persist updated `analyzed_at_modifications` and post-`ANALYZE` live deltas.

@@ -891,5 +891,285 @@ TEST(PartitionExecutionDmlTest,
   }
 }
 
+TEST(PartitionExecutionDmlTest,
+     ParentAnalyzeBareAnalyzeShiftedColIdAndPlanCacheInvalidation) {
+  PartExecTestDb t("part_analyze_plancache");
+
+  t.MustExec(
+      "CREATE TABLE sales ("
+      "ts INT NOT NULL, "
+      "id INT NOT NULL, "
+      "region TEXT, "
+      "amount INT, "
+      "PRIMARY KEY (ts, id)"
+      ") PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE sales_p1 PARTITION OF sales FOR VALUES FROM (0) TO (100)");
+  t.MustExec(
+      "CREATE TABLE sales_p3 PARTITION OF sales FOR VALUES FROM (200) TO (300)");
+
+  // Build a standalone table with shifted `col_id`s (by adding and dropping a
+  // column before `ATTACH PARTITION`) to prove `AggregatePartitionParentStats`
+  // merges child `ColumnStats` by ordinal rather than assuming identical
+  // `col_id`s!
+  t.MustExec(
+      "CREATE TABLE sales_p2 ("
+      "dropped_pad INT, "
+      "ts INT NOT NULL, "
+      "id INT NOT NULL, "
+      "region TEXT, "
+      "amount INT, "
+      "PRIMARY KEY (ts, id))");
+  t.MustExec("ALTER TABLE sales_p2 DROP COLUMN dropped_pad");
+  t.MustExec(
+      "INSERT INTO sales_p2 VALUES "
+      "(110, 1, 'eu', 100), (120, 2, 'eu', 200), (130, 3, NULL, 300)");
+  t.MustExec(
+      "ALTER TABLE sales ATTACH PARTITION sales_p2 "
+      "FOR VALUES FROM (100) TO (200)");
+
+  t.MustExec(
+      "INSERT INTO sales VALUES "
+      "(10, 1, 'us', 10), (20, 2, 'us', 20), (30, 3, 'us', 30), "
+      "(40, 4, NULL, 40)");
+
+  // 1. Named `ANALYZE sales`: analyzes `sales_p1` (4 rows), `sales_p2` (3 rows,
+  //    shifted col_ids), and `sales_p3` (0 rows, skipped cleanly without NULL
+  //    poisoning!), then publishes aggregated parent `TableStats`.
+  t.MustExec("ANALYZE sales");
+  {
+    auto tbl_res = t.db->catalog()->GetTable("public", "sales");
+    ASSERT_TRUE(tbl_res.ok());
+    const auto parent_stats =
+        t.db->catalog()->GetTableStats(tbl_res.value()->table_id);
+    ASSERT_NE(parent_stats, nullptr);
+    EXPECT_EQ(parent_stats->row_count, 7u);
+
+    const ColumnStats* ts_cs =
+        parent_stats->FindColumnStats(tbl_res.value()->columns[0].col_id);
+    ASSERT_NE(ts_cs, nullptr);
+    EXPECT_EQ(ts_cs->ndv, 7u);  // Disjoint RANGE partition key: 4 + 3 = 7
+    ASSERT_TRUE(ts_cs->min_val.has_value());
+    ASSERT_TRUE(ts_cs->max_val.has_value());
+    EXPECT_EQ(ts_cs->min_val->GetInt4(), 10);
+    EXPECT_EQ(ts_cs->max_val->GetInt4(), 130);
+
+    const ColumnStats* reg_cs =
+        parent_stats->FindColumnStats(tbl_res.value()->columns[2].col_id);
+    ASSERT_NE(reg_cs, nullptr);
+    EXPECT_NEAR(reg_cs->null_frac, 2.0 / 7.0, 1e-6);
+
+    const ColumnStats* amt_cs =
+        parent_stats->FindColumnStats(tbl_res.value()->columns[3].col_id);
+    ASSERT_NE(amt_cs, nullptr);
+    ASSERT_TRUE(amt_cs->min_val.has_value());
+    ASSERT_TRUE(amt_cs->max_val.has_value());
+    EXPECT_EQ(amt_cs->min_val->GetInt4(), 10);
+    EXPECT_EQ(amt_cs->max_val->GetInt4(), 300);
+
+    // `pg_class.reltuples` reflects aggregated parent `TableStats::row_count`.
+    auto pg_class_qr = t.MustExec(
+        "SELECT reltuples FROM pg_class WHERE relname = 'sales'");
+    ASSERT_EQ(pg_class_qr.rows.size(), 1u);
+    EXPECT_DOUBLE_EQ(pg_class_qr.rows[0][0].GetFloat8(), 7.0);
+  }
+
+  // 2. Insert into `sales_p3` and run bare `ANALYZE;`: verifies bare `ANALYZE;`
+  //    analyzes concrete children first and then re-aggregates parent `sales`!
+  t.MustExec("INSERT INTO sales VALUES (250, 1, 'apac', 999)");
+  t.MustExec("ANALYZE");
+  {
+    auto tbl_res = t.db->catalog()->GetTable("public", "sales");
+    ASSERT_TRUE(tbl_res.ok());
+    const auto parent_stats =
+        t.db->catalog()->GetTableStats(tbl_res.value()->table_id);
+    ASSERT_NE(parent_stats, nullptr);
+    EXPECT_EQ(parent_stats->row_count, 8u);
+    const ColumnStats* ts_cs =
+        parent_stats->FindColumnStats(tbl_res.value()->columns[0].col_id);
+    ASSERT_NE(ts_cs, nullptr);
+    EXPECT_EQ(ts_cs->max_val->GetInt4(), 250);
+  }
+
+  // 3. `PlanCache` invalidation across child-local DDL (`CREATE INDEX`,
+  //    `TRUNCATE`, `DETACH`/`ATTACH`) and `ANALYZE`:
+  //    Prepare a parameterized `$1` query and force generic caching via 6
+  //    executions, then mutate child metadata/data and assert fresh results!
+  {
+    ASSERT_TRUE(
+        t.session
+            ->Parse("q_sales",
+                    "SELECT COUNT(*) FROM sales WHERE ts >= $1 AND ts < $2",
+                    {23u, 23u})
+            .ok());
+    auto run_prepared = [&](const char* lo, const char* hi) -> int64_t {
+      auto b = t.session->BindText("p_sales", "q_sales", {lo, hi});
+      EXPECT_TRUE(b.ok()) << b.message();
+      auto ex = t.session->ExecutePortal("p_sales", 0);
+      EXPECT_TRUE(ex.ok()) << ex.status().message();
+      return ex.value().rows[0][0].GetInt8();
+    };
+
+    for (int i = 0; i < 6; ++i) {
+      EXPECT_EQ(run_prepared("0", "300"), 8);
+    }
+
+    // Child-local `CREATE INDEX` + `ANALYZE` invalidates parent PlanCache.
+    t.MustExec("CREATE INDEX idx_sales_p1_amt ON sales_p1 (amount)");
+    t.MustExec("ANALYZE sales");
+    EXPECT_EQ(run_prepared("0", "100"), 4);
+
+    // Child `TRUNCATE` invalidates cached snapshot/storage_id cleanly.
+    t.MustExec("TRUNCATE TABLE sales_p1");
+    EXPECT_EQ(run_prepared("0", "300"), 4);
+    EXPECT_EQ(run_prepared("0", "100"), 0);
+
+    // `DETACH PARTITION` removes `sales_p3` from cached parent plan!
+    t.MustExec("ALTER TABLE sales DETACH PARTITION sales_p3");
+    EXPECT_EQ(run_prepared("0", "300"), 3);
+
+    // `ATTACH PARTITION` restores `sales_p3` into cached parent plan!
+    t.MustExec(
+        "ALTER TABLE sales ATTACH PARTITION sales_p3 "
+        "FOR VALUES FROM (200) TO (300)");
+    EXPECT_EQ(run_prepared("0", "300"), 4);
+
+    ASSERT_TRUE(t.session->CloseStatement("q_sales").ok());
+  }
+
+  // 4. `EXPLAIN ANALYZE` on partitioned DML acquires proper MDL and executes!
+  {
+    auto exp_upd = t.MustExec(
+        "EXPLAIN ANALYZE UPDATE sales SET amount = amount + 1 "
+        "WHERE ts = 250");
+    ASSERT_FALSE(exp_upd.rows.empty());
+    EXPECT_EQ(t.MustExec("SELECT amount FROM sales WHERE ts = 250")
+                  .rows[0][0]
+                  .GetInt4(),
+              1000);
+
+    auto exp_del =
+        t.MustExec("EXPLAIN ANALYZE DELETE FROM sales WHERE ts = 250");
+    ASSERT_FALSE(exp_del.rows.empty());
+    EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM sales WHERE ts = 250")
+                  .rows[0][0]
+                  .GetInt8(),
+              0);
+  }
+}
+
+TEST(PartitionExecutionDmlTest,
+     ConcurrentParallelScansCrossPartitionUpdatesAndSiblingDdl) {
+  PartExecTestDb t("part_concurrent_stress");
+
+  t.MustExec(
+      "CREATE TABLE telemetry ("
+      "ts INT NOT NULL, "
+      "id INT NOT NULL, "
+      "val INT NOT NULL, "
+      "PRIMARY KEY (ts, id)"
+      ") PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE telemetry_p1 PARTITION OF telemetry "
+      "FOR VALUES FROM (0) TO (100)");
+  t.MustExec(
+      "CREATE TABLE telemetry_p2 PARTITION OF telemetry "
+      "FOR VALUES FROM (100) TO (200)");
+  t.MustExec(
+      "CREATE TABLE telemetry_p3 PARTITION OF telemetry "
+      "FOR VALUES FROM (200) TO (300)");
+
+  for (int i = 1; i <= 30; ++i) {
+    const int ts = (i % 3) * 100 + i;
+    t.MustExec("INSERT INTO telemetry VALUES (" + std::to_string(ts) + ", " +
+               std::to_string(i) + ", " + std::to_string(i * 10) + ")");
+  }
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> unexpected_errors{0};
+
+  auto is_benign_concurrency_state = [](SqlState st) {
+    return st == SqlState::SERIALIZATION_FAILURE ||
+           st == SqlState::DEADLOCK_DETECTED ||
+           st == SqlState::LOCK_NOT_AVAILABLE;
+  };
+
+  // Worker 1 & 2: Concurrent parallel parent scans + ORDER BY + aggregation.
+  auto reader_fn = [&](int worker_id) {
+    auto s = t.db->CreateSession();
+    (void)s->Execute("SET max_parallel_workers_per_gather = 4");
+    for (int iter = 0; iter < 15 && !stop.load(std::memory_order_relaxed);
+         ++iter) {
+      const std::string sql =
+          ((iter + worker_id) % 2 == 0)
+              ? "SELECT COUNT(*), SUM(val) FROM telemetry"
+              : "SELECT ts, id FROM telemetry WHERE ts >= 0 ORDER BY ts ASC "
+                "LIMIT 10";
+      auto res = s->Execute(sql);
+      if (!res.ok() && !is_benign_concurrency_state(res.status().sql_state())) {
+        unexpected_errors.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  // Worker 3: Cross-partition `UPDATE`s toggling rows between `p1` and `p2`.
+  auto writer_fn = [&]() {
+    auto s = t.db->CreateSession();
+    for (int iter = 0; iter < 12; ++iter) {
+      const int id = (iter % 10) + 1;
+      auto res = s->Execute(
+          "UPDATE telemetry SET ts = CASE WHEN ts < 100 THEN ts + 100 "
+          "ELSE ts - 100 END, val = val + 1 WHERE id = " +
+          std::to_string(id) + " AND ts < 200");
+      if (!res.ok() && !is_benign_concurrency_state(res.status().sql_state())) {
+        unexpected_errors.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  // Worker 4: Concurrent `ANALYZE` and sibling partition `CREATE`/`DROP` on a
+  // disjoint `[300, 400)` range.
+  auto ddl_analyze_fn = [&]() {
+    auto s = t.db->CreateSession();
+    for (int iter = 0; iter < 4; ++iter) {
+      const std::string pname = "telemetry_tmp_" + std::to_string(iter);
+      auto c_res = s->Execute("CREATE TABLE " + pname +
+                              " PARTITION OF telemetry FOR VALUES FROM (300) "
+                              "TO (400)");
+      if (!c_res.ok() &&
+          !is_benign_concurrency_state(c_res.status().sql_state())) {
+        unexpected_errors.fetch_add(1, std::memory_order_relaxed);
+      }
+      auto a_res = s->Execute("ANALYZE telemetry");
+      if (!a_res.ok() &&
+          !is_benign_concurrency_state(a_res.status().sql_state())) {
+        unexpected_errors.fetch_add(1, std::memory_order_relaxed);
+      }
+      auto d_res = s->Execute("DROP TABLE IF EXISTS " + pname);
+      if (!d_res.ok() &&
+          !is_benign_concurrency_state(d_res.status().sql_state())) {
+        unexpected_errors.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+  };
+
+  std::thread t1(reader_fn, 0);
+  std::thread t2(reader_fn, 1);
+  std::thread t3(writer_fn);
+  std::thread t4(ddl_analyze_fn);
+
+  t3.join();
+  t4.join();
+  stop.store(true, std::memory_order_relaxed);
+  t1.join();
+  t2.join();
+
+  EXPECT_EQ(unexpected_errors.load(), 0);
+  // Total row count MUST remain strictly 30 across all concurrent cross-
+  // partition moves, parallel scans, `ANALYZE`, and sibling partition DDL!
+  EXPECT_EQ(
+      t.MustExec("SELECT COUNT(*) FROM telemetry").rows[0][0].GetInt8(), 30);
+}
+
 }  // namespace
 }  // namespace rocksql

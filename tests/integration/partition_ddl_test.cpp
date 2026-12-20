@@ -116,11 +116,9 @@ TEST(PartitionDdlTest, RangeListHashCreatePartitionAndDirectBoundEnforcement) {
       "FOR VALUES FROM (100, 50) TO (200, MAXVALUE)");
   t.MustExec("CREATE TABLE events_def PARTITION OF events DEFAULT");
 
-  // Stage 1B Tasks 4-5 enable parent `SELECT` and `INSERT`; `ANALYZE` remains
-  // gated until Task 7.
+  // Stage 1B enables parent `SELECT` and `ANALYZE`.
   EXPECT_TRUE(t.ExecStatus("SELECT * FROM events").ok());
-  EXPECT_EQ(t.ExecStatus("ANALYZE events").sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_TRUE(t.ExecStatus("ANALYZE events").ok());
 
   // Direct child `INSERT` / `UPDATE` bound checks.
   t.MustExec("INSERT INTO events_p1 VALUES (50, 10, 'ok1')");

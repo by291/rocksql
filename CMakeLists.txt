@@ -468,6 +468,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/partition_update.cpp
   src/execution/operators/union_table_func.cpp
   src/execution/stats/spatial_stats_collector.cpp
+  src/execution/stats/partition_stats_aggregator.cpp
   src/execution/stats/stats_analyzer.cpp
 )
 target_include_directories(rocksql_execution

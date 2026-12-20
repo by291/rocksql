@@ -796,16 +796,6 @@ Status Binder::ValidateAlterPartitionedTableAction(
 
 namespace binder_detail {
 
-Status RejectPartitionedParentDirectAccess(const TableCatalogEntry& table) {
-  if (table.IsPartitionedParent()) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "querying or modifying partitioned parent table directly is not yet "
-        "implemented (Stage 1B)");
-  }
-  return Status::Ok();
-}
-
 Status ValidateCreateTableAccessMethodAndOptions(
     std::string_view access_method, const ast::TableStorageOptions& raw_options,
     const TableCatalogEntry* parent_defaults, CreateTableRequest* req) {
