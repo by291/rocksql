@@ -647,6 +647,29 @@ Status TxnManager::StageAndValidateTxnWrites(
         //     `TableWriteTsTracker`, `AUTO-ANALYZE`, and `ChangeStream`.
         if (KeyCodec::IsBlobKey(logical_key)) {
           out->has_surviving_data_writes = true;
+          if (!entry.is_delete && logical_key.size() >= 5) {
+            const uint32_t raw_id =
+                (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[1]))
+                 << 24) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[2]))
+                 << 16) |
+                (static_cast<uint32_t>(static_cast<uint8_t>(logical_key[3]))
+                 << 8) |
+                static_cast<uint32_t>(static_cast<uint8_t>(logical_key[4]));
+            if (raw_id != 0) {
+              const uint32_t tid = txn.ResolveLogicalTableId(raw_id);
+              if (suppress_auto_analyze_tids == nullptr ||
+                  !suppress_auto_analyze_tids->contains(tid)) {
+                // Account external TOAST blob bytes in `written_bytes`
+                // (without modifying row counts) so `APPEND_ONLY`
+                // byte-threshold staging flushes trigger accurately on wide
+                // TOASTed rows as well as inline rows.
+                TableCommitStatsDelta& delta = out->table_mutations[tid];
+                delta.commit_ts = candidate_ts;
+                delta.written_bytes += logical_key.size() + entry.value.size();
+              }
+            }
+          }
           if (batch != nullptr) {
             if (entry.is_delete) {
               batch->DeleteUdt(logical_key, candidate_ts);

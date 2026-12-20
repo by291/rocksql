@@ -1233,10 +1233,6 @@ Result<QueryResult> Session::ExecuteInIdleState(
     const auto& vac_stmt = static_cast<const ast::VacuumStmt&>(stmt);
     Result<GcStats> gc_res = GcStats{};
     if (!vac_stmt.target_table.empty()) {
-      if (txn_ctrl_.txn_state() == TxnState::IN_TXN) {
-        return Status::Error(SqlState::ACTIVE_SQL_TRANSACTION,
-                             "VACUUM cannot run inside a transaction block");
-      }
       const SessionGucs& eff = config_.effective();
       const uint32_t session_pid = (activity_ != nullptr) ? activity_->pid() : 0;
       gc_res = db_->RunVacuumTable(vac_stmt.target_schema,
@@ -1432,6 +1428,14 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   if (stmt.kind == ast::StmtKind::VACUUM ||
       stmt.kind == ast::StmtKind::ANALYZE) {
     txn_ctrl_.set_txn_state(TxnState::FAILED_TXN);
+    if (stmt.kind == ast::StmtKind::VACUUM &&
+        !static_cast<const ast::VacuumStmt&>(stmt).target_table.empty()) {
+      // Targeted `VACUUM [schema.]table;` executes two-phase online PAX
+      // flushes/compactions and reports PostgreSQL's `25001`
+      // (`ACTIVE_SQL_TRANSACTION`) when invoked inside a transaction block.
+      return Status::Error(SqlState::ACTIVE_SQL_TRANSACTION,
+                           "VACUUM cannot run inside a transaction block");
+    }
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
         "{} cannot run inside a transaction block",

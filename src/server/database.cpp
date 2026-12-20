@@ -1210,17 +1210,11 @@ Result<GcStats> Database::RunVacuumTable(
   }
 
   CatalogView view(catalog_.get(), /*txn=*/nullptr, search_path);
-  auto rel_res = view.ResolveRelation(schema_name, table_name);
-  if (!rel_res.ok()) {
-    return rel_res.status();
+  auto tbl_res = view.ResolveTable(schema_name, table_name);
+  if (!tbl_res.ok()) {
+    return tbl_res.status();
   }
-  if (rel_res.value().kind != ResolvedRelationKind::TABLE ||
-      rel_res.value().table == nullptr) {
-    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
-                          "\"{}\" is not a table", table_name);
-  }
-  const std::shared_ptr<const TableCatalogEntry>& target =
-      rel_res.value().table;
+  const std::shared_ptr<const TableCatalogEntry>& target = tbl_res.value();
 
   std::vector<uint32_t> concrete_tids;
   if (target->IsPartitionedParent()) {
