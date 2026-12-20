@@ -345,9 +345,12 @@ Status PaxClusteringSorter::BufferEncodedRow(std::string sort_key,
 
   if (!options_.spill_dir.empty()) {
     const bool over_budget = (buffered_bytes_ >= options_.memory_budget_bytes);
+    const uint64_t min_run_bytes =
+        std::min<uint64_t>(options_.memory_budget_bytes, 64ULL * 1024ULL);
     const bool over_pool =
         (options_.memory_pool != nullptr &&
          options_.memory_pool->MaxQueryMemoryBytes() > 0 &&
+         buffered_bytes_ >= min_run_bytes &&
          options_.memory_pool->WouldExceedLimit(0, MemoryClass::STANDARD));
     if (over_budget || over_pool) {
       return FlushRunToSpill();

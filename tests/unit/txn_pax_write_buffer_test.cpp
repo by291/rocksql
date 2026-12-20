@@ -30,7 +30,7 @@ struct TempTxnEnv {
   std::unique_ptr<TxnManager> txn_mgr;
 
   explicit TempTxnEnv(std::string_view tag, GroupCommitConfig gc_cfg = {},
-                      TxnBufferConfig buf_cfg = {}) {
+                      TxnBufferConfig buf_cfg = {}, bool sync_wal = false) {
     const auto now_ns = std::chrono::steady_clock::now()
                             .time_since_epoch()
                             .count();
@@ -43,8 +43,8 @@ struct TempTxnEnv {
     auto eng_res = RocksEngine::Open(dir.string());
     EXPECT_TRUE(eng_res.ok()) << eng_res.status().message();
     engine = std::move(eng_res).value();
-    txn_mgr = std::make_unique<TxnManager>(engine.get(), /*sync_wal=*/false,
-                                           gc_cfg, std::move(buf_cfg));
+    txn_mgr = std::make_unique<TxnManager>(engine.get(), sync_wal, gc_cfg,
+                                           std::move(buf_cfg));
     EXPECT_TRUE(txn_mgr->init_status().ok())
         << txn_mgr->init_status().message();
   }
@@ -305,6 +305,84 @@ TEST(TxnPaxWriteBufferTest,
     EXPECT_FALSE(fs::exists(p_fail));
   }
   env.txn_mgr->SetBeforeWriteBatchHookForTest(nullptr);
+
+  // 4. Intra-txn `REGISTER_SEGMENT` + `RETIRE_SEGMENT` without `DROP TABLE`
+  //    unlinks the cancelled `.pax` file immediately post-commit; with `DROP
+  //    TABLE`, the paired `RETIRE_SEGMENT` is also stripped so the ledger never
+  //    receives an orphan retirement.
+  {
+    auto txn = env.txn_mgr->Begin();
+    const std::string p_cancel = env.CreateDummyPaxFile("cancel_reg_ret.pax");
+    const std::string p_drop_pair =
+        env.CreateDummyPaxFile("drop_reg_ret.pax");
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(5, 40, 81, p_cancel)).ok());
+    ASSERT_TRUE(
+        txn->StagePaxSegmentOp(MakeRegisterOp(6, 41, 82, p_drop_pair)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    StagedPaxSegmentOp ret_cancel;
+    ret_cancel.op = PaxLedgerOpKind::RETIRE_SEGMENT;
+    ret_cancel.artifact_id = 5;
+    ret_cancel.segment_id = 40;
+    ret_cancel.table_id = 81;
+    txn->ddl_journal().RecordPaxSegmentOp(ret_cancel);
+
+    StagedPaxSegmentOp ret_drop;
+    ret_drop.op = PaxLedgerOpKind::RETIRE_SEGMENT;
+    ret_drop.artifact_id = 6;
+    ret_drop.segment_id = 41;
+    ret_drop.table_id = 82;
+    txn->ddl_journal().RecordPaxSegmentOp(ret_drop);
+    txn->ddl_journal().RecordDeferredDrop({}, /*dropped_committed_table_id=*/82);
+
+    const size_t before_cancel = published_ids.size();
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+    EXPECT_FALSE(fs::exists(p_cancel));
+    EXPECT_FALSE(fs::exists(p_drop_pair));
+    // Only the non-dropped pair's ops reached the ledger stage/publish; the
+    // dropped-table `REGISTER` + `RETIRE` pair (seg 41) was stripped cleanly.
+    for (size_t i = before_cancel; i < published_ids.size(); ++i) {
+      EXPECT_NE(published_ids[i], 41u);
+    }
+  }
+
+  // 5. Stage 2 `SyncWAL()` failure AFTER Stage 1 WAL append MUST preserve the
+  //    `.pax` file across `Abort()` / `~Transaction()` so crash recovery can
+  //    reconcile safely against any WAL bytes that reached the OS page cache.
+  {
+    TempTxnEnv sync_env("wal_sync_preserve", GroupCommitConfig{},
+                        TxnBufferConfig{}, /*sync_wal=*/true);
+    sync_env.txn_mgr->SetPaxLedgerCallbacks(
+        [](std::span<const StagedPaxSegmentOp> ops, uint64_t commit_ts,
+           StorageWriteBatch* batch) -> Status {
+          for (const StagedPaxSegmentOp& op : ops) {
+            batch->PutSys("pax_sync:" + std::to_string(op.segment_id),
+                          std::to_string(commit_ts));
+          }
+          return Status::Ok();
+        },
+        [](std::span<const StagedPaxSegmentOp>, uint64_t) {});
+    sync_env.txn_mgr->SetBeforeWalSyncHookForTest([](uint64_t) -> Status {
+      return Status::Error(SqlState::IO_ERROR, "injected SyncWAL EIO");
+    });
+
+    const std::string p_sync_fail =
+        sync_env.CreateDummyPaxFile("sync_wal_fail.pax");
+    {
+      auto txn = sync_env.txn_mgr->Begin();
+      ASSERT_TRUE(
+          txn->StagePaxSegmentOp(MakeRegisterOp(7, 50, 90, p_sync_fail)).ok());
+      EXPECT_TRUE(txn->has_uncommitted_statement_writes());
+      ASSERT_TRUE(txn->CommitStatement().ok());
+      EXPECT_FALSE(txn->has_uncommitted_statement_writes());
+
+      Status st = sync_env.txn_mgr->Commit(txn.get());
+      EXPECT_FALSE(st.ok());
+      sync_env.txn_mgr->Abort(txn.get());
+      EXPECT_TRUE(fs::exists(p_sync_fail));
+    }
+    EXPECT_TRUE(fs::exists(p_sync_fail));
+  }
 }
 
 }  // namespace

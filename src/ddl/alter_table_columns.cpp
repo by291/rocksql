@@ -1353,6 +1353,43 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
     return Status::Ok();
   }
 
+  // Stage 2A `columnar_order_by` type compatibility guard: reject altering a
+  // clustering sort-key column to a non-orderable / unsupported type (e.g.
+  // `JSONB`, arrays, `VECTOR`, `GEOMETRY`, `STRUCT`) so `PaxClusteringSorter`
+  // and startup recovery can never fail on an invalid catalog sort key.
+  if (!IsColumnarOrderByType(new_type)) {
+    auto check_order_by_type_dep = [&](const TableCatalogEntry& tbl) -> Status {
+      if (!tbl.columnar_replica.has_value()) {
+        return Status::Ok();
+      }
+      const auto& ob_cols = tbl.columnar_replica->order_by_col_ids;
+      if (std::find(ob_cols.begin(), ob_cols.end(), col_id) != ob_cols.end()) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot alter type of column \"{}\" of table \"{}\" to \"{}\" "
+            "because columnar_order_by depends on it; run ALTER TABLE ... "
+            "RESET (columnar_order_by) first",
+            old_col.name, tbl.table_name, new_type.Name());
+      }
+      return Status::Ok();
+    };
+    if (Status ob_st = check_order_by_type_dep(cur); !ob_st.ok()) {
+      return ob_st;
+    }
+    if (cur.IsPartitionedParent()) {
+      for (uint32_t child_id : cat_view.GetChildPartitionIds(cur.table_id)) {
+        auto child_res = cat_view.GetTableById(child_id);
+        if (!child_res.ok()) {
+          return child_res.status();
+        }
+        if (Status ob_st = check_order_by_type_dep(*child_res.value());
+            !ob_st.ok()) {
+          return ob_st;
+        }
+      }
+    }
+  }
+
   // Non-orderable types (`JSONPATH`, `JSONPATH[]`, or `STRUCT` containing
   // `JSONPATH`) have no B-Tree operator class and cannot back a PRIMARY KEY
   // or plain B-Tree / UNIQUE index column.

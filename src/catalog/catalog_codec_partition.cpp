@@ -478,6 +478,12 @@ Result<PaxLedgerEntry> DeserializePaxLedgerEntryProto(
         "Catalog: PaxLedgerEntryPb retired_commit_ts precedes "
         "created_commit_ts");
   }
+  if (!doc.min_order_key().empty() && !doc.max_order_key().empty() &&
+      doc.min_order_key() > doc.max_order_key()) {
+    return Status::Error(
+        SqlState::DATA_CORRUPTED,
+        "Catalog: PaxLedgerEntryPb min_order_key exceeds max_order_key");
+  }
 
   PaxLedgerEntry entry;
   entry.artifact_id = doc.artifact_id();

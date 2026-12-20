@@ -1570,7 +1570,7 @@ ZoneMapPruneResult EvaluateLedgerBoundsPruning(
   }
 
   if (!is_sorted || order_by_col_id == 0 || min_order_key.empty() ||
-      max_order_key.empty()) {
+      max_order_key.empty() || min_order_key > max_order_key) {
     return ZoneMapPruneResult::KEEP;
   }
 

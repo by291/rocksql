@@ -1110,12 +1110,16 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
       catalog_->HasReclaimableDeferredDrops(oldest_active_read_ts);
   const bool has_reclaimable_blobs =
       engine_->HasReclaimableRetiredBlobs(safe_gc_ts);
+  const bool has_reclaimable_pax =
+      catalog_->pax_segment_ledger() != nullptr &&
+      catalog_->pax_segment_ledger()->HasReclaimableRetired(
+          oldest_active_read_ts);
   const bool safe_ts_advanced = (safe_gc_ts > last_gc_safe_ts_);
   const bool ddl_changed =
       (current_ddl_gen > last_gc_ddl_gen_) || has_reclaimable_drops;
 
   if (trigger == "background" && !safe_ts_advanced && !ddl_changed &&
-      !has_reclaimable_blobs) {
+      !has_reclaimable_blobs && !has_reclaimable_pax) {
     const size_t pending_drops =
         (catalog_ != nullptr) ? catalog_->PendingDeferredDropCount() : 0u;
     const uint64_t ts_lag = (current_global_ts > oldest_active_read_ts)
@@ -1209,7 +1213,7 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
     ColumnarManager* col_mgr =
         (sidecars_ != nullptr) ? sidecars_->columnar_manager() : nullptr;
     auto pax_reclaim_res = catalog_->pax_segment_ledger()->ReclaimRetiredSegments(
-        safe_gc_ts,
+        oldest_active_read_ts,
         [col_mgr](uint64_t artifact_id, uint64_t segment_id,
                   std::string_view pax_filename) {
           if (col_mgr == nullptr) {
@@ -1226,7 +1230,7 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
         });
     if (!pax_reclaim_res.ok()) {
       RSQL_LOG(COLUMNAR, WARN, "pax_ledger_reclaim_failed",
-               KV("trigger", trigger), KV("safe_gc_ts", safe_gc_ts),
+               KV("trigger", trigger), KV("safe_gc_ts", oldest_active_read_ts),
                KV("sqlstate", pax_reclaim_res.status().sql_state()),
                KV("msg", pax_reclaim_res.status().message()));
     }

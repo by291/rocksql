@@ -115,7 +115,9 @@ Transaction::~Transaction() {
     if (had_meta_writes && post_abort_cb_) {
       post_abort_cb_->Invoke(txn_id_);
     }
-    CleanupOrphanPaxFiles(orphan_pax_paths);
+    if (!pax_submitted_to_wal_.load(std::memory_order_acquire)) {
+      CleanupOrphanPaxFiles(orphan_pax_paths);
+    }
   }
 }
 

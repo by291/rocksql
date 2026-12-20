@@ -454,6 +454,31 @@ TEST(ColumnarStage2ATest,
                 .GetText(),
             "ts");
   MustExec(sess.get(), "ALTER TABLE p_ev DROP COLUMN grp");
+
+  // Guard 1: `ALTER COLUMN ... TYPE` to an unsupported sort-key type (`JSONB`)
+  // is rejected with `2BP01` on both standalone tables and partitioned parents.
+  MustExec(sess.get(),
+           "CREATE TABLE t_type_guard (id INT PRIMARY KEY, v TEXT) "
+           "WITH (columnar_replica = on, columnar_order_by = 'v')");
+  EXPECT_EQ(ExecStatus(sess.get(),
+                       "ALTER TABLE t_type_guard ALTER COLUMN v TYPE JSONB "
+                       "USING v::jsonb")
+                .sql_state(),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  MustExec(sess.get(), "ALTER TABLE t_type_guard RESET (columnar_order_by)");
+  MustExec(sess.get(),
+           "ALTER TABLE t_type_guard ALTER COLUMN v TYPE JSONB USING v::jsonb");
+
+  // Guard 2: Hidden system `_rowid` on keyless tables is rejected with `42703`
+  // in `ALTER TABLE ... SET (columnar_order_by = '_rowid')`.
+  MustExec(sess.get(),
+           "CREATE TABLE t_keyless (a INT NOT NULL, b INT) "
+           "WITH (columnar_replica = on)");
+  EXPECT_EQ(
+      ExecStatus(sess.get(),
+                 "ALTER TABLE t_keyless SET (columnar_order_by = '_rowid')")
+          .sql_state(),
+      SqlState::UNDEFINED_COLUMN);
 }
 
 // =============================================================================

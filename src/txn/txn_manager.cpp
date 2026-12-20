@@ -434,6 +434,54 @@ void TxnManager::UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept {
 }
 
 void TxnManager::CompleteCommittedTransaction(Transaction* txn) {
+  // Detect any intra-transaction `REGISTER_SEGMENT` + `RETIRE_SEGMENT`
+  // cancellation on the same `(artifact_id, segment_id)` (e.g., bulk load +
+  // `TRUNCATE` in one txn): `PaxSegmentLedger` elides persistence for these
+  // pairs, so unlink their dead `.pax` files immediately post-commit.
+  std::vector<std::string> cancelled_pax_paths;
+  auto collect_cancelled_paths = [&]() {
+    const auto buf_ops = txn->pax_write_buffer_.CommittedOps();
+    const auto& ddl_ops = txn->ddl_journal_.pax_segment_ops();
+    if (buf_ops.empty() && ddl_ops.empty()) {
+      return;
+    }
+
+    std::unordered_map<uint64_t, std::unordered_map<uint64_t, std::string>>
+        registered_paths;
+    auto record_regs = [&](std::span<const StagedPaxSegmentOp> ops) {
+      for (const StagedPaxSegmentOp& op : ops) {
+        if (op.op == PaxLedgerOpKind::REGISTER_SEGMENT &&
+            !op.staging_file_path.empty()) {
+          registered_paths[op.artifact_id][op.segment_id] =
+              op.staging_file_path;
+        }
+      }
+    };
+    auto match_retires = [&](std::span<const StagedPaxSegmentOp> ops) {
+      for (const StagedPaxSegmentOp& op : ops) {
+        if (op.op != PaxLedgerOpKind::RETIRE_SEGMENT) {
+          continue;
+        }
+        auto art_it = registered_paths.find(op.artifact_id);
+        if (art_it == registered_paths.end()) {
+          continue;
+        }
+        auto seg_it = art_it->second.find(op.segment_id);
+        if (seg_it != art_it->second.end()) {
+          cancelled_pax_paths.push_back(std::move(seg_it->second));
+          art_it->second.erase(seg_it);
+        }
+      }
+    };
+    record_regs(buf_ops);
+    record_regs(ddl_ops);
+    if (!registered_paths.empty()) {
+      match_retires(buf_ops);
+      match_retires(ddl_ops);
+    }
+  };
+  collect_cancelled_paths();
+
   txn->write_buffer_.Clear();
   txn->ddl_journal_.Clear();
   txn->pax_write_buffer_.Clear();
@@ -445,6 +493,7 @@ void TxnManager::CompleteCommittedTransaction(Transaction* txn) {
     lock_manager_->ReleaseAll(txn->txn_id_);
   }
   registry_->Unregister(txn->txn_id_);
+  txn->CleanupOrphanPaxFiles(cancelled_pax_paths);
 }
 
 Status TxnManager::ExecuteReadOnlyCommitFastPath(Transaction* txn) {
@@ -592,7 +641,9 @@ void TxnManager::Abort(Transaction* txn) {
   if (had_meta_writes && post_abort_cb_) {
     post_abort_cb_->Invoke(tid);
   }
-  txn->CleanupOrphanPaxFiles(orphan_pax_paths);
+  if (!txn->pax_submitted_to_wal_.load(std::memory_order_acquire)) {
+    txn->CleanupOrphanPaxFiles(orphan_pax_paths);
+  }
 }
 
 size_t TxnManager::ActiveTxnCount() const {

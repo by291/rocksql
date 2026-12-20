@@ -803,6 +803,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
         written_keys_by_table;
     std::unordered_set<uint32_t> escalated_write_tables;
     SsiPreparedCommit ssi_prepared;
+    bool has_pax_ops = false;
   };
 
   std::vector<AcceptedTxn> accepted_txns;
@@ -986,6 +987,7 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
         .written_keys_by_table = std::move(staged.written_keys_by_table),
         .escalated_write_tables = std::move(staged.escalated_write_tables),
         .ssi_prepared = std::move(ssi_prepared),
+        .has_pax_ops = !pax_ops.empty(),
     });
   }
 
@@ -1041,6 +1043,12 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
 
   Status write_status = InvokeBeforeWriteBatchHook(accepted_count);
   if (write_status.ok()) {
+    for (const AcceptedTxn& item : accepted_txns) {
+      if (item.has_pax_ops) {
+        item.req->txn->pax_submitted_to_wal_.store(true,
+                                                   std::memory_order_release);
+      }
+    }
     write_status = engine_->WriteBatch(&merged_batch, /*sync_wal=*/false);
   }
 

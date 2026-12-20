@@ -269,8 +269,10 @@ Status ColumnarManager::RecoverOnOpen() {
 
       // Sweep orphan `.pax` and `.tmp*` files left by pre-WAL `SIGKILL` or
       // aborted transactions inside `<data_dir>/columnar/r_<artifact_id>/`.
+      // Defensively skip sweeping `.pax` files if `artifact_id` is also owned
+      // by a live replica so replica segments can never be misclassified.
       const std::string dir_str = ReplicaDirPath(artifact_id);
-      if (!dir_str.empty()) {
+      if (!dir_str.empty() && !owned_replica_ids.contains(artifact_id)) {
         std::error_code ec;
         const fs::path dir_path(dir_str);
         if (fs::exists(dir_path, ec) && fs::is_directory(dir_path, ec)) {

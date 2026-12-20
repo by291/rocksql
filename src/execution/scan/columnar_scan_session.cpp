@@ -380,6 +380,18 @@ Status ColumnarScanSession::OpenLedger(const TableScanRequest& /*req*/) {
 
   BuildColumnPlans();
 
+  // A composite Runtime Filter (`col_idx == kCompositeColSentinel`) indexes
+  // into projected output slots and cannot be evaluated on a zero-column
+  // (`SELECT COUNT(*)`) output schema; unlike replica mode, authoritative
+  // ledger scans have no RowStore fallback and must fail explicitly rather
+  // than silently skipping the composite filter.
+  if (projected_col_indices_.empty() && !composite_rf_indices_.empty()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "ColumnarScanSession::OpenLedger: composite runtime filters require "
+        "non-empty projected columns");
+  }
+
   uint64_t pre_open_pruned = 0;
   auto pin_res = manager_->PinLedgerSegments(
       table_->pax_ledger_artifact_id, read_ts_, txn_, pushed_predicates_,

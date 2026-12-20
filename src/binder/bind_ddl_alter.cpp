@@ -1637,8 +1637,14 @@ Binder::ResolveColumnarOrderBySpec(std::string_view raw_spec,
     }
 
     // Resolve column against table schema and validate uniqueness + type.
+    // Explicitly skip hidden system `_rowid` so keyless tables cannot store
+    // `_rowid` in `order_by_col_ids` (which would become dangling after `ADD
+    // PRIMARY KEY` removes `_rowid`).
     const ColumnDef* matched_col = nullptr;
     for (const ColumnDef& col : columns) {
+      if (col.name == Catalog::kHiddenRowIdColumnName) {
+        continue;
+      }
       if (col.name == ident) {
         matched_col = &col;
         break;

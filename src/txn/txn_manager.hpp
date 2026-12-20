@@ -324,7 +324,8 @@ class TxnManager {
       const Transaction& txn, uint64_t commit_ts,
       const TxnDdlJournal* ddl_journal,
       const StorageWriteBatch* ddl_final_meta_batch,
-      size_t* flushed_intermediate_chunks_out);
+      size_t* flushed_intermediate_chunks_out,
+      std::atomic<bool>* pax_submitted_flag = nullptr);
 
   // Idempotently restores every logical key recorded in
   // `cf_sys["pending_large_txn:<pending_ts>:*"]` back to its exact

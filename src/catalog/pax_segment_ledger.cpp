@@ -596,6 +596,22 @@ Result<size_t> PaxSegmentLedger::ReclaimRetiredSegments(
   return victims.size();
 }
 
+bool PaxSegmentLedger::HasReclaimableRetired(uint64_t safe_gc_ts) const {
+  for (const Stripe& stripe : stripes_) {
+    std::shared_lock<std::shared_mutex> lk(stripe.mu);
+    for (const auto& [artifact_id, entries] : stripe.by_artifact) {
+      (void)artifact_id;
+      for (const PaxLedgerEntry& entry : entries) {
+        if (entry.retired_commit_ts > 0 &&
+            entry.retired_commit_ts <= safe_gc_ts) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 std::vector<StagedPaxSegmentOp> PaxSegmentLedger::BuildRetireAllOpsForArtifact(
     uint64_t artifact_id) const {
   if (artifact_id == 0) {

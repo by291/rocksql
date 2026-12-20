@@ -132,6 +132,12 @@ class PaxSegmentLedger {
                                std::string_view pax_filename)>& unlink_cb,
       bool reclaim_all_retired = false);
 
+  // Returns true iff at least one retired segment satisfies
+  // `retired_commit_ts > 0 && retired_commit_ts <= safe_gc_ts` (used by
+  // background MVCC GC to avoid skipping pending PAX reclamation when no other
+  // GC watermark has advanced).
+  [[nodiscard]] bool HasReclaimableRetired(uint64_t safe_gc_ts) const;
+
   // Builds `RETIRE_SEGMENT` ops for every currently active (`retired_commit_ts
   // == 0`) segment belonging to `artifact_id` (helper for `DROP TABLE`,
   // `TRUNCATE`, and Stage 2B `COLD -> HOT` thawing).

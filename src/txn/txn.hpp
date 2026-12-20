@@ -345,7 +345,8 @@ class Transaction {
   // Returns true iff the current active statement has buffered mutations that
   // have not yet been promoted by `CommitStatement()`.
   [[nodiscard]] bool has_uncommitted_statement_writes() const noexcept {
-    return write_buffer_.HasUncommittedStatementWrites();
+    return write_buffer_.HasUncommittedStatementWrites() ||
+           pax_write_buffer_.HasUncommittedStatementOps();
   }
 
   [[nodiscard]] const TxnBufferConfig& spill_config() const noexcept {
@@ -623,6 +624,14 @@ class Transaction {
   std::atomic<uint64_t> adopted_partition_epoch_{0};
   mutable std::mutex adopted_partitions_mu_;
   std::vector<uint32_t> adopted_auto_partition_ids_;
+
+  // Set right before submitting this transaction's PAX ledger mutations into
+  // RocksDB's `WriteBatch` / WAL. Once set, a subsequent `Abort()` or
+  // `~Transaction()` after a `WriteBatch` / `SyncWAL()` error MUST NOT unlink
+  // staged `.pax` files directly (since WAL bytes may have entered OS page
+  // cache and replay on restart); `ColumnarManager::RecoverOnOpen()` Step C
+  // reconciles them safely against durable `cf_sys` state.
+  std::atomic<bool> pax_submitted_to_wal_{false};
 };
 
 // Transaction-scoped `ToastResolver` supporting RYOW + MVCC snapshot blob

@@ -180,7 +180,8 @@ Status TxnManager::CommitChunkedWriteStream(
     const Transaction& txn, uint64_t commit_ts,
     const TxnDdlJournal* ddl_journal,
     const StorageWriteBatch* ddl_final_meta_batch,
-    size_t* flushed_intermediate_chunks_out) {
+    size_t* flushed_intermediate_chunks_out,
+    std::atomic<bool>* pax_submitted_flag) {
   assert(flushed_intermediate_chunks_out != nullptr);
   *flushed_intermediate_chunks_out = 0;
 
@@ -271,6 +272,9 @@ Status TxnManager::CommitChunkedWriteStream(
 
   Status final_st = InvokeLargeTxnChunkHook(chunk_idx);
   if (final_st.ok()) {
+    if (pax_submitted_flag != nullptr) {
+      pax_submitted_flag->store(true, std::memory_order_release);
+    }
     final_st = engine_->WriteBatch(&chunk_batch, sync_wal_);
     if (sync_wal_) {
       stat_wal_sync_calls_.fetch_add(1, std::memory_order_relaxed);
@@ -679,7 +683,8 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
   Status stream_st = CommitChunkedWriteStream(
       *txn, commit_ts, /*ddl_journal=*/nullptr,
       pax_ops.empty() ? nullptr : &pax_final_batch,
-      &flushed_intermediate_chunks);
+      &flushed_intermediate_chunks,
+      pax_ops.empty() ? nullptr : &txn->pax_submitted_to_wal_);
 
   if (!stream_st.ok()) {
     stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
@@ -1104,21 +1109,44 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   // barrier DML registrations combined with DDL in an explicit txn) and
   // `journal.pax_segment_ops()` (barrier structural seal/thaw/compaction ops).
   // Filter out any `REGISTER_SEGMENT` targeting a table dropped in this same
-  // transaction and schedule its pre-written file for post-commit unlink.
+  // transaction (plus any paired `RETIRE_SEGMENT` referencing that stripped
+  // `REGISTER_SEGMENT` so `PaxSegmentLedger::StageOpsIntoBatch` never raises a
+  // spurious `40001`), and schedule its pre-written file for post-commit
+  // unlink.
+  std::unordered_set<uint32_t> dropped_table_prefix_ids;
+  for (const TxnDdlJournal::DroppedDataPrefix& pref :
+       journal.dropped_data_prefixes()) {
+    if (pref.kind == TxnDdlJournal::DroppedPrefixKind::TABLE &&
+        pref.table_id != 0) {
+      dropped_table_prefix_ids.insert(pref.table_id);
+    }
+  }
+
   std::vector<StagedPaxSegmentOp> merged_pax_ops;
   std::vector<std::string> post_commit_orphan_pax_paths;
+  std::unordered_map<uint64_t, std::unordered_set<uint64_t>>
+      dropped_registered_segments;
   auto append_surviving_pax_ops = [&](std::span<const StagedPaxSegmentOp> ops) {
     for (const StagedPaxSegmentOp& op : ops) {
       const bool table_dropped_in_txn =
           op.table_id != 0 &&
           (dropped_committed_table_ids.contains(op.table_id) ||
-           deleted_meta_table_ids.contains(op.table_id));
+           deleted_meta_table_ids.contains(op.table_id) ||
+           dropped_table_prefix_ids.contains(op.table_id));
       if (table_dropped_in_txn &&
           op.op == PaxLedgerOpKind::REGISTER_SEGMENT) {
+        dropped_registered_segments[op.artifact_id].insert(op.segment_id);
         if (!op.staging_file_path.empty()) {
           post_commit_orphan_pax_paths.push_back(op.staging_file_path);
         }
         continue;
+      }
+      if (op.op == PaxLedgerOpKind::RETIRE_SEGMENT) {
+        auto art_it = dropped_registered_segments.find(op.artifact_id);
+        if (art_it != dropped_registered_segments.end() &&
+            art_it->second.contains(op.segment_id)) {
+          continue;
+        }
       }
       merged_pax_ops.push_back(op);
       if (op.table_id != 0) {
@@ -1211,7 +1239,8 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
 
       size_t flushed_intermediate_chunks = 0;
       Status stream_st = CommitChunkedWriteStream(
-          *txn, commit_ts, &journal, &batch, &flushed_intermediate_chunks);
+          *txn, commit_ts, &journal, &batch, &flushed_intermediate_chunks,
+          merged_pax_ops.empty() ? nullptr : &txn->pax_submitted_to_wal_);
       if (!stream_st.ok()) {
         stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
         if (flushed_intermediate_chunks == 0) {
@@ -1314,6 +1343,9 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
 
       Status write_status = InvokeBeforeWriteBatchHook(/*batch_txn_count=*/1);
       if (write_status.ok()) {
+        if (!merged_pax_ops.empty()) {
+          txn->pax_submitted_to_wal_.store(true, std::memory_order_release);
+        }
         write_status = engine_->WriteBatch(&batch, sync_wal_);
         if (sync_wal_) {
           stat_wal_sync_calls_.fetch_add(1, std::memory_order_relaxed);
