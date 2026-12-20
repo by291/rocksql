@@ -173,8 +173,8 @@ std::string ResolveRelationLookupSchema(const CatalogView& cat,
   return std::string(Catalog::kDefaultSchema);
 }
 
-// Appends `EXCLUSIVE` MDL targets for every owned sequence and extended stat
-// attached to committed table `table` (`DROP TABLE`).
+// Appends `EXCLUSIVE` MDL targets for every owned sequence, extended stat, and
+// index attached to committed table `table` (`DROP TABLE`).
 void AppendTableOwnedResourcesMdl(const CatalogView& cat,
                                   const TableCatalogEntry& table,
                                   std::vector<MdlLockTarget>* targets) {
@@ -188,6 +188,67 @@ void AppendTableOwnedResourcesMdl(const CatalogView& cat,
     targets->emplace_back(LockResourceKind::OBJECT, ext.schema_name,
                           ext.stat_name, RowLockMode::EXCLUSIVE,
                           MdlObjectDomain::STATISTIC);
+  }
+  if (table.IsPartitionedParent() || table.IsPartitionChild()) {
+    for (const IndexCatalogEntry& idx : table.indexes) {
+      targets->emplace_back(LockResourceKind::OBJECT, idx.schema_name,
+                            idx.index_name, RowLockMode::ACCESS_EXCLUSIVE,
+                            MdlObjectDomain::INDEX);
+    }
+  }
+}
+
+// Expands read/scan (`ACCESS_SHARE` / `SHARE`) `TABLE` MDL targets across
+// parent-child declarative partition links so direct child reads pin their
+// parent in `ACCESS_SHARE` (preventing concurrent `DROP`/`ALTER parent` while
+// remaining compatible with `SHARE_UPDATE_EXCLUSIVE` sibling topology DDL) and
+// parent reads cover every child partition in `ACCESS_SHARE`.
+void ExpandPartitionReadClosure(const CatalogView& cat,
+                                std::vector<MdlLockTarget>* targets) {
+  const size_t initial_size = targets->size();
+  for (size_t i = 0; i < initial_size; ++i) {
+    const MdlLockTarget t = (*targets)[i];
+    if (t.domain != MdlObjectDomain::TABLE || t.name.empty()) {
+      continue;
+    }
+    if (t.mode != RowLockMode::ACCESS_SHARE && t.mode != RowLockMode::SHARE) {
+      continue;
+    }
+
+    const std::string_view sch =
+        t.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
+                         : std::string_view{t.schema};
+    if (sch == Catalog::kPgCatalogSchema) {
+      continue;
+    }
+
+    auto tbl_res = cat.GetTable(sch, t.name);
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+      continue;
+    }
+    const TableCatalogEntry& tbl = *tbl_res.value();
+
+    if (tbl.IsPartitionChild()) {
+      if (auto p_res = cat.GetTableById(tbl.parent_table_id);
+          p_res.ok() && p_res.value() != nullptr) {
+        targets->emplace_back(LockResourceKind::RELATION,
+                              p_res.value()->schema_name,
+                              p_res.value()->table_name,
+                              RowLockMode::ACCESS_SHARE,
+                              MdlObjectDomain::TABLE);
+      }
+    } else if (tbl.IsPartitionedParent()) {
+      for (uint32_t cid : cat.GetChildPartitionIds(tbl.table_id)) {
+        if (auto c_res = cat.GetTableById(cid);
+            c_res.ok() && c_res.value() != nullptr) {
+          targets->emplace_back(LockResourceKind::RELATION,
+                                c_res.value()->schema_name,
+                                c_res.value()->table_name,
+                                RowLockMode::ACCESS_SHARE,
+                                MdlObjectDomain::TABLE);
+        }
+      }
+    }
   }
 }
 
@@ -433,6 +494,27 @@ Status MetadataLockPlanner::AcquireDropIndexMdl(
             targets.emplace_back(LockResourceKind::RELATION, owner.schema_name,
                                  owner.table_name, RowLockMode::EXCLUSIVE,
                                  MdlObjectDomain::TABLE);
+            if (owner.IsPartitionedParent()) {
+              const uint32_t parent_idx_id = idx_res.value().index_id;
+              for (uint32_t cid : cat.GetChildPartitionIds(owner.table_id)) {
+                if (auto c_res = cat.GetTableById(cid);
+                    c_res.ok() && c_res.value() != nullptr) {
+                  const TableCatalogEntry& child = *c_res.value();
+                  targets.emplace_back(LockResourceKind::RELATION,
+                                       child.schema_name, child.table_name,
+                                       RowLockMode::ACCESS_EXCLUSIVE,
+                                       MdlObjectDomain::TABLE);
+                  for (const IndexCatalogEntry& cidx : child.indexes) {
+                    if (cidx.parent_index_id == parent_idx_id) {
+                      targets.emplace_back(LockResourceKind::OBJECT,
+                                           cidx.schema_name, cidx.index_name,
+                                           RowLockMode::ACCESS_EXCLUSIVE,
+                                           MdlObjectDomain::INDEX);
+                    }
+                  }
+                }
+              }
+            }
             for (const auto& [child_tbl, fk] :
                  cat.ListReferencingForeignKeys(owner.table_id)) {
               (void)fk;
@@ -483,9 +565,47 @@ Status MetadataLockPlanner::AcquireDropTableMdl(
                                MdlObjectDomain::TABLE);
           if (auto tbl_res = cat.GetTable(resolved_schema, ref.table_name);
               tbl_res.ok()) {
-            const uint32_t tid = tbl_res.value()->table_id;
+            const TableCatalogEntry& tbl = *tbl_res.value();
+            const uint32_t tid = tbl.table_id;
             root_tids.push_back(tid);
-            AppendTableOwnedResourcesMdl(cat, *tbl_res.value(), &targets);
+            AppendTableOwnedResourcesMdl(cat, tbl, &targets);
+
+            // Direct `DROP TABLE child` acquires `SHARE_UPDATE_EXCLUSIVE` on
+            // `parent` (bumping `parent.topology_epoch` without blocking
+            // sibling DML). `DROP TABLE parent` cascades `ACCESS_EXCLUSIVE`
+            // across every attached child partition and its owned resources.
+            if (tbl.IsPartitionChild()) {
+              if (auto p_res = cat.GetTableById(tbl.parent_table_id);
+                  p_res.ok() && p_res.value() != nullptr) {
+                targets.emplace_back(LockResourceKind::RELATION,
+                                     p_res.value()->schema_name,
+                                     p_res.value()->table_name,
+                                     RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                                     MdlObjectDomain::TABLE);
+              }
+            } else if (tbl.IsPartitionedParent()) {
+              for (uint32_t cid : cat.GetChildPartitionIds(tid)) {
+                if (auto c_res = cat.GetTableById(cid);
+                    c_res.ok() && c_res.value() != nullptr) {
+                  const TableCatalogEntry& child = *c_res.value();
+                  root_tids.push_back(child.table_id);
+                  targets.emplace_back(LockResourceKind::RELATION,
+                                       child.schema_name, child.table_name,
+                                       RowLockMode::ACCESS_EXCLUSIVE,
+                                       MdlObjectDomain::TABLE);
+                  AppendTableOwnedResourcesMdl(cat, child, &targets);
+                  for (const auto& [fk_child, fk] :
+                       cat.ListReferencingForeignKeys(child.table_id)) {
+                    (void)fk;
+                    targets.emplace_back(LockResourceKind::RELATION,
+                                         fk_child->schema_name,
+                                         fk_child->table_name, child_mode,
+                                         MdlObjectDomain::TABLE);
+                  }
+                }
+              }
+            }
+
             for (const auto& [child_tbl, fk] :
                  cat.ListReferencingForeignKeys(tid)) {
               (void)fk;
@@ -1118,6 +1238,23 @@ Status MetadataLockPlanner::AcquireStatementMdl(
 
             for (size_t qi = 0; qi < queue.size(); ++qi) {
               const uint32_t tid = queue[qi];
+              if (auto t_res = cat.GetTableById(tid);
+                  t_res.ok() && t_res.value() != nullptr &&
+                  t_res.value()->IsPartitionedParent()) {
+                for (uint32_t cid : cat.GetChildPartitionIds(tid)) {
+                  if (auto c_res = cat.GetTableById(cid);
+                      c_res.ok() && c_res.value() != nullptr) {
+                    targets.emplace_back(LockResourceKind::RELATION,
+                                         c_res.value()->schema_name,
+                                         c_res.value()->table_name,
+                                         RowLockMode::ACCESS_EXCLUSIVE,
+                                         MdlObjectDomain::TABLE);
+                    if (visited_tids.insert(cid).second) {
+                      queue.push_back(cid);
+                    }
+                  }
+                }
+              }
               if (s.restart_identity) {
                 for (const SequenceCatalogEntry& seq :
                      cat.ListOwnedSequences(tid)) {
@@ -1242,6 +1379,83 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                       RowLockMode::EXCLUSIVE, MdlObjectDomain::SEQUENCE);
                 }
               }
+
+              // Declarative partitioning `ALTER TABLE` closure expansion:
+              //   - Child partition: pin parent in `ACCESS_SHARE` so parent
+              //     schema / NOT NULL checks stay consistent.
+              //   - Partitioned parent: expand all children for reloption
+              //     propagation (`SHARE_UPDATE_EXCLUSIVE`) or schema-altering
+              //     DDL (`ACCESS_EXCLUSIVE` + child indexes/views/FKs/seqs).
+              //     `ATTACH`/`DETACH` and pure `RENAME TABLE` do NOT lock
+              //     untouched siblings.
+              if (tbl.IsPartitionChild()) {
+                if (auto p_res = cat.GetTableById(tbl.parent_table_id);
+                    p_res.ok() && p_res.value() != nullptr) {
+                  targets.emplace_back(LockResourceKind::RELATION,
+                                       p_res.value()->schema_name,
+                                       p_res.value()->table_name,
+                                       RowLockMode::ACCESS_SHARE,
+                                       MdlObjectDomain::TABLE);
+                }
+              } else if (tbl.IsPartitionedParent()) {
+                bool has_schema_cascade = false;
+                bool has_relopt_cascade = false;
+                for (const ast::AlterTableAction& act : s.actions) {
+                  if (act.kind == ast::AlterTableActionKind::ATTACH_PARTITION ||
+                      act.kind == ast::AlterTableActionKind::DETACH_PARTITION ||
+                      act.kind == ast::AlterTableActionKind::RENAME_TABLE) {
+                    continue;
+                  }
+                  if (act.kind == ast::AlterTableActionKind::SET_RELOPTIONS ||
+                      act.kind == ast::AlterTableActionKind::RESET_RELOPTIONS) {
+                    has_relopt_cascade = true;
+                  } else {
+                    has_schema_cascade = true;
+                  }
+                }
+                if (has_schema_cascade || has_relopt_cascade) {
+                  const RowLockMode part_mode =
+                      has_schema_cascade ? RowLockMode::ACCESS_EXCLUSIVE
+                                         : RowLockMode::SHARE_UPDATE_EXCLUSIVE;
+                  std::vector<uint32_t> child_tids;
+                  for (uint32_t cid : cat.GetChildPartitionIds(tbl.table_id)) {
+                    if (auto c_res = cat.GetTableById(cid);
+                        c_res.ok() && c_res.value() != nullptr) {
+                      const TableCatalogEntry& child = *c_res.value();
+                      targets.emplace_back(LockResourceKind::RELATION,
+                                           child.schema_name, child.table_name,
+                                           part_mode, MdlObjectDomain::TABLE);
+                      child_tids.push_back(cid);
+                      if (has_schema_cascade) {
+                        for (const IndexCatalogEntry& cidx : child.indexes) {
+                          targets.emplace_back(LockResourceKind::OBJECT,
+                                               cidx.schema_name,
+                                               cidx.index_name,
+                                               RowLockMode::ACCESS_EXCLUSIVE,
+                                               MdlObjectDomain::INDEX);
+                        }
+                        if (needs_owned_seqs) {
+                          for (const SequenceCatalogEntry& seq :
+                               cat.ListOwnedSequences(cid)) {
+                            targets.emplace_back(LockResourceKind::OBJECT,
+                                                 seq.schema_name, seq.seq_name,
+                                                 RowLockMode::EXCLUSIVE,
+                                                 MdlObjectDomain::SEQUENCE);
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if (has_schema_cascade && needs_view_check &&
+                      !child_tids.empty()) {
+                    ExpandDependentViewsClosure(cat, child_tids, {},
+                                                has_view_cascade
+                                                    ? RowLockMode::EXCLUSIVE
+                                                    : RowLockMode::SHARE,
+                                                &targets);
+                  }
+                }
+              }
             }
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
@@ -1283,6 +1497,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             [&](const CatalogView& cat) {
               std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
               ExpandViewReadClosure(cat, &targets);
+              ExpandPartitionReadClosure(cat, &targets);
 
               std::string norm_schema = target_schema;
               if (norm_schema.empty()) {
@@ -1298,6 +1513,34 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               if (!root_res.ok()) {
                 AppendSchemaShareMdlForObjects(&targets);
                 return targets;
+              }
+
+              const TableCatalogEntry& root_tbl = *root_res.value();
+              // Direct child DML pins parent in `ACCESS_SHARE` (blocking
+              // `DROP`/`ALTER parent` while remaining compatible with
+              // `SHARE_UPDATE_EXCLUSIVE` sibling topology DDL). Parent DML
+              // expands `ROW_EXCLUSIVE` to every child partition.
+              if (root_tbl.IsPartitionChild()) {
+                if (auto p_res = cat.GetTableById(root_tbl.parent_table_id);
+                    p_res.ok() && p_res.value() != nullptr) {
+                  targets.emplace_back(LockResourceKind::RELATION,
+                                       p_res.value()->schema_name,
+                                       p_res.value()->table_name,
+                                       RowLockMode::ACCESS_SHARE,
+                                       MdlObjectDomain::TABLE);
+                }
+              } else if (root_tbl.IsPartitionedParent()) {
+                for (uint32_t cid :
+                     cat.GetChildPartitionIds(root_tbl.table_id)) {
+                  if (auto c_res = cat.GetTableById(cid);
+                      c_res.ok() && c_res.value() != nullptr) {
+                    targets.emplace_back(LockResourceKind::RELATION,
+                                         c_res.value()->schema_name,
+                                         c_res.value()->table_name,
+                                         RowLockMode::ROW_EXCLUSIVE,
+                                         MdlObjectDomain::TABLE);
+                  }
+                }
               }
 
               std::unordered_set<uint32_t> visited;
@@ -1372,6 +1615,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
             ExpandViewReadClosure(cat, &targets);
+            ExpandPartitionReadClosure(cat, &targets);
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },
@@ -1384,6 +1628,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
   const uint64_t pre_extract_ddl_epoch = cat_view.ddl_epoch();
   std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat_view);
   ExpandViewReadClosure(cat_view, &targets);
+  ExpandPartitionReadClosure(cat_view, &targets);
   AppendSchemaShareMdlForObjects(&targets);
   AppendHistoricalRenamedTableMdl(cat_view, &targets);
   CanonicalizeMdlTargets(&targets);

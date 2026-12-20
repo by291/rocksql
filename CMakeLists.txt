@@ -853,6 +853,7 @@ if(BUILD_TESTING)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_engine_unit_tests
     tests/unit/test_env_init.cpp
+    tests/unit/mdl_partition_test.cpp
     tests/unit/agg_table_registry_test.cpp
     tests/unit/column_binding_test.cpp
     tests/unit/dml_index_parser_binder_test.cpp
