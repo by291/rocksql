@@ -2152,8 +2152,8 @@ void AppendPlanLines(
            tel->row_groups_pruned_zonemap > 0 || tel->row_groups_pruned_rf > 0 ||
            tel->mini_blocks_skipped_late_mat > 0 ||
            tel->delta_rows_merged > 0 || tel->patch_rows_merged > 0 ||
-           tel->cold_tombstones_applied > 0 || tel->pax_bytes_read > 0 ||
-           tel->fell_back_to_row_store);
+           tel->stage_rows_scanned > 0 || tel->cold_tombstones_applied > 0 ||
+           tel->pax_bytes_read > 0 || tel->fell_back_to_row_store);
       if (is_columnar_scan || has_columnar_stats) {
         fmt::format_to(
             out,
@@ -2165,6 +2165,9 @@ void AppendPlanLines(
         if (tel->patch_rows_merged > 0 || tel->cold_tombstones_applied > 0) {
           fmt::format_to(out, " patch_rows={} cold_tombstones={}",
                          tel->patch_rows_merged, tel->cold_tombstones_applied);
+        }
+        if (tel->stage_rows_scanned > 0) {
+          fmt::format_to(out, " stage_rows={}", tel->stage_rows_scanned);
         }
         if (tel->fell_back_to_row_store) {
           fmt::format_to(out, " fallback=row_store)");

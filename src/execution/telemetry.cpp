@@ -167,7 +167,7 @@ void PipelineTelemetryTable::AddColumnarStats(
     uint64_t mini_blocks_skipped_late_mat, uint64_t delta_rows_merged,
     uint64_t pax_bytes_read, bool fell_back_to_row_store,
     uint64_t segments_pruned, uint64_t patch_rows_merged,
-    uint64_t cold_tombstones_applied) {
+    uint64_t cold_tombstones_applied, uint64_t stage_rows_scanned) {
   if (node == nullptr) {
     return;
   }
@@ -175,7 +175,8 @@ void PipelineTelemetryTable::AddColumnarStats(
       row_groups_pruned_zonemap == 0 && row_groups_pruned_rf == 0 &&
       mini_blocks_skipped_late_mat == 0 && delta_rows_merged == 0 &&
       patch_rows_merged == 0 && cold_tombstones_applied == 0 &&
-      pax_bytes_read == 0 && !fell_back_to_row_store) {
+      stage_rows_scanned == 0 && pax_bytes_read == 0 &&
+      !fell_back_to_row_store) {
     return;
   }
 
@@ -188,6 +189,7 @@ void PipelineTelemetryTable::AddColumnarStats(
   records[idx].mini_blocks_skipped_late_mat += mini_blocks_skipped_late_mat;
   records[idx].delta_rows_merged += delta_rows_merged;
   records[idx].patch_rows_merged += patch_rows_merged;
+  records[idx].stage_rows_scanned += stage_rows_scanned;
   records[idx].cold_tombstones_applied += cold_tombstones_applied;
   records[idx].pax_bytes_read += pax_bytes_read;
   records[idx].fell_back_to_row_store =

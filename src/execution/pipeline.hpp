@@ -99,7 +99,8 @@ struct PipelineTelemetryTable {
                         bool fell_back_to_row_store,
                         uint64_t segments_pruned = 0,
                         uint64_t patch_rows_merged = 0,
-                        uint64_t cold_tombstones_applied = 0);
+                        uint64_t cold_tombstones_applied = 0,
+                        uint64_t stage_rows_scanned = 0);
   void AddPartitionStats(const PhysicalPlanNode* node,
                          uint32_t partitions_total,
                          uint32_t partitions_pruned_static,

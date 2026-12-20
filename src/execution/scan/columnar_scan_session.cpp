@@ -212,8 +212,12 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Authoritative Tiered-Cold vs. Ledger vs. Replica Dispatch
+  // 2. Authoritative Append-Only vs. Tiered-Cold vs. Ledger vs. Replica Dispatch
   // ---------------------------------------------------------------------------
+  if (table_->IsAppendOnly()) {
+    return OpenAppendOnly(req, read_sid, table_prefix, table_prefix_end);
+  }
+
   if (table_->IsTieredCold()) {
     return OpenTieredCold(req, table_prefix, table_prefix_end);
   }
@@ -427,6 +431,135 @@ Status ColumnarScanSession::OpenLedger(const TableScanRequest& /*req*/) {
     for (uint32_t g = 0; g < rg_count; ++g) {
       morsels_.push_back(Morsel{MorselKind::ROW_GROUP, s, g});
     }
+  }
+
+  next_morsel_idx_.store(0, std::memory_order_relaxed);
+  opened_ = true;
+  return Status::Ok();
+}
+
+Status ColumnarScanSession::OpenAppendOnly(const TableScanRequest& /*req*/,
+                                           uint32_t snap_sid,
+                                           std::string_view table_prefix,
+                                           std::string_view table_prefix_end) {
+  // Authoritative `APPEND_ONLY` (`USING pax`) tables have no RowStore
+  // fallback: Layer 1 (`.pax` ledger + RYOW), Layer 2 (`S_stage_snap`), and
+  // Layer 3 (cross-swap same-txn RYOW) are the sole source of truth.
+  if (manager_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarScanSession::OpenAppendOnly: ColumnarManager unavailable");
+  }
+
+  BuildColumnPlans();
+
+  if (projected_col_indices_.empty() && !composite_rf_indices_.empty()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "ColumnarScanSession::OpenAppendOnly: composite runtime filters "
+        "require non-empty projected columns");
+  }
+
+  // Layer 1: Pin all visible authoritative `.pax` segments (committed +
+  // Halloween-safe same-txn RYOW, with pre-`TRUNCATE` RYOW filtered inside
+  // `PinLedgerSegments`). Fails closed on missing/corrupt committed files.
+  uint64_t pre_open_pruned = 0;
+  if (table_->pax_ledger_artifact_id != 0) {
+    auto pin_res = manager_->PinLedgerSegments(
+        table_->pax_ledger_artifact_id, read_ts_, txn_, pushed_predicates_,
+        pushed_rfs_, &pre_open_pruned);
+    if (!pin_res.ok()) {
+      return pin_res.status();
+    }
+    pinned_ledger_segments_ = std::move(pin_res).value();
+  }
+
+  ledger_mode_ = true;
+  append_only_mode_ = true;
+  closed_telemetry_.segments_pruned += pre_open_pruned;
+
+  for (uint32_t s = 0; s < pinned_ledger_segments_.size(); ++s) {
+    const PinnedLedgerSegment& seg = pinned_ledger_segments_[s];
+    if (seg.reader == nullptr) {
+      continue;
+    }
+    if (seg.reader->CanPruneSegment(pushed_predicates_, pushed_rfs_,
+                                    table_.get()) != ZoneMapPruneResult::KEEP) {
+      ++closed_telemetry_.segments_pruned;
+      continue;
+    }
+    const uint32_t rg_count = seg.reader->RowGroupCount();
+    for (uint32_t g = 0; g < rg_count; ++g) {
+      morsels_.push_back(Morsel{MorselKind::ROW_GROUP, s, g});
+    }
+  }
+
+  // Layer 2: O(1) non-emptiness probe on `0x01[snap_sid]` (`TxnIterator`
+  // merges committed RocksDB rows `<= read_ts_` + Halloween-safe committed
+  // local writes in `snap_sid`, strictly excluding `stmt_write_set_`).
+  {
+    auto stage_probe = txn_->ScanRangeNoSsi(table_prefix, table_prefix_end,
+                                            ScanDirection::FORWARD,
+                                            kOlapScanReadOptions, activity_);
+    if (stage_probe == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ColumnarScanSession::OpenAppendOnly: null S_stage probe iterator");
+    }
+    if (Status pst = stage_probe->status(); !pst.ok()) {
+      return pst;
+    }
+    if (stage_probe->Valid()) {
+      has_snap_stage_rows_ = true;
+      patch_prefix_.assign(table_prefix.data(), table_prefix.size());
+      patch_prefix_end_.assign(table_prefix_end.data(),
+                               table_prefix_end.size());
+    }
+  }
+
+  // Layer 3: Cross-swap same-txn RYOW (`extra_sid != snap_sid`). When a
+  // background `FlushStagingToPax` rotated `S_old -> S_new` after `read_ts_`,
+  // this transaction's own small inserts landed in `S_new` (`extra_sid`). Read
+  // strictly `txn_->ForEachCommittedLocalWriteInPrefix(0x01[extra_sid])` with
+  // ZERO RocksDB reads so concurrent `T2` rows committed at `> read_ts_` in
+  // `S_new` are never exposed, while skipping any prefix dropped by a same-txn
+  // `TRUNCATE`.
+  const std::vector<uint32_t> written_sids =
+      txn_->GetWrittenStorageIdsForTable(table_->table_id);
+  if (!written_sids.empty()) {
+    ankerl::unordered_dense::set<uint32_t> dropped_sids;
+    for (const TxnDdlJournal::DroppedDataPrefix& pref :
+         txn_->ddl_journal().dropped_data_prefixes()) {
+      if (pref.kind == TxnDdlJournal::DroppedPrefixKind::TABLE &&
+          pref.table_id != 0) {
+        dropped_sids.insert(pref.table_id);
+      }
+    }
+
+    for (uint32_t extra_sid : written_sids) {
+      if (extra_sid == snap_sid || dropped_sids.contains(extra_sid)) {
+        continue;
+      }
+      const std::string extra_prefix = KeyCodec::EncodeTablePrefix(extra_sid);
+      Status walk_st = txn_->ForEachCommittedLocalWriteInPrefix(
+          extra_prefix,
+          [&](std::string_view /*key*/, std::string_view raw_value) -> Status {
+            if (!RowCodec::IsColdPatchTombstone(raw_value)) {
+              extra_stage_ryow_rows_.emplace_back(raw_value.data(),
+                                                  raw_value.size());
+            }
+            return Status::Ok();
+          });
+      if (!walk_st.ok()) {
+        return walk_st;
+      }
+    }
+  }
+
+  // O(1) fast path: when both `S_stage_snap` and cross-swap RYOW are empty,
+  // schedule zero `STAGE_SCAN` morsels (pure multi-worker parallel PAX scan).
+  if (has_snap_stage_rows_ || !extra_stage_ryow_rows_.empty()) {
+    morsels_.push_back(Morsel{MorselKind::STAGE_SCAN, 0, 0});
   }
 
   next_morsel_idx_.store(0, std::memory_order_relaxed);
@@ -764,10 +897,13 @@ Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
 
     if (w->active_morsel.kind == MorselKind::DELTA_STORE ||
         w->active_morsel.kind == MorselKind::RYOW_OVERLAY ||
-        w->active_morsel.kind == MorselKind::PATCH_OVERLAY) {
+        w->active_morsel.kind == MorselKind::PATCH_OVERLAY ||
+        w->active_morsel.kind == MorselKind::STAGE_SCAN) {
       Status st;
-      if (w->active_morsel.kind == MorselKind::PATCH_OVERLAY &&
-          spilled_patch_mode_) {
+      if (w->active_morsel.kind == MorselKind::STAGE_SCAN) {
+        st = EmitFromStageScanMorsel(w, out);
+      } else if (w->active_morsel.kind == MorselKind::PATCH_OVERLAY &&
+                 spilled_patch_mode_) {
         st = EmitFromStreamingPatchMorsel(w, out);
       } else {
         const bool is_patch =
@@ -824,6 +960,7 @@ TableScanTelemetry ColumnarScanSession::Telemetry() const {
         w->telemetry.mini_blocks_skipped_late_mat;
     agg.delta_rows_merged += w->telemetry.delta_rows_merged;
     agg.patch_rows_merged += w->telemetry.patch_rows_merged;
+    agg.stage_rows_scanned += w->telemetry.stage_rows_scanned;
     agg.cold_tombstones_applied += w->telemetry.cold_tombstones_applied;
     agg.pax_bytes_read += w->telemetry.pax_bytes_read;
     agg.toast_fetches += w->telemetry.toast_fetches;
@@ -846,11 +983,14 @@ void ColumnarScanSession::Close() noexcept {
 
   ReleasePatchMemory();
   ledger_mode_ = false;
+  append_only_mode_ = false;
+  has_snap_stage_rows_ = false;
   tiered_cold_mode_ = false;
   has_patch_overlay_ = false;
   spilled_patch_mode_ = false;
   patch_prefix_.clear();
   patch_prefix_end_.clear();
+  extra_stage_ryow_rows_.clear();
   patch_suppressed_pks_.clear();
   memory_pool_ = nullptr;
   snapshot_.reset();
@@ -1502,8 +1642,9 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       continue;
     }
 
-    if (Status st = FilterAndEmitDecodedRowBatch(w, raw_batch, is_ryow,
-                                                 is_patch_overlay, out);
+    if (Status st = FilterAndEmitDecodedRowBatch(
+            w, raw_batch, is_ryow, is_patch_overlay, /*is_stage_scan=*/false,
+            out);
         !st.ok()) {
       return st;
     }
@@ -1589,7 +1730,8 @@ Status ColumnarScanSession::EmitFromStreamingPatchMorsel(WorkerState* w,
     }
 
     if (Status st = FilterAndEmitDecodedRowBatch(
-            w, raw_batch, /*is_ryow=*/true, /*is_patch_overlay=*/true, out);
+            w, raw_batch, /*is_ryow=*/true, /*is_patch_overlay=*/true,
+            /*is_stage_scan=*/false, out);
         !st.ok()) {
       return st;
     }
@@ -1609,9 +1751,144 @@ Status ColumnarScanSession::EmitFromStreamingPatchMorsel(WorkerState* w,
   return Status::Ok();
 }
 
+Status ColumnarScanSession::EmitFromStageScanMorsel(WorkerState* w,
+                                                    DataChunk* out) {
+  if (any_rf_always_false_) {
+    out->Initialize(output_types_, 0);
+    out->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  // Phase A (Layer 2): stream committed RocksDB + same-txn committed RYOW
+  // rows from `0x01[snap_sid]` via `TxnIterator` (`include_statement = false`).
+  if (has_snap_stage_rows_) {
+    if (!w->streaming_patch_started) {
+      w->streaming_patch_iter = txn_->ScanRangeNoSsi(
+          patch_prefix_, patch_prefix_end_, ScanDirection::FORWARD,
+          kOlapScanReadOptions, activity_);
+      if (w->streaming_patch_iter == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ColumnarScanSession::EmitFromStageScanMorsel: null iterator");
+      }
+      w->streaming_patch_started = true;
+    }
+
+    TxnIterator* iter = w->streaming_patch_iter.get();
+    while (iter != nullptr && iter->Valid()) {
+      if (Status st = CheckCancelled(); !st.ok()) {
+        return st;
+      }
+
+      if (delta_needed_col_indices_.empty()) {
+        uint32_t count = 0;
+        while (iter->Valid() && count < max_batch_rows_) {
+          const std::string_view raw_val = iter->Value();
+          iter->Next();
+          if (RowCodec::IsColdPatchTombstone(raw_val)) {
+            continue;
+          }
+          ++count;
+        }
+        if (Status st = iter->status(); !st.ok()) {
+          return st;
+        }
+        if (count == 0) {
+          continue;
+        }
+        w->telemetry.rows_scanned += count;
+        w->telemetry.stage_rows_scanned += count;
+        out->Initialize({}, count);
+        out->SetCardinality(count);
+        return Status::Ok();
+      }
+
+      w->streaming_raw_rows.clear();
+      w->streaming_raw_rows.reserve(max_batch_rows_);
+      while (iter->Valid() && w->streaming_raw_rows.size() < max_batch_rows_) {
+        const std::string_view raw_val = iter->Value();
+        if (!RowCodec::IsColdPatchTombstone(raw_val)) {
+          w->streaming_raw_rows.emplace_back(raw_val.data(), raw_val.size());
+        }
+        iter->Next();
+      }
+      if (Status st = iter->status(); !st.ok()) {
+        return st;
+      }
+      if (w->streaming_raw_rows.empty()) {
+        continue;
+      }
+
+      std::vector<std::string_view> raw_batch;
+      raw_batch.reserve(w->streaming_raw_rows.size());
+      for (const std::string& row : w->streaming_raw_rows) {
+        raw_batch.emplace_back(row);
+      }
+
+      if (Status st = FilterAndEmitDecodedRowBatch(
+              w, raw_batch, /*is_ryow=*/true, /*is_patch_overlay=*/false,
+              /*is_stage_scan=*/true, out);
+          !st.ok()) {
+        return st;
+      }
+      if (out->size() > 0) {
+        return Status::Ok();
+      }
+    }
+
+    if (iter != nullptr) {
+      if (Status st = iter->status(); !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  // Phase B (Layer 3): stream cross-swap same-txn committed RYOW rows written
+  // to newer `extra_sid != snap_sid` prefixes (strictly in-memory local writes;
+  // zero RocksDB reads).
+  const size_t extra_total = extra_stage_ryow_rows_.size();
+  while (w->row_cursor < extra_total) {
+    if (Status st = CheckCancelled(); !st.ok()) {
+      return st;
+    }
+
+    if (delta_needed_col_indices_.empty()) {
+      const uint32_t count = static_cast<uint32_t>(
+          std::min<size_t>(max_batch_rows_, extra_total - w->row_cursor));
+      w->row_cursor += count;
+      w->telemetry.rows_scanned += count;
+      w->telemetry.stage_rows_scanned += count;
+      out->Initialize({}, count);
+      out->SetCardinality(count);
+      return Status::Ok();
+    }
+
+    std::vector<std::string_view> raw_batch;
+    raw_batch.reserve(
+        std::min<size_t>(max_batch_rows_, extra_total - w->row_cursor));
+    while (w->row_cursor < extra_total && raw_batch.size() < max_batch_rows_) {
+      raw_batch.emplace_back(extra_stage_ryow_rows_[w->row_cursor++]);
+    }
+
+    if (Status st = FilterAndEmitDecodedRowBatch(
+            w, raw_batch, /*is_ryow=*/true, /*is_patch_overlay=*/false,
+            /*is_stage_scan=*/true, out);
+        !st.ok()) {
+      return st;
+    }
+    if (out->size() > 0) {
+      return Status::Ok();
+    }
+  }
+
+  out->Initialize(output_types_, 0);
+  out->SetCardinality(0);
+  return Status::Ok();
+}
+
 Status ColumnarScanSession::FilterAndEmitDecodedRowBatch(
     WorkerState* w, std::span<const std::string_view> raw_batch, bool is_ryow,
-    bool is_patch_overlay, DataChunk* out) {
+    bool is_patch_overlay, bool is_stage_scan, DataChunk* out) {
   const uint32_t batch_rows = static_cast<uint32_t>(raw_batch.size());
   if (batch_rows == 0) {
     out->Initialize(output_types_, 0);
@@ -1632,6 +1909,9 @@ Status ColumnarScanSession::FilterAndEmitDecodedRowBatch(
   w->telemetry.toast_fetches += toast_resolver.toast_fetches();
   w->telemetry.toast_bytes_read += toast_resolver.toast_bytes();
   w->telemetry.rows_scanned += batch_rows;
+  if (is_stage_scan) {
+    w->telemetry.stage_rows_scanned += batch_rows;
+  }
 
   // Apply pushed column predicates.
   SelectionVector sel;
@@ -1771,6 +2051,7 @@ void ColumnarScanSession::MergeTelemetryLocked(
       src.mini_blocks_skipped_late_mat;
   closed_telemetry_.delta_rows_merged += src.delta_rows_merged;
   closed_telemetry_.patch_rows_merged += src.patch_rows_merged;
+  closed_telemetry_.stage_rows_scanned += src.stage_rows_scanned;
   closed_telemetry_.cold_tombstones_applied += src.cold_tombstones_applied;
   closed_telemetry_.pax_bytes_read += src.pax_bytes_read;
   closed_telemetry_.toast_fetches += src.toast_fetches;

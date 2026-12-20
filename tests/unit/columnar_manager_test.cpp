@@ -3092,5 +3092,219 @@ TEST(ColumnarManagerTest,
   }
 }
 
+TEST(ColumnarManagerTest, AppendOnlyThreeLayerScanRyowCrossSwapAndHalloween) {
+  TempDirGuard tmp("ao_three_layer_scan");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  CreateTableRequest creq;
+  creq.schema_name = "public";
+  creq.table_name = "ao_scan_tbl";
+  creq.columns = {
+      MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol(1, "tag", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+  };
+  creq.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
+  {
+    auto txn = db->txn_manager()->Begin();
+    auto cres = db->catalog()->CreateTableInTxn(creq, txn.get());
+    ASSERT_TRUE(cres.ok()) << cres.status().message();
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+  }
+
+  auto tbl = db->catalog()->GetTable("public", "ao_scan_tbl").value();
+  const uint64_t aid = tbl->pax_ledger_artifact_id;
+  const uint32_t s_old = tbl->effective_storage_id();
+
+  auto make_rowid_pk = [](int64_t rid) {
+    std::string out;
+    KeyCodec::EncodeValueAsc(Value::MakeInt8(rid), &out);
+    return out;
+  };
+
+  auto build_pax_op = [&](int32_t id_start, int count, int64_t rid_base,
+                          std::string_view tag, uint32_t sid) {
+    auto strm = db->columnar_manager()
+                    ->OpenAppendOnlySegmentStream(tbl, aid, db->memory_pool())
+                    .value();
+    for (int i = 0; i < count; ++i) {
+      const int64_t rid = rid_base + i;
+      const std::vector<Value> row = {Value::MakeInt4(id_start + i),
+                                      Value::MakeText(std::string(tag)),
+                                      Value::MakeInt8(rid)};
+      EXPECT_TRUE(strm->AppendRow(make_rowid_pk(rid), row).ok());
+    }
+    BuiltColdSegment seg = strm->FinishAll().value()[0];
+    StagedPaxSegmentOp op;
+    op.op = PaxLedgerOpKind::REGISTER_SEGMENT;
+    op.artifact_id = aid;
+    op.segment_id = seg.segment_id;
+    op.table_id = tbl->table_id;
+    op.storage_id = sid;
+    op.pax_filename = seg.pax_filename;
+    op.staging_file_path = seg.full_path;
+    op.row_count = seg.meta.total_rows;
+    op.file_size_bytes = seg.meta.file_size_bytes;
+    op.is_sorted = seg.meta.is_sorted;
+    op.uses_ledger_commit_ts = true;
+    op.order_by_col_id = seg.meta.order_by_col_id;
+    op.min_order_key = seg.meta.min_order_key;
+    op.max_order_key = seg.meta.max_order_key;
+    op.schema_version = tbl->schema_version;
+    return op;
+  };
+
+  auto stage_row_put = [&](Transaction* txn, uint32_t sid, int32_t id,
+                           std::string_view tag, int64_t rid) {
+    txn->RecordStorageTableMapping(sid, tbl->table_id);
+    const std::string key = KeyCodec::EncodeTableLogicalKey(
+        sid, std::vector<Value>{Value::MakeInt8(rid)});
+    const std::string val = RowCodec::EncodeLiveRow(
+        tbl->schema_version,
+        std::vector<Value>{Value::MakeInt4(id),
+                           Value::MakeText(std::string(tag)),
+                           Value::MakeInt8(rid)});
+    ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+  };
+
+  auto scan_ids = [&](Transaction* txn,
+                      const std::shared_ptr<const TableCatalogEntry>& t_entry,
+                      std::vector<PushedColumnPredicate> preds,
+                      TableScanTelemetry* out_tel) {
+    std::vector<int32_t> ids;
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = t_entry;
+    req.projected_col_indices = {0u};
+    req.pushed_predicates = std::move(preds);
+    req.txn = txn;
+    req.memory_pool = db->memory_pool();
+    EXPECT_TRUE(sess.Open(req).ok());
+    EXPECT_TRUE(sess.OpenWorker(0, 1).ok());
+    DataChunk chunk;
+    for (;;) {
+      EXPECT_TRUE(sess.NextChunk(0, &chunk).ok());
+      if (chunk.size() == 0) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        ids.push_back(chunk.data(0).GetValue(r).GetInt4());
+      }
+    }
+    sess.CloseWorker(0);
+    if (out_tel != nullptr) {
+      *out_tel = sess.Telemetry();
+    }
+    sess.Close();
+    std::sort(ids.begin(), ids.end());
+    return ids;
+  };
+
+  // 1. Commit 5 rows directly to `.pax` with empty `S_stage` -> verify O(1)
+  //    fast path (`stage_rows_scanned == 0`).
+  {
+    auto txn = db->txn_manager()->Begin();
+    ASSERT_TRUE(
+        txn->StagePaxSegmentOp(build_pax_op(1, 5, 1, "pax_base", s_old)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+  }
+  {
+    auto rtxn = db->txn_manager()->Begin();
+    TableScanTelemetry tel{};
+    const auto ids = scan_ids(rtxn.get(), tbl, {}, &tel);
+    EXPECT_EQ(ids, (std::vector<int32_t>{1, 2, 3, 4, 5}));
+    EXPECT_EQ(tel.stage_rows_scanned, 0u);
+    db->txn_manager()->Abort(rtxn.get());
+  }
+
+  // 2. Commit 2 rows into `S_old` (`id = 10, 11`), open REPEATABLE READ `t1`,
+  //    then simulate a background `storage_id` swap `s_old -> s_new` and a
+  //    concurrent `t2` committing future rows (`id = 900, 901`) into `s_new`.
+  {
+    auto txn = db->txn_manager()->Begin();
+    stage_row_put(txn.get(), s_old, 10, "stage_old", 10);
+    stage_row_put(txn.get(), s_old, 11, "stage_old", 11);
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+  }
+
+  auto t1 = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                     AccessMode::READ_WRITE);
+
+  // Simulate background `S_old -> S_new` swap (`storage_gen_only = true`).
+  const uint32_t s_new = db->catalog()->AllocateStorageId().value();
+  {
+    auto swap_txn = db->txn_manager()->Begin();
+    auto updated = std::make_shared<TableCatalogEntry>(*tbl);
+    updated->storage_history.push_back(StorageGenerationEntry{
+        .storage_id = s_old,
+        .replaced_commit_ts = 0,
+        .pending_commit_ts_stamp = true,
+    });
+    updated->storage_id = s_new;
+    ASSERT_TRUE(db->catalog()
+                    ->StageTableMutationInTxn(
+                        swap_txn.get(), updated,
+                        TableOverlayMutationFlags{.storage_gen_only = true})
+                    .ok());
+    ASSERT_TRUE(swap_txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(swap_txn.get(), db->catalog()).ok());
+  }
+
+  // Concurrent `t2` commits future rows (`id = 900, 901`) into `s_new`.
+  {
+    auto t2 = db->txn_manager()->Begin();
+    stage_row_put(t2.get(), s_new, 900, "future_t2", 900);
+    stage_row_put(t2.get(), s_new, 901, "future_t2", 901);
+    ASSERT_TRUE(t2->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(t2.get(), db->catalog()).ok());
+  }
+
+  // Inside `t1`:
+  //   - Committed stmt 1: RYOW `.pax` (`id = 20, 21`) + cross-swap RYOW in
+  //     `s_new` (`id = 30, 31`).
+  //   - Uncommitted stmt 2 (active statement): RYOW `.pax` (`id = 500`) +
+  //     RYOW in `s_new` (`id = 501`) -> MUST be hidden (Halloween immunity)!
+  ASSERT_TRUE(
+      t1->StagePaxSegmentOp(build_pax_op(20, 2, 20, "ryow_pax", s_new)).ok());
+  stage_row_put(t1.get(), s_new, 30, "ryow_snew", 30);
+  stage_row_put(t1.get(), s_new, 31, "ryow_snew", 31);
+  ASSERT_TRUE(t1->CommitStatement().ok());
+
+  ASSERT_TRUE(
+      t1->StagePaxSegmentOp(build_pax_op(500, 1, 500, "uncommitted_pax", s_new))
+          .ok());
+  stage_row_put(t1.get(), s_new, 501, "uncommitted_snew", 501);
+
+  auto latest_tbl = db->catalog()->GetTable("public", "ao_scan_tbl").value();
+  TableScanTelemetry tel{};
+  const auto visible_ids = scan_ids(t1.get(), latest_tbl, {}, &tel);
+  // Expect: pax_base (1..5) + stage_old (10,11) + ryow_pax (20,21) +
+  //         ryow_snew (30,31). Zero future `t2` (900,901), zero uncommitted
+  //         Halloween rows (500,501)!
+  EXPECT_EQ(visible_ids,
+            (std::vector<int32_t>{1, 2, 3, 4, 5, 10, 11, 20, 21, 30, 31}));
+  EXPECT_EQ(tel.stage_rows_scanned, 4u);
+
+  // Also verify pushed predicate (`id >= 20`) filters uniformly across all 3
+  // layers.
+  PushedColumnPredicate ge20 = MakePred(
+      /*col_idx=*/0, /*col_id=*/0, LogicalType{TypeId::INT4}, ScanPredOp::GE,
+      Value::MakeInt4(20));
+  const auto filtered_ids = scan_ids(t1.get(), latest_tbl, {ge20}, nullptr);
+  EXPECT_EQ(filtered_ids, (std::vector<int32_t>{20, 21, 30, 31}));
+
+  db->txn_manager()->Abort(t1.get());
+}
+
 }  // namespace
 }  // namespace rocksql

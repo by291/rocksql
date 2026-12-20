@@ -112,6 +112,7 @@ class ColumnarScanSession final : public TableScanSession {
     DELTA_STORE = 1,
     RYOW_OVERLAY = 2,
     PATCH_OVERLAY = 3,
+    STAGE_SCAN = 4,
   };
 
   struct Morsel {
@@ -184,6 +185,10 @@ class ColumnarScanSession final : public TableScanSession {
   };
 
   [[nodiscard]] Status OpenLedger(const TableScanRequest& req);
+  [[nodiscard]] Status OpenAppendOnly(const TableScanRequest& req,
+                                      uint32_t snap_sid,
+                                      std::string_view table_prefix,
+                                      std::string_view table_prefix_end);
   [[nodiscard]] Status OpenTieredCold(const TableScanRequest& req,
                                       std::string_view table_prefix,
                                       std::string_view table_prefix_end);
@@ -196,9 +201,10 @@ class ColumnarScanSession final : public TableScanSession {
                                                  DataChunk* out);
   [[nodiscard]] Status EmitFromStreamingPatchMorsel(WorkerState* w,
                                                     DataChunk* out);
+  [[nodiscard]] Status EmitFromStageScanMorsel(WorkerState* w, DataChunk* out);
   [[nodiscard]] Status FilterAndEmitDecodedRowBatch(
       WorkerState* w, std::span<const std::string_view> raw_batch, bool is_ryow,
-      bool is_patch_overlay, DataChunk* out);
+      bool is_patch_overlay, bool is_stage_scan, DataChunk* out);
   void EmitChunkSliceFromMb(WorkerState* w, DataChunk* out);
   void MergeTelemetryLocked(const TableScanTelemetry& src) noexcept;
 
@@ -238,11 +244,14 @@ class ColumnarScanSession final : public TableScanSession {
   // (used in `REPLICA` mode), or pinned authoritative `PaxSegmentLedger`
   // segments (used in `ledger_mode_ == true` / `tiered_cold_mode_ == true`).
   bool ledger_mode_ = false;
+  bool append_only_mode_ = false;
+  bool has_snap_stage_rows_ = false;
   bool tiered_cold_mode_ = false;
   bool has_patch_overlay_ = false;
   bool spilled_patch_mode_ = false;
   std::string patch_prefix_;
   std::string patch_prefix_end_;
+  std::vector<std::string> extra_stage_ryow_rows_;
   uint64_t patch_reserved_bytes_ = 0;
   ankerl::unordered_dense::set<std::string, TransparentStringHash,
                                std::equal_to<>>

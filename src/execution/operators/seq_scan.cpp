@@ -996,7 +996,7 @@ void PublishScanTelemetry(
         table_tel.mini_blocks_skipped_late_mat, table_tel.delta_rows_merged,
         table_tel.pax_bytes_read, effective_fallback,
         table_tel.segments_pruned, table_tel.patch_rows_merged,
-        table_tel.cold_tombstones_applied);
+        table_tel.cold_tombstones_applied, table_tel.stage_rows_scanned);
   }
 
   if (has_pushed_filter) {

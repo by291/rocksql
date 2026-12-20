@@ -1762,14 +1762,15 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
     return Status::Ok();
   };
 
-  // Authoritative cold tiered partitions scan merged cold `.pax` + `S_patch`
-  // rows directly via `ColumnarScanSession::OpenTieredCold()`.
-  if (table.IsTieredCold()) {
+  // Authoritative PAX tables (both cold tiered partitions and `APPEND_ONLY`
+  // `USING pax` tables) scan merged `.pax` + `S_patch`/`S_stage` rows directly
+  // via `ColumnarScanSession`.
+  if (table.IsAuthoritativePax()) {
     if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "ScanAndSampleTable: ColumnarManager unavailable for cold tiered "
-          "partition");
+          "ScanAndSampleTable: ColumnarManager unavailable for authoritative "
+          "PAX table");
     }
     plan.is_sampled = false;
     TableScanRequest req;

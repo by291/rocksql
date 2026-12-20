@@ -82,6 +82,7 @@ struct OperatorTelemetry {
   uint64_t mini_blocks_skipped_late_mat = 0;
   uint64_t delta_rows_merged = 0;
   uint64_t patch_rows_merged = 0;
+  uint64_t stage_rows_scanned = 0;
   uint64_t cold_tombstones_applied = 0;
   uint64_t pax_bytes_read = 0;
   bool fell_back_to_row_store = false;
