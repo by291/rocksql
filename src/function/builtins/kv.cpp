@@ -34,6 +34,7 @@
 #include "function/builtins/builtin_registration.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -552,17 +553,17 @@ template <bool kAsBytes>
 Status EvalPutRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
-      arg_vecs[2].IsNull(in_idx)) {
-    dst->SetNull(out_idx);
-    return Status::Ok();
-  }
-
   auto kv_res = RequireKvProvider(
       ctx, kAsBytes ? "rocksql_kv_put_bytes" : "rocksql_kv_put",
       /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
+  }
+
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
+      arg_vecs[2].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
   }
 
   const std::string_view ns = arg_vecs[0].GetText(in_idx);
@@ -597,14 +598,14 @@ Status EvalPutRow(const LogicalType& /*return_type*/,
 Status EvalDelRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
-    dst->SetNull(out_idx);
-    return Status::Ok();
-  }
-
   auto kv_res = RequireKvProvider(ctx, "rocksql_kv_del", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
+  }
+
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
   }
 
   auto res = kv_res.value()->Delete(arg_vecs[0].GetText(in_idx),
@@ -622,15 +623,15 @@ Status EvalDelPrefixRow(const LogicalType& /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* ctx) {
-  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
-    dst->SetNull(out_idx);
-    return Status::Ok();
-  }
-
   auto kv_res =
       RequireKvProvider(ctx, "rocksql_kv_del_prefix", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
+  }
+
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
   }
 
   Status st = kv_res.value()->DeletePrefix(arg_vecs[0].GetText(in_idx),
@@ -693,15 +694,15 @@ Status EvalTtlRow(const LogicalType& /*return_type*/,
 Status EvalExpireRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const FunctionContext* ctx) {
+  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_expire", /*mutating=*/true);
+  if (!kv_res.ok()) {
+    return kv_res.status();
+  }
+
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
       arg_vecs[2].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
-  }
-
-  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_expire", /*mutating=*/true);
-  if (!kv_res.ok()) {
-    return kv_res.status();
   }
 
   auto res = kv_res.value()->Expire(arg_vecs[0].GetText(in_idx),
@@ -719,6 +720,11 @@ Status EvalExpireRow(const LogicalType& /*return_type*/,
 Status EvalIncrRow(const LogicalType& /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx, const FunctionContext* ctx) {
+  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_incr", /*mutating=*/true);
+  if (!kv_res.ok()) {
+    return kv_res.status();
+  }
+
   if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
@@ -726,11 +732,6 @@ Status EvalIncrRow(const LogicalType& /*return_type*/,
   if (arg_vecs.size() >= 3u && arg_vecs[2].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
-  }
-
-  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_incr", /*mutating=*/true);
-  if (!kv_res.ok()) {
-    return kv_res.status();
   }
 
   const int64_t delta =
@@ -750,16 +751,16 @@ template <bool kAsBytes>
 Status EvalCasRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
-    dst->SetNull(out_idx);
-    return Status::Ok();
-  }
-
   auto kv_res = RequireKvProvider(
       ctx, kAsBytes ? "rocksql_kv_cas_bytes" : "rocksql_kv_cas",
       /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
+  }
+
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
   }
 
   const std::string_view ns = arg_vecs[0].GetText(in_idx);
@@ -826,19 +827,17 @@ Status EvalMgetRow(const LogicalType& return_type,
   }
 
   std::vector<Value> out_elems(elems.size(), Value::Null());
-  if (!live_keys.empty()) {
-    auto res = kv_res.value()->MultiGet(ns, live_keys);
-    if (!res.ok()) {
-      return res.status();
-    }
-    const auto& fetched = res.value();
-    for (size_t j = 0; j < live_positions.size(); ++j) {
-      if (fetched[j].has_value()) {
-        if constexpr (kAsBytes) {
-          out_elems[live_positions[j]] = Value::MakeBytea(*fetched[j]);
-        } else {
-          out_elems[live_positions[j]] = Value::MakeText(*fetched[j]);
-        }
+  auto res = kv_res.value()->MultiGet(ns, live_keys);
+  if (!res.ok()) {
+    return res.status();
+  }
+  const auto& fetched = res.value();
+  for (size_t j = 0; j < live_positions.size(); ++j) {
+    if (fetched[j].has_value()) {
+      if constexpr (kAsBytes) {
+        out_elems[live_positions[j]] = Value::MakeBytea(*fetched[j]);
+      } else {
+        out_elems[live_positions[j]] = Value::MakeText(*fetched[j]);
       }
     }
   }
@@ -851,17 +850,17 @@ template <bool kAsBytes>
 Status EvalMputRow(const LogicalType& /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
-      arg_vecs[2].IsNull(in_idx)) {
-    dst->SetNull(out_idx);
-    return Status::Ok();
-  }
-
   auto kv_res = RequireKvProvider(
       ctx, kAsBytes ? "rocksql_kv_mput_bytes" : "rocksql_kv_mput",
       /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
+  }
+
+  if (arg_vecs[0].IsNull(in_idx) || arg_vecs[1].IsNull(in_idx) ||
+      arg_vecs[2].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
   }
 
   const std::string_view ns = arg_vecs[0].GetText(in_idx);
@@ -915,8 +914,36 @@ Status EvalCompactRow(const LogicalType& /*return_type*/,
     return kv_res.status();
   }
 
-  Status st = kv_res.value()->Compact(/*canceled=*/nullptr);
+  std::atomic<bool> canceled{false};
+  struct CancelHookGuard {
+    SessionActivity* activity = nullptr;
+    ~CancelHookGuard() {
+      if (activity != nullptr) {
+        activity->ClearWaitCancelCallback();
+      }
+    }
+  } guard{ctx != nullptr ? ctx->activity : nullptr};
+
+  if (guard.activity != nullptr) {
+    if (Status cancel_st = guard.activity->CheckCancelled(); !cancel_st.ok()) {
+      return cancel_st;
+    }
+    guard.activity->SetWaitCancelCallback(
+        [&canceled]() { canceled.store(true, std::memory_order_release); });
+    if (Status cancel_st = guard.activity->CheckCancelled(); !cancel_st.ok()) {
+      return cancel_st;
+    }
+  }
+
+  Status st = kv_res.value()->Compact(guard.activity != nullptr ? &canceled
+                                                                : nullptr);
   if (!st.ok()) {
+    if (guard.activity != nullptr) {
+      if (Status cancel_st = guard.activity->CheckCancelled();
+          !cancel_st.ok()) {
+        return cancel_st;
+      }
+    }
     return st;
   }
 
@@ -1016,10 +1043,6 @@ Result<std::unique_ptr<TableFuncState>> InitKvScan(
                             lim);
     }
     state->limit_rows = lim;
-    if (lim == 0) {
-      state->done = true;
-      return state;
-    }
   }
 
   const std::string_view after_key =
@@ -1033,9 +1056,16 @@ Result<std::unique_ptr<TableFuncState>> InitKvScan(
     state->project_ttl = (ctx->projected_columns[2] != 0u);
   }
 
+  // Always construct/validate via `NewPrefixScanCursor` even when `limit_rows
+  // == 0` so invalid namespaces or oversized prefixes consistently fail with
+  // `22023`.
   auto cur_res = ctx->kv_provider->NewPrefixScanCursor(ns, prefix, after_key);
   if (!cur_res.ok()) {
     return cur_res.status();
+  }
+  if (state->limit_rows.has_value() && *state->limit_rows == 0) {
+    state->done = true;
+    return state;
   }
   state->cursor = std::move(cur_res).value();
   return state;

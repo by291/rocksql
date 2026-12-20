@@ -873,7 +873,7 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
   if (s->txn_state() != Session::TxnState::FAILED_TXN &&
       direct_point_sink != nullptr && stmt_ptr->kind == ast::StmtKind::SELECT) {
     if (auto kv_plan = TryCompileKvDirectPlan(*stmt_ptr, {});
-        kv_plan != nullptr) {
+        kv_plan != nullptr && kv_plan->param_types.empty()) {
       if (s->activity_ != nullptr) {
         if (Status cancel_st = s->activity_->CheckCancelled();
             !cancel_st.ok()) {

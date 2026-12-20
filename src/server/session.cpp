@@ -1407,7 +1407,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::SELECT &&
       (param_type_hints == nullptr || param_type_hints->empty())) {
-    if (auto kv_plan = TryCompileKvDirectPlan(stmt, {}); kv_plan != nullptr) {
+    if (auto kv_plan = TryCompileKvDirectPlan(stmt, {});
+        kv_plan != nullptr && kv_plan->param_types.empty()) {
       if (activity_ != nullptr) {
         if (Status cancel_st = activity_->CheckCancelled(); !cancel_st.ok()) {
           return cancel_st;
@@ -1605,7 +1606,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   // ---------------------------------------------------------------------------
   if (stmt.kind == ast::StmtKind::SELECT &&
       (param_type_hints == nullptr || param_type_hints->empty())) {
-    if (auto kv_plan = TryCompileKvDirectPlan(stmt, {}); kv_plan != nullptr) {
+    if (auto kv_plan = TryCompileKvDirectPlan(stmt, {});
+        kv_plan != nullptr && kv_plan->param_types.empty()) {
       if (activity_ != nullptr) {
         if (Status cancel_st = activity_->CheckCancelled(); !cancel_st.ok()) {
           return FailInTxn(std::move(cancel_st));

@@ -238,8 +238,8 @@ struct KvOpSpec {
   // `expected` (e.g., `'\x0102'::bytea`, `60000::bigint`, `$3::bytea`).
   if (expr.kind == ast::ExprKind::TYPE_CAST) {
     const auto& cast = static_cast<const ast::TypeCastExpr&>(expr);
-    if (!cast.arg || !cast.type_ref.IsResolved() ||
-        cast.target_type != expected) {
+    if (!cast.arg || !cast.type_ref.IsResolved() || cast.is_regclass ||
+        cast.is_regtype || cast.target_type != expected) {
       return false;
     }
     return ExtractKvArg(*cast.arg, expected, param_hints, inferred_param_types,
@@ -462,6 +462,20 @@ Result<Value> ExecuteKvDirectPlan(const KvDirectPlan& plan,
                           OpFunctionName(plan.op));
   }
 
+  // Defensive parameter bounds verification before indexing `bound_params`.
+  if (bound_params.size() < plan.param_types.size()) {
+    return Status::Errorf(SqlState::INDETERMINATE_DATATYPE,
+                          "there is no parameter ${}",
+                          bound_params.size() + 1u);
+  }
+  for (const KvArgSource& arg : plan.args) {
+    if (arg.param_index > 0u &&
+        static_cast<size_t>(arg.param_index) > bound_params.size()) {
+      return Status::Errorf(SqlState::INDETERMINATE_DATATYPE,
+                            "there is no parameter ${}", arg.param_index);
+    }
+  }
+
   // Record direct-plan execution telemetry for `pg_catalog.rocksql_kv_stats`.
   store->RecordDirectPlanHit();
 
@@ -639,18 +653,16 @@ Result<Value> ExecuteKvDirectPlan(const KvDirectPlan& plan,
       }
 
       std::vector<Value> out_elems(elems.size(), Value::Null());
-      if (!live_keys.empty()) {
-        auto res = store->MultiGet(ns, live_keys);
-        if (!res.ok()) {
-          return res.status();
-        }
-        const auto& fetched = res.value();
-        for (size_t j = 0; j < live_positions.size(); ++j) {
-          if (fetched[j].has_value()) {
-            out_elems[live_positions[j]] =
-                as_bytes ? Value::MakeBytea(*fetched[j])
-                         : Value::MakeText(*fetched[j]);
-          }
+      auto res = store->MultiGet(ns, live_keys);
+      if (!res.ok()) {
+        return res.status();
+      }
+      const auto& fetched = res.value();
+      for (size_t j = 0; j < live_positions.size(); ++j) {
+        if (fetched[j].has_value()) {
+          out_elems[live_positions[j]] =
+              as_bytes ? Value::MakeBytea(*fetched[j])
+                       : Value::MakeText(*fetched[j]);
         }
       }
 

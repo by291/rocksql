@@ -471,19 +471,21 @@ class RocksStorageIterator final : public StorageIterator {
 };
 
 // RocksDB-backed concrete implementation of `StorageIterator` for non-UDT
-// column families (`cf_sys` and `cf_blob`).
+// column families (`cf_sys`, `cf_blob`, and `cf_kv`).
 class RocksPlainStorageIterator final : public StorageIterator {
  public:
   RocksPlainStorageIterator(rocksdb::DB* db, rocksdb::ColumnFamilyHandle* cf,
                             std::string_view lower_bound,
                             std::string_view upper_bound,
                             bool total_order_seek = false,
-                            ScanReadOptions scan_opts = kOltpScanReadOptions)
+                            ScanReadOptions scan_opts = kOltpScanReadOptions,
+                            bool prefix_same_as_start = false)
       : lower_bound_buf_(lower_bound), upper_bound_buf_(upper_bound) {
     rocksdb::ReadOptions read_opts;
     read_opts.fill_cache = scan_opts.fill_cache;
     read_opts.readahead_size = scan_opts.readahead_size;
     read_opts.total_order_seek = total_order_seek;
+    read_opts.prefix_same_as_start = prefix_same_as_start;
     if (!lower_bound_buf_.empty()) {
       lower_bound_slice_ = rocksdb::Slice(lower_bound_buf_);
       read_opts.iterate_lower_bound = &lower_bound_slice_;
@@ -779,7 +781,8 @@ std::unique_ptr<StorageIterator> RocksEngine::NewKvRangeIterator(
   }
   return std::make_unique<RocksPlainStorageIterator>(
       impl_->db.get(), impl_->cf_kv, lower_bound, upper_bound,
-      /*total_order_seek=*/false, kOltpScanReadOptions);
+      /*total_order_seek=*/false, kOltpScanReadOptions,
+      /*prefix_same_as_start=*/true);
 }
 
 Status RocksEngine::WriteBatch(StorageWriteBatch* batch, bool sync_wal) {

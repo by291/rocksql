@@ -47,18 +47,19 @@ SELECT rocksql_kv_ttl('session', 'user:1001');
 SELECT rocksql_kv_put('session', 'user:1001', 'duplicate', NULL, 'NX'); -- false
 SELECT rocksql_kv_put('session', 'user:1001', '{"role":"admin","tier":"max"}', 120000, 'XX'); -- true
 
--- Extend or clear TTL (`NULL` clears TTL and makes the key persistent).
+-- Extend or clear TTL (`0` clears TTL / PERSIST and makes the key persistent).
 SELECT rocksql_kv_expire('session', 'user:1001', 300000);
-SELECT rocksql_kv_expire('session', 'user:1001', NULL);
+SELECT rocksql_kv_expire('session', 'user:1001', 0);
 SELECT rocksql_kv_ttl('session', 'user:1001'); -- -1 (no expiration)
 
 -- -----------------------------------------------------------------------------
 -- 2. Atomic Rate-Limiter / Counter (`rocksql_kv_incr`)
 -- -----------------------------------------------------------------------------
--- First increment initializes from 0 and attaches a 60-second window TTL.
-SELECT rocksql_kv_incr('ratelimit', 'api:/v1/orders:tenant_42', 1, 60000); -- 1
-SELECT rocksql_kv_incr('ratelimit', 'api:/v1/orders:tenant_42', 5);        -- 6
-SELECT rocksql_kv_incr('ratelimit', 'api:/v1/orders:tenant_42', -2);       -- 4
+-- First increment initializes from 0; attach a 60-second window TTL via expire.
+SELECT rocksql_kv_incr('ratelimit', 'api:/v1/orders:tenant_42', 1);      -- 1
+SELECT rocksql_kv_expire('ratelimit', 'api:/v1/orders:tenant_42', 60000);
+SELECT rocksql_kv_incr('ratelimit', 'api:/v1/orders:tenant_42', 5);      -- 6
+SELECT rocksql_kv_incr('ratelimit', 'api:/v1/orders:tenant_42', -2);     -- 4
 
 -- -----------------------------------------------------------------------------
 -- 3. Distributed Lease Lock & Compare-and-Delete (`rocksql_kv_cas`)
@@ -144,14 +145,19 @@ SELECT rocksql_kv_compact();
 
 -- Inspect KV-specific latency/hit counters and dedicated `cf_kv` storage metrics.
 SELECT gets,
+       get_hits,
+       get_misses,
        puts,
        deletes,
-       mgets,
-       mputs,
+       prefix_deletes,
+       incrs,
+       cas_successes,
+       cas_failures,
        scans,
        direct_plan_hits,
        ttl_expired_reads,
-       ttl_compaction_drops,
+       ttl_compacted_keys,
+       estimated_keys,
        sst_bytes,
        memtable_bytes
 FROM pg_catalog.rocksql_kv_stats;

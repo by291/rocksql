@@ -419,5 +419,88 @@ TEST(KvSqlUnitTest, TransactionGuardsAndSyncWalGuc) {
   MustExec(env.session.get(), "ROLLBACK");
 }
 
+// -----------------------------------------------------------------------------
+// 4. Adversarial Edge Cases: Simple-Query `$N`, RO-NULL Parity, Scan Bounds
+// -----------------------------------------------------------------------------
+TEST(KvSqlUnitTest, AdversarialEdgeCasesAndParity) {
+  KvSqlEnv env("adversarial_edge");
+
+  // 1. Simple Query containing `$N` must NEVER dereference empty `bound_params`
+  //    — must fall through cleanly to Binder in both IDLE and IN_TXN.
+  {
+    auto st = env.session->Execute("SELECT rocksql_kv_get($1, $2)");
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.status().sql_state(), SqlState::INDETERMINATE_DATATYPE);
+  }
+  MustExec(env.session.get(), "BEGIN");
+  {
+    auto st = env.session->Execute("SELECT rocksql_kv_get($1, $2)");
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.status().sql_state(), SqlState::INDETERMINATE_DATATYPE);
+  }
+  MustExec(env.session.get(), "ROLLBACK");
+
+  // 2. `BEGIN READ ONLY` + NULL argument parity across DirectPlan and SQL path.
+  MustExec(env.session.get(), "BEGIN READ ONLY");
+  {
+    auto st_direct =
+        env.session->Execute("SELECT rocksql_kv_put('ns', 'k', NULL)");
+    ASSERT_FALSE(st_direct.ok());
+    EXPECT_EQ(st_direct.status().sql_state(),
+              SqlState::READ_ONLY_SQL_TRANSACTION);
+  }
+  MustExec(env.session.get(), "ROLLBACK");
+
+  MustExec(env.session.get(), "BEGIN READ ONLY");
+  {
+    auto st_sql =
+        env.session->Execute("SELECT rocksql_kv_put('ns', 'k', NULL), 1");
+    ASSERT_FALSE(st_sql.ok());
+    EXPECT_EQ(st_sql.status().sql_state(), SqlState::READ_ONLY_SQL_TRANSACTION);
+  }
+  MustExec(env.session.get(), "ROLLBACK");
+
+  // 3. Invalid empty namespace must fail (`22023`) even for empty/all-NULL
+  //    `mget` arrays and `rocksql_kv_scan(..., limit_rows = 0)`.
+  for (std::string_view bad_sql : {
+           "SELECT rocksql_kv_mget('', ARRAY[]::TEXT[])",
+           "SELECT rocksql_kv_mget('', ARRAY[NULL]::TEXT[])",
+           "SELECT rocksql_kv_mget('', ARRAY[]::TEXT[]), 1",
+           "SELECT * FROM rocksql_kv_scan('', '', 0)",
+           "SELECT rocksql_kv_mput('ns', ARRAY[]::TEXT[], ARRAY[]::TEXT[], -5)",
+       }) {
+    auto st = env.session->Execute(bad_sql);
+    ASSERT_FALSE(st.ok()) << "Expected failure for: " << bad_sql;
+    EXPECT_EQ(st.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE)
+        << "SQL: " << bad_sql;
+  }
+
+  // 4. `after_key >= prefix upper bound` returns 0 rows cleanly (no RocksDB
+  //    `lower > upper` violation), and compacted multi-namespace empty-prefix
+  //    scans strictly respect namespace isolation under `prefix_same_as_start`.
+  MustExec(env.session.get(), "SELECT rocksql_kv_put('ns_a', 'a1', 'v1')");
+  MustExec(env.session.get(), "SELECT rocksql_kv_put('ns_a', 'a2', 'v2')");
+  MustExec(env.session.get(), "SELECT rocksql_kv_put('ns_b', 'b1', 'v3')");
+  MustExec(env.session.get(), "SELECT rocksql_kv_compact()");
+
+  EXPECT_EQ(
+      MustExec(env.session.get(),
+               "SELECT * FROM rocksql_kv_scan('ns_a', 'a', 10, 'z')")
+          .rows.size(),
+      0u);
+  QueryResult ns_a_all =
+      MustExec(env.session.get(), "SELECT key FROM rocksql_kv_scan('ns_a')");
+  ASSERT_EQ(ns_a_all.rows.size(), 2u);
+  EXPECT_EQ(ns_a_all.rows[0][0].GetText(), "a1");
+  EXPECT_EQ(ns_a_all.rows[1][0].GetText(), "a2");
+
+  // 5. `::regclass` cast must bypass `KvDirectPlan` and fall through to SQL.
+  const uint64_t hits_before = env.db->kv()->SnapshotStats().direct_plan_hits;
+  auto reg_res =
+      env.session->Execute("SELECT rocksql_kv_incr('ns_a', 'rc', 1::regclass)");
+  EXPECT_EQ(env.db->kv()->SnapshotStats().direct_plan_hits, hits_before);
+  (void)reg_res;
+}
+
 }  // namespace
 }  // namespace rocksql

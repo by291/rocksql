@@ -17,7 +17,9 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -191,6 +193,27 @@ TEST(KvEngineIntegrationTest, ConcurrentMultiSessionExtendedKvAndSqlStress) {
       std::to_string(kThreads * kOps));
   EXPECT_GE(env.db->kv()->SnapshotStats().direct_plan_hits,
             static_cast<uint64_t>(kThreads * kOps));
+}
+
+TEST(KvEngineIntegrationTest, WalkthroughExampleExecutesCleanly) {
+  KvIntegrationEnv env("walkthrough_example");
+
+  const fs::path sql_path = fs::path(__FILE__)
+                                .parent_path()
+                                .parent_path()
+                                .parent_path() /
+                            "examples" / "19_low_latency_kv_store.sql";
+  std::ifstream in(sql_path);
+  ASSERT_TRUE(in.is_open()) << "Could not open " << sql_path.string();
+  std::ostringstream ss;
+  ss << in.rdbuf();
+  const std::string script = ss.str();
+  ASSERT_FALSE(script.empty());
+
+  auto res = env.session->Execute(script);
+  ASSERT_TRUE(res.ok()) << "examples/19_low_latency_kv_store.sql failed: "
+                        << res.status().message();
+  EXPECT_GT(res.value().size(), 20u);
 }
 
 }  // namespace

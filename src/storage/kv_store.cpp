@@ -81,13 +81,15 @@ constexpr int64_t kMicrosPerMilli = 1000LL;
 
 KvPrefixScanCursor::KvPrefixScanCursor(
     std::unique_ptr<StorageIterator> iter, std::string_view ns,
-    int64_t now_unix_us, std::atomic<uint64_t>* ttl_expired_counter,
-    std::string after_key)
+    std::string lower_bound, int64_t now_unix_us,
+    std::atomic<uint64_t>* ttl_expired_counter, std::string after_key)
     : iter_(std::move(iter)),
       ns_(ns),
+      lower_bound_(std::move(lower_bound)),
       after_key_(std::move(after_key)),
       now_unix_us_(now_unix_us),
-      ttl_expired_counter_(ttl_expired_counter) {}
+      ttl_expired_counter_(ttl_expired_counter),
+      done_(iter_ == nullptr) {}
 
 Result<bool> KvPrefixScanCursor::Next(std::string_view* key_out,
                                       std::string_view* value_out,
@@ -98,7 +100,7 @@ Result<bool> KvPrefixScanCursor::Next(std::string_view* key_out,
 
   if (!started_) {
     started_ = true;
-    iter_->SeekToFirst();
+    iter_->Seek(lower_bound_);
   } else {
     iter_->Next();
   }
@@ -108,8 +110,8 @@ Result<bool> KvPrefixScanCursor::Next(std::string_view* key_out,
     std::string_view dec_key;
     if (!kv_codec::DecodeKvKey(iter_->Key(), &dec_ns, &dec_key) ||
         dec_ns != ns_) {
-      iter_->Next();
-      continue;
+      done_ = true;
+      return false;
     }
 
     // Exclusive pagination cursor: skip keys <= `after_key_`.
@@ -486,7 +488,14 @@ Result<int64_t> KvStore::MultiPut(
   if (Status st = ValidateNamespace(ns); !st.ok()) {
     return st;
   }
+
+  // Validate TTL eagerly even when `entries` is empty so invalid negative or
+  // overflowing TTLs are never silently accepted.
   if (entries.empty()) {
+    auto exp_res = ComputeExpireAtUs(ttl_ms, engine_->NowKvUnixUs());
+    if (!exp_res.ok()) {
+      return exp_res.status();
+    }
     return int64_t{0};
   }
 
@@ -600,6 +609,17 @@ Status KvStore::DeletePrefix(std::string_view ns, std::string_view prefix,
   }
 
   const auto [lower, upper] = kv_codec::EncodeKvPrefixRange(ns, prefix);
+
+  // Acquire all RMW stripe mutexes in strictly ascending index order around
+  // `DeleteRangeKv` so concurrent `IncrBy`, `CompareAndSwap`, `Put(NX/XX)`,
+  // `Expire`, `Delete`, and `MultiPut` remain strictly linearizable with
+  // `DeletePrefix` (zero hot-path overhead for single-key operations).
+  std::vector<std::unique_lock<std::mutex>> locks;
+  locks.reserve(kNumRmwStripes);
+  for (size_t sid = 0; sid < kNumRmwStripes; ++sid) {
+    locks.emplace_back(stripes_[sid].mu);
+  }
+
   if (Status st =
           engine_->DeleteRangeKv(lower, upper, EffectiveSyncWal(sync_wal));
       !st.ok()) {
@@ -839,15 +859,38 @@ Result<std::unique_ptr<KvPrefixScanCursor>> KvStore::NewPrefixScanCursor(
     }
   }
 
-  auto iter = engine_->NewKvRangeIterator(lower, upper);
+  // If `after_key` already moved `lower` at or past `upper`, the range is
+  // provably empty — return an exhausted cursor without violating RocksDB's
+  // `iterate_lower_bound <= iterate_upper_bound` contract.
+  if (lower >= upper) {
+    return std::make_unique<KvPrefixScanCursor>(
+        nullptr, ns, std::move(lower), engine_->NowKvUnixUs(),
+        &ttl_expired_reads_, std::string(after_key));
+  }
+
+  // `cf_kv` uses `KvNamespacePrefixTransform` (`[4B ns_len][ns][0x00]`) with
+  // `prefix_same_as_start = true`. When `upper` is the namespace-end sentinel
+  // `[4B ns_len][ns][0x01]` (empty prefix or all-`0xFF` prefix), omit
+  // `iterate_upper_bound` so `iterate_upper_bound` never lies outside `lower`'s
+  // extracted prefix domain — `prefix_same_as_start = true` already enforces
+  // the exact namespace boundary.
+  const size_t ns_prefix_len = sizeof(uint32_t) + ns.size() + 1u;
+  const bool upper_in_same_ns_prefix =
+      (upper.size() >= ns_prefix_len &&
+       std::string_view(upper).substr(0, ns_prefix_len) ==
+           std::string_view(lower).substr(0, ns_prefix_len));
+  const std::string_view iter_upper =
+      upper_in_same_ns_prefix ? std::string_view(upper) : std::string_view();
+
+  auto iter = engine_->NewKvRangeIterator(lower, iter_upper);
   if (iter == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "failed to allocate cf_kv range iterator");
   }
 
   return std::make_unique<KvPrefixScanCursor>(
-      std::move(iter), ns, engine_->NowKvUnixUs(), &ttl_expired_reads_,
-      std::string(after_key));
+      std::move(iter), ns, std::move(lower), engine_->NowKvUnixUs(),
+      &ttl_expired_reads_, std::string(after_key));
 }
 
 Status KvStore::ForEachPrefix(

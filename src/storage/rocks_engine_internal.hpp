@@ -204,6 +204,9 @@ struct RocksEngine::Impl {
     if (cf_sys != nullptr && cf_sys->GetID() == cf_id) {
       return cf_sys;
     }
+    if (cf_kv != nullptr && cf_kv->GetID() == cf_id) {
+      return cf_kv;
+    }
     if (cf_default != nullptr && cf_default->GetID() == cf_id) {
       return cf_default;
     }

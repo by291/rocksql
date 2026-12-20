@@ -91,7 +91,8 @@ struct KvStoreOptions {
 class KvPrefixScanCursor {
  public:
   KvPrefixScanCursor(std::unique_ptr<StorageIterator> iter,
-                     std::string_view ns, int64_t now_unix_us,
+                     std::string_view ns, std::string lower_bound,
+                     int64_t now_unix_us,
                      std::atomic<uint64_t>* ttl_expired_counter,
                      std::string after_key);
   ~KvPrefixScanCursor() = default;
@@ -110,6 +111,7 @@ class KvPrefixScanCursor {
  private:
   std::unique_ptr<StorageIterator> iter_;
   std::string ns_;
+  std::string lower_bound_;
   std::string after_key_;
   int64_t now_unix_us_ = 0;
   std::atomic<uint64_t>* ttl_expired_counter_ = nullptr;
