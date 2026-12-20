@@ -56,13 +56,14 @@ namespace rocksql::ddl {
     const DdlContext& ctx);
 
 // Executes `ALTER TABLE parent SET/RESET (...)` reloption update on a
-// partitioned parent (preserving parent `replica_id = 0`) and invokes
-// `apply_to_child` for every existing child partition so the outer statement's
-// `pure_reloptions_stmt` flag is forwarded faithfully without recursing into
-// `ExecuteAlterTableStatement`.
+// partitioned parent (preserving parent `replica_id = 0` and filtering out
+// parent-only lifecycle policy options before child propagation) and invokes
+// `apply_to_child` for every existing child partition when child-applicable
+// options remain.
 [[nodiscard]] Status ExecuteAlterParentRelOptionsInTxn(
     const TableCatalogEntry& parent, const ast::AlterTableAction& act,
     const DdlContext& ctx, bool pure_reloptions_stmt,
-    const std::function<Status(const TableCatalogEntry&)>& apply_to_child);
+    const std::function<Status(const TableCatalogEntry&,
+                               const ast::AlterTableAction&)>& apply_to_child);
 
 }  // namespace rocksql::ddl

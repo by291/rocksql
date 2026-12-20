@@ -38,6 +38,7 @@
 #include "catalog/index_am.hpp"
 #include "catalog/partition_directory.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "common/base/text_utils.hpp"
 #include "common/obs/logging.hpp"
 #include "ddl/index_backfill.hpp"
 #include "execution/expression_executor.hpp"
@@ -784,8 +785,16 @@ Result<DdlResult> ExecuteCreatePartitionChildInTxn(
     return res;
   }
 
-  // Re-verify non-overlap against the latest RYOW `PartitionDirectory` (catches
-  // same-transaction overlapping sibling creations).
+  // Re-verify non-overlap and `DEFAULT` vs `partition_interval` mutual
+  // exclusion against the latest RYOW `PartitionDirectory` (catches concurrent
+  // or same-transaction policy changes and overlapping sibling creations).
+  if (req.partition_bound->is_default && parent->partition_policy.has_value() &&
+      parent->partition_policy->partition_interval.is_set) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "cannot create DEFAULT partition on table with partition_interval "
+        "enabled");
+  }
   uint32_t default_sibling_to_fence = 0;
   auto dir = cat_view.GetPartitionDirectory(parent->table_id);
   if (dir != nullptr) {
@@ -1394,7 +1403,8 @@ Status ExecuteDropIndexOnPartitionedParentInTxn(
 Status ExecuteAlterParentRelOptionsInTxn(
     const TableCatalogEntry& parent, const ast::AlterTableAction& act,
     const DdlContext& ctx, bool pure_reloptions_stmt,
-    const std::function<Status(const TableCatalogEntry&)>& apply_to_child) {
+    const std::function<Status(const TableCatalogEntry&,
+                               const ast::AlterTableAction&)>& apply_to_child) {
   Catalog* catalog = ctx.services.catalog;
   Transaction* txn = ctx.txn;
   const CatalogView cat_view = ctx.catalog_view();
@@ -1420,9 +1430,28 @@ Status ExecuteAlterParentRelOptionsInTxn(
         "transaction block");
   }
 
+  // Enforce mutual exclusion between `partition_interval` and an existing
+  // `DEFAULT` partition against live RYOW topology.
+  if (!is_reset && opts.partition_interval.has_value()) {
+    if (auto dir = cat_view.GetPartitionDirectory(parent.table_id);
+        dir != nullptr && dir->default_partition_id() != 0) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "cannot enable partition_interval while table has a DEFAULT "
+          "partition");
+    }
+  }
+
   // 1. Update logical parent template options ONLY (keeping `replica_id = 0`
   //    and emitting ZERO `SidecarDdlOp` for the parent!).
   TableCatalogEntry updated = parent;
+  if (Status st = Binder::ApplyPartitionPolicyOptions(
+          updated.is_partitioned, updated.partition_spec, updated.columns, opts,
+          is_reset, &updated.partition_policy);
+      !st.ok()) {
+    return st;
+  }
+
   if (opts.toast_threshold.has_value()) {
     updated.toast_options.toast_threshold = *opts.toast_threshold;
   }
@@ -1481,19 +1510,38 @@ Status ExecuteAlterParentRelOptionsInTxn(
     return st;
   }
 
-  // 2. Propagate the exact same `SET/RESET (...)` action to every existing
-  //    child partition via `apply_to_child` so the outer statement's
-  //    `pure_reloptions_stmt` flag is preserved (preventing stale-snapshot
-  //    online prebuilds in mixed schema+reloptions `ALTER TABLE parent`).
-  if (apply_to_child) {
+  // 2. Strip parent-only lifecycle policy options before propagating remaining
+  //    options (`toast_*`, `columnar_*`) to existing child partitions so pure
+  //    policy reconfigurations never touch or fail on concrete child tables.
+  ast::AlterTableAction child_act;
+  child_act.kind = act.kind;
+  child_act.storage_options.reserve(act.storage_options.size());
+  for (const ast::TableStorageOption& opt : act.storage_options) {
+    std::string key;
+    key.reserve(opt.key.size());
+    for (char ch : opt.key) {
+      key.push_back(text_utils::ToLowerAscii(ch));
+    }
+    if (key == "partition_interval" || key == "retention" ||
+        key == "partition_precreate") {
+      continue;
+    }
+    child_act.storage_options.push_back(opt);
+  }
+
+  if (apply_to_child && !child_act.storage_options.empty()) {
     for (uint32_t cid : cat_view.GetChildPartitionIds(parent.table_id)) {
       auto child_res = cat_view.GetTableById(cid);
       if (!child_res.ok()) {
         return child_res.status();
       }
-      if (Status st = apply_to_child(*child_res.value()); !st.ok()) {
+      if (Status st = apply_to_child(*child_res.value(), child_act); !st.ok()) {
         return st;
       }
+    }
+  } else {
+    if (Status st = txn->CommitStatement(); !st.ok()) {
+      return st;
     }
   }
 

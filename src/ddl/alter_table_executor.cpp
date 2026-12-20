@@ -972,6 +972,14 @@ Status HandleSetOrResetRelOptions(
   }
   const BoundTableStorageOptions& opts = opts_res.value();
 
+  if (opts.partition_interval.has_value() || opts.retention.has_value() ||
+      opts.partition_precreate.has_value()) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "partition_interval, retention, and partition_precreate are only "
+        "valid on partitioned parent tables");
+  }
+
   const bool touches_columnar = opts.columnar_replica.has_value() ||
                                 opts.columnar_mode.has_value() ||
                                 opts.columnar_compression.has_value() ||
@@ -1425,10 +1433,11 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         if (target_cur.IsPartitionedParent()) {
           return ExecuteAlterParentRelOptionsInTxn(
               target_cur, act, ctx, pure_reloptions_stmt,
-              [&](const TableCatalogEntry& child) -> Status {
+              [&](const TableCatalogEntry& child,
+                  const ast::AlterTableAction& child_act) -> Status {
                 std::optional<PrebuiltSidecarBackfill> child_pb;
                 Status st = HandleSetOrResetRelOptions(
-                    child, act, ctx, pure_reloptions_stmt, catalog, txn,
+                    child, child_act, ctx, pure_reloptions_stmt, catalog, txn,
                     &effective_ctx, &child_pb);
                 if (!st.ok()) {
                   return st;

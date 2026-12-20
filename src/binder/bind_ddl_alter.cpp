@@ -17,6 +17,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -1352,13 +1353,42 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
       continue;
     }
 
-    if (key == "partition_interval" || key == "retention") {
+    if (key == "partition_interval") {
       if (is_reset) {
-        if (key == "partition_interval") {
-          out.partition_interval = std::string{};
-        } else {
-          out.retention = std::string{};
+        out.partition_interval = std::string{};
+        continue;
+      }
+      if (opt.value_kind == ast::TableStorageOption::ValueKind::STRING) {
+        if (opt.str_val.empty()) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value for parameter \"{}\": expected non-empty interval "
+              "or positive integer",
+              key);
         }
+        out.partition_interval = opt.str_val;
+      } else if (opt.value_kind ==
+                 ast::TableStorageOption::ValueKind::INTEGER) {
+        if (opt.int_val <= 0) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value for parameter \"{}\": must be strictly positive",
+              key);
+        }
+        out.partition_interval = std::to_string(opt.int_val);
+      } else {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected interval string or "
+            "positive integer",
+            key);
+      }
+      continue;
+    }
+
+    if (key == "retention") {
+      if (is_reset) {
+        out.retention = std::string{};
         continue;
       }
       if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING ||
@@ -1366,14 +1396,45 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
         return Status::Errorf(
             SqlState::INVALID_PARAMETER_VALUE,
             "invalid value for parameter \"{}\": expected non-empty interval "
-            "or step string",
+            "string",
             key);
       }
-      if (key == "partition_interval") {
-        out.partition_interval = opt.str_val;
-      } else {
-        out.retention = opt.str_val;
+      out.retention = opt.str_val;
+      continue;
+    }
+
+    if (key == "partition_precreate") {
+      if (is_reset) {
+        out.partition_precreate = 2u;
+        continue;
       }
+      int64_t val = -1;
+      if (opt.value_kind == ast::TableStorageOption::ValueKind::INTEGER) {
+        val = opt.int_val;
+      } else if (opt.value_kind == ast::TableStorageOption::ValueKind::STRING &&
+                 !opt.str_val.empty()) {
+        const char* begin = opt.str_val.data();
+        const char* end = begin + opt.str_val.size();
+        const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
+        if (ec != std::errc{} || ptr != end) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value \"{}\" for integer parameter \"{}\"", opt.str_val,
+              key);
+        }
+      } else {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected integer in [0, 32]",
+            key);
+      }
+      if (val < 0 || val > 32) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "value {} out of bounds for parameter \"{}\" (valid range: 0..32)",
+            val, key);
+      }
+      out.partition_precreate = static_cast<uint32_t>(val);
       continue;
     }
 
@@ -1400,13 +1461,8 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
     }
   }
 
-  // Explicit Stage 1A runtime activation gates (`SQLSTATE 0A000`) for
-  // multi-stage options whose wire schema and syntax are already locked.
-  if (out.partition_interval.has_value() || out.retention.has_value()) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "automatic partition_interval / retention requires Stage 1C");
-  }
+  // Explicit runtime activation gates (`SQLSTATE 0A000`) for future stages
+  // whose wire schema and syntax are already locked.
   if (out.columnar_order_by.has_value()) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,

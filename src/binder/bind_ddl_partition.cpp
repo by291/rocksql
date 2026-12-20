@@ -36,6 +36,7 @@
 #include <vector>
 
 #include "catalog/partition_directory.hpp"
+#include "catalog/partition_interval_math.hpp"
 #include "common/base/text_utils.hpp"
 #include "storage/key_codec.hpp"
 
@@ -352,6 +353,13 @@ Result<PartitionBoundSpec> Binder::BindPartitionBound(
       return Status::Error(
           SqlState::INVALID_OBJECT_DEFINITION,
           "a hash-partitioned table may not have a default partition");
+    }
+    if (parent.partition_policy.has_value() &&
+        parent.partition_policy->partition_interval.is_set) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "cannot create DEFAULT partition on table with partition_interval "
+          "enabled");
     }
     bound.is_default = true;
   } else {
@@ -790,6 +798,109 @@ Status Binder::ValidateAlterPartitionedTableAction(
   return Status::Ok();
 }
 
+Status Binder::ApplyPartitionPolicyOptions(
+    bool is_partitioned, const std::optional<PartitionSpec>& partition_spec,
+    std::span<const ColumnDef> columns, const BoundTableStorageOptions& opts,
+    bool is_reset, std::optional<PartitionLifecyclePolicy>* policy) {
+  if (policy == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "null policy pointer in ApplyPartitionPolicyOptions");
+  }
+
+  const bool touches_policy = opts.partition_interval.has_value() ||
+                              opts.retention.has_value() ||
+                              opts.partition_precreate.has_value();
+  if (!touches_policy) {
+    return Status::Ok();
+  }
+
+  if (!is_partitioned || !partition_spec.has_value()) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "partition_interval, retention, and partition_precreate are only "
+        "valid on partitioned parent tables");
+  }
+  if (partition_spec->strategy != PartitionStrategy::RANGE ||
+      partition_spec->key_col_ids.size() != 1u) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "partition_interval, retention, and partition_precreate require a "
+        "single-column RANGE partitioned table");
+  }
+
+  const uint32_t key_col_id = partition_spec->key_col_ids[0];
+  std::optional<LogicalType> key_type;
+  for (const ColumnDef& col : columns) {
+    if (col.col_id == key_col_id) {
+      key_type = col.type;
+      break;
+    }
+  }
+  if (!key_type.has_value()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "partition key column missing during policy binding");
+  }
+
+  PartitionLifecyclePolicy next = policy->value_or(PartitionLifecyclePolicy{});
+
+  if (opts.partition_interval.has_value()) {
+    if (is_reset) {
+      next.partition_interval = PartitionIntervalValue{};
+    } else {
+      auto iv_res =
+          ParsePartitionIntervalOption(*opts.partition_interval, *key_type);
+      if (!iv_res.ok()) {
+        return iv_res.status();
+      }
+      next.partition_interval = iv_res.value();
+    }
+  }
+
+  if (opts.retention.has_value()) {
+    if (is_reset) {
+      next.retention = PartitionIntervalValue{};
+    } else {
+      auto ret_res = ParseTemporalPolicyIntervalOption(
+          *opts.retention, *key_type, "retention");
+      if (!ret_res.ok()) {
+        return ret_res.status();
+      }
+      next.retention = ret_res.value();
+    }
+  }
+
+  if (opts.partition_precreate.has_value()) {
+    if (is_reset) {
+      next.auto_create_lookahead = 2u;
+    } else {
+      const bool is_temporal = (key_type->id == TypeId::DATE ||
+                                key_type->id == TypeId::TIMESTAMP ||
+                                key_type->id == TypeId::TIMESTAMPTZ);
+      if (!is_temporal) {
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "partition_precreate is only supported for temporal (DATE, "
+            "TIMESTAMP, TIMESTAMPTZ) RANGE partition keys");
+      }
+      if (*opts.partition_precreate > 32u) {
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "partition_precreate must be between 0 and 32");
+      }
+      next.auto_create_lookahead = *opts.partition_precreate;
+    }
+  }
+
+  if (!next.partition_interval.is_set && !next.retention.is_set &&
+      !next.tier_after.is_set && next.auto_create_lookahead == 2u) {
+    policy->reset();
+  } else {
+    *policy = next;
+  }
+
+  return Status::Ok();
+}
+
 // -----------------------------------------------------------------------------
 // Internal Binder Helpers (`rocksql::binder_detail`)
 // -----------------------------------------------------------------------------
@@ -918,6 +1029,15 @@ Status ValidateCreateTableAccessMethodAndOptions(
   }
   if (opts.toast_compression.has_value()) {
     req->toast_options.compression = *opts.toast_compression;
+  }
+
+  // Validate and apply Stage 1C parent-only lifecycle policy options
+  // (`partition_interval`, `retention`, `partition_precreate`).
+  if (Status st = Binder::ApplyPartitionPolicyOptions(
+          req->is_partitioned, req->partition_spec, req->columns, opts,
+          /*is_reset=*/false, &req->partition_policy);
+      !st.ok()) {
+    return st;
   }
 
   return Status::Ok();

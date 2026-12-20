@@ -96,6 +96,7 @@ struct BoundTableStorageOptions {
   std::optional<PartitionStorageTier> columnar_tier;
   std::optional<std::string> partition_interval;
   std::optional<std::string> retention;
+  std::optional<uint32_t> partition_precreate;
 };
 
 // Bound `CREATE TABLE`: carries a validated `CreateTableRequest` ready for

@@ -169,12 +169,7 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
                 .sql_state(),
             SqlState::UNDEFINED_OBJECT);
 
-  // Stage 1C / 2A / 2B / 2C activation gates -> 0A000.
-  EXPECT_EQ(BindSql("CREATE TABLE t_1c (ts INT) PARTITION BY RANGE (ts) "
-                    "WITH (partition_interval = '1 day')")
-                .status()
-                .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  // Stage 2A / 2B / 2C activation gates -> 0A000 (Stage 1C options are live).
   EXPECT_EQ(BindSql("CREATE TABLE t_2a (ts INT) "
                     "WITH (columnar_replica = on, columnar_order_by = 'ts')")
                 .status()
@@ -415,6 +410,135 @@ TEST_F(PartitionBinderTest,
                                                         catalog_->View())
                 .sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+TEST_F(PartitionBinderTest, ValidatesStage1CPartitionLifecyclePolicyOptions) {
+  // 1. Valid temporal policy (`TIMESTAMPTZ` + `partition_interval` +
+  //    `retention` + `partition_precreate`).
+  {
+    auto res = BindSql(
+        "CREATE TABLE ts_ev (ts TIMESTAMPTZ NOT NULL, v TEXT) "
+        "PARTITION BY RANGE (ts) "
+        "WITH (partition_interval = '1 day', retention = '30 days', "
+        "partition_precreate = 4)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    ASSERT_TRUE(ct.request.partition_policy.has_value());
+    EXPECT_TRUE(ct.request.partition_policy->partition_interval.is_set);
+    EXPECT_TRUE(
+        ct.request.partition_policy->partition_interval.is_time_interval);
+    EXPECT_EQ(ct.request.partition_policy->partition_interval.time_interval.days,
+              1);
+    EXPECT_TRUE(ct.request.partition_policy->retention.is_set);
+    EXPECT_EQ(ct.request.partition_policy->retention.time_interval.days, 30);
+    EXPECT_EQ(ct.request.partition_policy->auto_create_lookahead, 4u);
+  }
+
+  // 2. Valid integer `partition_interval` in BOTH string and integer literal
+  //    forms (`INT4` & `INT8`).
+  {
+    auto res_str = BindSql(
+        "CREATE TABLE i4_ev (id INT NOT NULL) PARTITION BY RANGE (id) "
+        "WITH (partition_interval = '1000')");
+    ASSERT_TRUE(res_str.ok()) << res_str.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res_str.value());
+    ASSERT_TRUE(ct.request.partition_policy.has_value());
+    EXPECT_FALSE(
+        ct.request.partition_policy->partition_interval.is_time_interval);
+    EXPECT_EQ(ct.request.partition_policy->partition_interval.int64_step, 1000);
+
+    auto res_int = BindSql(
+        "CREATE TABLE i8_ev (id BIGINT NOT NULL) PARTITION BY RANGE (id) "
+        "WITH (partition_interval = 50000)");
+    ASSERT_TRUE(res_int.ok()) << res_int.status().message();
+    const auto& ct8 = static_cast<const BoundCreateTable&>(*res_int.value());
+    EXPECT_EQ(ct8.request.partition_policy->partition_interval.int64_step,
+              50000);
+  }
+
+  // 3. `retention` alone (without `partition_interval`) is valid for manually
+  //    partitioned temporal RANGE tables.
+  {
+    auto res = BindSql(
+        "CREATE TABLE manual_ts (d DATE NOT NULL) PARTITION BY RANGE (d) "
+        "WITH (retention = '90 days')");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    ASSERT_TRUE(ct.request.partition_policy.has_value());
+    EXPECT_FALSE(ct.request.partition_policy->partition_interval.is_set);
+    EXPECT_TRUE(ct.request.partition_policy->retention.is_set);
+  }
+
+  // 4. Reject invalid targets & option combinations (`22023`).
+  EXPECT_EQ(BindSql("CREATE TABLE non_part (ts TIMESTAMPTZ) "
+                    "WITH (partition_interval = '1 day')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE list_part (k INT) PARTITION BY LIST (k) "
+                    "WITH (partition_interval = '10')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE hash_part (k INT) PARTITION BY HASH (k) "
+                    "WITH (partition_interval = '10')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE multi_range (a INT, b INT) "
+                    "PARTITION BY RANGE (a, b) "
+                    "WITH (partition_interval = '10')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE txt_range (s TEXT) PARTITION BY RANGE (s) "
+                    "WITH (partition_interval = '1 day')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE int_ret (k INT) PARTITION BY RANGE (k) "
+                    "WITH (retention = '7 days')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE int_pre (k INT) PARTITION BY RANGE (k) "
+                    "WITH (partition_precreate = 2)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE bad_pre (ts TIMESTAMPTZ) "
+                    "PARTITION BY RANGE (ts) WITH (partition_precreate = 33)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE bad_mix (ts TIMESTAMPTZ) "
+                    "PARTITION BY RANGE (ts) "
+                    "WITH (partition_interval = '1 month 2 days')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE bad_date_subday (d DATE) "
+                    "PARTITION BY RANGE (d) "
+                    "WITH (partition_interval = '12 hours')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // 5. Mutual exclusion: `CREATE TABLE ... PARTITION OF parent DEFAULT` fails
+  //    with `22023` when parent has `partition_interval` enabled.
+  auto auto_parent_bound = BindSql(
+      "CREATE TABLE auto_ev (ts INT NOT NULL, id INT NOT NULL, "
+      "PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts) "
+      "WITH (partition_interval = '100')");
+  ASSERT_TRUE(auto_parent_bound.ok()) << auto_parent_bound.status().message();
+  auto auto_parent = CreatePersistedTable(
+      static_cast<const BoundCreateTable&>(*auto_parent_bound.value()).request);
+  ASSERT_NE(auto_parent, nullptr);
+
+  EXPECT_EQ(BindSql("CREATE TABLE auto_ev_def PARTITION OF auto_ev DEFAULT")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
 }
 
 }  // namespace
