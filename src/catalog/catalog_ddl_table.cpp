@@ -299,7 +299,25 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
   // `columnar_replica->replica_id` ONLY when `hot_replica == true`.
   uint64_t allocated_columnar_rid = 0;
   if (!req.is_partitioned &&
-      new_entry.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+      new_entry.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+    // Concrete `APPEND_ONLY` (`USING pax`) tables — both standalone and
+    // partition children — allocate a dedicated `pax_ledger_artifact_id` once
+    // at creation and NEVER allocate an async `ChangeStream` `replica_id`.
+    auto ledger_aid_res = AllocateColumnarReplicaId();
+    if (!ledger_aid_res.ok()) {
+      return ledger_aid_res.status();
+    }
+    new_entry.pax_ledger_artifact_id = ledger_aid_res.value();
+
+    ColumnarReplicaSpec spec =
+        req.columnar_replica.value_or(ColumnarReplicaSpec{});
+    spec.replica_id = 0;
+    spec.hot_replica = false;
+    spec.auto_managed = false;
+    spec.state = ColumnarReplicaState::READY;
+    new_entry.columnar_replica = spec;
+  } else if (!req.is_partitioned &&
+             new_entry.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
     auto ledger_aid_res = AllocateColumnarReplicaId();
     if (!ledger_aid_res.ok()) {
       return ledger_aid_res.status();
@@ -877,11 +895,15 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
 
   // Rotate `replica_id` alongside the fresh `storage_id` when the table runs
   // an active async columnar replica (`REPLICA`, or `TIERED` with
-  // `hot_replica == true`). For `TIERED` tables, `TRUNCATE` also retires all
-  // active cold ledger segments and resets `storage_tier` back to `HOT` so
-  // post-truncate writes resume cleanly in the hot tier.
-  if (old_table->EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
-    updated.storage_tier = PartitionStorageTier::HOT;
+  // `hot_replica == true`). For `TIERED` and `APPEND_ONLY` tables, `TRUNCATE`
+  // also retires all active ledger segments (and resets `TIERED` `storage_tier`
+  // back to `HOT` so post-truncate writes resume cleanly in the hot tier).
+  const ColumnarStorageMode trunc_mode = old_table->EffectiveColumnarMode();
+  if (trunc_mode == ColumnarStorageMode::TIERED ||
+      trunc_mode == ColumnarStorageMode::APPEND_ONLY) {
+    if (trunc_mode == ColumnarStorageMode::TIERED) {
+      updated.storage_tier = PartitionStorageTier::HOT;
+    }
     if (old_table->pax_ledger_artifact_id != 0 && pax_ledger_ != nullptr) {
       for (const StagedPaxSegmentOp& retire_op :
            pax_ledger_->BuildRetireAllOpsForArtifact(
@@ -1256,15 +1278,23 @@ Status CatalogStore::StageTableMutationInTxn(
                                               flags.row_layout_rewritten);
   }
 
-  // Classify this mutation so commit-time epoch bumping separates pure
-  // columnar-replica metadata updates (`replica_only`, bumping ONLY
-  // `replica_epoch`) from schema-level DDL (bumping `schema_epoch`, plus
-  // `replica_epoch` whenever replica metadata also changed).
-  const bool replica_changed =
-      (cur->columnar_replica != updated->columnar_replica);
-  txn->ddl_journal().RecordTableEpochMutation(
-      tid, /*schema_mutated=*/!flags.replica_only,
-      /*replica_mutated=*/flags.replica_only || replica_changed);
+  // Classify this mutation so commit-time epoch bumping separates:
+  //   - `storage_gen_only` (`APPEND_ONLY` `S_stage` flush swap): bumps ONLY
+  //     `storage_gen_epoch` (never `schema_epoch`, zero spurious `40001`).
+  //   - `replica_only`: bumps ONLY `replica_epoch`.
+  //   - Schema-level DDL: bumps `schema_epoch` (plus `replica_epoch` when
+  //     replica metadata also changed).
+  if (flags.storage_gen_only) {
+    txn->ddl_journal().RecordTableEpochMutation(
+        tid, /*schema_mutated=*/false, /*replica_mutated=*/false,
+        /*topology_mutated=*/false, /*storage_gen_mutated=*/true);
+  } else {
+    const bool replica_changed =
+        (cur->columnar_replica != updated->columnar_replica);
+    txn->ddl_journal().RecordTableEpochMutation(
+        tid, /*schema_mutated=*/!flags.replica_only,
+        /*replica_mutated=*/flags.replica_only || replica_changed);
+  }
 
   // Logical partitioned parents hold ZERO physical rows, `cf_index` keys,
   // secondary sidecar artifacts, or columnar replicas (template metadata only).

@@ -1251,6 +1251,118 @@ Result<int64_t> SequenceManager::AllocateRowId(uint32_t table_id,
   return AllocateRowIdFastById(table_id);
 }
 
+Result<int64_t> SequenceManager::AllocateRowIdRangeFastById(uint32_t table_id,
+                                                            uint64_t count) {
+  if (count == 0) {
+    return int64_t{0};
+  }
+  if (count == 1) {
+    return AllocateRowIdFastById(table_id);
+  }
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequenceManager::AllocateRowIdRangeFastById called with null "
+        "RocksEngine");
+  }
+
+  std::shared_ptr<AtomicRowIdSlot> slot;
+  {
+    const RowIdShard& shard = rowid_shards_[SlotShardIndex(table_id)];
+    std::shared_lock<std::shared_mutex> lock(shard.mu);
+    const auto it = shard.slots.find(table_id);
+    if (it == shard.slots.end() || it->second == nullptr) {
+      return Status::Error(
+          SqlState::UNDEFINED_TABLE,
+          "table with id " + std::to_string(table_id) + " does not exist");
+    }
+    slot = it->second;
+  }
+
+  std::unique_lock<std::mutex> slot_lock(slot->refill_mu);
+  if (slot->dropped) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "table with id " + std::to_string(table_id) + " does not exist");
+  }
+
+  // Reclaim any active lock-free fast-path lease before carving a contiguous
+  // range `[base_val, base_val + count)` directly under `refill_mu`.
+  InvalidateAndSyncRowIdSlotLocked(slot.get());
+  if (slot->exhausted) {
+    slot_lock.unlock();
+    RSQL_LOG(TXN, ERROR, "rowid_exhausted", KV("table_id", table_id));
+    return Status::Error(SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
+                         "internal _rowid generator reached INT64_MAX");
+  }
+
+  const int64_t base_val = slot->next_id;
+  const __int128 room =
+      static_cast<__int128>(std::numeric_limits<int64_t>::max()) -
+      static_cast<__int128>(base_val) + 1;
+  if (static_cast<__int128>(count) > room) {
+    slot_lock.unlock();
+    RSQL_LOG(TXN, ERROR, "rowid_exhausted", KV("table_id", table_id));
+    return Status::Error(SqlState::SEQUENCE_GENERATOR_LIMIT_EXCEEDED,
+                         "internal _rowid generator reached INT64_MAX");
+  }
+
+  const __int128 last_needed_128 =
+      static_cast<__int128>(base_val) + static_cast<__int128>(count) - 1;
+  const int64_t last_needed = static_cast<int64_t>(last_needed_128);
+  if (last_needed > slot->persisted_hwm) {
+    const __int128 target_span = std::min<__int128>(
+        room, std::max<__int128>(static_cast<__int128>(count),
+                                 static_cast<__int128>(kRowIdLeaseBatch)));
+    const int64_t new_hwm =
+        static_cast<int64_t>(static_cast<__int128>(base_val) + target_span - 1);
+    if (Status st = engine_->PutSys(RowIdKey(table_id), std::to_string(new_hwm),
+                                    sync_wal_);
+        !st.ok()) {
+      return st;
+    }
+    slot->persisted_hwm = new_hwm;
+  }
+
+  if (last_needed == std::numeric_limits<int64_t>::max()) {
+    slot->next_id = std::numeric_limits<int64_t>::max();
+    slot->exhausted = true;
+  } else {
+    slot->next_id = last_needed + 1;
+  }
+  return base_val;
+}
+
+Result<int64_t> SequenceManager::AllocateRowIdRange(uint32_t table_id,
+                                                    uint64_t count,
+                                                    bool exists_committed,
+                                                    Transaction* viewer_txn) {
+  if (count == 0) {
+    return int64_t{0};
+  }
+  if (count == 1) {
+    return AllocateRowId(table_id, exists_committed, viewer_txn);
+  }
+  if (engine_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "SequenceManager::AllocateRowIdRange called with null RocksEngine");
+  }
+
+  if (!exists_committed && viewer_txn != nullptr) {
+    int64_t first = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+      const int64_t id = viewer_txn->ddl_journal().AllocateStagedRowId(table_id);
+      if (i == 0) {
+        first = id;
+      }
+    }
+    return first;
+  }
+
+  return AllocateRowIdRangeFastById(table_id, count);
+}
+
 // =============================================================================
 // Barrier DDL Commit Locking & Staging
 // =============================================================================

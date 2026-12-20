@@ -202,6 +202,18 @@ class StatsManager {
   void SubtractColdPatchCounters(uint32_t table_id, uint64_t sub_writes,
                                  uint64_t sub_bytes) noexcept;
 
+  // Returns the monotonic steady-clock timestamp (ns since epoch) when the
+  // current `S_stage` generation first received a committed write (`0` if
+  // empty), enabling O(1) Stage 2C `pax_staging_flush_interval_ms` age checks.
+  [[nodiscard]] uint64_t GetFirstStageWriteSteadyNs(
+      uint32_t table_id) const noexcept;
+
+  // Seeds `(writes_since_storage_swap, first_stage_write_steady_ns)` strictly
+  // if `writes_since_storage_swap == 0` (used on startup recovery when
+  // pre-restart rows are discovered in an `APPEND_ONLY` `S_stage` prefix).
+  void SeedStageWriteIfUnset(uint32_t table_id, uint64_t writes,
+                             uint64_t now_steady_ns);
+
   // Returns sorted `table_id`s eligible for `AUTO-ANALYZE`, using
   // `is_eligible_table(tid)` to verify the table still exists outside
   // `pg_catalog`. Never nests shard locks and `mu_`.
@@ -223,6 +235,7 @@ class StatsManager {
     std::atomic<int64_t> live_row_delta{0};
     std::atomic<uint64_t> writes_since_storage_swap{0};
     std::atomic<uint64_t> bytes_since_storage_swap{0};
+    std::atomic<uint64_t> first_stage_write_steady_ns{0};
     std::atomic<bool> dirty_for_persist{false};
 
     mutable std::mutex overlay_mu;

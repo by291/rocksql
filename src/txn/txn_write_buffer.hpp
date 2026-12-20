@@ -415,6 +415,14 @@ class TxnWriteBuffer {
   // most one merged entry when spilled.
   [[nodiscard]] Result<bool> HasWritesInPrefix(std::string_view prefix) const;
 
+  // Streams all committed-statement (`committed_mem_` + `committed_spill_`,
+  // strictly excluding `stmt_write_set_` for Halloween safety) live entries
+  // whose logical key begins with `prefix` in ascending key order.
+  [[nodiscard]] Status ForEachCommittedInPrefix(
+      std::string_view prefix,
+      const std::function<Status(std::string_view key, const WriteEntry& entry)>&
+          cb) const;
+
   // Returns a sorted iterator over live committed keys in `[start_key,
   // end_key)` (empty `end_key` = unbounded) in either `FORWARD` or `BACKWARD`
   // order. Includes tombstones so two-way MVCC merges suppress older RocksDB

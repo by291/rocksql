@@ -2008,6 +2008,32 @@ Result<bool> TxnWriteBuffer::HasWritesInPrefix(std::string_view prefix) const {
   return it.Valid() && it.Key().starts_with(prefix);
 }
 
+Status TxnWriteBuffer::ForEachCommittedInPrefix(
+    std::string_view prefix,
+    const std::function<Status(std::string_view key, const WriteEntry& entry)>&
+        cb) const {
+  if (!cb) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "TxnWriteBuffer::ForEachCommittedInPrefix called with null callback");
+  }
+  if (live_committed_count_ == 0) {
+    return Status::Ok();
+  }
+
+  Iterator it = NewCommittedIterator(prefix, "", ScanDirection::FORWARD);
+  for (; it.Valid(); it.Next()) {
+    const std::string_view key = it.Key();
+    if (!key.starts_with(prefix)) {
+      break;
+    }
+    if (Status st = cb(key, it.Entry()); !st.ok()) {
+      return st;
+    }
+  }
+  return it.status();
+}
+
 TxnWriteBuffer::Iterator TxnWriteBuffer::NewCommittedIterator(
     std::string_view start_key, std::string_view end_key,
     ScanDirection dir) const {

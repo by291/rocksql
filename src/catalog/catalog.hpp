@@ -265,6 +265,16 @@ class Catalog final : public TxnCommitParticipant {
                               uint64_t initial_bytes = 0);
   void SubtractColdPatchCounters(uint32_t table_id, uint64_t sub_writes,
                                  uint64_t sub_bytes) noexcept;
+  [[nodiscard]] uint64_t GetFirstStageWriteSteadyNs(
+      uint32_t table_id) const noexcept;
+  void SeedStageWriteIfUnset(uint32_t table_id, uint64_t writes,
+                             uint64_t now_steady_ns);
+
+  // Returns the latest committed active physical `storage_id` for `table_id`
+  // (bypassing any older transaction snapshot). Returns `0` if `table_id` is
+  // not committed (e.g., created uncommitted in the current transaction).
+  [[nodiscard]] uint32_t CurrentActiveStorageId(
+      uint32_t table_id) const noexcept;
 
   [[nodiscard]] Status DropOwnedSequenceInTxn(uint32_t seq_id,
                                               Transaction* txn);
@@ -525,6 +535,13 @@ class Catalog final : public TxnCommitParticipant {
                               Transaction* txn = nullptr);
   [[nodiscard]] Result<int64_t> AllocateRowId(uint32_t table_id,
                                               Transaction* txn = nullptr);
+
+  // Allocates a contiguous monotonic range `[base, base + count)` of hidden
+  // `_rowid`s in a single batched `SequenceManager` operation (returning `base`,
+  // or `0` when `count == 0`).
+  [[nodiscard]] Result<int64_t> AllocateRowIdRange(uint32_t table_id,
+                                                   uint64_t count,
+                                                   Transaction* txn = nullptr);
 
   // Direct subsystem accessors for targeted component tests.
   [[nodiscard]] SequenceManager* sequence_manager() const noexcept {

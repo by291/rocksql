@@ -632,6 +632,11 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     for (const StagedPaxSegmentOp& op : pax_ops) {
       if (op.table_id != 0) {
         staged.written_table_ids.insert(op.table_id);
+        if (op.op == PaxLedgerOpKind::REGISTER_SEGMENT && op.row_count > 0) {
+          TableCommitStatsDelta& delta = staged.table_mutations[op.table_id];
+          delta.commit_ts = commit_ts;
+          delta.pax_direct_rows += op.row_count;
+        }
         if (track_ssi) {
           staged.escalated_write_tables.insert(op.table_id);
         }
@@ -1113,12 +1118,16 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   // `REGISTER_SEGMENT` so `PaxSegmentLedger::StageOpsIntoBatch` never raises a
   // spurious `40001`), and schedule its pre-written file for post-commit
   // unlink.
-  std::unordered_set<uint32_t> dropped_table_prefix_ids;
+  // `journal.dropped_data_prefixes()` stores the dropped/truncated physical
+  // `storage_id` (not the logical `table_id`), so `TRUNCATE` strips ONLY
+  // pre-truncate `REGISTER_SEGMENT` ops matching `op.storage_id` while keeping
+  // post-truncate `REGISTER_SEGMENT` ops carrying the rotated `new_storage_id`.
+  std::unordered_set<uint32_t> dropped_storage_prefix_ids;
   for (const TxnDdlJournal::DroppedDataPrefix& pref :
        journal.dropped_data_prefixes()) {
     if (pref.kind == TxnDdlJournal::DroppedPrefixKind::TABLE &&
         pref.table_id != 0) {
-      dropped_table_prefix_ids.insert(pref.table_id);
+      dropped_storage_prefix_ids.insert(pref.table_id);
     }
   }
 
@@ -1126,14 +1135,19 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
   std::vector<std::string> post_commit_orphan_pax_paths;
   std::unordered_map<uint64_t, std::unordered_set<uint64_t>>
       dropped_registered_segments;
-  auto append_surviving_pax_ops = [&](std::span<const StagedPaxSegmentOp> ops) {
+  auto append_surviving_pax_ops = [&](std::span<const StagedPaxSegmentOp> ops,
+                                      bool from_user_dml_buffer) {
     for (const StagedPaxSegmentOp& op : ops) {
-      const bool table_dropped_in_txn =
+      const bool dropped_by_table =
           op.table_id != 0 &&
           (dropped_committed_table_ids.contains(op.table_id) ||
-           deleted_meta_table_ids.contains(op.table_id) ||
-           dropped_table_prefix_ids.contains(op.table_id));
-      if (table_dropped_in_txn &&
+           deleted_meta_table_ids.contains(op.table_id));
+      const bool dropped_by_storage_prefix =
+          (op.storage_id != 0 &&
+           dropped_storage_prefix_ids.contains(op.storage_id)) ||
+          (op.storage_id == 0 && op.table_id != 0 &&
+           dropped_storage_prefix_ids.contains(op.table_id));
+      if ((dropped_by_table || dropped_by_storage_prefix) &&
           op.op == PaxLedgerOpKind::REGISTER_SEGMENT) {
         dropped_registered_segments[op.artifact_id].insert(op.segment_id);
         if (!op.staging_file_path.empty()) {
@@ -1151,14 +1165,26 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
       merged_pax_ops.push_back(op);
       if (op.table_id != 0) {
         staged.written_table_ids.insert(op.table_id);
+        // Strictly count user Direct-to-PAX inserts (`pax_write_buffer_`),
+        // NEVER maintenance `ddl_journal().pax_segment_ops()` (Seal / Compact
+        // / FlushStagingToPax), avoiding `live_row_delta` double-counting.
+        if (from_user_dml_buffer &&
+            op.op == PaxLedgerOpKind::REGISTER_SEGMENT && op.row_count > 0 &&
+            !suppress_auto_analyze_tids.contains(op.table_id)) {
+          TableCommitStatsDelta& delta = staged.table_mutations[op.table_id];
+          delta.commit_ts = commit_ts;
+          delta.pax_direct_rows += op.row_count;
+        }
         if (track_ssi) {
           staged.escalated_write_tables.insert(op.table_id);
         }
       }
     }
   };
-  append_surviving_pax_ops(txn->pax_write_buffer_.CommittedOps());
-  append_surviving_pax_ops(journal.pax_segment_ops());
+  append_surviving_pax_ops(txn->pax_write_buffer_.CommittedOps(),
+                           /*from_user_dml_buffer=*/true);
+  append_surviving_pax_ops(journal.pax_segment_ops(),
+                           /*from_user_dml_buffer=*/false);
 
   StagePaxLedgerOpsCallback stage_pax_cb;
   PublishPaxLedgerOpsCallback publish_pax_cb;

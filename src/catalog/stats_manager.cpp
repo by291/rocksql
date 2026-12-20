@@ -1112,15 +1112,31 @@ void StatsManager::RecordCommittedTableMutations(
       continue;
     }
 
-    // 1. Always increment cumulative `AUTO-ANALYZE` and cold `S_patch`
-    //    modification counters atomically so delayed callbacks still trigger
-    //    future refreshes and patch re-compactions.
-    if (delta.total_modifications > 0) {
-      slot->total_modifications.fetch_add(delta.total_modifications,
+    // 1. Always increment cumulative `AUTO-ANALYZE` counters atomically.
+    //    Row-store `0x01` writes (`delta.total_modifications`) ALSO increment
+    //    `writes_since_storage_swap` / `bytes_since_storage_swap` and stamp
+    //    `first_stage_write_steady_ns` on `0 -> >0`; Direct-to-PAX inserts
+    //    (`delta.pax_direct_rows`) ONLY update `AUTO-ANALYZE` & `live_row_delta`
+    //    so bulk PAX loads never trigger spurious `S_stage` flushes.
+    const uint64_t combined_mods =
+        delta.total_modifications + delta.pax_direct_rows;
+    if (combined_mods > 0) {
+      slot->total_modifications.fetch_add(combined_mods,
                                           std::memory_order_relaxed);
-      slot->writes_since_storage_swap.fetch_add(delta.total_modifications,
-                                                std::memory_order_relaxed);
       slot->dirty_for_persist.store(true, std::memory_order_release);
+    }
+    if (delta.total_modifications > 0) {
+      const uint64_t prev_writes = slot->writes_since_storage_swap.fetch_add(
+          delta.total_modifications, std::memory_order_relaxed);
+      if (prev_writes == 0) {
+        const uint64_t now_ns = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch())
+                .count());
+        uint64_t expected = 0;
+        slot->first_stage_write_steady_ns.compare_exchange_strong(
+            expected, now_ns, std::memory_order_relaxed);
+      }
     }
     if (delta.written_bytes > 0) {
       slot->bytes_since_storage_swap.fetch_add(delta.written_bytes,
@@ -1130,7 +1146,9 @@ void StatsManager::RecordCommittedTableMutations(
     // 2. Update online incremental row delta and leading-PK bounds under the
     //    per-table leaf lock, ignoring delayed callbacks whose `commit_ts` was
     //    already absorbed by a newer published `ANALYZE` snapshot.
-    if (delta.net_row_delta != 0 || !delta.min_pk_prefix.empty() ||
+    const int64_t combined_row_delta =
+        delta.net_row_delta + static_cast<int64_t>(delta.pax_direct_rows);
+    if (combined_row_delta != 0 || !delta.min_pk_prefix.empty() ||
         !delta.max_pk_prefix.empty()) {
       std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
       if (slot->dropped) {
@@ -1141,8 +1159,8 @@ void StatsManager::RecordCommittedTableMutations(
         continue;
       }
 
-      if (delta.net_row_delta != 0) {
-        slot->live_row_delta.fetch_add(delta.net_row_delta,
+      if (combined_row_delta != 0) {
+        slot->live_row_delta.fetch_add(combined_row_delta,
                                        std::memory_order_relaxed);
         slot->dirty_for_persist.store(true, std::memory_order_release);
       }
@@ -1154,7 +1172,7 @@ void StatsManager::RecordCommittedTableMutations(
         if (slot->pending_analyze_deltas.size() < kMaxPendingAnalyzeDeltas) {
           slot->pending_analyze_deltas.push_back(PendingAnalyzeDelta{
               .commit_ts = delta.commit_ts,
-              .net_row_delta = delta.net_row_delta,
+              .net_row_delta = combined_row_delta,
               .min_pk_prefix = delta.min_pk_prefix,
               .max_pk_prefix = delta.max_pk_prefix,
           });
@@ -1164,7 +1182,7 @@ void StatsManager::RecordCommittedTableMutations(
           slot->pending_overflowed = true;
           slot->pending_overflow_agg.commit_ts =
               std::max(slot->pending_overflow_agg.commit_ts, delta.commit_ts);
-          slot->pending_overflow_agg.net_row_delta += delta.net_row_delta;
+          slot->pending_overflow_agg.net_row_delta += combined_row_delta;
           WidenPkBounds(delta.min_pk_prefix, delta.max_pk_prefix,
                         &slot->pending_overflow_agg.min_pk_prefix,
                         &slot->pending_overflow_agg.max_pk_prefix);
@@ -1205,6 +1223,7 @@ void StatsManager::ResetTableMutations(uint32_t table_id) noexcept {
   slot->analyzed_at_modifications.store(total, std::memory_order_relaxed);
   slot->writes_since_storage_swap.store(0, std::memory_order_relaxed);
   slot->bytes_since_storage_swap.store(0, std::memory_order_relaxed);
+  slot->first_stage_write_steady_ns.store(0, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
     ++slot->reset_generation;
@@ -1238,6 +1257,15 @@ void StatsManager::ResetColdPatchCounters(uint32_t table_id,
                                         std::memory_order_relaxed);
   slot->bytes_since_storage_swap.store(initial_bytes,
                                        std::memory_order_relaxed);
+  if (initial_writes == 0) {
+    slot->first_stage_write_steady_ns.store(0, std::memory_order_relaxed);
+  } else {
+    const uint64_t now_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    slot->first_stage_write_steady_ns.store(now_ns, std::memory_order_relaxed);
+  }
 }
 
 void StatsManager::SubtractColdPatchCounters(uint32_t table_id,
@@ -1250,18 +1278,56 @@ void StatsManager::SubtractColdPatchCounters(uint32_t table_id,
 
   auto sat_sub = [](std::atomic<uint64_t>& counter, uint64_t sub) noexcept {
     if (sub == 0) {
-      return;
+      return counter.load(std::memory_order_relaxed);
     }
     uint64_t cur = counter.load(std::memory_order_relaxed);
     while (cur > 0) {
       const uint64_t next = (cur > sub) ? (cur - sub) : 0u;
       if (counter.compare_exchange_weak(cur, next, std::memory_order_relaxed)) {
-        break;
+        return next;
       }
     }
+    return uint64_t{0};
   };
-  sat_sub(slot->writes_since_storage_swap, sub_writes);
-  sat_sub(slot->bytes_since_storage_swap, sub_bytes);
+  const uint64_t rem_writes =
+      sat_sub(slot->writes_since_storage_swap, sub_writes);
+  (void)sat_sub(slot->bytes_since_storage_swap, sub_bytes);
+
+  if (rem_writes == 0) {
+    slot->first_stage_write_steady_ns.store(0, std::memory_order_relaxed);
+  } else {
+    const uint64_t now_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch())
+            .count());
+    slot->first_stage_write_steady_ns.store(now_ns, std::memory_order_relaxed);
+  }
+}
+
+uint64_t StatsManager::GetFirstStageWriteSteadyNs(
+    uint32_t table_id) const noexcept {
+  auto slot = FindMutationSlot(table_id);
+  return (slot != nullptr)
+             ? slot->first_stage_write_steady_ns.load(std::memory_order_relaxed)
+             : 0u;
+}
+
+void StatsManager::SeedStageWriteIfUnset(uint32_t table_id, uint64_t writes,
+                                         uint64_t now_steady_ns) {
+  if (writes == 0) {
+    return;
+  }
+  auto slot = GetOrCreateMutationSlot(table_id);
+  if (!slot) {
+    return;
+  }
+  uint64_t expected_w = 0;
+  if (slot->writes_since_storage_swap.compare_exchange_strong(
+          expected_w, writes, std::memory_order_relaxed)) {
+    uint64_t expected_ts = 0;
+    slot->first_stage_write_steady_ns.compare_exchange_strong(
+        expected_ts, now_steady_ns, std::memory_order_relaxed);
+  }
 }
 
 void StatsManager::EraseTableMutations(uint32_t table_id) noexcept {

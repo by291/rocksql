@@ -369,6 +369,22 @@ class Transaction {
 
   [[nodiscard]] uint32_t ResolveLogicalTableId(uint32_t raw_id) const noexcept;
 
+  // Returns all distinct rotated `storage_id`s (`storage_id != table_id`) that
+  // were recorded against `table_id` during this transaction, sorted ascending.
+  // Used by `ColumnarScanSession::OpenAppendOnly` to surface cross-swap
+  // same-txn RYOW writes when a background `FlushStagingToPax` rotated
+  // `storage_id` after `read_ts_`.
+  [[nodiscard]] std::vector<uint32_t> GetWrittenStorageIdsForTable(
+      uint32_t table_id) const;
+
+  // Streams all committed-statement non-delete local puts in `write_buffer_`
+  // whose logical key begins with `prefix` (strictly excluding `stmt_write_set_`
+  // and performing ZERO RocksDB reads). Used by `OpenAppendOnly` Layer 3.
+  [[nodiscard]] Status ForEachCommittedLocalWriteInPrefix(
+      std::string_view prefix,
+      const std::function<Status(std::string_view key, std::string_view value)>&
+          cb) const;
+
   [[nodiscard]] size_t write_buffer_estimated_bytes() const noexcept {
     return write_buffer_.EstimatedWriteBytes();
   }

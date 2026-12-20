@@ -248,6 +248,13 @@ struct TableOverlayMutationFlags {
   // not abort with `40001` and table statistics remain visible.
   bool replica_only = false;
 
+  // True when this mutation swaps strictly the physical `storage_id` +
+  // `storage_history` of an `APPEND_ONLY` staging generation (`S_stage_old ->
+  // S_stage_new` during `FlushStagingToPax`), instructing commit to bump ONLY
+  // `storage_gen_epoch` and leave `schema_epoch` untouched so concurrent
+  // `REPEATABLE READ` / `SERIALIZABLE` writers never abort with `40001`.
+  bool storage_gen_only = false;
+
   // Committed sidecar artifact IDs (`COLUMNAR_REPLICA`, `VECTOR_INDEX`,
   // `TEXT_INDEX`) retired by this table mutation (e.g., disabling a replica,
   // `ALTER TABLE DROP COLUMN`, or full-table rewrite), staged into
@@ -1016,13 +1023,18 @@ struct TableCatalogEntry {
            storage_tier == PartitionStorageTier::COLD;
   }
 
+  // Returns true iff this concrete table/partition uses pure authoritative
+  // `APPEND_ONLY` (`USING pax`) storage.
+  [[nodiscard]] bool IsAppendOnly() const noexcept {
+    return !is_partitioned &&
+           EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY;
+  }
+
   // Returns true iff this concrete table/partition stores its authoritative
   // base data in PAX Segment Ledger `.pax` segments (`TIERED` `COLD` or
   // `APPEND_ONLY`).
   [[nodiscard]] bool IsAuthoritativePax() const noexcept {
-    return IsTieredCold() ||
-           (!is_partitioned &&
-            EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY);
+    return IsTieredCold() || IsAppendOnly();
   }
 
   // Returns true iff at least one column in this table has a TOAST-eligible

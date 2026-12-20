@@ -500,5 +500,85 @@ TEST(TxnPaxWriteBufferTest, ColdPatchTombstoneIntentFcwAndNetRowDeltaParity) {
   }
 }
 
+TEST(TxnPaxWriteBufferTest,
+     TruncateStoragePrefixFilteringAndDirectPaxStatsSeparation) {
+  TempTxnEnv env("truncate_pax_prefix_stats");
+
+  std::vector<uint64_t> published_seg_ids;
+  env.txn_mgr->SetPaxLedgerCallbacks(
+      [](std::span<const StagedPaxSegmentOp> ops, uint64_t commit_ts,
+         StorageWriteBatch* batch) -> Status {
+        for (const StagedPaxSegmentOp& op : ops) {
+          batch->PutSys("pax_trunc:" + std::to_string(op.segment_id),
+                        std::to_string(commit_ts));
+        }
+        return Status::Ok();
+      },
+      [&](std::span<const StagedPaxSegmentOp> ops, uint64_t) {
+        for (const StagedPaxSegmentOp& op : ops) {
+          if (op.op == PaxLedgerOpKind::REGISTER_SEGMENT) {
+            published_seg_ids.push_back(op.segment_id);
+          }
+        }
+      });
+
+  std::unordered_map<uint32_t, uint64_t> direct_rows_by_tid;
+  std::unordered_map<uint32_t, uint64_t> rowstore_mods_by_tid;
+  env.txn_mgr->SetPostCommitMutationCallback(
+      [&](const std::unordered_map<uint32_t, TableCommitStatsDelta>& muts) {
+        for (const auto& [tid, delta] : muts) {
+          direct_rows_by_tid[tid] += delta.pax_direct_rows;
+          rowstore_mods_by_tid[tid] += delta.total_modifications;
+        }
+      });
+
+  // 1. Same-txn `INSERT (Direct-to-PAX, sid=100) -> TRUNCATE (drops sid=100,
+  //    rotates to sid=101) -> INSERT (Direct-to-PAX, sid=101)` MUST strip
+  //    seg 10 (pre-truncate) and preserve seg 11 (post-truncate), counting
+  //    ONLY seg 11's `row_count` in `pax_direct_rows` and ZERO in
+  //    `total_modifications`!
+  const std::string p_pre = env.CreateDummyPaxFile("pre_trunc.pax");
+  const std::string p_post = env.CreateDummyPaxFile("post_trunc.pax");
+  const std::string p_maint = env.CreateDummyPaxFile("maint_flush.pax");
+  {
+    auto txn = env.txn_mgr->Begin();
+
+    StagedPaxSegmentOp pre_op = MakeRegisterOp(10, 10, /*table_id=*/100, p_pre);
+    pre_op.storage_id = 100;
+    pre_op.row_count = 5000;
+    ASSERT_TRUE(txn->StagePaxSegmentOp(pre_op).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    // Simulate `TRUNCATE` dropping physical `storage_id = 100`.
+    txn->ddl_journal().RecordDroppedTableDataPrefix(/*table_id=*/100);
+
+    StagedPaxSegmentOp post_op =
+        MakeRegisterOp(10, 11, /*table_id=*/100, p_post);
+    post_op.storage_id = 101;
+    post_op.row_count = 7000;
+    ASSERT_TRUE(txn->StagePaxSegmentOp(post_op).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    // Maintenance `ddl_journal().RecordPaxSegmentOp` MUST NOT contribute to
+    // `pax_direct_rows` (avoids double-counting already-counted rows).
+    StagedPaxSegmentOp maint_op =
+        MakeRegisterOp(10, 12, /*table_id=*/100, p_maint);
+    maint_op.storage_id = 101;
+    maint_op.row_count = 9999;
+    txn->ddl_journal().RecordPaxSegmentOp(maint_op);
+
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+  }
+
+  EXPECT_FALSE(fs::exists(p_pre));
+  EXPECT_TRUE(fs::exists(p_post));
+  EXPECT_TRUE(fs::exists(p_maint));
+  ASSERT_EQ(published_seg_ids.size(), 2u);
+  EXPECT_EQ(published_seg_ids[0], 11u);
+  EXPECT_EQ(published_seg_ids[1], 12u);
+  EXPECT_EQ(direct_rows_by_tid[100], 7000u);
+  EXPECT_EQ(rowstore_mods_by_tid[100], 0u);
+}
+
 }  // namespace
 }  // namespace rocksql

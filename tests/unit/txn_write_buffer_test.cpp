@@ -1177,3 +1177,68 @@ TEST(TxnWriteBufferTest, HasWritesInPrefixInMemorySavepointAndSpilled) {
 
   buf.Clear();
 }
+
+TEST(TxnWriteBufferTest, ForEachCommittedInPrefixInMemorySavepointAndSpilled) {
+  ScopedTempDir tmp("rocksql_twb_foreach_committed_prefix");
+  TxnBufferConfig cfg;
+  cfg.spill_bytes = 512;
+  cfg.max_write_bytes = 64 * 1024;
+  cfg.spill_dir = tmp.path.string();
+
+  TxnWriteBuffer buf(/*txn_id=*/16, cfg);
+
+  // Committed writes visible; uncommitted `stmt_write_set_` strictly excluded
+  // (Halloween safety).
+  ASSERT_TRUE(buf.BufferPut("s1:01", "v1", WriteIntent::INSERT).ok());
+  ASSERT_TRUE(buf.BufferPut("s2:01", "v2", WriteIntent::INSERT).ok());
+  ASSERT_TRUE(buf.CommitStatement(1, IsolationLevel::REPEATABLE_READ).ok());
+  ASSERT_TRUE(buf.BufferPut("s1:99", "uncommitted", WriteIntent::INSERT).ok());
+
+  auto collect = [&](std::string_view pfx) {
+    std::vector<std::pair<std::string, std::string>> out;
+    Status st = buf.ForEachCommittedInPrefix(
+        pfx, [&](std::string_view k, const WriteEntry& e) -> Status {
+          if (!e.is_delete) {
+            out.emplace_back(std::string(k), e.value);
+          }
+          return Status::Ok();
+        });
+    EXPECT_TRUE(st.ok()) << st.message();
+    return out;
+  };
+
+  auto s1_rows = collect("s1:");
+  ASSERT_EQ(s1_rows.size(), 1u);
+  EXPECT_EQ(s1_rows[0].first, "s1:01");
+  EXPECT_EQ(s1_rows[0].second, "v1");
+
+  buf.RollbackStatement();
+
+  // Savepoint rollback hides rolled-back keys cleanly.
+  buf.Savepoint("sp1");
+  ASSERT_TRUE(buf.BufferPut("s1:02", "v1_sp", WriteIntent::INSERT).ok());
+  ASSERT_TRUE(buf.CommitStatement(2, IsolationLevel::REPEATABLE_READ).ok());
+  EXPECT_EQ(collect("s1:").size(), 2u);
+  ASSERT_TRUE(buf.RollbackToSavepoint("sp1").ok());
+  EXPECT_EQ(collect("s1:").size(), 1u);
+
+  // Force spill and verify prefix scan across spilled runs returns all live
+  // committed entries in ascending key order.
+  for (int i = 0; i < 32; ++i) {
+    char key_buf[16];
+    std::snprintf(key_buf, sizeof(key_buf), "s3:%03d", i);
+    ASSERT_TRUE(
+        buf.BufferPut(key_buf, std::string(64, 'a'), WriteIntent::INSERT).ok());
+  }
+  ASSERT_TRUE(buf.CommitStatement(3, IsolationLevel::REPEATABLE_READ).ok());
+  EXPECT_TRUE(buf.HasSpilledData());
+
+  auto s3_rows = collect("s3:");
+  ASSERT_EQ(s3_rows.size(), 32u);
+  EXPECT_EQ(s3_rows.front().first, "s3:000");
+  EXPECT_EQ(s3_rows.back().first, "s3:031");
+  EXPECT_EQ(collect("s1:").size(), 1u);
+  EXPECT_EQ(collect("s2:").size(), 1u);
+
+  buf.Clear();
+}

@@ -175,6 +175,46 @@ uint32_t Transaction::ResolveLogicalTableId(uint32_t raw_id) const noexcept {
   return (it != storage_to_table_id_.end()) ? it->second : raw_id;
 }
 
+std::vector<uint32_t> Transaction::GetWrittenStorageIdsForTable(
+    uint32_t table_id) const {
+  std::vector<uint32_t> out;
+  if (table_id == 0 ||
+      !has_storage_table_mappings_.load(std::memory_order_acquire)) {
+    return out;
+  }
+
+  {
+    std::shared_lock<std::shared_mutex> rlock(storage_table_map_mu_);
+    for (const auto& [sid, tid] : storage_to_table_id_) {
+      if (tid == table_id) {
+        out.push_back(sid);
+      }
+    }
+  }
+  std::sort(out.begin(), out.end());
+  return out;
+}
+
+Status Transaction::ForEachCommittedLocalWriteInPrefix(
+    std::string_view prefix,
+    const std::function<Status(std::string_view key, std::string_view value)>&
+        cb) const {
+  if (!cb) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::ForEachCommittedLocalWriteInPrefix called with null "
+        "callback");
+  }
+  return write_buffer_.ForEachCommittedInPrefix(
+      prefix,
+      [&](std::string_view key, const WriteEntry& entry) -> Status {
+        if (entry.is_delete) {
+          return Status::Ok();
+        }
+        return cb(key, entry.value);
+      });
+}
+
 Status Transaction::BufferPut(std::string logical_key,
                               std::string encoded_value, WriteIntent intent) {
   // Defense-in-depth: Session enforces SQLSTATE 25006 before planning/executing

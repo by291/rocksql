@@ -320,6 +320,8 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
     if (tbl.columnar_replica.has_value() && tbl.columnar_replica->hot_replica) {
       elems.push_back(Value::MakeText("columnar_hot_replica=on"));
     }
+  } else if (eff_mode == ColumnarStorageMode::APPEND_ONLY) {
+    elems.push_back(Value::MakeText("columnar_mode=append_only"));
   }
 
   if (tbl.columnar_replica.has_value()) {
@@ -336,7 +338,7 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
         comp_name = "none";
         break;
     }
-    if (eff_mode != ColumnarStorageMode::TIERED) {
+    if (eff_mode == ColumnarStorageMode::REPLICA) {
       elems.push_back(Value::MakeText("columnar_replica=on"));
     }
     elems.push_back(

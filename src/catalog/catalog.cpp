@@ -388,6 +388,30 @@ void Catalog::SubtractColdPatchCounters(uint32_t table_id, uint64_t sub_writes,
   stats_mgr_->SubtractColdPatchCounters(table_id, sub_writes, sub_bytes);
 }
 
+uint64_t Catalog::GetFirstStageWriteSteadyNs(uint32_t table_id) const noexcept {
+  return stats_mgr_->GetFirstStageWriteSteadyNs(table_id);
+}
+
+void Catalog::SeedStageWriteIfUnset(uint32_t table_id, uint64_t writes,
+                                    uint64_t now_steady_ns) {
+  stats_mgr_->SeedStageWriteIfUnset(table_id, writes, now_steady_ns);
+}
+
+uint32_t Catalog::CurrentActiveStorageId(uint32_t table_id) const noexcept {
+  if (store_ == nullptr || table_id == 0) {
+    return 0;
+  }
+  const auto committed = store_->CommittedSnapshot();
+  if (committed == nullptr) {
+    return 0;
+  }
+  const auto it = committed->tables_by_id.find(table_id);
+  if (it == committed->tables_by_id.end() || it->second == nullptr) {
+    return 0;
+  }
+  return it->second->effective_storage_id();
+}
+
 Status Catalog::DropOwnedSequenceInTxn(uint32_t seq_id, Transaction* txn) {
   return store_->DropOwnedSequenceInTxn(seq_id, txn);
 }
@@ -1597,6 +1621,28 @@ Result<int64_t> Catalog::AllocateRowId(uint32_t table_id, Transaction* txn) {
   }
   const bool exists_committed = committed->tables_by_id.contains(table_id);
   return seq_mgr_->AllocateRowId(table_id, exists_committed, txn);
+}
+
+Result<int64_t> Catalog::AllocateRowIdRange(uint32_t table_id, uint64_t count,
+                                            Transaction* txn) {
+  if (count == 0) {
+    return int64_t{0};
+  }
+  if (count == 1) {
+    return AllocateRowId(table_id, txn);
+  }
+  if (txn == nullptr || (!txn->HasMetaWrites() && txn->ddl_journal().Empty())) {
+    return seq_mgr_->AllocateRowIdRangeFastById(table_id, count);
+  }
+
+  auto [visible, committed] = store_->VisibleAndCommittedSnapshots(txn);
+  if (!visible->tables_by_id.contains(table_id)) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "table with id " + std::to_string(table_id) + " does not exist");
+  }
+  const bool exists_committed = committed->tables_by_id.contains(table_id);
+  return seq_mgr_->AllocateRowIdRange(table_id, count, exists_committed, txn);
 }
 
 }  // namespace rocksql

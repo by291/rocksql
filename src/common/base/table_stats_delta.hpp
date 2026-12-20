@@ -29,8 +29,14 @@ struct TableCommitStatsDelta {
   uint64_t total_modifications = 0;
 
   // Approximate committed key + value bytes written to `0x01` table row keys
-  // driving Stage 2B cold `S_patch` byte-threshold re-compaction.
+  // driving Stage 2B cold `S_patch` and Stage 2C `S_stage` byte thresholds.
   uint64_t written_bytes = 0;
+
+  // Committed rows inserted directly into authoritative `.pax` segments via
+  // `TxnPaxWriteBuffer` (Stage 2C Direct-to-PAX). Contributes to cumulative
+  // `AUTO-ANALYZE` modifications and online `live_row_delta` WITHOUT touching
+  // `writes_since_storage_swap` / `bytes_since_storage_swap` staging counters.
+  uint64_t pax_direct_rows = 0;
 
   // Signed net row-count change (+1 per `INSERT`, -1 per `DELETE` targeting a
   // previously live committed row, 0 per in-place `UPDATE` or same-transaction
@@ -50,6 +56,7 @@ struct TableCommitStatsDelta {
     }
     total_modifications += other.total_modifications;
     written_bytes += other.written_bytes;
+    pax_direct_rows += other.pax_direct_rows;
     net_row_delta += other.net_row_delta;
 
     if (!other.min_pk_prefix.empty() &&
@@ -64,7 +71,8 @@ struct TableCommitStatsDelta {
 
   [[nodiscard]] bool Empty() const noexcept {
     return total_modifications == 0 && written_bytes == 0 &&
-           net_row_delta == 0 && min_pk_prefix.empty() && max_pk_prefix.empty();
+           pax_direct_rows == 0 && net_row_delta == 0 &&
+           min_pk_prefix.empty() && max_pk_prefix.empty();
   }
 };
 

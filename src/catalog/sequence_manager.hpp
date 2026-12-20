@@ -191,6 +191,15 @@ class SequenceManager {
                                               bool exists_committed,
                                               Transaction* viewer_txn);
 
+  // Allocates a contiguous monotonic range `[base, base + count)` of hidden
+  // `_rowid`s in a single batched `AtomicRowIdSlot` / `cf_sys` HWM update.
+  [[nodiscard]] Result<int64_t> AllocateRowIdRangeFastById(uint32_t table_id,
+                                                           uint64_t count);
+  [[nodiscard]] Result<int64_t> AllocateRowIdRange(uint32_t table_id,
+                                                   uint64_t count,
+                                                   bool exists_committed,
+                                                   Transaction* viewer_txn);
+
   // --- Barrier DDL Commit Coordination (Sorted Slot Locks) -----------------
 
  private:

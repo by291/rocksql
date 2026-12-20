@@ -947,6 +947,11 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       for (const StagedPaxSegmentOp& op : pax_ops) {
         if (op.table_id != 0) {
           staged.written_table_ids.insert(op.table_id);
+          if (op.op == PaxLedgerOpKind::REGISTER_SEGMENT && op.row_count > 0) {
+            TableCommitStatsDelta& delta = staged.table_mutations[op.table_id];
+            delta.commit_ts = candidate_ts;
+            delta.pax_direct_rows += op.row_count;
+          }
           if (track_ssi) {
             staged.escalated_write_tables.insert(op.table_id);
           }
