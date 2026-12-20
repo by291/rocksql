@@ -61,6 +61,11 @@ struct TableScanRequest {
   const SessionActivity* activity = nullptr;
   const std::atomic<bool>* cancel_flag = nullptr;
 
+  // Optional override capping in-memory `S_patch + RYOW` overlay bytes on cold
+  // tiered scans before engaging O(1)-RAM streaming fallback (`0` = default
+  // `16 MiB`). Primarily used by unit/integration tests.
+  uint64_t max_in_memory_patch_bytes = 0;
+
   // Bounded catch-up wait for columnar replicas before falling back cleanly
   // to the authoritative transactional RowStore.
   uint64_t catchup_timeout_ms = 100;
@@ -79,6 +84,8 @@ struct TableScanTelemetry {
   uint64_t mini_blocks_total = 0;
   uint64_t mini_blocks_skipped_late_mat = 0;
   uint64_t delta_rows_merged = 0;
+  uint64_t patch_rows_merged = 0;
+  uint64_t cold_tombstones_applied = 0;
   uint64_t pax_bytes_read = 0;
   uint64_t toast_fetches = 0;
   uint64_t toast_bytes_read = 0;

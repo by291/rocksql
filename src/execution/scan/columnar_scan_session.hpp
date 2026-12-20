@@ -47,12 +47,18 @@
 namespace rocksql {
 
 class ColumnarManager;
+class TxnIterator;
 
 class ColumnarScanSession final : public TableScanSession {
  public:
   // Maximum uncommitted same-transaction table mutations materialized into
   // `ryow_overlay_` before transparently falling back to `RowStoreScanSession`.
   static constexpr size_t kMaxRyowOverlayEntries = 65536;
+
+  // Default in-memory `S_patch + RYOW` overlay ceiling on cold tiered scans
+  // before switching cleanly to O(1)-RAM streaming patch fallback.
+  static constexpr uint64_t kDefaultMaxInMemoryPatchBytes =
+      16ULL * 1024ULL * 1024ULL;
 
   explicit ColumnarScanSession(ColumnarManager* manager) noexcept;
   ~ColumnarScanSession() noexcept override;
@@ -66,6 +72,12 @@ class ColumnarScanSession final : public TableScanSession {
 
   [[nodiscard]] bool NeedsRowStoreFallback() const noexcept override {
     return needs_row_store_fallback_;
+  }
+
+  // Diagnostic accessor returning `true` when `OpenTieredCold()` engaged its
+  // O(1)-RAM streaming `S_patch` fallback path.
+  [[nodiscard]] bool IsStreamingPatchFallback() const noexcept {
+    return spilled_patch_mode_;
   }
 
   [[nodiscard]] bool SupportsParallel() const noexcept override { return true; }
@@ -99,6 +111,7 @@ class ColumnarScanSession final : public TableScanSession {
     ROW_GROUP = 0,
     DELTA_STORE = 1,
     RYOW_OVERLAY = 2,
+    PATCH_OVERLAY = 3,
   };
 
   struct Morsel {
@@ -138,8 +151,15 @@ class ColumnarScanSession final : public TableScanSession {
     // Mini-Block.
     uint32_t pending_zero_col_rows = 0;
 
-    // Progress within `DELTA_STORE` or `RYOW_OVERLAY` morsels.
+    // Progress within `DELTA_STORE`, `RYOW_OVERLAY`, or `PATCH_OVERLAY` morsels.
     size_t row_cursor = 0;
+
+    // Streaming `S_patch` cursor and scratch key buffer used exclusively when
+    // `spilled_patch_mode_ == true`.
+    std::unique_ptr<TxnIterator> streaming_patch_iter;
+    bool streaming_patch_started = false;
+    std::vector<std::string> streaming_probe_keys;
+    std::vector<std::string> streaming_raw_rows;
 
     // Reusable per-worker scratch buffers (zero steady-state allocations).
     PaxDecodeScratch decode_scratch;
@@ -164,15 +184,26 @@ class ColumnarScanSession final : public TableScanSession {
   };
 
   [[nodiscard]] Status OpenLedger(const TableScanRequest& req);
+  [[nodiscard]] Status OpenTieredCold(const TableScanRequest& req,
+                                      std::string_view table_prefix,
+                                      std::string_view table_prefix_end);
   [[nodiscard]] Status CheckCancelled() const;
   void BuildColumnPlans();
+  void ReleasePatchMemory() noexcept;
   [[nodiscard]] Status AdvanceRowGroupMiniBlock(WorkerState* w);
   [[nodiscard]] Status EmitFromDeltaOrRyowMorsel(WorkerState* w, bool is_ryow,
+                                                 bool is_patch_overlay,
                                                  DataChunk* out);
+  [[nodiscard]] Status EmitFromStreamingPatchMorsel(WorkerState* w,
+                                                    DataChunk* out);
+  [[nodiscard]] Status FilterAndEmitDecodedRowBatch(
+      WorkerState* w, std::span<const std::string_view> raw_batch, bool is_ryow,
+      bool is_patch_overlay, DataChunk* out);
   void EmitChunkSliceFromMb(WorkerState* w, DataChunk* out);
   void MergeTelemetryLocked(const TableScanTelemetry& src) noexcept;
 
   ColumnarManager* manager_ = nullptr;
+  RootMemoryPool* memory_pool_ = nullptr;
   bool opened_ = false;
   bool needs_row_store_fallback_ = false;
 
@@ -205,8 +236,17 @@ class ColumnarScanSession final : public TableScanSession {
 
   // Pinned immutable replica snapshot, MVCC delta snapshot, and RYOW overlay
   // (used in `REPLICA` mode), or pinned authoritative `PaxSegmentLedger`
-  // segments (used in `ledger_mode_ == true`).
+  // segments (used in `ledger_mode_ == true` / `tiered_cold_mode_ == true`).
   bool ledger_mode_ = false;
+  bool tiered_cold_mode_ = false;
+  bool has_patch_overlay_ = false;
+  bool spilled_patch_mode_ = false;
+  std::string patch_prefix_;
+  std::string patch_prefix_end_;
+  uint64_t patch_reserved_bytes_ = 0;
+  ankerl::unordered_dense::set<std::string, TransparentStringHash,
+                               std::equal_to<>>
+      patch_suppressed_pks_;
   std::shared_ptr<const ReplicaSnapshot> snapshot_;
   std::vector<PinnedLedgerSegment> pinned_ledger_segments_;
   DeltaSnapshot delta_snapshot_;

@@ -433,6 +433,13 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   std::unique_ptr<BoundExpr> combined_pred =
       CombineAndConjuncts(std::move(unified_conjuncts));
 
+  // Authoritative PAX tables (e.g., `TIERED` `COLD` partitions) cannot serve
+  // PK-ordered index `MIN/MAX` directly from `cf_data`; fall back cleanly to
+  // standard `PhysicalSeqScan(COLUMNAR_PAX)` + `Aggregate`.
+  if (table->IsAuthoritativePax()) {
+    return std::nullopt;
+  }
+
   // Enumerate explicit PK + all snapshot-visible secondary indexes.
   std::vector<std::optional<IndexCatalogEntry>> candidates;
   if (!table->has_hidden_rowid && !table->pk_col_indices.empty()) {

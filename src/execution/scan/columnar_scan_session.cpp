@@ -19,7 +19,9 @@
 #include "execution/tuple_utils.hpp"
 #include "plan/plan_types.hpp"
 #include "storage/key_codec.hpp"
+#include "storage/row_codec.hpp"
 #include "txn/txn.hpp"
+#include "txn/txn_iterator.hpp"
 
 namespace rocksql {
 namespace {
@@ -179,6 +181,7 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
 
   table_ = req.table;
   txn_ = req.txn;
+  memory_pool_ = req.memory_pool;
   read_ts_ = req.txn->read_ts();
   max_batch_rows_ =
       req.max_batch_rows > 0 ? req.max_batch_rows : kStandardVectorSize;
@@ -209,8 +212,12 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Authoritative Ledger Dispatch vs. Replica Lookup & Bounded Catch-Up
+  // 2. Authoritative Tiered-Cold vs. Ledger vs. Replica Dispatch
   // ---------------------------------------------------------------------------
+  if (table_->IsTieredCold()) {
+    return OpenTieredCold(req, table_prefix, table_prefix_end);
+  }
+
   if (!table_->HasReadyColumnarReplica() &&
       table_->pax_ledger_artifact_id != 0) {
     return OpenLedger(req);
@@ -427,9 +434,171 @@ Status ColumnarScanSession::OpenLedger(const TableScanRequest& /*req*/) {
   return Status::Ok();
 }
 
+Status ColumnarScanSession::OpenTieredCold(const TableScanRequest& req,
+                                           std::string_view table_prefix,
+                                           std::string_view table_prefix_end) {
+  // Cold tiered partitions have NO RowStore fallback: cold `.pax` segments
+  // merged with `S_patch` + RYOW ARE the authoritative source of truth.
+  if (manager_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarScanSession::OpenTieredCold: ColumnarManager unavailable");
+  }
+
+  BuildColumnPlans();
+
+  if (projected_col_indices_.empty() && !composite_rf_indices_.empty()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "ColumnarScanSession::OpenTieredCold: composite runtime filters "
+        "require non-empty projected columns");
+  }
+
+  // 1. Pin all visible authoritative cold `.pax` segments at `read_ts_`.
+  //    Fails closed with `DATA_CORRUPTED` if any committed file is missing or
+  //    corrupt. Historical pre-seal snapshots (`read_ts_` < seal commit_ts)
+  //    naturally receive 0 ledger segments and serve strictly from `S_old`.
+  uint64_t pre_open_pruned = 0;
+  if (table_->pax_ledger_artifact_id != 0) {
+    auto pin_res = manager_->PinLedgerSegments(
+        table_->pax_ledger_artifact_id, read_ts_, txn_, pushed_predicates_,
+        pushed_rfs_, &pre_open_pruned);
+    if (!pin_res.ok()) {
+      return pin_res.status();
+    }
+    pinned_ledger_segments_ = std::move(pin_res).value();
+  }
+
+  ledger_mode_ = true;
+  tiered_cold_mode_ = true;
+  closed_telemetry_.segments_pruned += pre_open_pruned;
+
+  for (uint32_t s = 0; s < pinned_ledger_segments_.size(); ++s) {
+    const PinnedLedgerSegment& seg = pinned_ledger_segments_[s];
+    if (seg.reader == nullptr) {
+      continue;
+    }
+    if (seg.reader->CanPruneSegment(pushed_predicates_, pushed_rfs_,
+                                    table_.get()) != ZoneMapPruneResult::KEEP) {
+      ++closed_telemetry_.segments_pruned;
+      continue;
+    }
+    const uint32_t rg_count = seg.reader->RowGroupCount();
+    for (uint32_t g = 0; g < rg_count; ++g) {
+      morsels_.push_back(Morsel{MorselKind::ROW_GROUP, s, g});
+    }
+  }
+
+  // 2. Load `S_patch` + Halloween-safe same-txn RYOW overlay from
+  //    `0x01[read_sid]`.
+  //      - Fast path (0 patch entries): `has_patch_overlay_ = false`, 0%
+  //        patch-merge overhead, full multi-worker parallel cold scan.
+  //      - Normal path (<= budget): materialize `patch_suppressed_pks_` +
+  //        `ryow_live_rows_` under `memory_pool_`, full multi-worker parallel.
+  //      - Streaming fallback path (> budget or pool denied): release memory,
+  //        engage O(1)-RAM streaming fallback with `RecommendedWorkers() == 1`.
+  const uint64_t patch_cap = (req.max_in_memory_patch_bytes > 0)
+                                 ? req.max_in_memory_patch_bytes
+                                 : kDefaultMaxInMemoryPatchBytes;
+
+  auto patch_iter = txn_->ScanRangeNoSsi(table_prefix, table_prefix_end,
+                                         ScanDirection::FORWARD,
+                                         kOlapScanReadOptions, activity_);
+  if (patch_iter == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarScanSession::OpenTieredCold: null S_patch scan iterator");
+  }
+
+  uint64_t patch_bytes_used = 0;
+  uint64_t in_mem_tombstones = 0;
+
+  for (; patch_iter->Valid(); patch_iter->Next()) {
+    if (Status st = CheckCancelled(); !st.ok()) {
+      ReleasePatchMemory();
+      return st;
+    }
+
+    const std::string_view key = patch_iter->LogicalKey();
+    if (key.size() < 6) {
+      continue;
+    }
+    has_patch_overlay_ = true;
+
+    const std::string_view pk = key.substr(6);
+    const std::string_view raw_val = patch_iter->Value();
+    const bool is_tombstone = RowCodec::IsColdPatchTombstone(raw_val);
+
+    const uint64_t entry_bytes =
+        pk.size() + sizeof(std::string) + 32u +
+        (is_tombstone ? 0u : (pk.size() + raw_val.size() + sizeof(RyowLiveRow)));
+
+    const bool exceeds_cap = (patch_bytes_used + entry_bytes > patch_cap);
+    bool pool_denied = false;
+    if (!exceeds_cap && memory_pool_ != nullptr) {
+      if (!memory_pool_->TryReserve(entry_bytes, MemoryClass::STANDARD,
+                                    /*is_spillable=*/true)) {
+        pool_denied = true;
+      } else {
+        patch_reserved_bytes_ += entry_bytes;
+      }
+    }
+
+    if (exceeds_cap || pool_denied) {
+      // Switch cleanly to O(1)-RAM streaming `S_patch` fallback mode.
+      ReleasePatchMemory();
+      patch_suppressed_pks_.clear();
+      ryow_live_rows_.clear();
+      spilled_patch_mode_ = true;
+      patch_prefix_.assign(table_prefix.data(), table_prefix.size());
+      patch_prefix_end_.assign(table_prefix_end.data(),
+                               table_prefix_end.size());
+      break;
+    }
+
+    patch_bytes_used += entry_bytes;
+    patch_suppressed_pks_.emplace(pk.data(), pk.size());
+
+    if (is_tombstone) {
+      ++in_mem_tombstones;
+    } else {
+      ryow_live_rows_.push_back(RyowLiveRow{
+          .logical_pk = std::string(pk.data(), pk.size()),
+          .raw_value = std::string(raw_val.data(), raw_val.size()),
+      });
+    }
+  }
+
+  if (!spilled_patch_mode_) {
+    if (Status iter_st = patch_iter->status(); !iter_st.ok()) {
+      ReleasePatchMemory();
+      return iter_st;
+    }
+    closed_telemetry_.cold_tombstones_applied += in_mem_tombstones;
+    if (!ryow_live_rows_.empty()) {
+      morsels_.push_back(Morsel{MorselKind::PATCH_OVERLAY, 0, 0});
+    }
+  } else {
+    morsels_.push_back(Morsel{MorselKind::PATCH_OVERLAY, 0, 0});
+  }
+
+  next_morsel_idx_.store(0, std::memory_order_relaxed);
+  opened_ = true;
+  return Status::Ok();
+}
+
+void ColumnarScanSession::ReleasePatchMemory() noexcept {
+  if (memory_pool_ != nullptr && patch_reserved_bytes_ > 0) {
+    memory_pool_->Release(patch_reserved_bytes_,
+                          MemoryPoolKind::OLAP_SPILLABLE);
+    patch_reserved_bytes_ = 0;
+  }
+}
+
 size_t ColumnarScanSession::RecommendedWorkers(
     size_t max_workers) const noexcept {
-  if (needs_row_store_fallback_ || morsels_.size() <= 1 || max_workers <= 1) {
+  if (needs_row_store_fallback_ || spilled_patch_mode_ || morsels_.size() <= 1 ||
+      max_workers <= 1) {
     return 1;
   }
   return std::min(morsels_.size(), max_workers);
@@ -594,20 +763,34 @@ Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
     }
 
     if (w->active_morsel.kind == MorselKind::DELTA_STORE ||
-        w->active_morsel.kind == MorselKind::RYOW_OVERLAY) {
-      const bool is_ryow = (w->active_morsel.kind == MorselKind::RYOW_OVERLAY);
-      if (Status st = EmitFromDeltaOrRyowMorsel(w, is_ryow, out); !st.ok()) {
+        w->active_morsel.kind == MorselKind::RYOW_OVERLAY ||
+        w->active_morsel.kind == MorselKind::PATCH_OVERLAY) {
+      Status st;
+      if (w->active_morsel.kind == MorselKind::PATCH_OVERLAY &&
+          spilled_patch_mode_) {
+        st = EmitFromStreamingPatchMorsel(w, out);
+      } else {
+        const bool is_patch =
+            (w->active_morsel.kind == MorselKind::PATCH_OVERLAY);
+        const bool is_ryow =
+            is_patch || (w->active_morsel.kind == MorselKind::RYOW_OVERLAY);
+        st = EmitFromDeltaOrRyowMorsel(w, is_ryow, is_patch, out);
+      }
+      if (!st.ok()) {
         return st;
       }
       if (out->size() > 0) {
         if (workload_budget_ != nullptr) {
           workload_budget_->OnBatchCheckpoint(
               out->size(),
-              /*spilled_now=*/false, &w->last_clock_ns, &w->chunk_counter);
+              /*spilled_now=*/spilled_patch_mode_, &w->last_clock_ns,
+              &w->chunk_counter);
         }
         return Status::Ok();
       }
       // Morsel exhausted; loop to claim the next morsel.
+      w->streaming_patch_iter.reset();
+      w->streaming_patch_started = false;
       w->has_active_morsel = false;
       continue;
     }
@@ -640,6 +823,8 @@ TableScanTelemetry ColumnarScanSession::Telemetry() const {
     agg.mini_blocks_skipped_late_mat +=
         w->telemetry.mini_blocks_skipped_late_mat;
     agg.delta_rows_merged += w->telemetry.delta_rows_merged;
+    agg.patch_rows_merged += w->telemetry.patch_rows_merged;
+    agg.cold_tombstones_applied += w->telemetry.cold_tombstones_applied;
     agg.pax_bytes_read += w->telemetry.pax_bytes_read;
     agg.toast_fetches += w->telemetry.toast_fetches;
     agg.toast_bytes_read += w->telemetry.toast_bytes_read;
@@ -659,7 +844,15 @@ void ColumnarScanSession::Close() noexcept {
     workers_.clear();
   }
 
+  ReleasePatchMemory();
   ledger_mode_ = false;
+  tiered_cold_mode_ = false;
+  has_patch_overlay_ = false;
+  spilled_patch_mode_ = false;
+  patch_prefix_.clear();
+  patch_prefix_end_.clear();
+  patch_suppressed_pks_.clear();
+  memory_pool_ = nullptr;
   snapshot_.reset();
   pinned_ledger_segments_.clear();
   delta_snapshot_ = DeltaSnapshot{};
@@ -844,8 +1037,9 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
   const RowGroupMeta& rg = reader.RowGroup(rg_idx);
 
   const bool need_pk_suppression =
-      !ledger_mode_ &&
-      (!delta_snapshot_.override_pks.empty() || !ryow_overlay_.empty());
+      (tiered_cold_mode_ && has_patch_overlay_) ||
+      (!ledger_mode_ &&
+       (!delta_snapshot_.override_pks.empty() || !ryow_overlay_.empty()));
 
   while (w->next_mb_idx < w->mb_count) {
     if (Status st = CheckCancelled(); !st.ok()) {
@@ -921,8 +1115,8 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       continue;
     }
 
-    // Suppress physical `.pax` rows overridden by `DeltaStore` (at `<=
-    // read_ts_`) or uncommitted same-transaction `ryow_overlay_` entries.
+    // Suppress physical `.pax` rows overridden by `S_patch`/RYOW (cold tiered
+    // mode) or `DeltaStore`/RYOW (`REPLICA` mode).
     if (need_pk_suppression) {
       if (Status st = reader.DecodeMiniBlockPkBytes(
               rg_idx, mb_idx, &w->pk_vec, &w->mb_sel, mb_sel_count,
@@ -935,29 +1129,83 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       w->pk_vec.ToUnifiedFormat(mb_sel_count, &pk_uf);
       const auto* pk_views = pk_uf.GetData<std::string_view>();
 
-      if (w->mb_sel.empty()) {
-        mb_sel_count =
-            CompactIdentitySelection(mb_sel_count, &w->mb_sel, [&](uint32_t k) {
-              const uint32_t phys = pk_uf.get_index(k);
-              const std::string_view pk = pk_views[phys];
-              return !delta_snapshot_.override_pks.contains(pk) &&
-                     !ryow_overlay_.contains(pk);
-            });
-      } else {
-        uint32_t out_n = 0;
+      if (tiered_cold_mode_ && spilled_patch_mode_) {
+        // O(1)-RAM streaming fallback: batched `Transaction::MultiGet` over at
+        // most `kMiniBlockRows` surviving keys leveraging RocksDB Block Cache +
+        // Bloom filters.
+        w->streaming_probe_keys.resize(mb_sel_count);
+        std::vector<std::string_view> key_views;
+        key_views.reserve(mb_sel_count);
         for (uint32_t k = 0; k < mb_sel_count; ++k) {
           const uint32_t phys = pk_uf.get_index(k);
           const std::string_view pk = pk_views[phys];
-          if (delta_snapshot_.override_pks.contains(pk) ||
-              ryow_overlay_.contains(pk)) {
-            continue;
-          }
-          w->mb_sel.indices[out_n++] = w->mb_sel.indices[k];
+          w->streaming_probe_keys[k].assign(patch_prefix_);
+          w->streaming_probe_keys[k].append(pk.data(), pk.size());
+          key_views.emplace_back(w->streaming_probe_keys[k]);
         }
-        w->mb_sel.indices.resize(out_n);
-        mb_sel_count = out_n;
-        if (mb_sel_count == mb_rows) {
-          w->mb_sel.indices.clear();
+
+        auto mg_res = txn_->MultiGet(key_views, kOltpScanReadOptions);
+        if (!mg_res.ok()) {
+          return mg_res.status();
+        }
+        const auto& found_vals = mg_res.value();
+
+        auto keep_idx = [&](uint32_t k) -> bool {
+          if (!found_vals[k].has_value()) {
+            return true;
+          }
+          if (RowCodec::IsColdPatchTombstone(*found_vals[k])) {
+            ++w->telemetry.cold_tombstones_applied;
+          }
+          return false;
+        };
+
+        if (w->mb_sel.empty()) {
+          mb_sel_count =
+              CompactIdentitySelection(mb_sel_count, &w->mb_sel, keep_idx);
+        } else {
+          uint32_t out_n = 0;
+          for (uint32_t k = 0; k < mb_sel_count; ++k) {
+            if (!keep_idx(k)) {
+              continue;
+            }
+            w->mb_sel.indices[out_n++] = w->mb_sel.indices[k];
+          }
+          w->mb_sel.indices.resize(out_n);
+          mb_sel_count = out_n;
+          if (mb_sel_count == mb_rows) {
+            w->mb_sel.indices.clear();
+          }
+        }
+      } else {
+        auto is_suppressed = [&](std::string_view pk) -> bool {
+          if (tiered_cold_mode_) {
+            return patch_suppressed_pks_.contains(pk);
+          }
+          return delta_snapshot_.override_pks.contains(pk) ||
+                 ryow_overlay_.contains(pk);
+        };
+
+        if (w->mb_sel.empty()) {
+          mb_sel_count = CompactIdentitySelection(
+              mb_sel_count, &w->mb_sel, [&](uint32_t k) {
+                const uint32_t phys = pk_uf.get_index(k);
+                return !is_suppressed(pk_views[phys]);
+              });
+        } else {
+          uint32_t out_n = 0;
+          for (uint32_t k = 0; k < mb_sel_count; ++k) {
+            const uint32_t phys = pk_uf.get_index(k);
+            if (is_suppressed(pk_views[phys])) {
+              continue;
+            }
+            w->mb_sel.indices[out_n++] = w->mb_sel.indices[k];
+          }
+          w->mb_sel.indices.resize(out_n);
+          mb_sel_count = out_n;
+          if (mb_sel_count == mb_rows) {
+            w->mb_sel.indices.clear();
+          }
         }
       }
       if (mb_sel_count == 0) {
@@ -1193,6 +1441,7 @@ void ColumnarScanSession::EmitChunkSliceFromMb(WorkerState* w, DataChunk* out) {
 
 Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
                                                       bool is_ryow,
+                                                      bool is_patch_overlay,
                                                       DataChunk* out) {
   if (any_rf_always_false_) {
     out->Initialize(output_types_, 0);
@@ -1223,7 +1472,9 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
         continue;
       }
       w->telemetry.rows_scanned += count;
-      if (!is_ryow) {
+      if (is_patch_overlay) {
+        w->telemetry.patch_rows_merged += count;
+      } else if (!is_ryow) {
         w->telemetry.delta_rows_merged += count;
       }
       out->Initialize({}, count);
@@ -1231,10 +1482,6 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       return Status::Ok();
     }
 
-    // Collect up to `max_batch_rows_` raw rows and decode in ONE batched pass
-    // (`DecodeLiveRowBatchToChunk`) so external TOAST values resolve in a
-    // single sorted `MultiGetBlobs` call with full telemetry accounting.
-    w->delta_needed_chunk.Reset();
     std::vector<std::string_view> raw_batch;
     raw_batch.reserve(std::min(max_batch_rows_, total_rows - w->row_cursor));
 
@@ -1251,123 +1498,184 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       }
     }
 
-    const uint32_t batch_rows = static_cast<uint32_t>(raw_batch.size());
-    if (batch_rows == 0) {
+    if (raw_batch.empty()) {
       continue;
     }
 
-    TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
-                                    kOlapScanReadOptions);
-    if (Status dec_st = DecodeLiveRowBatchToChunk(
-            raw_batch, *table_, full_schema_, delta_needed_col_indices_,
-            &w->delta_needed_chunk, &toast_resolver);
-        !dec_st.ok()) {
-      return dec_st;
+    if (Status st = FilterAndEmitDecodedRowBatch(w, raw_batch, is_ryow,
+                                                 is_patch_overlay, out);
+        !st.ok()) {
+      return st;
     }
-    w->delta_needed_chunk.SetCardinality(batch_rows);
-    w->telemetry.toast_fetches += toast_resolver.toast_fetches();
-    w->telemetry.toast_bytes_read += toast_resolver.toast_bytes();
-    w->telemetry.rows_scanned += batch_rows;
+    if (out->size() > 0) {
+      return Status::Ok();
+    }
+  }
 
-    // Apply pushed column predicates.
-    SelectionVector sel;
-    uint32_t sel_count = batch_rows;
-    for (const PushedColumnPredicate& pred : pushed_predicates_) {
-      const auto slot_it = col_idx_to_delta_slot_.find(pred.col_idx);
-      if (slot_it == col_idx_to_delta_slot_.end()) {
+  out->Initialize(output_types_, 0);
+  out->SetCardinality(0);
+  return Status::Ok();
+}
+
+Status ColumnarScanSession::EmitFromStreamingPatchMorsel(WorkerState* w,
+                                                         DataChunk* out) {
+  if (any_rf_always_false_) {
+    out->Initialize(output_types_, 0);
+    out->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  if (!w->streaming_patch_started) {
+    w->streaming_patch_iter = txn_->ScanRangeNoSsi(
+        patch_prefix_, patch_prefix_end_, ScanDirection::FORWARD,
+        kOlapScanReadOptions, activity_);
+    if (w->streaming_patch_iter == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ColumnarScanSession::EmitFromStreamingPatchMorsel: null iterator");
+    }
+    w->streaming_patch_started = true;
+  }
+
+  TxnIterator* iter = w->streaming_patch_iter.get();
+  while (iter != nullptr && iter->Valid()) {
+    if (Status st = CheckCancelled(); !st.ok()) {
+      return st;
+    }
+
+    if (delta_needed_col_indices_.empty()) {
+      uint32_t count = 0;
+      while (iter->Valid() && count < max_batch_rows_) {
+        const std::string_view raw_val = iter->Value();
+        iter->Next();
+        if (RowCodec::IsColdPatchTombstone(raw_val)) {
+          continue;
+        }
+        ++count;
+      }
+      if (Status st = iter->status(); !st.ok()) {
+        return st;
+      }
+      if (count == 0) {
         continue;
       }
-      const uint32_t before = sel_count;
-      EvalPushedPredicateOnVector(pred,
-                                  w->delta_needed_chunk.data(slot_it->second),
-                                  batch_rows, &sel, &sel_count);
-      w->telemetry.rows_filtered_pushed += (before - sel_count);
-      if (sel_count == 0) {
-        break;
-      }
-    }
-
-    if (sel_count == 0) {
-      continue;
-    }
-
-    if (projected_col_indices_.empty()) {
-      // Evaluate all single-column Runtime Filters on `DeltaStore`/`RYOW` rows
-      // via dedicated 1-column chunks before emitting zero-column counts!
-      for (size_t i = 0; i < pushed_rfs_.size(); ++i) {
-        const PushedRuntimeFilter& rf = pushed_rfs_[i];
-        if (rf.always_false) {
-          w->telemetry.rows_filtered_rf += sel_count;
-          sel_count = 0;
-          break;
-        }
-        if (rf.eval_fn &&
-            rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel) {
-          const auto slot_it = col_idx_to_delta_slot_.find(rf.col_idx);
-          if (slot_it == col_idx_to_delta_slot_.end()) {
-            continue;
-          }
-          DataChunk& single_chunk = w->delta_single_col_rf_chunks[i];
-          single_chunk.data(0) = w->delta_needed_chunk.data(slot_it->second);
-          single_chunk.SetCardinality(batch_rows);
-          const uint32_t before = sel_count;
-          rf.eval_fn(single_chunk, &sel, &sel_count);
-          w->telemetry.rows_filtered_rf += (before - sel_count);
-          if (sel_count == 0) {
-            break;
-          }
-        }
-      }
-
-      if (sel_count == 0) {
-        continue;
-      }
-
-      if (!is_ryow) {
-        w->telemetry.delta_rows_merged += sel_count;
-      }
-      out->Initialize({}, sel_count);
-      out->SetCardinality(sel_count);
+      w->telemetry.rows_scanned += count;
+      w->telemetry.patch_rows_merged += count;
+      out->Initialize({}, count);
+      out->SetCardinality(count);
       return Status::Ok();
     }
 
-    // Assemble projected output schema chunk (zero-copy sharing decoded
-    // vectors) so Runtime Filters evaluate against exact output column slots.
-    w->delta_out_chunk.Reset();
-    for (size_t out_slot = 0; out_slot < output_slot_to_delta_slot_.size();
-         ++out_slot) {
-      w->delta_out_chunk.data(out_slot) =
-          w->delta_needed_chunk.data(output_slot_to_delta_slot_[out_slot]);
+    w->streaming_raw_rows.clear();
+    w->streaming_raw_rows.reserve(max_batch_rows_);
+    while (iter->Valid() && w->streaming_raw_rows.size() < max_batch_rows_) {
+      const std::string_view raw_val = iter->Value();
+      if (!RowCodec::IsColdPatchTombstone(raw_val)) {
+        w->streaming_raw_rows.emplace_back(raw_val.data(), raw_val.size());
+      }
+      iter->Next();
     }
-    w->delta_out_chunk.SetCardinality(batch_rows);
+    if (Status st = iter->status(); !st.ok()) {
+      return st;
+    }
+    if (w->streaming_raw_rows.empty()) {
+      continue;
+    }
 
-    for (const auto& rf : pushed_rfs_) {
+    std::vector<std::string_view> raw_batch;
+    raw_batch.reserve(w->streaming_raw_rows.size());
+    for (const std::string& row : w->streaming_raw_rows) {
+      raw_batch.emplace_back(row);
+    }
+
+    if (Status st = FilterAndEmitDecodedRowBatch(
+            w, raw_batch, /*is_ryow=*/true, /*is_patch_overlay=*/true, out);
+        !st.ok()) {
+      return st;
+    }
+    if (out->size() > 0) {
+      return Status::Ok();
+    }
+  }
+
+  if (iter != nullptr) {
+    if (Status st = iter->status(); !st.ok()) {
+      return st;
+    }
+  }
+
+  out->Initialize(output_types_, 0);
+  out->SetCardinality(0);
+  return Status::Ok();
+}
+
+Status ColumnarScanSession::FilterAndEmitDecodedRowBatch(
+    WorkerState* w, std::span<const std::string_view> raw_batch, bool is_ryow,
+    bool is_patch_overlay, DataChunk* out) {
+  const uint32_t batch_rows = static_cast<uint32_t>(raw_batch.size());
+  if (batch_rows == 0) {
+    out->Initialize(output_types_, 0);
+    out->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  w->delta_needed_chunk.Reset();
+  TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
+                                  kOlapScanReadOptions);
+  if (Status dec_st = DecodeLiveRowBatchToChunk(
+          raw_batch, *table_, full_schema_, delta_needed_col_indices_,
+          &w->delta_needed_chunk, &toast_resolver);
+      !dec_st.ok()) {
+    return dec_st;
+  }
+  w->delta_needed_chunk.SetCardinality(batch_rows);
+  w->telemetry.toast_fetches += toast_resolver.toast_fetches();
+  w->telemetry.toast_bytes_read += toast_resolver.toast_bytes();
+  w->telemetry.rows_scanned += batch_rows;
+
+  // Apply pushed column predicates.
+  SelectionVector sel;
+  uint32_t sel_count = batch_rows;
+  for (const PushedColumnPredicate& pred : pushed_predicates_) {
+    const auto slot_it = col_idx_to_delta_slot_.find(pred.col_idx);
+    if (slot_it == col_idx_to_delta_slot_.end()) {
+      continue;
+    }
+    const uint32_t before = sel_count;
+    EvalPushedPredicateOnVector(pred,
+                                w->delta_needed_chunk.data(slot_it->second),
+                                batch_rows, &sel, &sel_count);
+    w->telemetry.rows_filtered_pushed += (before - sel_count);
+    if (sel_count == 0) {
+      break;
+    }
+  }
+
+  if (sel_count == 0) {
+    out->Initialize(output_types_, 0);
+    out->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  if (projected_col_indices_.empty()) {
+    for (size_t i = 0; i < pushed_rfs_.size(); ++i) {
+      const PushedRuntimeFilter& rf = pushed_rfs_[i];
       if (rf.always_false) {
         w->telemetry.rows_filtered_rf += sel_count;
         sel_count = 0;
         break;
       }
-      if (rf.eval_fn) {
-        const uint32_t before = sel_count;
-        if (rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel &&
-            std::find(projected_col_indices_.begin(),
-                      projected_col_indices_.end(),
-                      rf.col_idx) == projected_col_indices_.end()) {
-          // Single-column RF targeting a non-projected column on a non-empty
-          // projection: evaluate via a 1-column chunk on the decoded column.
-          const auto slot_it = col_idx_to_delta_slot_.find(rf.col_idx);
-          if (slot_it != col_idx_to_delta_slot_.end()) {
-            const LogicalType single_type[1] = {
-                table_->columns[rf.col_idx].type};
-            DataChunk single_chunk;
-            single_chunk.Initialize(single_type, batch_rows);
-            single_chunk.data(0) = w->delta_needed_chunk.data(slot_it->second);
-            single_chunk.SetCardinality(batch_rows);
-            rf.eval_fn(single_chunk, &sel, &sel_count);
-          }
-        } else {
-          rf.eval_fn(w->delta_out_chunk, &sel, &sel_count);
+      if (rf.eval_fn &&
+          rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel) {
+        const auto slot_it = col_idx_to_delta_slot_.find(rf.col_idx);
+        if (slot_it == col_idx_to_delta_slot_.end()) {
+          continue;
         }
+        DataChunk& single_chunk = w->delta_single_col_rf_chunks[i];
+        single_chunk.data(0) = w->delta_needed_chunk.data(slot_it->second);
+        single_chunk.SetCardinality(batch_rows);
+        const uint32_t before = sel_count;
+        rf.eval_fn(single_chunk, &sel, &sel_count);
         w->telemetry.rows_filtered_rf += (before - sel_count);
         if (sel_count == 0) {
           break;
@@ -1376,22 +1684,76 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
     }
 
     if (sel_count == 0) {
-      continue;
+      out->Initialize(output_types_, 0);
+      out->SetCardinality(0);
+      return Status::Ok();
     }
 
-    if (!is_ryow) {
+    if (is_patch_overlay) {
+      w->telemetry.patch_rows_merged += sel_count;
+    } else if (!is_ryow) {
       w->telemetry.delta_rows_merged += sel_count;
     }
-
-    out->Reference(w->delta_out_chunk);
-    if (!sel.empty()) {
-      out->Slice(sel, sel_count);
-    }
+    out->Initialize({}, sel_count);
+    out->SetCardinality(sel_count);
     return Status::Ok();
   }
 
-  out->Initialize(output_types_, 0);
-  out->SetCardinality(0);
+  w->delta_out_chunk.Reset();
+  for (size_t out_slot = 0; out_slot < output_slot_to_delta_slot_.size();
+       ++out_slot) {
+    w->delta_out_chunk.data(out_slot) =
+        w->delta_needed_chunk.data(output_slot_to_delta_slot_[out_slot]);
+  }
+  w->delta_out_chunk.SetCardinality(batch_rows);
+
+  for (const auto& rf : pushed_rfs_) {
+    if (rf.always_false) {
+      w->telemetry.rows_filtered_rf += sel_count;
+      sel_count = 0;
+      break;
+    }
+    if (rf.eval_fn) {
+      const uint32_t before = sel_count;
+      if (rf.col_idx != PushedRuntimeFilter::kCompositeColSentinel &&
+          std::find(projected_col_indices_.begin(),
+                    projected_col_indices_.end(),
+                    rf.col_idx) == projected_col_indices_.end()) {
+        const auto slot_it = col_idx_to_delta_slot_.find(rf.col_idx);
+        if (slot_it != col_idx_to_delta_slot_.end()) {
+          const LogicalType single_type[1] = {table_->columns[rf.col_idx].type};
+          DataChunk single_chunk;
+          single_chunk.Initialize(single_type, batch_rows);
+          single_chunk.data(0) = w->delta_needed_chunk.data(slot_it->second);
+          single_chunk.SetCardinality(batch_rows);
+          rf.eval_fn(single_chunk, &sel, &sel_count);
+        }
+      } else {
+        rf.eval_fn(w->delta_out_chunk, &sel, &sel_count);
+      }
+      w->telemetry.rows_filtered_rf += (before - sel_count);
+      if (sel_count == 0) {
+        break;
+      }
+    }
+  }
+
+  if (sel_count == 0) {
+    out->Initialize(output_types_, 0);
+    out->SetCardinality(0);
+    return Status::Ok();
+  }
+
+  if (is_patch_overlay) {
+    w->telemetry.patch_rows_merged += sel_count;
+  } else if (!is_ryow) {
+    w->telemetry.delta_rows_merged += sel_count;
+  }
+
+  out->Reference(w->delta_out_chunk);
+  if (!sel.empty()) {
+    out->Slice(sel, sel_count);
+  }
   return Status::Ok();
 }
 
@@ -1408,6 +1770,8 @@ void ColumnarScanSession::MergeTelemetryLocked(
   closed_telemetry_.mini_blocks_skipped_late_mat +=
       src.mini_blocks_skipped_late_mat;
   closed_telemetry_.delta_rows_merged += src.delta_rows_merged;
+  closed_telemetry_.patch_rows_merged += src.patch_rows_merged;
+  closed_telemetry_.cold_tombstones_applied += src.cold_tombstones_applied;
   closed_telemetry_.pax_bytes_read += src.pax_bytes_read;
   closed_telemetry_.toast_fetches += src.toast_fetches;
   closed_telemetry_.toast_bytes_read += src.toast_bytes_read;

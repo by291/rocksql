@@ -2151,28 +2151,25 @@ void AppendPlanLines(
           (tel->segments_pruned > 0 || tel->row_groups_total > 0 ||
            tel->row_groups_pruned_zonemap > 0 || tel->row_groups_pruned_rf > 0 ||
            tel->mini_blocks_skipped_late_mat > 0 ||
-           tel->delta_rows_merged > 0 || tel->pax_bytes_read > 0 ||
+           tel->delta_rows_merged > 0 || tel->patch_rows_merged > 0 ||
+           tel->cold_tombstones_applied > 0 || tel->pax_bytes_read > 0 ||
            tel->fell_back_to_row_store);
       if (is_columnar_scan || has_columnar_stats) {
+        fmt::format_to(
+            out,
+            " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
+            "pax_bytes={} delta_rows={} segments_pruned={}",
+            tel->row_groups_total, tel->row_groups_pruned_zonemap,
+            tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
+            tel->pax_bytes_read, tel->delta_rows_merged, tel->segments_pruned);
+        if (tel->patch_rows_merged > 0 || tel->cold_tombstones_applied > 0) {
+          fmt::format_to(out, " patch_rows={} cold_tombstones={}",
+                         tel->patch_rows_merged, tel->cold_tombstones_applied);
+        }
         if (tel->fell_back_to_row_store) {
-          fmt::format_to(
-              out,
-              " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
-              "pax_bytes={} delta_rows={} segments_pruned={} "
-              "fallback=row_store)",
-              tel->row_groups_total, tel->row_groups_pruned_zonemap,
-              tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
-              tel->pax_bytes_read, tel->delta_rows_merged,
-              tel->segments_pruned);
+          fmt::format_to(out, " fallback=row_store)");
         } else {
-          fmt::format_to(
-              out,
-              " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
-              "pax_bytes={} delta_rows={} segments_pruned={})",
-              tel->row_groups_total, tel->row_groups_pruned_zonemap,
-              tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
-              tel->pax_bytes_read, tel->delta_rows_merged,
-              tel->segments_pruned);
+          fmt::format_to(out, ")");
         }
       }
 

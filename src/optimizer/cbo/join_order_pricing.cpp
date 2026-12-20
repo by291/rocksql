@@ -676,9 +676,11 @@ void HypergraphDpSolver::SeedLeaves() {
     const ExtractedLeafGet ext = TryExtractLeafGet(leaf.node.get());
     double winning_seq_cost = leaf.est.cost;
 
+    const bool is_auth_pax = (ext.get != nullptr && ext.get->table != nullptr &&
+                              ext.get->table->IsAuthoritativePax());
     if (ext.get != nullptr && ext.get->table != nullptr &&
-        ext.get->table->HasReadyColumnarReplica() &&
-        ctx.config.toggles.enable_columnar_scan) {
+        (is_auth_pax || (ext.get->table->HasReadyColumnarReplica() &&
+                         ctx.config.toggles.enable_columnar_scan))) {
       const LogicalGet& get = *ext.get;
       const TableCatalogEntry& tbl = *get.table;
       const LiveTableStatsView live_stats =
@@ -730,9 +732,13 @@ void HypergraphDpSolver::SeedLeaves() {
         return est.cost;
       };
 
-      const double row_cost = seed_seq_variant(StorageFormat::ROW_ROCKSDB);
-      const double col_cost = seed_seq_variant(StorageFormat::COLUMNAR_PAX);
-      winning_seq_cost = std::min(row_cost, col_cost);
+      if (is_auth_pax) {
+        winning_seq_cost = seed_seq_variant(StorageFormat::COLUMNAR_PAX);
+      } else {
+        const double row_cost = seed_seq_variant(StorageFormat::ROW_ROCKSDB);
+        const double col_cost = seed_seq_variant(StorageFormat::COLUMNAR_PAX);
+        winning_seq_cost = std::min(row_cost, col_cost);
+      }
     } else {
       DpPlanEntry base_e;
       base_e.mask = SingleBit(i);

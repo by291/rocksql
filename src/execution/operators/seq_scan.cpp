@@ -903,7 +903,9 @@ struct OpenedScanSession {
     const RowStoreScanOptions& row_opts, const ExecContext* exec_ctx) {
   OpenedScanSession out;
 
-  if (scan_format == StorageFormat::COLUMNAR_PAX) {
+  const bool is_authoritative_pax =
+      (req.table != nullptr && req.table->IsAuthoritativePax());
+  if (scan_format == StorageFormat::COLUMNAR_PAX || is_authoritative_pax) {
     ColumnarManager* mgr =
         (exec_ctx != nullptr) ? exec_ctx->services.columnar_manager : nullptr;
     if (mgr != nullptr) {
@@ -917,7 +919,18 @@ struct OpenedScanSession {
         return out;
       }
       col_sess->Close();
+      if (is_authoritative_pax) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "OpenUnifiedScanSession: authoritative PAX table cannot fall back "
+            "to RowStore");
+      }
       out.fell_back_to_row_store = true;
+    } else if (is_authoritative_pax) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "OpenUnifiedScanSession: ColumnarManager unavailable for "
+          "authoritative PAX table");
     } else {
       out.fell_back_to_row_store = true;
     }
@@ -982,7 +995,8 @@ void PublishScanTelemetry(
         table_tel.row_groups_pruned_zonemap, table_tel.row_groups_pruned_rf,
         table_tel.mini_blocks_skipped_late_mat, table_tel.delta_rows_merged,
         table_tel.pax_bytes_read, effective_fallback,
-        table_tel.segments_pruned);
+        table_tel.segments_pruned, table_tel.patch_rows_merged,
+        table_tel.cold_tombstones_applied);
   }
 
   if (has_pushed_filter) {

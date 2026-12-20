@@ -925,13 +925,18 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     const LogicalProperties* get_lp = LookupLogicalProps(get, lctx);
     if (format == StorageFormat::COLUMNAR_PAX && enclosing_filter != nullptr &&
         filter_pred != nullptr && get.table != nullptr &&
-        get.table->HasReadyColumnarReplica()) {
+        (get.table->HasReadyColumnarReplica() ||
+         get.table->IsAuthoritativePax())) {
       const LogicalProperties* flt_lp =
           LookupLogicalProps(*enclosing_filter, lctx);
       const double base_rows =
           (get_lp != nullptr) ? get_lp->estimated_rows : 0.0;
-      const double rg_target = static_cast<double>(std::max<uint32_t>(
-          1024u, get.table->columnar_replica->row_group_target_rows));
+      const uint32_t spec_rg_rows =
+          get.table->columnar_replica.has_value()
+              ? get.table->columnar_replica->row_group_target_rows
+              : 65536u;
+      const double rg_target =
+          static_cast<double>(std::max<uint32_t>(1024u, spec_rg_rows));
       if (flt_lp != nullptr && base_rows >= 2.0 * rg_target &&
           has_simple_zonemap_predicate(has_simple_zonemap_predicate,
                                        filter_pred)) {
@@ -958,6 +963,16 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
         (toggles.enable_seqscan ? 0.0 : cost_params.disable_cost);
     return {std::move(node), std::move(props), satisfies_order, eff_cost};
   };
+
+  // Authoritative PAX tables (Stage 2B `TIERED` `COLD` partitions and
+  // `APPEND_ONLY` tables) MUST scan through `StorageFormat::COLUMNAR_PAX`
+  // unconditionally (ignoring `enable_columnar_scan` and `force_row_store`,
+  // and disabling `ROW_ROCKSDB` / `IndexScan(PK)` / `MultiIndexScan`).
+  if (get.table != nullptr && get.table->IsAuthoritativePax()) {
+    auto [col_node, col_props, _sat, _cost] = build_seq_candidate(
+        StorageFormat::COLUMNAR_PAX, std::move(lowered_enclosing_pred));
+    return LoweredPlan{std::move(col_node), std::move(col_props)};
+  }
 
   // Candidate 1a: Authoritative `ROW_ROCKSDB` sequential scan (PK-ordered).
   const bool consider_columnar =

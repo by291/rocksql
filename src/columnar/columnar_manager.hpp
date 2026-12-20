@@ -334,7 +334,7 @@ class ColumnarManager final : public SidecarEngine {
   //      ZoneMap -> lazy Blocked PK Bloom Filter -> RowGroup ZoneMap ->
   //      Mini-Block probe -> single-row column decode).
   [[nodiscard]] Result<ColdPkLookupResult> LookupColdRowByPk(
-      const TableCatalogEntry& table, Transaction* txn, uint64_t read_ts,
+      const TableCatalogEntry& table, const Transaction* txn, uint64_t read_ts,
       std::string_view raw_pk_bytes,
       std::span<const uint32_t> needed_col_indices = {},
       bool include_statement = false,

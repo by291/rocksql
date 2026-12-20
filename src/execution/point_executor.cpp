@@ -36,6 +36,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "columnar/columnar_manager.hpp"
 #include "common/obs/logging.hpp"
 #include "common/types/value_compare.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -746,23 +747,46 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
 
     const std::string pk_key =
         KeyCodec::EncodeTableLogicalKey(read_sid, key_vals);
-    auto row_res = txn->Get(pk_key, kOltpScanReadOptions);
-    if (!row_res.ok()) {
-      return row_res.status();
-    }
-    if (!row_res.value().has_value()) {
-      return false;
-    }
+    if (plan.table->IsTieredCold()) {
+      if (exec_ctx.services.columnar_manager == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExecutePointSelect: ColumnarManager unavailable for cold tiered "
+            "partition");
+      }
+      const std::string_view raw_pk =
+          (pk_key.size() >= 6) ? std::string_view(pk_key).substr(6)
+                               : std::string_view{};
+      auto cold_res = exec_ctx.services.columnar_manager->LookupColdRowByPk(
+          *plan.table, txn, txn->read_ts(), raw_pk, plan.needed_col_indices,
+          /*include_statement=*/false, kOltpScanReadOptions);
+      if (!cold_res.ok()) {
+        return cold_res.status();
+      }
+      if (cold_res.value().status == ColdPkLookupStatus::NOT_FOUND ||
+          cold_res.value().status == ColdPkLookupStatus::TOMBSTONED_IN_PATCH) {
+        return false;
+      }
+      needed_vals = std::move(cold_res.value().decoded_needed);
+    } else {
+      auto row_res = txn->Get(pk_key, kOltpScanReadOptions);
+      if (!row_res.ok()) {
+        return row_res.status();
+      }
+      if (!row_res.value().has_value()) {
+        return false;
+      }
 
-    TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
-                                    kOltpScanReadOptions);
-    auto dec_res =
-        DecodeTableRow(*plan.table, *row_res.value(), plan.full_table_types,
-                       plan.needed_col_indices, &toast_resolver);
-    if (!dec_res.ok()) {
-      return dec_res.status();
+      TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                      kOltpScanReadOptions);
+      auto dec_res =
+          DecodeTableRow(*plan.table, *row_res.value(), plan.full_table_types,
+                         plan.needed_col_indices, &toast_resolver);
+      if (!dec_res.ok()) {
+        return dec_res.status();
+      }
+      needed_vals = std::move(dec_res).value();
     }
-    needed_vals = std::move(dec_res).value();
   } else {
     const IndexCatalogEntry& idx = *plan.unique_index;
     if (!idx.is_unique || key_vals.size() != idx.key_columns.size()) {

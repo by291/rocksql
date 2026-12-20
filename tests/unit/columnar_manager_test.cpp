@@ -2665,5 +2665,232 @@ TEST(ColumnarManagerTest,
   snap.reset();
 }
 
+TEST(ColumnarManagerTest,
+     TieredColdScanSessionFastPathPatchMergeRyowAndStreamingFallback) {
+  TempDirGuard tmp("tiered_cold_scan");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  const uint32_t hot_sid = 900;
+  const uint32_t patch_sid = 901;
+  const uint64_t artifact_id = 88;
+  auto tbl = std::make_shared<TableCatalogEntry>();
+  tbl->table_id = 900;
+  tbl->storage_id = patch_sid;
+  tbl->schema_name = "public";
+  tbl->table_name = "cold_scan_child";
+  tbl->schema_version = 1;
+  tbl->columnar_mode = ColumnarStorageMode::TIERED;
+  tbl->storage_tier = PartitionStorageTier::COLD;
+  tbl->pax_ledger_artifact_id = artifact_id;
+  tbl->columns = {
+      MakeCol(1, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol(2, "val", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+  };
+  tbl->pk_col_indices = {0};
+
+  // Seed 60 rows in `hot_sid` and seal into 2 cold `.pax` segments (30 rows
+  // each) via `BuildColdSegmentsFromRowStore()`.
+  {
+    StorageWriteBatch batch = db->engine()->NewWriteBatch();
+    for (int32_t i = 1; i <= 60; ++i) {
+      const std::string k = KeyCodec::EncodeTableLogicalKey(
+          hot_sid, std::vector<Value>{Value::MakeInt4(i)});
+      const std::string v = RowCodec::EncodeLiveRow(
+          1, std::vector<Value>{Value::MakeInt4(i),
+                                Value::MakeText("cold_" + std::to_string(i))});
+      batch.PutUdt(k, /*ts=*/5, v);
+    }
+    ASSERT_TRUE(db->engine()->WriteBatch(&batch, /*sync_wal=*/true).ok());
+  }
+
+  uint64_t next_seg_id = 1;
+  ColdSegmentBuildOptions bopts;
+  bopts.target_segment_rows = 30;
+  auto built = db->columnar_manager()->BuildColdSegmentsFromRowStore(
+      tbl, hot_sid, artifact_id, /*snapshot_ts=*/5, &next_seg_id, bopts);
+  ASSERT_TRUE(built.ok()) << built.status().message();
+  ASSERT_EQ(built.value().size(), 2u);
+
+  {
+    auto reg_txn = db->txn_manager()->Begin();
+    for (const BuiltColdSegment& seg : built.value()) {
+      StagedPaxSegmentOp op;
+      op.op = PaxLedgerOpKind::REGISTER_SEGMENT;
+      op.artifact_id = artifact_id;
+      op.segment_id = seg.segment_id;
+      op.table_id = tbl->table_id;
+      op.storage_id = patch_sid;
+      op.pax_filename = seg.pax_filename;
+      op.row_count = seg.meta.total_rows;
+      op.file_size_bytes = seg.meta.file_size_bytes;
+      op.uses_ledger_commit_ts = true;
+      op.schema_version = tbl->schema_version;
+      reg_txn->ddl_journal().RecordPaxSegmentOp(std::move(op));
+    }
+    ASSERT_TRUE(reg_txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(reg_txn.get(), db->catalog()).ok());
+  }
+
+  // 1. Fast path: empty `S_patch` + empty RYOW -> 0 patch rows, parallel > 1.
+  {
+    auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                         AccessMode::READ_ONLY);
+    ColumnarScanSession sess(db->columnar_manager());
+    TableScanRequest req;
+    req.table = tbl;
+    req.projected_col_indices = {0, 1};
+    req.txn = rtxn.get();
+    req.memory_pool = db->memory_pool();
+    ASSERT_TRUE(sess.Open(req).ok());
+    EXPECT_FALSE(sess.NeedsRowStoreFallback());
+    EXPECT_FALSE(sess.IsStreamingPatchFallback());
+    EXPECT_EQ(sess.RecommendedWorkers(4), 2u);
+
+    const auto rows = DrainColumnarSession(&sess);
+    EXPECT_EQ(rows.size(), 60u);
+    const TableScanTelemetry tel = sess.Telemetry();
+    EXPECT_EQ(tel.patch_rows_merged, 0u);
+    EXPECT_EQ(tel.cold_tombstones_applied, 0u);
+    sess.Close();
+    db->txn_manager()->Abort(rtxn.get());
+  }
+
+  // 2. Commit `S_patch` mutations: update id=10, cold-tombstone id=20 & id=45,
+  //    insert id=100 & id=101.
+  {
+    auto dml = db->txn_manager()->Begin();
+    auto put_row = [&](int32_t id, std::string payload, WriteIntent intent) {
+      const std::string k = KeyCodec::EncodeTableLogicalKey(
+          patch_sid, std::vector<Value>{Value::MakeInt4(id)});
+      ASSERT_TRUE(dml->BufferPut(k, std::move(payload), intent).ok());
+    };
+    put_row(10,
+            RowCodec::EncodeLiveRow(
+                1, std::vector<Value>{Value::MakeInt4(10),
+                                      Value::MakeText("patched_10")}),
+            WriteIntent::UPDATE_OR_DELETE);
+    put_row(20, std::string(RowCodec::ColdPatchTombstoneView()),
+            WriteIntent::COLD_DELETE);
+    put_row(45, std::string(RowCodec::ColdPatchTombstoneView()),
+            WriteIntent::COLD_DELETE);
+    put_row(100,
+            RowCodec::EncodeLiveRow(
+                1, std::vector<Value>{Value::MakeInt4(100),
+                                      Value::MakeText("new_100")}),
+            WriteIntent::INSERT);
+    put_row(101,
+            RowCodec::EncodeLiveRow(
+                1, std::vector<Value>{Value::MakeInt4(101),
+                                      Value::MakeText("new_101")}),
+            WriteIntent::INSERT);
+    ASSERT_TRUE(dml->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(dml.get(), db->catalog()).ok());
+  }
+
+  // Helper verifying identical merged results for both in-memory merge and
+  // forced O(1)-RAM streaming fallback (including uncommitted same-txn RYOW!).
+  auto run_merged_check = [&](uint64_t patch_cap_bytes,
+                              bool expect_streaming) {
+    auto txn = db->txn_manager()->Begin();
+    // Same-txn RYOW: cold-delete id=5 and insert id=200 (committed statement).
+    const std::string k5 = KeyCodec::EncodeTableLogicalKey(
+        patch_sid, std::vector<Value>{Value::MakeInt4(5)});
+    const std::string k200 = KeyCodec::EncodeTableLogicalKey(
+        patch_sid, std::vector<Value>{Value::MakeInt4(200)});
+    ASSERT_TRUE(
+        txn->BufferPut(k5, std::string(RowCodec::ColdPatchTombstoneView()),
+                       WriteIntent::COLD_DELETE)
+            .ok());
+    ASSERT_TRUE(
+        txn->BufferPut(
+               k200,
+               RowCodec::EncodeLiveRow(
+                   1, std::vector<Value>{Value::MakeInt4(200),
+                                         Value::MakeText("ryow_200")}),
+               WriteIntent::INSERT)
+            .ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    const uint64_t mem_before = db->memory_pool()->QueryCurrentBytes();
+    {
+      ColumnarScanSession sess(db->columnar_manager());
+      TableScanRequest req;
+      req.table = tbl;
+      req.projected_col_indices = {0, 1};
+      req.txn = txn.get();
+      req.memory_pool = db->memory_pool();
+      req.max_in_memory_patch_bytes = patch_cap_bytes;
+      ASSERT_TRUE(sess.Open(req).ok());
+      EXPECT_FALSE(sess.NeedsRowStoreFallback());
+      EXPECT_EQ(sess.IsStreamingPatchFallback(), expect_streaming);
+      if (expect_streaming) {
+        EXPECT_EQ(sess.RecommendedWorkers(8), 1u);
+      } else {
+        EXPECT_GE(sess.RecommendedWorkers(8), 2u);
+      }
+
+      const auto rows = DrainColumnarSession(&sess);
+      // 60 cold - 3 deleted (5, 20, 45) + 3 inserted (100, 101, 200) = 60 rows.
+      ASSERT_EQ(rows.size(), 60u);
+      std::unordered_map<int32_t, std::string> by_id;
+      for (const auto& r : rows) {
+        by_id.emplace(r[0].GetInt4(), r[1].GetText());
+      }
+      EXPECT_EQ(by_id.size(), 60u);
+      EXPECT_EQ(by_id.count(5), 0u);
+      EXPECT_EQ(by_id.count(20), 0u);
+      EXPECT_EQ(by_id.count(45), 0u);
+      EXPECT_EQ(by_id.at(10), "patched_10");
+      EXPECT_EQ(by_id.at(11), "cold_11");
+      EXPECT_EQ(by_id.at(100), "new_100");
+      EXPECT_EQ(by_id.at(101), "new_101");
+      EXPECT_EQ(by_id.at(200), "ryow_200");
+
+      const TableScanTelemetry tel = sess.Telemetry();
+      EXPECT_EQ(tel.patch_rows_merged, 4u);
+      EXPECT_EQ(tel.cold_tombstones_applied, 3u);
+      sess.Close();
+    }
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), mem_before);
+
+    // Zero-column `SELECT COUNT(*)` parity on the exact same session config.
+    {
+      ColumnarScanSession sess(db->columnar_manager());
+      TableScanRequest req;
+      req.table = tbl;
+      req.projected_col_indices = {};
+      req.txn = txn.get();
+      req.memory_pool = db->memory_pool();
+      req.max_in_memory_patch_bytes = patch_cap_bytes;
+      ASSERT_TRUE(sess.Open(req).ok());
+      ASSERT_TRUE(sess.OpenWorker(0, 1).ok());
+      size_t count = 0;
+      DataChunk chunk;
+      for (;;) {
+        ASSERT_TRUE(sess.NextChunk(0, &chunk).ok());
+        if (chunk.size() == 0) {
+          break;
+        }
+        count += chunk.size();
+      }
+      EXPECT_EQ(count, 60u);
+      sess.CloseWorker(0);
+      sess.Close();
+    }
+    EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), mem_before);
+    db->txn_manager()->Abort(txn.get());
+  };
+
+  run_merged_check(/*patch_cap_bytes=*/0, /*expect_streaming=*/false);
+  run_merged_check(/*patch_cap_bytes=*/1, /*expect_streaming=*/true);
+}
+
 }  // namespace
 }  // namespace rocksql

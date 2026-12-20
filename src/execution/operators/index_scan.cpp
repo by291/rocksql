@@ -22,9 +22,11 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "columnar/columnar_manager.hpp"
 #include "execution/operators/index_scan_internal.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/tuple_utils.hpp"
+#include "plan/plan_types.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "txn/txn.hpp"
@@ -208,6 +210,13 @@ Status PhysicalIndexScan::BatchPointLookup(
         SqlState::INTERNAL_ERROR,
         "PhysicalIndexScan::BatchPointLookup requires a single-range full-key "
         "unique point lookup spec");
+  }
+
+  if (table_->IsTieredCold()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalIndexScan::BatchPointLookup cannot probe a cold tiered "
+        "partition directly");
   }
 
   if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
@@ -576,6 +585,59 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     const size_t slice_start = point_cursor_;
     point_cursor_ += slice_len;
 
+    // Cold tiered PK point-lookup path (`PointPlanner` point `UPDATE`/`DELETE`
+    // and single/multi-PK equality): probe `S_patch` + RYOW + cold `.pax`
+    // segments via `ColumnarManager::LookupColdRowByPk()`.
+    if (!spec_.index.has_value() && table_->IsTieredCold()) {
+      if (exec_ctx_ == nullptr ||
+          exec_ctx_->services.columnar_manager == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalIndexScan: ColumnarManager unavailable for cold tiered "
+            "partition");
+      }
+
+      std::vector<uint32_t> lookup_cols;
+      lookup_cols.reserve(projected_col_indices_.size());
+      for (uint32_t col_idx : projected_col_indices_) {
+        if (col_idx != kPartitionTableIdColIdx) {
+          lookup_cols.push_back(col_idx);
+        }
+      }
+
+      for (size_t i = 0; i < slice_len; ++i) {
+        const std::string_view lk = point_keys_[slice_start + i];
+        if (lk.size() < 6) {
+          continue;
+        }
+        auto cold_res = exec_ctx_->services.columnar_manager->LookupColdRowByPk(
+            *table_, txn_, txn_->read_ts(), lk.substr(6), lookup_cols,
+            /*include_statement=*/false, eff_read_opts);
+        if (!cold_res.ok()) {
+          return cold_res.status();
+        }
+        if (cold_res.value().status == ColdPkLookupStatus::NOT_FOUND ||
+            cold_res.value().status ==
+                ColdPkLookupStatus::TOMBSTONED_IN_PATCH) {
+          continue;
+        }
+
+        const auto& vals = cold_res.value().decoded_needed;
+        size_t val_pos = 0;
+        for (size_t out_c = 0; out_c < projected_col_indices_.size(); ++out_c) {
+          if (projected_col_indices_[out_c] == kPartitionTableIdColIdx) {
+            chunk->data(out_c).SetValue(
+                row_count,
+                Value::MakeInt4(static_cast<int32_t>(table_->table_id)));
+          } else {
+            chunk->data(out_c).SetValue(row_count, vals[val_pos++]);
+          }
+        }
+        ++row_count;
+      }
+      continue;
+    }
+
     // 1-key fast path: direct `Transaction::Get()` with zero intermediate
     // `key_views` / `MultiGet` result vectors or key sorting.
     if (slice_len == 1) {
@@ -703,6 +765,13 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
 }
 
 Status PhysicalIndexScan::InitRangeScans() {
+  if (table_->IsTieredCold()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalIndexScan::InitRangeScans cannot scan a cold tiered "
+        "partition directly");
+  }
+
   const uint32_t read_sid =
       table_->effective_storage_id_for_read_ts(txn_->read_ts());
   txn_->RecordStorageTableMapping(read_sid, table_->table_id);

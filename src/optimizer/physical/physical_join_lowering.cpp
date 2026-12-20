@@ -813,6 +813,13 @@ Result<std::optional<InljCandidateState>> EvaluateBestInljForJoin(
       return Status::Ok();
     }
 
+    // Authoritative PAX tables (e.g., `TIERED` `COLD` partitions) cannot run
+    // `PhysicalIndexScan` BKA/INLJ probes directly against `cf_data`
+    // (`S_patch` only); lower cleanly to HashJoin + `ColumnarScanSession`.
+    if (snap_opt->table != nullptr && snap_opt->table->IsAuthoritativePax()) {
+      return Status::Ok();
+    }
+
     // For `SEMI`/`ANTI`, zero inner columns are projected above the join; for
     // other join types, `snap_opt->projected_col_indices` is already pruned.
     std::set<uint32_t> parent_needed_inner_cols;
