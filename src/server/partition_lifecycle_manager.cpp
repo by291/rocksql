@@ -552,16 +552,35 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     // 3. Fast-fail direct self-conflicts (`55000`) when `caller_txn` itself
     //    already holds a conflicting lock on parent or an outgoing FK target
     //    (e.g., `BEGIN; LOCK TABLE parent IN EXCLUSIVE MODE; INSERT ...;`).
+    //    If the self-conflict is strictly on our newly proposed `child_name`
+    //    (or its cloned index names) — which can happen under `REPEATABLE READ`
+    //    when `caller_txn` locked an older dropped/detached/renamed sibling of
+    //    that same name from its `base` snapshot — simply bump
+    //    `name_suffix_hint` and retry with a fresh candidate name.
+    bool candidate_name_self_conflict = false;
     for (const MdlLockTarget& target : mdl_targets) {
       const std::string key = EncodeMdlKeyForTarget(target);
       if (lock_mgr->OwnerHoldsConflictingMode(caller_txn->txn_id(), target.kind,
                                               key, target.mode)) {
+        const bool is_candidate_child_target =
+            (target.domain == MdlObjectDomain::TABLE &&
+             target.name == child_name) ||
+            (target.domain == MdlObjectDomain::INDEX &&
+             target.name.starts_with(child_name + "_"));
+        if (is_candidate_child_target) {
+          ++name_suffix_hint;
+          candidate_name_self_conflict = true;
+          break;
+        }
         return Status::Error(
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
             "cannot auto-create partition while current transaction holds a "
             "conflicting lock on relation \"" +
                 (target.name.empty() ? target.schema : target.name) + "\"");
       }
+    }
+    if (candidate_name_self_conflict) {
+      continue;
     }
 
     // 4. Begin an independent short `READ COMMITTED` autonomous DDL txn and
@@ -579,20 +598,20 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     }
 
     bool peer_already_created = false;
-    bool acquired_parent_sue = false;
     Status mdl_st = Status::Ok();
     for (const MdlLockTarget& target : mdl_targets) {
-      // Once `SUE(parent)` is held, short-circuit BEFORE requesting
-      // `ACCESS_EXCLUSIVE` on the candidate child (or cloned child index) if a
-      // racing peer already committed a matching partition while we waited on
-      // `SUE(parent)`. Avoiding `AE(existing_child)` prevents spurious 3-hop
+      // Short-circuit BEFORE requesting `ACCESS_EXCLUSIVE` on the candidate
+      // child (or cloned child index) if a racing peer already committed a
+      // matching partition (either before acquiring `SUE(parent)` when a
+      // truncated `child_name < parent_name`, or while waiting on
+      // `SUE(parent)`). Avoiding `AE(existing_child)` prevents spurious 3-hop
       // deadlocks against post-creation writers holding `RE(existing_child)`.
       const bool is_candidate_child_target =
           (target.domain == MdlObjectDomain::TABLE &&
            target.name == child_name) ||
           (target.domain == MdlObjectDomain::INDEX &&
            target.name.starts_with(child_name + "_"));
-      if (acquired_parent_sue && is_candidate_child_target) {
+      if (is_candidate_child_target) {
         if (auto dir_mid = catalog->GetPartitionDirectory(parent_table_id);
             dir_mid != nullptr && dir_mid->RouteRow(enc_probe) != 0) {
           peer_already_created = true;
@@ -608,11 +627,6 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
       if (!acq.ok()) {
         mdl_st = acq.status();
         break;
-      }
-
-      if (target.domain == MdlObjectDomain::TABLE &&
-          target.name == peeked_parent->table_name) {
-        acquired_parent_sue = true;
       }
     }
 
@@ -747,12 +761,16 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     // 9. Commit autonomous DDL (`TxnManager::Commit` atomically bumps
     //    `parent.topology_epoch` and invokes `SidecarCoordinator::
     //    OnDdlOpsCommitted` for any child columnar replica / cloned sidecars).
+    //    On commit failure, `TxnManager::Commit` leaves `auto_txn` active with
+    //    MDL locks held — explicitly abort via `ReleaseNow()` to avoid leaking
+    //    locks or pinning `OldestActiveReadTs()`.
     const Status commit_st = txn_mgr->Commit(auto_guard.txn.get(), catalog);
-    auto_guard.txn.reset();
     if (!commit_st.ok()) {
+      auto_guard.ReleaseNow();
       lock_mgr->RollbackToUndoMark(caller_txn->txn_id(), caller_lock_mark);
       return commit_st;
     }
+    auto_guard.txn.reset();
 
     // Defensive activation if any prebuilt sidecar backfills were produced.
     if (SidecarCoordinator* sidecars = db_->sidecar_coordinator();
@@ -882,7 +900,13 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
             fresh_parent_res.value();
         if (!fresh_parent->IsPartitionedParent() ||
             !fresh_parent->partition_policy.has_value() ||
-            !fresh_parent->partition_policy->partition_interval.is_set) {
+            !fresh_parent->partition_policy->partition_interval.is_set ||
+            !fresh_parent->partition_policy->partition_interval
+                 .is_time_interval ||
+            fresh_parent->partition_policy->partition_interval !=
+                policy_peek.partition_interval ||
+            fresh_parent->partition_policy->auto_create_lookahead == 0 ||
+            offset > fresh_parent->partition_policy->auto_create_lookahead) {
           break;
         }
 
@@ -923,7 +947,13 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
             ver_parent_res.value();
         if (!ParentCreateMdlClosureUnchanged(*fresh_parent, *parent_ver) ||
             !parent_ver->partition_policy.has_value() ||
-            !parent_ver->partition_policy->partition_interval.is_set) {
+            !parent_ver->partition_policy->partition_interval.is_set ||
+            !parent_ver->partition_policy->partition_interval
+                 .is_time_interval ||
+            parent_ver->partition_policy->partition_interval !=
+                policy_peek.partition_interval ||
+            parent_ver->partition_policy->auto_create_lookahead == 0 ||
+            offset > parent_ver->partition_policy->auto_create_lookahead) {
           break;
         }
         if (auto dir_locked = catalog->GetPartitionDirectory(parent_tid);
@@ -981,8 +1011,8 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                 : 0u;
 
         const Status commit_st = txn_mgr->Commit(auto_guard.txn.get(), catalog);
-        auto_guard.txn.reset();
         if (!commit_st.ok()) {
+          auto_guard.ReleaseNow();
           ++stats.errors;
           LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
                      "partition_lookahead_commit_failed", commit_st,
@@ -990,6 +1020,7 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                      KV("child", child_name));
           continue;
         }
+        auto_guard.txn.reset();
 
         if (SidecarCoordinator* sidecars = db_->sidecar_coordinator();
             sidecars != nullptr) {
@@ -1119,17 +1150,48 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         const std::shared_ptr<const TableCatalogEntry>& child_ver =
             child_ver_res.value();
 
+        const std::vector<SequenceCatalogEntry> verified_seqs =
+            catalog->ListOwnedSequences(child_tid);
+        auto child_drop_closure_unchanged = [&]() -> bool {
+          if (child_ver->indexes.size() != child_now->indexes.size() ||
+              child_ver->extended_stats.size() !=
+                  child_now->extended_stats.size() ||
+              verified_seqs.size() != owned_seqs.size()) {
+            return false;
+          }
+          for (size_t i = 0; i < child_now->indexes.size(); ++i) {
+            if (child_ver->indexes[i].index_id !=
+                    child_now->indexes[i].index_id ||
+                child_ver->indexes[i].index_name !=
+                    child_now->indexes[i].index_name) {
+              return false;
+            }
+          }
+          for (size_t i = 0; i < child_now->extended_stats.size(); ++i) {
+            if (child_ver->extended_stats[i].stat_id !=
+                    child_now->extended_stats[i].stat_id ||
+                child_ver->extended_stats[i].stat_name !=
+                    child_now->extended_stats[i].stat_name) {
+              return false;
+            }
+          }
+          for (size_t i = 0; i < owned_seqs.size(); ++i) {
+            if (verified_seqs[i].seq_id != owned_seqs[i].seq_id ||
+                verified_seqs[i].schema_name != owned_seqs[i].schema_name ||
+                verified_seqs[i].seq_name != owned_seqs[i].seq_name) {
+              return false;
+            }
+          }
+          return true;
+        };
+
         if (parent_ver->schema_name != parent_now->schema_name ||
             parent_ver->table_name != parent_now->table_name ||
             child_ver->schema_name != child_now->schema_name ||
             child_ver->table_name != child_now->table_name ||
             child_ver->parent_table_id != parent_tid ||
             !child_ver->partition_bound.has_value() ||
-            child_ver->indexes.size() != child_now->indexes.size() ||
-            child_ver->extended_stats.size() !=
-                child_now->extended_stats.size() ||
-            catalog->ListOwnedSequences(child_tid).size() !=
-                owned_seqs.size()) {
+            !child_drop_closure_unchanged()) {
           continue;
         }
 
@@ -1171,8 +1233,8 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         }
 
         const Status commit_st = txn_mgr->Commit(drop_guard.txn.get(), catalog);
-        drop_guard.txn.reset();
         if (!commit_st.ok()) {
+          drop_guard.ReleaseNow();
           ++stats.errors;
           LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
                      "partition_ttl_commit_failed", commit_st,
@@ -1180,6 +1242,7 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                      KV("child", child_ver->table_name));
           continue;
         }
+        drop_guard.txn.reset();
 
         ++stats.partitions_dropped_ttl;
         std::string upper_text;

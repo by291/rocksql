@@ -1529,6 +1529,7 @@ Status ExecuteAlterParentRelOptionsInTxn(
     child_act.storage_options.push_back(opt);
   }
 
+  bool ran_child_callback = false;
   if (apply_to_child && !child_act.storage_options.empty()) {
     for (uint32_t cid : cat_view.GetChildPartitionIds(parent.table_id)) {
       auto child_res = cat_view.GetTableById(cid);
@@ -1538,8 +1539,10 @@ Status ExecuteAlterParentRelOptionsInTxn(
       if (Status st = apply_to_child(*child_res.value(), child_act); !st.ok()) {
         return st;
       }
+      ran_child_callback = true;
     }
-  } else {
+  }
+  if (!ran_child_callback) {
     if (Status st = txn->CommitStatement(); !st.ok()) {
       return st;
     }

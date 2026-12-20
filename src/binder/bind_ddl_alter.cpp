@@ -1411,10 +1411,26 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
       int64_t val = -1;
       if (opt.value_kind == ast::TableStorageOption::ValueKind::INTEGER) {
         val = opt.int_val;
-      } else if (opt.value_kind == ast::TableStorageOption::ValueKind::STRING &&
-                 !opt.str_val.empty()) {
-        const char* begin = opt.str_val.data();
-        const char* end = begin + opt.str_val.size();
+      } else if (opt.value_kind == ast::TableStorageOption::ValueKind::STRING) {
+        std::string_view trimmed(opt.str_val);
+        while (!trimmed.empty() &&
+               (trimmed.front() == ' ' || trimmed.front() == '\t' ||
+                trimmed.front() == '\n' || trimmed.front() == '\r')) {
+          trimmed.remove_prefix(1);
+        }
+        while (!trimmed.empty() &&
+               (trimmed.back() == ' ' || trimmed.back() == '\t' ||
+                trimmed.back() == '\n' || trimmed.back() == '\r')) {
+          trimmed.remove_suffix(1);
+        }
+        if (trimmed.empty()) {
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value \"{}\" for integer parameter \"{}\"", opt.str_val,
+              key);
+        }
+        const char* begin = trimmed.data();
+        const char* end = begin + trimmed.size();
         const auto [ptr, ec] = std::from_chars(begin, end, val, 10);
         if (ec != std::errc{} || ptr != end) {
           return Status::Errorf(

@@ -398,9 +398,9 @@ TEST(PartitionLifecycleTest, LongParentNameAlphabeticalInversionZeroDeadlock) {
 }
 
 TEST(PartitionLifecycleTest, LookaheadPreCreationAndZeroPrecreateOption) {
+  std::atomic<int64_t> fake_now{ParseUtcTs("2026-06-01 10:00:00+00")};
   LifecycleTestDb t("lookahead");
 
-  std::atomic<int64_t> fake_now{ParseUtcTs("2026-06-01 10:00:00+00")};
   t.db->SetPartitionClockForTest(
       [&fake_now]() { return fake_now.load(std::memory_order_acquire); });
 
@@ -446,9 +446,9 @@ TEST(PartitionLifecycleTest, LookaheadPreCreationAndZeroPrecreateOption) {
 }
 
 TEST(PartitionLifecycleTest, TtlRetentionDropNowaitFkViewGuardsAndPlanCache) {
+  std::atomic<int64_t> fake_now{ParseUtcTs("2026-03-10 00:00:00+00")};
   LifecycleTestDb t("ttl_guards");
 
-  std::atomic<int64_t> fake_now{ParseUtcTs("2026-03-10 00:00:00+00")};
   t.db->SetPartitionClockForTest(
       [&fake_now]() { return fake_now.load(std::memory_order_acquire); });
 
@@ -623,6 +623,10 @@ TEST(PartitionLifecycleTest, OnlineAlterTableSetResetPolicyWithChildren) {
 
 TEST(PartitionLifecycleTest,
      MultiThreadedRolloverAndLiveBackgroundWorkerStress) {
+  // Declare `fake_now` strictly BEFORE `LifecycleTestDb t` so it outlives the
+  // live `PartitionLifecycleWorker` thread joined in `~Database()`.
+  std::atomic<int64_t> fake_now{ParseUtcTs("2026-08-10 00:00:00+00")};
+
   // Enable live `PartitionLifecycleWorker` thread (`50 ms` interval).
   LifecycleTestDb t("mt_live_worker", /*part_maint_interval_ms=*/50);
 
@@ -635,7 +639,6 @@ TEST(PartitionLifecycleTest,
       t.db->resource_scheduler()->GetSnapshot()
           .partition_maintenance_thread_running);
 
-  std::atomic<int64_t> fake_now{ParseUtcTs("2026-08-10 00:00:00+00")};
   t.db->SetPartitionClockForTest(
       [&fake_now]() { return fake_now.load(std::memory_order_acquire); });
 
@@ -703,6 +706,8 @@ TEST(PartitionLifecycleTest,
       t.db->catalog()->GetTable("public", "stream_ev__p_20260811").ok());
   EXPECT_TRUE(
       t.db->catalog()->GetTable("public", "stream_ev__p_20260812").ok());
+
+  t.db->SetPartitionClockForTest(nullptr);
 }
 
 TEST(PartitionLifecycleTest, RestartPersistencePreservesPolicyAndAutoCreated) {
@@ -742,6 +747,102 @@ TEST(PartitionLifecycleTest, RestartPersistencePreservesPolicyAndAutoCreated) {
   EXPECT_FALSE(
       t.db->catalog()->GetTable("public", "persist_ev__p_202601").ok());
   EXPECT_EQ(t.ScalarInt("SELECT count(*) FROM persist_ev"), 1);
+}
+
+TEST(PartitionLifecycleTest,
+     RepeatableReadFkIntegrityDetachRenameOverlayAndMasterDetail) {
+  LifecycleTestDb t("rr_fk_detach_rename");
+
+  // 1. `REPEATABLE READ` parent `DELETE` after concurrent child auto-partition
+  //    creation with inherited FK MUST fail with `40001 SERIALIZATION_FAILURE`
+  //    (zero orphaned FK rows).
+  t.MustExec("CREATE TABLE customers (id INT PRIMARY KEY, name TEXT)");
+  t.MustExec("INSERT INTO customers VALUES (42, 'acme')");
+  t.MustExec(
+      "CREATE TABLE orders ("
+      "  ts TIMESTAMPTZ NOT NULL,"
+      "  id INT NOT NULL,"
+      "  cust_id INT REFERENCES customers(id) ON DELETE RESTRICT,"
+      "  PRIMARY KEY (ts, id)"
+      ") PARTITION BY RANGE (ts) "
+      "WITH (partition_interval = '1 day', partition_precreate = 0)");
+
+  auto rr_sess = t.db->CreateSession();
+  ASSERT_TRUE(rr_sess->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  // Pin `rr_sess`'s snapshot at `t0` (when `orders` has 0 child partitions).
+  ASSERT_TRUE(rr_sess->Execute("SELECT count(*) FROM customers").ok());
+
+  // Concurrent writer auto-creates `orders__p_20260315` and inserts a row
+  // referencing `customers(42)`.
+  t.MustExec("INSERT INTO orders VALUES ('2026-03-15 10:00:00+00', 1, 42)");
+
+  auto del_res = rr_sess->Execute("DELETE FROM customers WHERE id = 42");
+  ASSERT_FALSE(del_res.ok());
+  EXPECT_EQ(del_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ASSERT_TRUE(rr_sess->Execute("ROLLBACK").ok());
+
+  // Customer `42` remains intact; referential integrity is preserved.
+  EXPECT_EQ(t.ScalarInt("SELECT count(*) FROM customers WHERE id = 42"), 1);
+  EXPECT_EQ(t.ScalarInt("SELECT count(*) FROM orders WHERE cust_id = 42"), 1);
+
+  // 2. Master-detail explicit transaction holding `RE(customers)` then
+  //    inserting into an uncreated FK child bucket fails fast with `55000`
+  //    (no self-deadlock), while inserting into an already-created bucket
+  //    succeeds cleanly.
+  t.MustExec("BEGIN");
+  t.MustExec("INSERT INTO customers VALUES (99, 'beta')");
+  auto self_conflict = t.session->Execute(
+      "INSERT INTO orders VALUES ('2026-03-20 08:00:00+00', 2, 99)");
+  ASSERT_FALSE(self_conflict.ok());
+  EXPECT_EQ(self_conflict.status().sql_state(),
+            SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
+  t.MustExec("ROLLBACK");
+
+  // Same master-detail transaction succeeds when targeting existing bucket
+  // `2026-03-15`.
+  t.MustExec("BEGIN");
+  t.MustExec("INSERT INTO customers VALUES (99, 'beta')");
+  t.MustExec("INSERT INTO orders VALUES ('2026-03-15 11:00:00+00', 2, 99)");
+  t.MustExec("COMMIT");
+  EXPECT_EQ(t.ScalarInt("SELECT count(*) FROM orders WHERE cust_id = 99"), 1);
+
+  // 3. `REPEATABLE READ` adopted auto-partition RYOW overlay survives both
+  //    concurrent `DETACH PARTITION` (overlapping range) and `RENAME TABLE`
+  //    (reused partition name) without falling back to `base`.
+  t.MustExec(
+      "CREATE TABLE detach_ev (ts TIMESTAMPTZ NOT NULL, v INT) "
+      "PARTITION BY RANGE (ts) "
+      "WITH (partition_interval = '1 day', partition_precreate = 0)");
+  t.MustExec(
+      "CREATE TABLE detach_ev__p_20260401 PARTITION OF detach_ev "
+      "FOR VALUES FROM ('2026-04-01 12:00:00+00') TO ('2026-04-02 00:00:00+00')");
+
+  auto rr_detach = t.db->CreateSession();
+  ASSERT_TRUE(rr_detach->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  // Pin `rr_detach`'s `read_ts` on an unrelated table so its catalog snapshot
+  // `base` sees `detach_ev__p_20260401` attached without holding `AS` on it.
+  ASSERT_TRUE(rr_detach->Execute("SELECT count(*) FROM customers").ok());
+
+  // Concurrently detach AND rename `detach_ev__p_20260401` so `old_tid` still
+  // exists in `latest` (as a renamed standalone table) while both its old name
+  // and its `[12:00, 24:00)` range are freed.
+  t.MustExec(
+      "ALTER TABLE detach_ev DETACH PARTITION detach_ev__p_20260401");
+  t.MustExec(
+      "ALTER TABLE detach_ev__p_20260401 RENAME TO detach_ev_archived");
+
+  // `rr_detach` inserts `'2026-04-01 06:00:00+00'` (missed `base`'s partial
+  // range) -> triggers auto-creation of `detach_ev__p_20260401` (`[00:00,
+  // 24:00)`) and adopts it into `rr_detach`'s RYOW overlay!
+  auto ins_detach = rr_detach->Execute(
+      "INSERT INTO detach_ev VALUES ('2026-04-01 06:00:00+00', 7)");
+  ASSERT_TRUE(ins_detach.ok()) << ins_detach.status().message();
+  auto cnt_in_rr = rr_detach->Execute("SELECT count(*) FROM detach_ev");
+  ASSERT_TRUE(cnt_in_rr.ok()) << cnt_in_rr.status().message();
+  EXPECT_EQ(cnt_in_rr.value()[0].rows[0][0].ToPgText(), "1");
+  ASSERT_TRUE(rr_detach->Execute("COMMIT").ok());
+
+  EXPECT_EQ(t.ScalarInt("SELECT count(*) FROM detach_ev"), 1);
 }
 
 }  // namespace

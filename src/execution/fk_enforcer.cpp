@@ -2153,6 +2153,34 @@ Status FkEnforcer::FinalizeAndVerify() {
     for (const auto& [parent_tid, evs] : events_by_parent) {
       const auto referencing = catalog_->ListReferencingForeignKeys(
           parent_tid, CatalogReadContext{txn_});
+
+      // Inherited outgoing FKs on declarative child partitions bump the
+      // referenced table's `topology_epoch` (not `schema_epoch`) so
+      // `VerifyOutgoingFks` on child `INSERT` stays free of false `40001`.
+      // Here, on parent `DELETE`/`UPDATE` under `REPEATABLE READ` /
+      // `SERIALIZABLE`, verify no post-snapshot referencing partition appeared
+      // since `txn_->read_ts()`, preventing silent orphaned FK rows.
+      if (txn_ != nullptr &&
+          txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+          catalog_->GetTableTopologyEpoch(parent_tid, txn_) !=
+              catalog_->GetTableTopologyEpoch(parent_tid, nullptr)) {
+        const auto latest_ref = catalog_->ListReferencingForeignKeys(
+            parent_tid, CatalogReadContext{});
+        ankerl::unordered_dense::set<uint32_t> visible_child_ids;
+        visible_child_ids.reserve(referencing.size());
+        for (const auto& [child_tbl, _] : referencing) {
+          visible_child_ids.insert(child_tbl->table_id);
+        }
+        for (const auto& [lat_child, _] : latest_ref) {
+          if (!visible_child_ids.contains(lat_child->table_id)) {
+            return Status::Error(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent referencing "
+                "partition change");
+          }
+        }
+      }
+
       if (referencing.empty()) {
         continue;
       }

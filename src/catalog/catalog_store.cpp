@@ -663,20 +663,80 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
   std::vector<CatalogSnapshot::ObjectDelta> adopted_deltas;
   if (txn.HasAdoptedAutoPartitions() && latest != nullptr) {
     const std::vector<uint32_t> adopted_ids = txn.CopyAdoptedAutoPartitionIds();
-    ankerl::unordered_dense::set<uint32_t> erased_stale_tids;
+    ankerl::unordered_dense::set<uint32_t> adopted_id_set(adopted_ids.begin(),
+                                                          adopted_ids.end());
+    ankerl::unordered_dense::set<uint32_t> reconciled_stale_tids;
 
-    auto schedule_stale_delete = [&](uint32_t old_tid, uint32_t adopted_tid) {
+    // Reconciles a table `old_tid` in `base` that collides with `adopted_tbl`
+    // (by relation name, PK name, secondary index name, or overlapping range
+    // bound on the same parent). Because `adopted_tbl` is live in `latest`,
+    // `old_tid` was either dropped (absent from `latest`) or detached/renamed
+    // in `latest`. When `old_tid` still exists as a detached/renamed standalone
+    // table whose latest names do not collide with any other `base` table,
+    // upsert its `latest` entry; otherwise delete `old_tid` from the overlay so
+    // `ApplyIncrementalMetaDelta` never fails and drops `adopted_tbl`.
+    auto schedule_stale_reconcile = [&](uint32_t old_tid,
+                                        uint32_t adopted_tid) {
       if (old_tid == 0 || old_tid == adopted_tid ||
-          latest->tables_by_id.contains(old_tid)) {
+          adopted_id_set.contains(old_tid)) {
         return;
       }
-      if (erased_stale_tids.insert(old_tid).second) {
-        CatalogSnapshot::ObjectDelta del;
-        del.kind = KeyCodec::kMetaTableKind;
-        del.obj_id = old_tid;
-        del.is_delete = true;
-        adopted_deltas.push_back(std::move(del));
+      if (!reconciled_stale_tids.insert(old_tid).second) {
+        return;
       }
+
+      const auto lat_old_it = latest->tables_by_id.find(old_tid);
+      bool can_upsert_latest = false;
+      std::shared_ptr<const TableCatalogEntry> latest_old;
+      if (lat_old_it != latest->tables_by_id.end() &&
+          lat_old_it->second != nullptr &&
+          lat_old_it->second->parent_table_id == 0) {
+        latest_old = lat_old_it->second;
+        can_upsert_latest = true;
+
+        auto collides_other = [&](uint32_t existing_tid) {
+          return existing_tid != 0 && existing_tid != old_tid;
+        };
+        if (const auto it = base->table_id_by_name.find(CatalogSchemaObjectView{
+                latest_old->schema_name, latest_old->table_name});
+            it != base->table_id_by_name.end() && collides_other(it->second)) {
+          can_upsert_latest = false;
+        }
+        if (can_upsert_latest) {
+          const std::string lat_pk = latest_old->EffectivePkName();
+          if (!lat_pk.empty()) {
+            if (const auto it = base->pk_table_id_by_name.find(
+                    CatalogSchemaObjectView{latest_old->schema_name, lat_pk});
+                it != base->pk_table_id_by_name.end() &&
+                collides_other(it->second)) {
+              can_upsert_latest = false;
+            }
+          }
+        }
+        if (can_upsert_latest) {
+          for (const IndexCatalogEntry& idx : latest_old->indexes) {
+            if (const auto it = base->index_loc_by_name.find(
+                    CatalogSchemaObjectView{latest_old->schema_name,
+                                            idx.index_name});
+                it != base->index_loc_by_name.end() &&
+                collides_other(it->second.table_id)) {
+              can_upsert_latest = false;
+              break;
+            }
+          }
+        }
+      }
+
+      CatalogSnapshot::ObjectDelta delta;
+      delta.kind = KeyCodec::kMetaTableKind;
+      delta.obj_id = old_tid;
+      if (can_upsert_latest) {
+        delta.is_delete = false;
+        delta.table = std::move(latest_old);
+      } else {
+        delta.is_delete = true;
+      }
+      adopted_deltas.push_back(std::move(delta));
     };
 
     for (uint32_t adopted_tid : adopted_ids) {
@@ -693,13 +753,14 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
         continue;
       }
 
-      // Drop+recreate collision cleanup: remove any table in `base` that no
-      // longer exists in `latest` and collides with `adopted_tbl`'s relation
-      // name, PK index name, cloned secondary index names, or range bound.
+      // Reconcile any stale table in `base` (dropped, detached, or renamed
+      // between `base` and `latest`) that collides with `adopted_tbl`'s
+      // relation name, PK index name, cloned secondary index names, or range
+      // bound on the same parent.
       if (const auto it = base->table_id_by_name.find(CatalogSchemaObjectView{
               adopted_tbl->schema_name, adopted_tbl->table_name});
           it != base->table_id_by_name.end()) {
-        schedule_stale_delete(it->second, adopted_tid);
+        schedule_stale_reconcile(it->second, adopted_tid);
       }
 
       const std::string pk_name = adopted_tbl->EffectivePkName();
@@ -707,7 +768,7 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
         if (const auto it = base->pk_table_id_by_name.find(
                 CatalogSchemaObjectView{adopted_tbl->schema_name, pk_name});
             it != base->pk_table_id_by_name.end()) {
-          schedule_stale_delete(it->second, adopted_tid);
+          schedule_stale_reconcile(it->second, adopted_tid);
         }
       }
 
@@ -716,7 +777,7 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
                 CatalogSchemaObjectView{adopted_tbl->schema_name,
                                         idx.index_name});
             it != base->index_loc_by_name.end()) {
-          schedule_stale_delete(it->second.table_id, adopted_tid);
+          schedule_stale_reconcile(it->second.table_id, adopted_tid);
         }
       }
 
@@ -727,7 +788,7 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
             pit != base->partitions_by_parent_id.end()) {
           for (uint32_t old_child_tid : pit->second) {
             if (old_child_tid == adopted_tid ||
-                latest->tables_by_id.contains(old_child_tid)) {
+                adopted_id_set.contains(old_child_tid)) {
               continue;
             }
             const auto old_it = base->tables_by_id.find(old_child_tid);
@@ -736,7 +797,7 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
                 old_it->second->partition_bound.has_value() &&
                 RangeBoundsOverlapForOverlay(*old_it->second->partition_bound,
                                              *adopted_tbl->partition_bound)) {
-              schedule_stale_delete(old_child_tid, adopted_tid);
+              schedule_stale_reconcile(old_child_tid, adopted_tid);
             }
           }
         }

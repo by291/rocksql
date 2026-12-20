@@ -353,7 +353,9 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
       elems.push_back(Value::MakeText(
           "retention=" + FormatPartitionIntervalValue(pol.retention)));
     }
-    if (pol.partition_interval.is_set || pol.auto_create_lookahead != 2u) {
+    if ((pol.partition_interval.is_set &&
+         pol.partition_interval.is_time_interval) ||
+        pol.auto_create_lookahead != 2u) {
       elems.push_back(Value::MakeText(
           "partition_precreate=" + std::to_string(pol.auto_create_lookahead)));
     }

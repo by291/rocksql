@@ -757,7 +757,8 @@ PhysicalPartitionAppendSource::ComputeActiveBranches() const {
   const PartitionSpec& spec = *parent.partition_spec;
   const size_t arity = spec.key_col_ids.size();
 
-  auto dir = exec_ctx_->services.catalog->GetPartitionDirectory(parent.table_id);
+  auto dir = exec_ctx_->services.catalog->GetPartitionDirectory(
+      parent.table_id, exec_ctx_->config.txn);
   if (dir == nullptr || arity == 0) {
     record_telemetry(all_indices.size());
     return all_indices;
@@ -989,7 +990,8 @@ PhysicalPartitionAppendSource::ComputeActiveBranches() const {
             allowed_ids.insert(cid);
             continue;
           }
-          auto c_res = exec_ctx_->services.catalog->GetTableById(cid);
+          auto c_res = exec_ctx_->services.catalog->GetTableById(
+              cid, CatalogReadContext{exec_ctx_->config.txn});
           if (!c_res.ok() || c_res.value() == nullptr ||
               !c_res.value()->partition_bound.has_value()) {
             allowed_ids.insert(cid);
