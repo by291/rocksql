@@ -636,20 +636,28 @@ Value MakeTypedScalarValue(TypeId tid, int64_t raw) {
   return Value::MakeInt8(raw);
 }
 
+// Prepends derived fault-free `col OP constant` monotonic bounds ahead of the
+// original conjuncts so `PhysicalSeqScan`'s left-to-right predicate pushdown
+// (`ExtractPushedAndResidualPredicates`) extracts them for PAX ZoneMap pruning
+// before encountering potentially-faulting `time_bucket(...)` / `CAST(...)`
+// expressions.
 void ConjoinBoundsIntoFilter(LogicalFilter& filter,
                              std::vector<std::unique_ptr<BoundExpr>>&& to_add) {
   std::vector<std::unique_ptr<BoundExpr>> combined;
+  combined.reserve(to_add.size() + 4);
+  for (auto& extra : to_add) {
+    combined.push_back(std::move(extra));
+  }
   if (filter.predicate != nullptr) {
     if (filter.predicate->kind == BoundExprKind::BOOL &&
         static_cast<const BoundBoolExpr&>(*filter.predicate).op == BoolOp::AND) {
       auto& and_expr = static_cast<BoundBoolExpr&>(*filter.predicate);
-      combined = std::move(and_expr.args);
+      for (auto& existing_arg : and_expr.args) {
+        combined.push_back(std::move(existing_arg));
+      }
     } else {
       combined.push_back(std::move(filter.predicate));
     }
-  }
-  for (auto& extra : to_add) {
-    combined.push_back(std::move(extra));
   }
   if (combined.size() == 1) {
     filter.predicate = std::move(combined[0]);
