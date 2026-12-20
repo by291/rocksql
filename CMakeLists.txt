@@ -917,6 +917,7 @@ if(BUILD_TESTING)
   add_executable(rocksql_integration_tests
     tests/integration/partition_ddl_test.cpp
     tests/integration/partition_execution_dml_test.cpp
+    tests/integration/partition_lifecycle_test.cpp
     tests/unit/test_env_init.cpp
     tests/integration/embedded_core_test.cpp
     tests/integration/dml_index_test.cpp
