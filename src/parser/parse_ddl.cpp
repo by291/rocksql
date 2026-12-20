@@ -757,7 +757,8 @@ Result<std::optional<LogicalType>> TryParseSerialPseudoType(
   return std::optional<LogicalType>{serial_type};
 }
 
-Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def) {
+Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def,
+                                       bool allow_missing_type = false) {
   if (col_def.raw_default != nullptr || col_def.cooked_default != nullptr) {
     return Unsupported("column raw/cooked default outside constraint list");
   }
@@ -779,29 +780,38 @@ Result<ast::ColumnSpec> ParseColumnDef(const PgQuery__ColumnDef& col_def) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Parser: ColumnDef missing colname");
   }
-  if (col_def.type_name == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Parser: ColumnDef missing typeName");
-  }
 
   ast::ColumnSpec spec;
   spec.name = std::string(colname);
 
-  auto serial_res = TryParseSerialPseudoType(*col_def.type_name);
-  if (!serial_res.ok())
-    return serial_res.status();
-  if (serial_res.value().has_value()) {
-    spec.type = *serial_res.value();
-    spec.type_ref = ast::TypeRef::FromResolved(*serial_res.value());
-    spec.is_serial = true;
-    spec.nullable = false;
-  } else {
-    auto col_tref = ParseTypeRef(*col_def.type_name);
-    if (!col_tref.ok())
-      return col_tref.status();
-    spec.type_ref = std::move(col_tref.value());
-    spec.type = spec.type_ref.resolved.value_or(LogicalType{TypeId::INVALID});
+  if (col_def.type_name == nullptr) {
+    if (!allow_missing_type) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "Parser: ColumnDef missing typeName");
+    }
+    // `CREATE TABLE child PARTITION OF parent (col WITH OPTIONS ...)` omits
+    // the type because it is inherited from the partitioned parent table.
+    spec.type = LogicalType{TypeId::INVALID};
     spec.nullable = !col_def.is_not_null;
+  } else {
+    auto serial_res = TryParseSerialPseudoType(*col_def.type_name);
+    if (!serial_res.ok()) {
+      return serial_res.status();
+    }
+    if (serial_res.value().has_value()) {
+      spec.type = *serial_res.value();
+      spec.type_ref = ast::TypeRef::FromResolved(*serial_res.value());
+      spec.is_serial = true;
+      spec.nullable = false;
+    } else {
+      auto col_tref = ParseTypeRef(*col_def.type_name);
+      if (!col_tref.ok()) {
+        return col_tref.status();
+      }
+      spec.type_ref = std::move(col_tref.value());
+      spec.type = spec.type_ref.resolved.value_or(LogicalType{TypeId::INVALID});
+      spec.nullable = !col_def.is_not_null;
+    }
   }
 
   bool saw_null = false;
@@ -1001,11 +1011,12 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
                          "Parser: CreateStmt missing relation");
   }
 
-  if (!PbNodes(stmt.inh_relations, stmt.n_inh_relations).empty()) {
-    return Unsupported("table inheritance (INHERITS)");
+  const auto inh_rels = PbNodes(stmt.inh_relations, stmt.n_inh_relations);
+  if (stmt.partbound != nullptr && stmt.partspec != nullptr) {
+    return Unsupported("multi-level subpartitioning");
   }
-  if (stmt.partbound != nullptr || stmt.partspec != nullptr) {
-    return Unsupported("partitioned tables");
+  if (stmt.partbound == nullptr && !inh_rels.empty()) {
+    return Unsupported("table inheritance (INHERITS)");
   }
   if (stmt.of_typename != nullptr) {
     return Unsupported("CREATE TABLE ... OF type");
@@ -1020,18 +1031,49 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
   if (!PbStr(stmt.tablespacename).empty()) {
     return Unsupported("TABLESPACE clause");
   }
-  if (!PbStr(stmt.access_method).empty()) {
-    return Unsupported("USING access method clause");
-  }
 
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
-  if (!rel.ok())
+  if (!rel.ok()) {
     return rel.status();
+  }
 
   auto out = std::make_unique<ast::CreateTableStmt>();
   out->schema_name = std::move(rel.value().schema_name);
   out->table_name = std::move(rel.value().table_name);
   out->if_not_exists = (stmt.if_not_exists != 0);
+
+  if (const std::string_view am = PbStr(stmt.access_method); !am.empty()) {
+    out->access_method = ToLowerAscii(am);
+  }
+
+  if (stmt.partspec != nullptr) {
+    auto ps_res = ParsePartitionSpec(*stmt.partspec);
+    if (!ps_res.ok()) {
+      return ps_res.status();
+    }
+    out->partition_spec = std::move(ps_res).value();
+  }
+
+  if (stmt.partbound != nullptr) {
+    if (inh_rels.size() != 1 || inh_rels[0] == nullptr ||
+        inh_rels[0]->node_case != PG_QUERY__NODE__NODE_RANGE_VAR ||
+        inh_rels[0]->range_var == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Parser: PARTITION OF missing single parent RangeVar");
+    }
+    auto parent_ref =
+        ParseRangeVar(*inh_rels[0]->range_var, /*allow_alias=*/false);
+    if (!parent_ref.ok()) {
+      return parent_ref.status();
+    }
+    auto bound_res = ParsePartitionBoundSpec(*stmt.partbound);
+    if (!bound_res.ok()) {
+      return bound_res.status();
+    }
+    out->partition_of_parent = std::move(parent_ref).value();
+    out->partition_bound = std::move(bound_res).value();
+  }
 
   const auto opt_nodes = PbNodes(stmt.options, stmt.n_options);
   if (!opt_nodes.empty()) {
@@ -1051,9 +1093,12 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateStmt(
 
     if (elt->node_case == PG_QUERY__NODE__NODE_COLUMN_DEF &&
         elt->column_def != nullptr) {
-      auto spec_res = ParseColumnDef(*elt->column_def);
-      if (!spec_res.ok())
+      auto spec_res = ParseColumnDef(
+          *elt->column_def,
+          /*allow_missing_type=*/out->partition_of_parent.has_value());
+      if (!spec_res.ok()) {
         return spec_res.status();
+      }
       if (spec_res.value().is_primary_key) {
         ++inline_pk_count;
       }
@@ -1662,6 +1707,27 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
         action.storage_options = std::move(opts_res).value();
         break;
       }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_AttachPartition: {
+        if (Status st = ParseAttachDetachPartitionAction(
+                cmd, /*is_attach=*/true, &action);
+            !st.ok()) {
+          return st;
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_DetachPartition: {
+        if (Status st = ParseAttachDetachPartitionAction(
+                cmd, /*is_attach=*/false, &action);
+            !st.ok()) {
+          return st;
+        }
+        break;
+      }
+
+      case PG_QUERY__ALTER_TABLE_TYPE__AT_DetachPartitionFinalize:
+        return Unsupported("ALTER TABLE ... DETACH PARTITION ... FINALIZE");
 
       default:
         return Unsupported(fmt::format(

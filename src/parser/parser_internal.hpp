@@ -329,4 +329,22 @@ ParseValuesLists(std::span<PgQuery__Node* const> values_lists);
 [[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     const PgQuery__IndexStmt& stmt);
 
+// -----------------------------------------------------------------------------
+// Partitioning DDL Converters (defined in parse_ddl_partition.cpp)
+// -----------------------------------------------------------------------------
+
+// Parses `PARTITION BY RANGE | LIST | HASH (col1, ...)` on `CREATE TABLE`.
+[[nodiscard]] Result<ast::PartitionSpecAst> ParsePartitionSpec(
+    const PgQuery__PartitionSpec& spec);
+
+// Parses `FOR VALUES ...` or `DEFAULT` on `CREATE TABLE ... PARTITION OF` or
+// `ALTER TABLE ... ATTACH PARTITION`.
+[[nodiscard]] Result<ast::PartitionBoundAst> ParsePartitionBoundSpec(
+    const PgQuery__PartitionBoundSpec& bound);
+
+// Parses `AT_AttachPartition` / `AT_DetachPartition` into `out_action`.
+[[nodiscard]] Status ParseAttachDetachPartitionAction(
+    const PgQuery__AlterTableCmd& cmd, bool is_attach,
+    ast::AlterTableAction* out_action);
+
 }  // namespace rocksql::parser_detail

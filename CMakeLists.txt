@@ -493,6 +493,7 @@ add_library(rocksql_frontend STATIC
   # parser
   src/parser/ast_format.cpp
   src/parser/parse_ddl.cpp
+  src/parser/parse_ddl_partition.cpp
   src/parser/parse_dml.cpp
   src/parser/parse_expr.cpp
   src/parser/parse_json.cpp
@@ -785,6 +786,7 @@ if(BUILD_TESTING)
     tests/unit/expr_immutability_and_implication_test.cpp
     tests/unit/sql_json_parser_test.cpp
     tests/unit/json_table_plan_test.cpp
+    tests/unit/partition_parser_test.cpp
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE

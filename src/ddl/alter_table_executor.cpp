@@ -1435,6 +1435,13 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
                                             catalog, txn, &effective_ctx,
                                             &prebuilt_backfill);
         break;
+
+      case ast::AlterTableActionKind::ATTACH_PARTITION:
+      case ast::AlterTableActionKind::DETACH_PARTITION:
+        act_st = Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "ALTER TABLE ATTACH/DETACH PARTITION is not implemented yet");
+        break;
     }
 
     if (!act_st.ok()) {

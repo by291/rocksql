@@ -809,7 +809,44 @@ struct TableStorageOption {
 
 using TableStorageOptions = std::vector<TableStorageOption>;
 
-// `CREATE TABLE [IF NOT EXISTS] [schema.]table (...) [WITH (...)]`.
+// Table reference in a `SELECT`/`UPDATE`/`DELETE`/`DROP`/`TRUNCATE` clause
+// with optional schema and alias.
+struct TableRef {
+  std::string schema_name;
+  std::string table_name;
+  std::string alias;
+};
+
+// Unbound `PARTITION BY RANGE | LIST | HASH (col1, ...)` specification parsed
+// on `CREATE TABLE`.
+struct PartitionSpecAst {
+  PartitionStrategy strategy = PartitionStrategy::NONE;
+  std::vector<std::string> key_columns;
+};
+
+// Single unbound endpoint expression inside a `RANGE` or `LIST` partition
+// bound (`MINVALUE`, `MAXVALUE`, or a constant expression folded at bind time).
+struct PartitionBoundDatumAst {
+  PartitionBoundKind kind = PartitionBoundKind::VALUE;
+  std::unique_ptr<Expr> value_expr;
+};
+
+// Unbound `FOR VALUES ...` or `DEFAULT` partition bound specification parsed
+// on `CREATE TABLE ... PARTITION OF` or `ALTER TABLE ... ATTACH PARTITION`.
+struct PartitionBoundAst {
+  PartitionStrategy strategy = PartitionStrategy::NONE;
+  bool is_default = false;
+  std::vector<PartitionBoundDatumAst> range_lower;
+  std::vector<PartitionBoundDatumAst> range_upper;
+  std::vector<PartitionBoundDatumAst> list_values;
+  int64_t hash_modulus = 0;
+  int64_t hash_remainder = 0;
+};
+
+// `CREATE TABLE [IF NOT EXISTS] [schema.]table (...) [USING am]
+//  [PARTITION BY ...] [WITH (...)]` or
+// `CREATE TABLE [IF NOT EXISTS] [schema.]child PARTITION OF parent
+//  [ (col WITH OPTIONS ..., CHECK ...) ] FOR VALUES ... | DEFAULT`.
 // Column-level `PRIMARY KEY` sets `ColumnSpec::is_primary_key`; table-level
 // `PRIMARY KEY (c1, c2, ...)` populates `table_pk_cols` in key order.
 struct CreateTableStmt : Statement {
@@ -822,6 +859,10 @@ struct CreateTableStmt : Statement {
   std::vector<CheckConstraintSpec> check_constraints;
   std::vector<ForeignKeySpec> foreign_keys;
   TableStorageOptions storage_options;
+  std::string access_method;  // Lowercased `USING <am>` (empty = default heap)
+  std::optional<PartitionSpecAst> partition_spec;
+  std::optional<TableRef> partition_of_parent;
+  std::optional<PartitionBoundAst> partition_bound;
   bool if_not_exists = false;
 
   CreateTableStmt() noexcept : Statement(StmtKind::CREATE_TABLE) {}
@@ -831,14 +872,6 @@ struct CreateTableStmt : Statement {
 // `AS` alias.
 struct TargetEntry {
   std::unique_ptr<Expr> expr;
-  std::string alias;
-};
-
-// Table reference in a `SELECT`/`UPDATE`/`DELETE`/`DROP`/`TRUNCATE` clause
-// with optional schema and alias.
-struct TableRef {
-  std::string schema_name;
-  std::string table_name;
   std::string alias;
 };
 
@@ -906,6 +939,8 @@ enum class AlterTableActionKind : uint8_t {
   DROP_CONSTRAINT,
   SET_RELOPTIONS,
   RESET_RELOPTIONS,
+  ATTACH_PARTITION,
+  DETACH_PARTITION,
 };
 
 // Single unbound action inside an `ALTER TABLE` statement (either from
@@ -942,6 +977,10 @@ struct AlterTableAction {
 
   // `SET_RELOPTIONS`, `RESET_RELOPTIONS`
   TableStorageOptions storage_options;
+
+  // `ATTACH_PARTITION`, `DETACH_PARTITION`
+  TableRef partition_target;
+  std::optional<PartitionBoundAst> partition_bound;
 };
 
 // `ALTER TABLE [IF EXISTS] [schema.]table <action> [, <action> ...]`.
