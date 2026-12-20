@@ -6,8 +6,9 @@
 // Confines `columnar/proto/columnar.pb.h` strictly to this translation unit
 // inside the PAX codec (enforced by `scripts/check_layer_deps.py` Rule 2g).
 // Implements adaptive encoding selection (`PLAIN`, `RLE`, `DICTIONARY`,
-// `FOR_BITPACK`, `DELTA_BITPACK`), Protobuf footer serialization, and
-// exact RowGroup ZoneMap / RuntimeFilter pruning.
+// `FOR_BITPACK`, `DELTA_BITPACK`, `DELTA_OF_DELTA`, `ALP`, `CHIMP128`),
+// Protobuf footer serialization, and exact RowGroup ZoneMap / RuntimeFilter
+// pruning.
 // =============================================================================
 
 #include "columnar/pax_codec.hpp"
@@ -1069,11 +1070,11 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
         }
 
         // Prefer `DELTA_OF_DELTA` over `DELTA_BITPACK` when it saves at least
-        // 5% (`dod_bytes <= 0.95 * delta_bytes`), and over `FOR_BITPACK`
-        // whenever strictly smaller.
+        // 5% (`dod_bytes <= 0.95 * delta_bytes`), and over `FOR_BITPACK` /
+        // `PLAIN` whenever strictly smaller.
         if (enable_ts_codecs && dod_analysis.eligible) {
           const bool beats_delta =
-              (!is_monotonic) ||
+              (int_best != PaxEncoding::DELTA_BITPACK) ||
               (dod_analysis.encoded_bytes * 100u <= delta_size * 95u);
           if (beats_delta && dod_analysis.encoded_bytes < int_best_bytes) {
             int_best = PaxEncoding::DELTA_OF_DELTA;
@@ -1102,10 +1103,15 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
         const bool chimp_ok =
             try_chimp && pax_ts::EncodeChimp128(f64_bits, &chimp_buf);
 
+        // Compare each candidate against `best_bytes` (`DICTIONARY`/`PLAIN`)
+        // first so the 10% decode-speed tie-break for vectorized `ALP` never
+        // discards a winning `CHIMP128` in favor of a losing `ALP`.
+        const bool alp_beats = alp_ok && alp_buf.size() < best_bytes;
+        const bool chimp_beats = chimp_ok && chimp_buf.size() < best_bytes;
+
         PaxEncoding fp_best = PaxEncoding::PLAIN;
         std::string* fp_buf = nullptr;
-        if (alp_ok && chimp_ok) {
-          // 10% decode-speed tie-break preference for vectorized `ALP`.
+        if (alp_beats && chimp_beats) {
           if (alp_buf.size() * 100u <= chimp_buf.size() * 110u) {
             fp_best = PaxEncoding::ALP;
             fp_buf = &alp_buf;
@@ -1113,15 +1119,15 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
             fp_best = PaxEncoding::CHIMP128;
             fp_buf = &chimp_buf;
           }
-        } else if (alp_ok) {
+        } else if (alp_beats) {
           fp_best = PaxEncoding::ALP;
           fp_buf = &alp_buf;
-        } else if (chimp_ok) {
+        } else if (chimp_beats) {
           fp_best = PaxEncoding::CHIMP128;
           fp_buf = &chimp_buf;
         }
 
-        if (fp_buf != nullptr && fp_buf->size() < best_bytes) {
+        if (fp_buf != nullptr) {
           chosen = fp_best;
           best_bytes = fp_buf->size();
           preencoded_ts_payload = std::move(*fp_buf);

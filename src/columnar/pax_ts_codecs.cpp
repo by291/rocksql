@@ -670,15 +670,13 @@ Status DecodeAlp(const uint8_t* payload, size_t avail, uint32_t non_null_count,
     return Status::Ok();
   }
 
-  // Tight vectorized unpack + two-multiply reconstruction strictly bounded to
-  // `emit_count` slots.
-  const double pow_f = kAlpPow10[f];
-  const double inv_e = kAlpInvPow10[e];
+  // Tight vectorized unpack + shared `DecodeAlpDouble` two-multiply
+  // reconstruction strictly bounded to `emit_count` slots.
   pax_detail::BitUnpackStream(
       packed_ptr, packed_bytes, emit_count, bit_width,
       [&](size_t idx, uint64_t offset) noexcept {
         const int64_t iv = static_cast<int64_t>(base_u64 + offset);
-        dst[idx] = (static_cast<double>(iv) * pow_f) * inv_e;
+        dst[idx] = DecodeAlpDouble(iv, e, f);
       });
 
   // Patch bit-exact exceptions that fall within `[0, emit_count)`.
@@ -702,7 +700,8 @@ Status DecodeAlp(const uint8_t* payload, size_t avail, uint32_t non_null_count,
 bool EncodeChimp128(std::span<const uint64_t> raw_bits,
                     std::string* out_payload) {
   const size_t n = raw_bits.size();
-  if (n < kChimp128MinRows) {
+  if (n < kChimp128MinRows ||
+      n > static_cast<size_t>(std::numeric_limits<int32_t>::max())) {
     return false;
   }
 

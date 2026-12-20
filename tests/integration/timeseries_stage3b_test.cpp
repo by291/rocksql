@@ -311,18 +311,31 @@ TEST(TimeSeriesStage3BIntegrationTest,
               std::bit_cast<uint64_t>(rep_row_rows.rows[i][1].GetFloat8()));
   }
 
-  // --- Mode 3: `TIERED` Cold Seal (`columnar_tier = 'cold'`) ----------------
+  // --- Mode 3: `TIERED` (`HOT` hot-replica + `COLD` seal) -------------------
   MustExec(sess,
            "CREATE TABLE tiered_metrics ("
            "  ts TIMESTAMPTZ NOT NULL, dev INT NOT NULL, "
            "  temp_c DOUBLE PRECISION, signal_fft DOUBLE PRECISION"
            ") PARTITION BY RANGE (ts) "
-           "WITH (columnar_mode = 'tiered', columnar_order_by = 'ts')");
+           "WITH (columnar_mode = 'tiered', columnar_hot_replica = on, "
+           "      columnar_order_by = 'ts')");
   MustExec(sess,
            "CREATE TABLE tiered_2026_06 PARTITION OF tiered_metrics "
            "FOR VALUES FROM ('2026-06-01 00:00:00+00') TO "
            "('2026-07-01 00:00:00+00')");
   MustExec(sess, "INSERT INTO tiered_metrics " + populate_sql_suffix);
+  ASSERT_TRUE(env.db->FlushColumnarReplicas().ok());
+
+  // While still `HOT` with `columnar_hot_replica = on`, encoding telemetry
+  // MUST already surface the live `ColumnarReplica` PAX segments.
+  auto stats_tiered_hot = QueryEncodingStats(sess, "tiered_2026_06");
+  ASSERT_EQ(stats_tiered_hot["ts"].size(), 1u);
+  ASSERT_EQ(stats_tiered_hot["temp_c"].size(), 1u);
+  ASSERT_EQ(stats_tiered_hot["signal_fft"].size(), 1u);
+  EXPECT_EQ(stats_tiered_hot["ts"][0].encoding, "DELTA_OF_DELTA");
+  EXPECT_EQ(stats_tiered_hot["temp_c"][0].encoding, "ALP");
+  EXPECT_EQ(stats_tiered_hot["signal_fft"][0].encoding, "CHIMP128");
+
   MustExec(sess, "ALTER TABLE tiered_2026_06 SET (columnar_tier = 'cold')");
 
   auto stats_tiered = QueryEncodingStats(sess, "tiered_2026_06");

@@ -1541,30 +1541,33 @@ void ColumnarManager::CollectPaxEncodingStats(
   }
 
   // Gather active `PaxSegmentReader` handles (strictly footer metadata; zero
-  // data-page reads).
+  // data-page reads). Authoritative PAX relations (`APPEND_ONLY` and `TIERED`
+  // `COLD` partitions) read from `PaxSegmentLedger`; `REPLICA` tables and
+  // `TIERED` `HOT` partitions with `columnar_hot_replica = on` inspect their
+  // pinned `ColumnarReplica` snapshot.
   std::vector<std::shared_ptr<PaxSegmentReader>> readers;
-  if (mode == ColumnarStorageMode::REPLICA) {
-    if (auto rep = GetReplica(table.table_id); rep != nullptr) {
-      if (auto snap = rep->PinSnapshot(); snap != nullptr) {
-        readers.reserve(snap->segments.size());
-        for (const auto& seg : snap->segments) {
-          if (seg != nullptr && seg->reader != nullptr) {
-            readers.push_back(seg->reader);
-          }
+  if (table.IsAuthoritativePax()) {
+    if (catalog_ != nullptr && catalog_->pax_segment_ledger() != nullptr &&
+        table.pax_ledger_artifact_id != 0) {
+      const std::vector<PaxLedgerEntry> active =
+          catalog_->pax_segment_ledger()->GetActiveSegments(
+              table.pax_ledger_artifact_id, visible_ts);
+      readers.reserve(active.size());
+      for (const PaxLedgerEntry& e : active) {
+        auto r_res = OpenOrGetLedgerReader(table.pax_ledger_artifact_id,
+                                           e.segment_id, e.pax_filename);
+        if (r_res.ok() && r_res.value() != nullptr) {
+          readers.push_back(std::move(r_res).value());
         }
       }
     }
-  } else if (catalog_ != nullptr && catalog_->pax_segment_ledger() != nullptr &&
-             table.pax_ledger_artifact_id != 0) {
-    const std::vector<PaxLedgerEntry> active =
-        catalog_->pax_segment_ledger()->GetActiveSegments(
-            table.pax_ledger_artifact_id, visible_ts);
-    readers.reserve(active.size());
-    for (const PaxLedgerEntry& e : active) {
-      auto r_res = OpenOrGetLedgerReader(table.pax_ledger_artifact_id,
-                                         e.segment_id, e.pax_filename);
-      if (r_res.ok() && r_res.value() != nullptr) {
-        readers.push_back(std::move(r_res).value());
+  } else if (auto rep = GetReplica(table.table_id); rep != nullptr) {
+    if (auto snap = rep->PinSnapshot(); snap != nullptr) {
+      readers.reserve(snap->segments.size());
+      for (const auto& seg : snap->segments) {
+        if (seg != nullptr && seg->reader != nullptr) {
+          readers.push_back(seg->reader);
+        }
       }
     }
   }

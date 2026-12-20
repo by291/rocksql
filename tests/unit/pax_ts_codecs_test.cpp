@@ -553,6 +553,19 @@ TEST(PaxTsCodecsTest, CorruptPayloadsAndUnknownFooterTagsFailClosed) {
     auto dec_res = DecodePaxFooter(pb_res.value());
     ASSERT_TRUE(dec_res.ok());
     EXPECT_EQ(dec_res.value(), footer);
+
+    // Unknown `PaxEncodingPb(99)` tag MUST fail closed with `DATA_CORRUPTED`.
+    // In `MiniBlockMetaPb`, `PaxEncodingPb encoding = 6` encodes as wire tag
+    // `(6 << 3) | 0 = 0x30` followed by the varint enum value (`7` for
+    // `CHIMP128`). Mutating `0x30 0x07` -> `0x30 0x63` injects tag `99`.
+    std::string bad_footer = pb_res.value();
+    const std::string needle("\x30\x07", 2);
+    const size_t pos = bad_footer.find(needle);
+    ASSERT_NE(pos, std::string::npos);
+    bad_footer[pos + 1u] = static_cast<char>(99);
+    auto bad_dec = DecodePaxFooter(bad_footer);
+    EXPECT_FALSE(bad_dec.ok());
+    EXPECT_EQ(bad_dec.status().sql_state(), SqlState::DATA_CORRUPTED);
   }
 }
 

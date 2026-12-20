@@ -2,7 +2,7 @@
 // columnar/pax_codec_internal.hpp — Private PAX Bit-Packing & Codec Primitives
 // =============================================================================
 //
-// Strictly private to `src/columnar/pax_{bitpack,encoder,decoder}.cpp`
+// Strictly private to `src/columnar/pax_{bitpack,encoder,decoder,ts_codecs}.cpp`
 // (enforced by `scripts/check_layer_deps.py` Rule 2ac). Never included by
 // `pax_codec.hpp`, upper layers, or tests.
 //
