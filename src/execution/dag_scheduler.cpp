@@ -34,8 +34,8 @@ PipelineExecutor::PipelineExecutor(
     detail::PipelineTelemetryTable* active_telemetry,
     std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
     const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
-    PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
-    PhysicalDelete* delete_sink,
+    PhysicalSink* insert_sink, PhysicalSink* update_sink,
+    PhysicalSink* delete_sink,
     std::shared_ptr<DmlReturningState> dml_returning_state)
     : telemetry_(std::move(owned_telemetry)),
       active_telemetry_(active_telemetry),
@@ -62,8 +62,8 @@ PipelineExecutor::PipelineExecutor(
     detail::PipelineTelemetryTable* active_telemetry,
     std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
     const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
-    PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
-    PhysicalDelete* delete_sink,
+    PhysicalSink* insert_sink, PhysicalSink* update_sink,
+    PhysicalSink* delete_sink,
     std::shared_ptr<DmlReturningState> dml_returning_state)
     : telemetry_(std::move(owned_telemetry)),
       active_telemetry_(active_telemetry),
@@ -499,13 +499,13 @@ std::vector<std::vector<Value>> PipelineExecutor::TakeResultRows() {
 
 uint64_t PipelineExecutor::rows_affected() const noexcept {
   if (insert_sink_ != nullptr) {
-    return insert_sink_->rows_inserted();
+    return insert_sink_->RowsAffected();
   }
   if (update_sink_ != nullptr) {
-    return update_sink_->rows_updated();
+    return update_sink_->RowsAffected();
   }
   if (delete_sink_ != nullptr) {
-    return delete_sink_->rows_deleted();
+    return delete_sink_->RowsAffected();
   }
   if (dml_returning_state_ != nullptr) {
     return dml_returning_state_->rows_affected;

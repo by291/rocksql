@@ -565,6 +565,21 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
     case PhysicalPlanKind::UNION:
       return std::vector<ColumnStatSource>(node.schema.size());
 
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& pa = static_cast<const PhysicalPartitionAppendNode&>(node);
+      if (pa.parent_table == nullptr) {
+        return std::vector<ColumnStatSource>(node.schema.size());
+      }
+      auto srcs = BuildScanColumnSources(*pa.parent_table,
+                                         pa.projected_col_indices, catalog);
+      const uint64_t scan_id = ++(*next_scan_id);
+      for (ColumnStatSource& s : srcs) {
+        s.scan_instance_id = scan_id;
+      }
+      srcs.resize(node.schema.size());
+      return srcs;
+    }
+
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(node);
       return EstimateTableFuncProperties(tf.func, tf.args, tf.schema)
@@ -1437,6 +1452,11 @@ CostEstimate CostModel::EstimatePhysicalNode(
                            s.children[1]->estimated_cost + (lr + rr) * 1.5;
       return CostEstimate{est_rows, total, total};
     }
+
+    case PhysicalPlanKind::PARTITION_APPEND:
+      return EstimatePartitionAppendCost(
+          static_cast<const PhysicalPartitionAppendNode&>(node), logical_props,
+          ctx.config.max_parallel_workers);
 
     case PhysicalPlanKind::UNION: {
       double total_rows = 0.0;
@@ -2403,6 +2423,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::SET_OP:
     case PhysicalPlanKind::UNION:
+    case PhysicalPlanKind::PARTITION_APPEND:
     case PhysicalPlanKind::MERGE_JOIN:
     case PhysicalPlanKind::ASOF_JOIN:
     case PhysicalPlanKind::NESTED_LOOP_JOIN:

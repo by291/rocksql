@@ -35,6 +35,13 @@ namespace rocksql {
 // Schema & Row-Width Descriptors
 // -----------------------------------------------------------------------------
 
+// Synthetic projected column index carrying the concrete child partition's
+// `table_id` (`TypeId::INT4`) through scans, filters, and joins into parent
+// `UPDATE`, `DELETE`, and `SELECT ... FOR UPDATE / FOR SHARE` operators.
+// Distinct from every valid physical column index and from `UINT32_MAX`
+// (unset sentinel). Strictly lives in `plan/plan_types.hpp` (Rule 2v).
+inline constexpr uint32_t kPartitionTableIdColIdx = UINT32_MAX - 1u;
+
 // Output column descriptor shared across LogicalPlan, PhysicalPlan, and
 // QueryResult schemas.
 struct ColumnSchema {
@@ -162,6 +169,10 @@ struct RowLockPlanTarget {
   std::vector<uint32_t> pk_col_positions;
   RowLockMode mode = RowLockMode::EXCLUSIVE;
   LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+  // Physical slot in the child `DataChunk` carrying the concrete child
+  // partition's `table_id` (`INT4`) when `table->IsPartitionedParent()`, or
+  // `UINT32_MAX` for non-partitioned / single-child tables.
+  uint32_t partition_id_col_slot = UINT32_MAX;
 };
 
 // Pre-populated cost parameters snapshotted from `OptimizerContext::config.cost`

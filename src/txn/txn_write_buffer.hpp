@@ -57,6 +57,16 @@
 
 namespace rocksql {
 
+// Classification of a logical key inside the active uncommitted statement
+// buffer (`stmt_mem_` / `stmt_spill_`), allowing cross-partition DML and
+// `ON CONFLICT` inserts to distinguish a freshly vacated `DELETE` tombstone
+// from a live intra-statement `PUT`.
+enum class PendingWriteKind : uint8_t {
+  NONE = 0,
+  PUT = 1,
+  DELETE = 2,
+};
+
 // Distinguishes pure inserts (which enforce uniqueness against concurrent
 // writers, raising 23505) from updates/deletes (which enforce First-Committer-Wins
 // snapshot serialization, raising 40001).
@@ -296,6 +306,12 @@ class TxnWriteBuffer {
   // Returns true iff `logical_key` has already been buffered in the active
   // statement tier (`stmt_mem_` or `stmt_spill_`).
   [[nodiscard]] Result<bool> HasPendingStatementWrite(
+      std::string_view logical_key) const;
+
+  // Returns the exact pending mutation kind (`NONE`, `PUT`, or `DELETE`) for
+  // `logical_key` in the active statement tier (`stmt_mem_` overlaid on
+  // `stmt_spill_`).
+  [[nodiscard]] Result<PendingWriteKind> GetPendingStatementWriteState(
       std::string_view logical_key) const;
 
   // Returns true iff any mutation is staged in `stmt_mem_` or `stmt_spill_`.

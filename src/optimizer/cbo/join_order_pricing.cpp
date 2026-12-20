@@ -1419,3 +1419,69 @@ void HypergraphDpSolver::TryJoinSubsets(NodeSet s1, NodeSet s2) {
 }
 
 }  // namespace rocksql::join_order_detail
+
+namespace rocksql::cost_detail {
+
+CostEstimate EstimatePartitionAppendCost(
+    const PhysicalPartitionAppendNode& pa,
+    const LogicalProperties* logical_props,
+    uint32_t max_parallel_workers) noexcept {
+  double total_rows = 0.0;
+  double total_cost = 0.0;
+  double first_startup = 0.0;
+  bool saw_child = false;
+  for (const auto& ch : pa.children) {
+    if (ch == nullptr) {
+      continue;
+    }
+    if (!saw_child) {
+      first_startup = ch->estimated_startup_cost;
+      saw_child = true;
+    }
+    total_rows += ch->estimated_rows;
+    total_cost += ch->estimated_cost;
+  }
+
+  // Discount generic cached `WHERE part_key = $1` plans whose equality dynamic
+  // prune clauses cover all partition keys (~1 active partition at runtime).
+  if (!pa.dynamic_prune_clauses.empty() && pa.parent_table != nullptr &&
+      pa.parent_table->partition_spec.has_value() && pa.children.size() > 1) {
+    const size_t arity = pa.parent_table->partition_spec->key_col_ids.size();
+    size_t mask = 0;
+    for (const DynamicPruneClause& c : pa.dynamic_prune_clauses) {
+      if (!c.is_null_test && !c.is_in_list && c.op == BinaryOp::EQ &&
+          c.part_key_ordinal < 64u) {
+        mask |= (size_t{1} << c.part_key_ordinal);
+      }
+    }
+    if (arity > 0 && arity < 64u &&
+        (mask & ((size_t{1} << arity) - 1u)) == ((size_t{1} << arity) - 1u)) {
+      const double inv_k = 1.0 / static_cast<double>(pa.children.size());
+      total_rows = std::max(1.0, total_rows * inv_k);
+      total_cost = std::max(first_startup, total_cost * inv_k);
+    }
+  }
+
+  if (pa.row_limit_hint > 0 &&
+      total_rows > static_cast<double>(pa.row_limit_hint)) {
+    const double frac =
+        static_cast<double>(pa.row_limit_hint) / std::max(1.0, total_rows);
+    total_rows = static_cast<double>(pa.row_limit_hint);
+    total_cost =
+        first_startup + std::max(0.0, total_cost - first_startup) * frac;
+  }
+
+  if (!pa.preserve_order && pa.children.size() > 1 &&
+      max_parallel_workers > 1) {
+    const double dop = static_cast<double>(
+        std::min<size_t>(max_parallel_workers, pa.children.size()));
+    total_cost = first_startup + std::max(0.0, total_cost - first_startup) /
+                                     (1.0 + 0.65 * (dop - 1.0));
+  }
+
+  const double out_rows =
+      (logical_props != nullptr) ? logical_props->estimated_rows : total_rows;
+  return CostEstimate{out_rows, total_cost + total_rows * 0.02, first_startup};
+}
+
+}  // namespace rocksql::cost_detail

@@ -68,6 +68,46 @@ inline void HashMix(uint64_t& h, uint64_t v) noexcept {
 // eliminating per-execution Bind + Optimizer overhead (notably for
 // parameterized `LIMIT $1` queries where the generic 10% fetch estimate
 // exceeds a small constant custom limit).
+// Expands any partitioned parent table in `tables` to also include every
+// concrete child partition `TableCatalogEntry` from `cat`. Used across
+// `PlanCacheManager` so child-local DDL (`CREATE INDEX ON child`,
+// `SET (columnar_replica = on)`, `TRUNCATE child`), `ANALYZE child`, and
+// snapshot visibility checks (`AnyMetadataHiddenBySnapshot`,
+// `CollectTablesMaxMetaCommitTs`) stay strictly consistent with cached plans
+// targeting a partitioned parent.
+std::vector<std::shared_ptr<const TableCatalogEntry>>
+ExpandPartitionedBoundTables(
+    std::vector<std::shared_ptr<const TableCatalogEntry>> tables,
+    const CatalogView& cat) {
+  if (!cat) {
+    return tables;
+  }
+  ankerl::unordered_dense::set<uint32_t> seen;
+  seen.reserve(tables.size());
+  for (const auto& t : tables) {
+    if (t != nullptr) {
+      seen.insert(t->table_id);
+    }
+  }
+  const size_t initial_count = tables.size();
+  for (size_t i = 0; i < initial_count; ++i) {
+    const auto& tbl = tables[i];
+    if (tbl == nullptr || !tbl->IsPartitionedParent()) {
+      continue;
+    }
+    for (uint32_t cid : cat.GetChildPartitionIds(tbl->table_id)) {
+      if (!seen.insert(cid).second) {
+        continue;
+      }
+      if (auto c_res = cat.GetTableById(cid);
+          c_res.ok() && c_res.value() != nullptr) {
+        tables.push_back(c_res.value());
+      }
+    }
+  }
+  return tables;
+}
+
 uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
   uint64_t h = 14695981039346656037ULL;
   HashMix(h, static_cast<uint64_t>(node.kind));
@@ -202,6 +242,19 @@ uint64_t ComputePhysicalPlanShapeHash(const PhysicalPlanNode& node) {
     case PhysicalPlanKind::VALUES: {
       const auto& v = static_cast<const PhysicalValuesNode&>(node);
       HashMix(h, static_cast<uint64_t>(v.rows.size()));
+      break;
+    }
+
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& pa = static_cast<const PhysicalPartitionAppendNode&>(node);
+      HashMix(h, (pa.parent_table != nullptr) ? pa.parent_table->table_id : 0u);
+      HashMix(h, pa.preserve_order ? 1u : 0u);
+      HashMix(h, static_cast<uint64_t>(pa.projected_col_indices.size()));
+      HashMix(h, static_cast<uint64_t>(pa.dynamic_prune_clauses.size()));
+      HashMix(h, static_cast<uint64_t>(pa.rf_probes.size()));
+      for (uint32_t cid : pa.child_table_ids) {
+        HashMix(h, cid);
+      }
       break;
     }
 
@@ -1124,7 +1177,8 @@ PlanDependencySet PlanCacheManager::BuildPlanDependencySet(
   collector.WalkStatement(stmt);
 
   if (bound != nullptr) {
-    const auto bound_tables = CollectBoundStatementTables(*bound);
+    const auto bound_tables =
+        ExpandPartitionedBoundTables(CollectBoundStatementTables(*bound), cat);
     for (const auto& tbl : bound_tables) {
       if (tbl != nullptr && tbl->schema_name != Catalog::kPgCatalogSchema) {
         collector.AddTableId(tbl->table_id);
@@ -1608,7 +1662,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       return seq_mdl_st;
     }
 
-    const auto bound_tables = CollectBoundStatementTables(bound);
+    const auto bound_tables =
+        ExpandPartitionedBoundTables(CollectBoundStatementTables(bound), cat_view);
     const bool any_hidden =
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
@@ -1673,7 +1728,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     // parameter substitution & constant folding so tables eliminated by
     // dead-branch folding during warmup still trigger invalidation on DDL or
     // `ANALYZE`.
-    const auto bound_tables = CollectBoundStatementTables(*bound);
+    const auto bound_tables =
+        ExpandPartitionedBoundTables(CollectBoundStatementTables(*bound), cat_view);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
     PlanDependencySet deps =
         BuildPlanDependencySet(stmt, bound.get(), cat_view);
@@ -1776,7 +1832,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       return seq_mdl_st;
     }
 
-    const auto bound_tables = CollectBoundStatementTables(*bound);
+    const auto bound_tables =
+        ExpandPartitionedBoundTables(CollectBoundStatementTables(*bound), cat_view);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
     const bool any_hidden =
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
@@ -1957,7 +2014,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
         }
         first_bound = std::move(bound_res).value();
       }
-      const auto bound_tables = CollectBoundStatementTables(*first_bound);
+      const auto bound_tables = ExpandPartitionedBoundTables(
+          CollectBoundStatementTables(*first_bound), cat_view);
       auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
       const bool any_hidden =
           AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());

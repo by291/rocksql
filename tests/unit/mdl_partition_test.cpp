@@ -404,5 +404,61 @@ TEST_F(MdlPartitionTest,
   EXPECT_EQ(peer_st.sql_state(), SqlState::LOCK_NOT_AVAILABLE);
 }
 
+TEST_F(MdlPartitionTest, AnalyzeAndExplainDmlExpandChildPartitionsAndPendingState) {
+  // 1. `ANALYZE orders` expands `SHARE_UPDATE_EXCLUSIVE` to every child.
+  {
+    auto locked = AcquireAndRelease("ANALYZE orders", 301);
+    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+              RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p1"),
+        RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_def"),
+        RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+  }
+
+  // 2. `EXPLAIN ANALYZE INSERT/UPDATE/DELETE orders` unwraps to expand
+  //    `ROW_EXCLUSIVE` to every child and `ACCESS_SHARE` to parent FK target.
+  {
+    auto locked = AcquireAndRelease(
+        "EXPLAIN ANALYZE INSERT INTO orders VALUES (10, 1, 'x')", 302);
+    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+              RowLockMode::ROW_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p1"),
+        RowLockMode::ROW_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_def"),
+        RowLockMode::ROW_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "accounts"),
+        RowLockMode::ACCESS_SHARE);
+  }
+
+  // 3. `Transaction::GetPendingStatementWriteState` distinguishes `NONE`,
+  //    `PUT`, and `DELETE` tombstones cleanly.
+  {
+    auto txn = txn_mgr_->Begin(IsolationLevel::READ_COMMITTED);
+    const std::vector<Value> pk_vals = {Value::MakeInt4(7)};
+    const std::string key = KeyCodec::EncodeTableLogicalKey(1u, pk_vals);
+    auto s0 = txn->GetPendingStatementWriteState(key);
+    ASSERT_TRUE(s0.ok());
+    EXPECT_EQ(s0.value(), PendingWriteKind::NONE);
+
+    ASSERT_TRUE(txn->BufferPut(key, "val", WriteIntent::INSERT).ok());
+    auto s1 = txn->GetPendingStatementWriteState(key);
+    ASSERT_TRUE(s1.ok());
+    EXPECT_EQ(s1.value(), PendingWriteKind::PUT);
+
+    ASSERT_TRUE(txn->BufferDelete(key).ok());
+    auto s2 = txn->GetPendingStatementWriteState(key);
+    ASSERT_TRUE(s2.ok());
+    EXPECT_EQ(s2.value(), PendingWriteKind::DELETE);
+
+    txn_mgr_->Abort(txn.get());
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

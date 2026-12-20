@@ -19,9 +19,11 @@
 // =============================================================================
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
@@ -29,6 +31,7 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
+#include "common/base/status.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/value.hpp"
@@ -238,6 +241,17 @@ struct QueryState {
   std::shared_ptr<GraphQueryProvider> graph_provider;
 };
 
+// Narrow runtime callbacks injected by `Server` / `Session` so execution
+// operators can invoke server-layer lifecycle hooks (such as Stage 1C
+// on-demand auto-interval partition creation) without violating the
+// `execution -> server/ddl` compile firewall.
+struct ExecCallbacks {
+  // Optional Stage 1C hook: resolves or creates an auto-interval child
+  // partition for `(parent_table_id, key_values)`. Null in Stage 1B.
+  std::function<Result<uint32_t>(uint32_t, std::span<const Value>)>
+      ensure_auto_partition;
+};
+
 // Per-execution runtime state threaded into `PipelineBuilder`, physical
 // operators, and `ExpressionExecutor::{Evaluate, Select}`.
 //
@@ -250,6 +264,7 @@ struct ExecContext {
   EngineServices services;
   QueryConfig config;
   QueryState state;
+  ExecCallbacks callbacks;
 
   // Concise factory for parameterized unit tests.
   [[nodiscard]] static ExecContext WithParams(

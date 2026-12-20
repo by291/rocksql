@@ -93,6 +93,13 @@ void ScanPlanRegistryNeedsRec(const PhysicalPlanNode* node,
       }
       break;
     }
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& pa = static_cast<const PhysicalPartitionAppendNode&>(*node);
+      if (!pa.rf_probes.empty()) {
+        needs->runtime_filters = true;
+      }
+      break;
+    }
     case PhysicalPlanKind::TABLE_FUNC: {
       const auto& tf = static_cast<const PhysicalTableFuncNode&>(*node);
       if (tf.func != nullptr && IsGraphQueryBuiltinName(tf.func->name)) {
@@ -304,9 +311,9 @@ struct RootPipelineComponents {
   std::unique_ptr<PhysicalSink> sink;
   const PhysicalPlanNode* sink_plan = nullptr;
   QueryResultSink* result_sink = nullptr;
-  PhysicalInsert* insert_sink = nullptr;
-  PhysicalUpdate* update_sink = nullptr;
-  PhysicalDelete* delete_sink = nullptr;
+  PhysicalSink* insert_sink = nullptr;
+  PhysicalSink* update_sink = nullptr;
+  PhysicalSink* delete_sink = nullptr;
   std::shared_ptr<DmlReturningState> dml_returning_state;
   std::vector<Pipeline::EmptyBuildGuard> empty_build_guards;
   std::vector<size_t> root_deps;
@@ -631,6 +638,11 @@ Result<LoweredChain> BuildPipelineChain(const PhysicalPlanNode& node,
     case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::DISTINCT:
       return LowerAnalyticsNode(node, ctx);
+
+    case PhysicalPlanKind::PARTITION_APPEND:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "PhysicalPartitionAppend lowering is pending Task 4");
 
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::SET_OP:

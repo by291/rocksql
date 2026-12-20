@@ -204,14 +204,18 @@ void AppendTableOwnedResourcesMdl(const CatalogView& cat,
 // remaining compatible with `SHARE_UPDATE_EXCLUSIVE` sibling topology DDL) and
 // parent reads cover every child partition in `ACCESS_SHARE`.
 void ExpandPartitionReadClosure(const CatalogView& cat,
-                                std::vector<MdlLockTarget>* targets) {
+                                std::vector<MdlLockTarget>* targets,
+                                bool expand_analyze_sue = false) {
   const size_t initial_size = targets->size();
   for (size_t i = 0; i < initial_size; ++i) {
     const MdlLockTarget t = (*targets)[i];
     if (t.domain != MdlObjectDomain::TABLE || t.name.empty()) {
       continue;
     }
-    if (t.mode != RowLockMode::ACCESS_SHARE && t.mode != RowLockMode::SHARE) {
+    const bool is_analyze_sue =
+        expand_analyze_sue && t.mode == RowLockMode::SHARE_UPDATE_EXCLUSIVE;
+    if (t.mode != RowLockMode::ACCESS_SHARE && t.mode != RowLockMode::SHARE &&
+        !is_analyze_sue) {
       continue;
     }
 
@@ -238,13 +242,19 @@ void ExpandPartitionReadClosure(const CatalogView& cat,
                               MdlObjectDomain::TABLE);
       }
     } else if (tbl.IsPartitionedParent()) {
+      // `ANALYZE parent` takes `SHARE_UPDATE_EXCLUSIVE` on parent and must
+      // propagate `SHARE_UPDATE_EXCLUSIVE` to every concrete child partition;
+      // plain reads propagate `ACCESS_SHARE`.
+      const RowLockMode child_mode =
+          (t.mode == RowLockMode::SHARE_UPDATE_EXCLUSIVE)
+              ? RowLockMode::SHARE_UPDATE_EXCLUSIVE
+              : RowLockMode::ACCESS_SHARE;
       for (uint32_t cid : cat.GetChildPartitionIds(tbl.table_id)) {
         if (auto c_res = cat.GetTableById(cid);
             c_res.ok() && c_res.value() != nullptr) {
           targets->emplace_back(LockResourceKind::RELATION,
                                 c_res.value()->schema_name,
-                                c_res.value()->table_name,
-                                RowLockMode::ACCESS_SHARE,
+                                c_res.value()->table_name, child_mode,
                                 MdlObjectDomain::TABLE);
         }
       }
@@ -712,6 +722,17 @@ Status MetadataLockPlanner::AcquireStatementMdl(
     uint64_t owner_id, const ast::Statement& stmt, const MdlExecContext& ctx,
     bool force_share, std::vector<MdlLockTarget>* out_locked,
     uint64_t* out_verified_ddl_epoch) const {
+  // Unwrap `EXPLAIN [ANALYZE] <inner>` so `EXPLAIN [ANALYZE]` over DML,
+  // `COPY`, or `ANALYZE` targeting a partitioned parent runs the exact same
+  // parent->child partition & FK MDL closure expansion as executing `<inner>`
+  // directly.
+  if (stmt.kind == ast::StmtKind::EXPLAIN) {
+    const auto& exp = static_cast<const ast::ExplainStmt&>(stmt);
+    if (exp.inner != nullptr) {
+      return AcquireStatementMdl(owner_id, *exp.inner, ctx, force_share,
+                                 out_locked, out_verified_ddl_epoch);
+    }
+  }
   // Shared transitive closure helper: given initial composite `type_id`s, adds
   // `dep_mode` MDL targets for all dependent composite types (transitively) and
   // all dependent views (transitively via `ExpandDependentViewsClosure`).
@@ -1561,6 +1582,17 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               std::vector<uint32_t> queue;
               visited.insert(root_res.value()->table_id);
               queue.push_back(root_res.value()->table_id);
+              // Seed all concrete child partitions into the FK BFS queue so
+              // child-local outgoing/incoming FKs (e.g., from `ATTACH
+              // PARTITION`) are locked alongside parent FKs.
+              if (root_tbl.IsPartitionedParent()) {
+                for (uint32_t cid :
+                     cat.GetChildPartitionIds(root_tbl.table_id)) {
+                  if (visited.insert(cid).second) {
+                    queue.push_back(cid);
+                  }
+                }
+              }
 
               for (size_t qi = 0; qi < queue.size(); ++qi) {
                 auto tbl_res = cat.GetTableById(queue[qi]);
@@ -1629,7 +1661,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
           [&](const CatalogView& cat) {
             std::vector<MdlLockTarget> targets = ExtractMdlTargets(stmt, cat);
             ExpandViewReadClosure(cat, &targets);
-            ExpandPartitionReadClosure(cat, &targets);
+            ExpandPartitionReadClosure(
+                cat, &targets,
+                /*expand_analyze_sue=*/stmt.kind == ast::StmtKind::ANALYZE);
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
           },

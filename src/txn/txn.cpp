@@ -192,6 +192,11 @@ Result<bool> Transaction::HasPendingStatementWrite(
   return write_buffer_.HasPendingStatementWrite(logical_key);
 }
 
+Result<PendingWriteKind> Transaction::GetPendingStatementWriteState(
+    std::string_view logical_key) const {
+  return write_buffer_.GetPendingStatementWriteState(logical_key);
+}
+
 void Transaction::Savepoint(std::string name) {
   write_buffer_.Savepoint(std::move(name));
   ddl_journal_.PushSavepoint();

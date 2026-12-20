@@ -244,6 +244,11 @@ class Transaction {
   [[nodiscard]] Result<bool> HasPendingStatementWrite(
       std::string_view logical_key) const;
 
+  // Returns whether `logical_key` currently has a pending `PUT`, a pending
+  // `DELETE` tombstone, or `NONE` in the active statement write set.
+  [[nodiscard]] Result<PendingWriteKind> GetPendingStatementWriteState(
+      std::string_view logical_key) const;
+
   // Returns the number of distinct logical keys currently buffered across
   // completed statements in this transaction (excluding rolled-back savepoints).
   [[nodiscard]] size_t write_count() const noexcept {

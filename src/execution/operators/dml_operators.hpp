@@ -178,6 +178,9 @@ class PhysicalInsert final : public PhysicalSink {
   [[nodiscard]] uint64_t rows_inserted() const noexcept {
     return rows_inserted_;
   }
+  [[nodiscard]] uint64_t RowsAffected() const noexcept override {
+    return rows_inserted_;
+  }
 
  private:
   [[nodiscard]] Result<bool> KeyExistsForInsertCheck(
@@ -256,6 +259,9 @@ class PhysicalUpdate final : public PhysicalSink {
   [[nodiscard]] Status Finalize() override;
 
   [[nodiscard]] uint64_t rows_updated() const noexcept { return rows_updated_; }
+  [[nodiscard]] uint64_t RowsAffected() const noexcept override {
+    return rows_updated_;
+  }
 
  private:
   struct UpdatePlanBuffer;
@@ -364,6 +370,9 @@ class PhysicalDelete final : public PhysicalSink {
   [[nodiscard]] Status Finalize() override;
 
   [[nodiscard]] uint64_t rows_deleted() const noexcept { return rows_deleted_; }
+  [[nodiscard]] uint64_t RowsAffected() const noexcept override {
+    return rows_deleted_;
+  }
 
  private:
   std::shared_ptr<const TableCatalogEntry> table_;

@@ -116,6 +116,11 @@ struct OperatorTelemetry {
   uint64_t spatial_prepared_hits = 0;
   bool spatial_fallback_exact = false;
 
+  // Declarative partition pruning telemetry (`PhysicalPartitionAppendNode`).
+  uint32_t partitions_total = 0;
+  uint32_t partitions_pruned_static = 0;
+  uint32_t partitions_pruned_dynamic = 0;
+
   // Generic operator-specific note emitted in `EXPLAIN (ANALYZE, BUFFERS)`
   // (e.g., table-valued function counters via `TableFuncState::FormatTelemetry`).
   std::string custom_note;
@@ -136,6 +141,7 @@ enum class PhysicalPlanKind {
   JSON_TABLE,
   VALUES,
   UNION,
+  PARTITION_APPEND,
   SET_OP,
   CTE_ANCHOR,
   CTE_SCAN,
@@ -800,6 +806,62 @@ struct PhysicalUnionNode : PhysicalPlanNode {
     children.push_back(std::move(left));
     children.push_back(std::move(right));
   }
+};
+
+// Compact, binder-free predicate descriptor evaluated once at `Open()` time
+// inside `PhysicalPartitionAppendSource` for execution-time dynamic partition
+// pruning on parameterized (`$1..$n`) generic cached plans.
+struct DynamicPruneClause {
+  uint32_t part_key_ordinal = 0;  // 0 .. key_arity - 1
+  BinaryOp op = BinaryOp::EQ;     // EQ, LT, LE, GT, GE
+  bool is_null_test = false;
+  bool is_in_list = false;
+  std::vector<std::unique_ptr<PhysicalExpr>> rhs_exprs;
+};
+
+// N-way streaming parallel partition append operator over `K >= 2` surviving
+// child partition subplans of `parent_table`.
+//
+// Each child `children[i]` retains its own independent physical access path
+// (`ROW_ROCKSDB`, `COLUMNAR_PAX`, child B-Tree/GIN/sidecar index scan, or
+// future Stage 2B/2C `TieredScanSession`/`AppendOnlyScanSession`), while
+// `PhysicalPartitionAppendNode` carries init-time `$1..$n` dynamic pruning
+// clauses and `HashJoin` `RuntimeFilterProbeSpec`s so non-matching child
+// branches are skipped completely before opening.
+struct PhysicalPartitionAppendNode : PhysicalPlanNode {
+  std::shared_ptr<const TableCatalogEntry> parent_table;
+  // Parent column ordinals projected at each output slot of `schema` (may
+  // include `kPartitionTableIdColIdx` for parent `UPDATE`/`DELETE`/`LOCK_ROWS`).
+  std::vector<uint32_t> projected_col_indices;
+  // 1:1 aligned with `children[i]`: concrete child partition `table_id`.
+  std::vector<uint32_t> child_table_ids;
+  // Partition counts before/after static compile-time pruning (for EXPLAIN).
+  uint32_t total_partition_count = 0;
+  uint32_t statically_pruned_count = 0;
+
+  // Execution-time dynamic pruning metadata:
+  //   1. Parameterized (`$1..$n`) clauses evaluated once at `Open()`.
+  std::vector<DynamicPruneClause> dynamic_prune_clauses;
+  //   2. Join Runtime Filter probes targeting `parent_table`'s partition keys
+  //      (shared `filter_id` also pushed down onto eligible child scans).
+  std::vector<RuntimeFilterProbeSpec> rf_probes;
+  // Maps `rf_probes[j]` -> `parent_table`'s partition key ordinal (or
+  // `UINT32_MAX` when composite/non-key).
+  std::vector<uint32_t> rf_probe_part_key_ordinals;
+
+  // True when upstream requires strict branch order (serial ordered concat
+  // across strictly disjoint sorted `RANGE` partitions).
+  bool preserve_order = false;
+  // Optional pushed `LIMIT + OFFSET` cap for early termination across branches.
+  uint64_t row_limit_hint = 0;
+
+  PhysicalPartitionAppendNode(std::shared_ptr<const TableCatalogEntry> parent,
+                              std::vector<uint32_t> proj_cols,
+                              std::vector<ColumnSchema> out_schema)
+      : PhysicalPlanNode(PhysicalPlanKind::PARTITION_APPEND,
+                         std::move(out_schema)),
+        parent_table(std::move(parent)),
+        projected_col_indices(std::move(proj_cols)) {}
 };
 
 // Spillable hash-based binary set operation (`INTERSECT`, `INTERSECT ALL`,
@@ -1527,6 +1589,10 @@ struct PhysicalUpdateNode : PhysicalPlanNode {
   // verbatim and validates `NOT NULL` against `old_raw_row` instead of the
   // scan's placeholder `NULL`.
   std::vector<uint8_t> skip_detoast_columns;
+  // Physical slot in the input `DataChunk` carrying the concrete child
+  // partition's `table_id` (`INT4`) when `table->IsPartitionedParent()`, or
+  // `UINT32_MAX` for non-partitioned / single-child tables.
+  uint32_t partition_id_col_slot = UINT32_MAX;
 
   PhysicalUpdateNode(
       std::shared_ptr<const TableCatalogEntry> tbl,
@@ -1570,6 +1636,10 @@ struct PhysicalDeleteNode : PhysicalPlanNode {
   std::vector<uint32_t> extra_returning_col_slots;
   std::vector<CompiledInlineIndex> inline_indexes;
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs;
+  // Physical slot in the input `DataChunk` carrying the concrete child
+  // partition's `table_id` (`INT4`) when `table->IsPartitionedParent()`, or
+  // `UINT32_MAX` for non-partitioned / single-child tables.
+  uint32_t partition_id_col_slot = UINT32_MAX;
 
   PhysicalDeleteNode(
       std::shared_ptr<const TableCatalogEntry> tbl,
@@ -1632,6 +1702,16 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
     case PhysicalPlanKind::DISTINCT:
     case PhysicalPlanKind::SORTED_DISTINCT:
       return;
+
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& pa = static_cast<const PhysicalPartitionAppendNode&>(node);
+      for (const DynamicPruneClause& clause : pa.dynamic_prune_clauses) {
+        for (const auto& rhs : clause.rhs_exprs) {
+          visit(rhs.get());
+        }
+      }
+      return;
+    }
 
     case PhysicalPlanKind::INSERT: {
       const auto& ins = static_cast<const PhysicalInsertNode&>(node);

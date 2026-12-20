@@ -348,6 +348,11 @@ class PhysicalSink {
   // Flushes/finalizes sink state after the pipeline finishes draining.
   [[nodiscard]] virtual Status Finalize() = 0;
 
+  // Returns the number of rows inserted/updated/deleted for DML sinks (0 for
+  // query/build/materializing sinks). Allows `PipelineExecutor::rows_affected()`
+  // to work uniformly across single-table and partitioned DML sinks.
+  [[nodiscard]] virtual uint64_t RowsAffected() const noexcept { return 0; }
+
   // --- Native Parallel Sink Lifecycle ---------------------------
 
   [[nodiscard]] virtual bool SupportsParallel() const noexcept { return false; }

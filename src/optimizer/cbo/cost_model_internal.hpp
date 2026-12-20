@@ -67,4 +67,12 @@ namespace rocksql::cost_detail {
     const CostEstimate& child_est, const PhysicalExpr* limit_expr,
     const PhysicalExpr* offset_expr) noexcept;
 
+// Estimates row count and execution cost for `PhysicalPartitionAppendNode`
+// (including `$1` equality dynamic-pruning discount, `LIMIT` hint scaling, and
+// parallel multi-partition DOP discount).
+[[nodiscard]] CostEstimate EstimatePartitionAppendCost(
+    const PhysicalPartitionAppendNode& pa,
+    const LogicalProperties* logical_props,
+    uint32_t max_parallel_workers) noexcept;
+
 }  // namespace rocksql::cost_detail

@@ -142,9 +142,9 @@ size_t AppendPipelineStage(LowerChainContext& ctx,
 // eliminate interior vs root lowering duplication:
 struct DmlSinkBuildResult {
   std::unique_ptr<PhysicalSink> sink;
-  PhysicalInsert* insert_sink = nullptr;
-  PhysicalUpdate* update_sink = nullptr;
-  PhysicalDelete* delete_sink = nullptr;
+  PhysicalSink* insert_sink = nullptr;
+  PhysicalSink* update_sink = nullptr;
+  PhysicalSink* delete_sink = nullptr;
   std::shared_ptr<DmlReturningState> returning_state;
 };
 

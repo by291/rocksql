@@ -323,8 +323,8 @@ class PipelineExecutor {
       detail::PipelineTelemetryTable* active_telemetry,
       std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
       const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
-      PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
-      PhysicalDelete* delete_sink,
+      PhysicalSink* insert_sink, PhysicalSink* update_sink,
+      PhysicalSink* delete_sink,
       std::shared_ptr<DmlReturningState> dml_returning_state = nullptr);
 
   PipelineExecutor(
@@ -333,8 +333,8 @@ class PipelineExecutor {
       detail::PipelineTelemetryTable* active_telemetry,
       std::shared_ptr<ExecContext> exec_ctx, PhysicalPlanKind root_kind,
       const PhysicalPlanNode* root_plan_node, QueryResultSink* result_sink,
-      PhysicalInsert* insert_sink, PhysicalUpdate* update_sink,
-      PhysicalDelete* delete_sink,
+      PhysicalSink* insert_sink, PhysicalSink* update_sink,
+      PhysicalSink* delete_sink,
       std::shared_ptr<DmlReturningState> dml_returning_state = nullptr);
 
   PipelineExecutor(const PipelineExecutor&) = delete;
@@ -431,9 +431,9 @@ class PipelineExecutor {
   PhysicalPlanKind root_kind_;
   const PhysicalPlanNode* root_plan_node_ = nullptr;
   QueryResultSink* result_sink_ = nullptr;
-  PhysicalInsert* insert_sink_ = nullptr;
-  PhysicalUpdate* update_sink_ = nullptr;
-  PhysicalDelete* delete_sink_ = nullptr;
+  PhysicalSink* insert_sink_ = nullptr;
+  PhysicalSink* update_sink_ = nullptr;
+  PhysicalSink* delete_sink_ = nullptr;
   std::shared_ptr<DmlReturningState> dml_returning_state_;
   bool executed_ = false;
   bool dependencies_executed_ = false;

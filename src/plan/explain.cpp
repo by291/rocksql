@@ -1700,6 +1700,35 @@ std::string FormatNodeLine(
     case PhysicalPlanKind::UNION:
       return "Append";
 
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& pa = static_cast<const PhysicalPartitionAppendNode&>(node);
+      const std::string_view tbl =
+          pa.parent_table ? std::string_view(pa.parent_table->table_name)
+                          : std::string_view("<unknown>");
+      std::string out = fmt::format(
+          "PartitionAppend on {} (partitions={}/{}, pruned_static={}", tbl,
+          pa.children.size(), pa.total_partition_count,
+          pa.statically_pruned_count);
+      if (pa.preserve_order) {
+        out += ", ordered=true";
+      }
+      if (!pa.dynamic_prune_clauses.empty()) {
+        fmt::format_to(std::back_inserter(out), ", dynamic_prune_clauses={}",
+                       pa.dynamic_prune_clauses.size());
+      }
+      if (!pa.rf_probes.empty()) {
+        std::vector<std::string> rf_items;
+        rf_items.reserve(pa.rf_probes.size());
+        for (const RuntimeFilterProbeSpec& rf : pa.rf_probes) {
+          rf_items.push_back(fmt::format("#{}", rf.filter_id));
+        }
+        fmt::format_to(std::back_inserter(out), ", rf=[{}]",
+                       fmt::join(rf_items, ", "));
+      }
+      out.push_back(')');
+      return out;
+    }
+
     case PhysicalPlanKind::SET_OP: {
       const auto& s = static_cast<const PhysicalSetOpNode&>(node);
       switch (s.op) {
@@ -2047,6 +2076,13 @@ void AppendPlanLines(
     }
     if (!never_executed && tel->rf_filtered_rows > 0) {
       fmt::format_to(out, " (rf_filtered={})", tel->rf_filtered_rows);
+    }
+    if (!never_executed && node.kind == PhysicalPlanKind::PARTITION_APPEND &&
+        tel->partitions_total > 0) {
+      fmt::format_to(
+          out, " (partitions: total={} pruned_static={} pruned_dynamic={})",
+          tel->partitions_total, tel->partitions_pruned_static,
+          tel->partitions_pruned_dynamic);
     }
     if (!never_executed && tel->aqe_flags != 0) {
       std::vector<std::string_view> actions;

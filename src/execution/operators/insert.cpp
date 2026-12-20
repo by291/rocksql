@@ -495,14 +495,20 @@ PhysicalInsert::~PhysicalInsert() = default;
 
 Result<bool> PhysicalInsert::KeyExistsForInsertCheck(
     const std::string& logical_key) {
-  // 1. Check intra-statement write buffer first, distinguishing live writes
-  //    from keys vacated by an earlier row's `DO UPDATE` PK/index shift.
-  auto pending_res = txn_->HasPendingStatementWrite(logical_key);
+  // 1. Check intra-statement write buffer first, distinguishing live `PUT`
+  //    writes from keys vacated by an earlier row's `DELETE` / `DO UPDATE`
+  //    PK/index shift (including Phase-1 deletes in cross-partition `UPDATE`
+  //    row swaps).
+  auto pending_res = txn_->GetPendingStatementWriteState(logical_key);
   if (!pending_res.ok()) {
     return pending_res.status();
   }
-  if (pending_res.value()) {
-    return !stmt_vacated_keys_.contains(logical_key);
+  if (pending_res.value() == PendingWriteKind::PUT) {
+    return true;
+  }
+  if (pending_res.value() == PendingWriteKind::DELETE ||
+      stmt_vacated_keys_.contains(logical_key)) {
+    return false;
   }
 
   // 2. Check earlier statements in this txn + committed MVCC at `read_ts_`
@@ -1756,24 +1762,31 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
 
     std::string pk_key = KeyCodec::EncodeTableLogicalKey(write_sid, pk_values);
 
-    auto pending_pk = txn_->HasPendingStatementWrite(pk_key);
+    auto pending_pk = txn_->GetPendingStatementWriteState(pk_key);
     if (!pending_pk.ok()) {
       return pending_pk.status();
     }
-    if (pending_pk.value()) {
+    if (pending_pk.value() == PendingWriteKind::PUT) {
       return Status::Error(SqlState::UNIQUE_VIOLATION,
                            "duplicate key value violates unique constraint \"" +
                                table_->table_name + "_pkey\"");
     }
 
-    auto existing = txn_->Get(pk_key);
-    if (!existing.ok()) {
-      return existing.status();
-    }
-    if (existing.value().has_value()) {
-      return Status::Error(SqlState::UNIQUE_VIOLATION,
-                           "duplicate key value violates unique constraint \"" +
-                               table_->table_name + "_pkey\"");
+    // When `pending_pk == PendingWriteKind::DELETE`, an earlier phase of the
+    // same statement (e.g., Phase-1 cross-partition `UPDATE` row swap) already
+    // vacated `pk_key`, so the pre-statement row returned by `txn_->Get()` is
+    // no longer live.
+    if (pending_pk.value() == PendingWriteKind::NONE) {
+      auto existing = txn_->Get(pk_key);
+      if (!existing.ok()) {
+        return existing.status();
+      }
+      if (existing.value().has_value()) {
+        return Status::Error(
+            SqlState::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"" +
+                table_->table_name + "_pkey\"");
+      }
     }
 
     // 4. Encode and validate every secondary and unique index entry for this
@@ -1858,26 +1871,28 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       }
 
       if (rec_opt->is_unique_non_null) {
-        auto pending_idx = txn_->HasPendingStatementWrite(rec_opt->key);
+        auto pending_idx = txn_->GetPendingStatementWriteState(rec_opt->key);
         if (!pending_idx.ok()) {
           return pending_idx.status();
         }
-        if (pending_idx.value()) {
+        if (pending_idx.value() == PendingWriteKind::PUT) {
           return Status::Error(
               SqlState::UNIQUE_VIOLATION,
               "duplicate key value violates unique constraint \"" +
                   idx.index_name + "\"");
         }
 
-        auto existing_idx = txn_->Get(rec_opt->key);
-        if (!existing_idx.ok()) {
-          return existing_idx.status();
-        }
-        if (existing_idx.value().has_value()) {
-          return Status::Error(
-              SqlState::UNIQUE_VIOLATION,
-              "duplicate key value violates unique constraint \"" +
-                  idx.index_name + "\"");
+        if (pending_idx.value() == PendingWriteKind::NONE) {
+          auto existing_idx = txn_->Get(rec_opt->key);
+          if (!existing_idx.ok()) {
+            return existing_idx.status();
+          }
+          if (existing_idx.value().has_value()) {
+            return Status::Error(
+                SqlState::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"" +
+                    idx.index_name + "\"");
+          }
         }
       }
 

@@ -504,6 +504,18 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
       break;
     }
 
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& pa = static_cast<const PhysicalPartitionAppendNode&>(node);
+      for (const DynamicPruneClause& clause : pa.dynamic_prune_clauses) {
+        for (const auto& rhs : clause.rhs_exprs) {
+          if (!PhysicalExprIsPureAndFaultFree(rhs.get())) {
+            return false;
+          }
+        }
+      }
+      break;
+    }
+
     case PhysicalPlanKind::VIRTUAL_SCAN:
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::SET_OP:

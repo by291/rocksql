@@ -1230,6 +1230,34 @@ Result<bool> TxnWriteBuffer::HasPendingStatementWrite(
   return stmt_spill_.Contains(logical_key);
 }
 
+Result<PendingWriteKind> TxnWriteBuffer::GetPendingStatementWriteState(
+    std::string_view logical_key) const {
+  if (const auto it = stmt_mem_.find(logical_key); it != stmt_mem_.end()) {
+    return it->second.is_delete ? PendingWriteKind::DELETE
+                                : PendingWriteKind::PUT;
+  }
+
+  if (!stmt_spill_.HasRuns()) {
+    return PendingWriteKind::NONE;
+  }
+
+  auto spilled = stmt_spill_.FindNewest(logical_key);
+  if (!spilled.ok()) {
+    return spilled.status();
+  }
+  if (!spilled.value().has_value()) {
+    return PendingWriteKind::NONE;
+  }
+
+  WriteEntry decoded;
+  if (Status st =
+          TxnWriteBufferCodec::DecodeStmtEntry(*spilled.value(), &decoded);
+      !st.ok()) {
+    return st;
+  }
+  return decoded.is_delete ? PendingWriteKind::DELETE : PendingWriteKind::PUT;
+}
+
 Status TxnWriteBuffer::RecordReadCommittedConflictTs(
     std::string_view logical_key, uint64_t conflict_ts) {
   const auto it = stmt_conflict_ts_overrides_.find(logical_key);
