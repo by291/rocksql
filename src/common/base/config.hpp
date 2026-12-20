@@ -440,6 +440,15 @@ struct DbConfig {
   // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`.
   uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;
 
+  // Dedicated low-latency non-MVCC KV engine (`cf_kv`) defaults:
+  //   - `kv_sync_wal`: `std::nullopt` inherits `sync_wal`; explicit `true`/`false`
+  //     overrides per-write WAL fsync durability for `KvStore` operations.
+  //   - `kv_max_key_bytes`: hard ceiling on single KV user key size (default 64 KiB).
+  //   - `kv_max_value_bytes`: hard ceiling on single KV value payload size (default 16 MiB).
+  std::optional<bool> kv_sync_wal;
+  uint64_t kv_max_key_bytes = 64ULL * 1024ULL;
+  uint64_t kv_max_value_bytes = 16ULL * 1024ULL * 1024ULL;
+
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.
   //   - `enable_runtime_filter`: session GUC default (`on`/`off`).

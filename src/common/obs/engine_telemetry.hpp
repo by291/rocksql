@@ -304,6 +304,28 @@ struct ContinuousAggTelemetryRow {
   int64_t backing_pax_bytes = 0;
 };
 
+// Point-in-time low-latency KV engine observability snapshot exposed by
+// `pg_catalog.rocksql_kv_stats` (O(1) atomic counters + RocksDB `cf_kv`
+// properties; zero SST scan I/O).
+struct KvTelemetrySnapshot {
+  uint64_t gets = 0;
+  uint64_t get_hits = 0;
+  uint64_t get_misses = 0;
+  uint64_t puts = 0;
+  uint64_t deletes = 0;
+  uint64_t prefix_deletes = 0;
+  uint64_t incrs = 0;
+  uint64_t cas_successes = 0;
+  uint64_t cas_failures = 0;
+  uint64_t scans = 0;
+  uint64_t ttl_expired_reads = 0;
+  uint64_t ttl_compacted_keys = 0;
+  uint64_t direct_plan_hits = 0;
+  uint64_t estimated_keys = 0;
+  uint64_t sst_bytes = 0;
+  uint64_t memtable_bytes = 0;
+};
+
 // Non-owning observability provider registered on `Catalog` by `Database`.
 // Lifetime: caller (`Database`) MUST call `catalog->SetTelemetryProvider(nullptr)`
 // before tearing down `engine_`, `memory_pool_`, `spill_engine_`, or
@@ -356,6 +378,10 @@ class EngineTelemetryProvider {
   }
 
   [[nodiscard]] virtual NotifyStatsSnapshot GetNotifyStats() const {
+    return {};
+  }
+
+  [[nodiscard]] virtual KvTelemetrySnapshot SnapshotKvStats() const {
     return {};
   }
 

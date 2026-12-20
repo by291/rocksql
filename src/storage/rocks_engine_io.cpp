@@ -135,6 +135,26 @@ void StorageWriteBatch::DeleteSys(std::string_view key) {
                       rocksdb::Slice(key.data(), key.size()));
 }
 
+void StorageWriteBatch::PutKv(std::string_view encoded_key,
+                              std::string_view encoded_value) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr &&
+         impl_->engine->impl_->cf_kv != nullptr);
+  impl_->batch.Put(
+      impl_->engine->impl_->cf_kv,
+      rocksdb::Slice(encoded_key.data(), encoded_key.size()),
+      rocksdb::Slice(encoded_value.data(), encoded_value.size()));
+}
+
+void StorageWriteBatch::DeleteKv(std::string_view encoded_key) {
+  assert(impl_ != nullptr && impl_->engine != nullptr &&
+         impl_->engine->impl_ != nullptr &&
+         impl_->engine->impl_->cf_kv != nullptr);
+  impl_->batch.Delete(
+      impl_->engine->impl_->cf_kv,
+      rocksdb::Slice(encoded_key.data(), encoded_key.size()));
+}
+
 void StorageWriteBatch::DeleteBlobImmediate(std::string_view blob_key) {
   assert(impl_ != nullptr && impl_->engine != nullptr &&
          impl_->engine->impl_ != nullptr);
@@ -615,6 +635,151 @@ std::unique_ptr<StorageIterator> RocksEngine::NewSysPrefixIterator(
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
   return std::make_unique<RocksPlainStorageIterator>(
       impl_->db.get(), impl_->cf_sys, prefix, upper);
+}
+
+// =============================================================================
+// Dedicated Non-UDT Low-Latency KV (`cf_kv`) Point & Range I/O
+// =============================================================================
+
+Result<std::optional<std::string>> RocksEngine::GetKv(
+    std::string_view encoded_key) const {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngine::GetKv called on uninitialized engine");
+  }
+
+  std::string value;
+  const rocksdb::Status status =
+      impl_->db->Get(rocksdb::ReadOptions(), impl_->cf_kv,
+                     rocksdb::Slice(encoded_key.data(), encoded_key.size()),
+                     &value);
+
+  if (status.IsNotFound()) {
+    return std::optional<std::string>{std::nullopt};
+  }
+  if (!status.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB GetKv failed: " + status.ToString());
+  }
+
+  return std::optional<std::string>{std::move(value)};
+}
+
+Result<std::vector<std::optional<std::string>>> RocksEngine::MultiGetKv(
+    std::span<const std::string_view> sorted_encoded_keys) const {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::MultiGetKv called on uninitialized engine");
+  }
+
+  const size_t n = sorted_encoded_keys.size();
+  std::vector<std::optional<std::string>> out(n);
+  if (n == 0u) {
+    return out;
+  }
+
+  std::vector<rocksdb::Slice> slices;
+  slices.reserve(n);
+  for (std::string_view k : sorted_encoded_keys) {
+    slices.emplace_back(k.data(), k.size());
+  }
+
+  std::vector<rocksdb::PinnableSlice> values(n);
+  std::vector<rocksdb::Status> statuses(n);
+  impl_->db->MultiGet(rocksdb::ReadOptions(), impl_->cf_kv, n, slices.data(),
+                      values.data(), statuses.data(), /*sorted_input=*/true);
+
+  for (size_t i = 0; i < n; ++i) {
+    if (statuses[i].ok()) {
+      out[i].emplace(values[i].data(), values[i].size());
+    } else if (!statuses[i].IsNotFound()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RocksDB MultiGetKv failed: " +
+                               statuses[i].ToString());
+    }
+  }
+
+  return out;
+}
+
+Status RocksEngine::PutKv(std::string_view encoded_key,
+                          std::string_view encoded_value, bool sync_wal) {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngine::PutKv called on uninitialized engine");
+  }
+
+  rocksdb::WriteOptions write_opts;
+  write_opts.sync = sync_wal;
+  write_opts.disableWAL = false;
+
+  const rocksdb::Status status = impl_->db->Put(
+      write_opts, impl_->cf_kv,
+      rocksdb::Slice(encoded_key.data(), encoded_key.size()),
+      rocksdb::Slice(encoded_value.data(), encoded_value.size()));
+  if (!status.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB PutKv failed: " + status.ToString());
+  }
+
+  return Status::Ok();
+}
+
+Status RocksEngine::DeleteKv(std::string_view encoded_key, bool sync_wal) {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::DeleteKv called on uninitialized engine");
+  }
+
+  rocksdb::WriteOptions write_opts;
+  write_opts.sync = sync_wal;
+  write_opts.disableWAL = false;
+
+  const rocksdb::Status status = impl_->db->Delete(
+      write_opts, impl_->cf_kv,
+      rocksdb::Slice(encoded_key.data(), encoded_key.size()));
+  if (!status.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB DeleteKv failed: " + status.ToString());
+  }
+
+  return Status::Ok();
+}
+
+Status RocksEngine::DeleteRangeKv(std::string_view start_key,
+                                  std::string_view end_key, bool sync_wal) {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::DeleteRangeKv called on uninitialized engine");
+  }
+
+  rocksdb::WriteOptions write_opts;
+  write_opts.sync = sync_wal;
+  write_opts.disableWAL = false;
+
+  const rocksdb::Status status = impl_->db->DeleteRange(
+      write_opts, impl_->cf_kv,
+      rocksdb::Slice(start_key.data(), start_key.size()),
+      rocksdb::Slice(end_key.data(), end_key.size()));
+  if (!status.ok()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksDB DeleteRangeKv failed: " + status.ToString());
+  }
+
+  return Status::Ok();
+}
+
+std::unique_ptr<StorageIterator> RocksEngine::NewKvRangeIterator(
+    std::string_view lower_bound, std::string_view upper_bound) const {
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return nullptr;
+  }
+  return std::make_unique<RocksPlainStorageIterator>(
+      impl_->db.get(), impl_->cf_kv, lower_bound, upper_bound,
+      /*total_order_seek=*/false, kOltpScanReadOptions);
 }
 
 Status RocksEngine::WriteBatch(StorageWriteBatch* batch, bool sync_wal) {

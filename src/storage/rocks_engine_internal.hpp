@@ -14,8 +14,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -43,6 +45,38 @@ inline constexpr size_t kUdtTimestampBytes = sizeof(uint64_t);
 
 }  // namespace storage_detail
 
+// Thread-safe injectable UTC Unix-microsecond clock shared by `RocksEngine`,
+// `KvStore`, and RocksDB's background `KvTtlCompactionFilter`.
+//
+// Fast path: when no test clock is installed (`has_custom_clock == false`),
+// `NowUnixUs()` avoids locking entirely and reads `std::chrono::system_clock`
+// directly.
+struct KvClockHolder {
+  std::atomic<bool> has_custom_clock{false};
+  mutable std::mutex mu;
+  std::function<int64_t()> custom_clock;
+
+  [[nodiscard]] int64_t NowUnixUs() const noexcept {
+    if (!has_custom_clock.load(std::memory_order_acquire)) {
+      const auto now = std::chrono::system_clock::now().time_since_epoch();
+      return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+    }
+    std::lock_guard<std::mutex> lock(mu);
+    if (custom_clock) {
+      return custom_clock();
+    }
+    const auto now = std::chrono::system_clock::now().time_since_epoch();
+    return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+  }
+
+  void SetCustomClock(std::function<int64_t()> fn) {
+    std::lock_guard<std::mutex> lock(mu);
+    custom_clock = std::move(fn);
+    has_custom_clock.store(static_cast<bool>(custom_clock),
+                           std::memory_order_release);
+  }
+};
+
 // =============================================================================
 // RocksEngine::Impl — Owned RocksDB Instance & Column Family Handles
 // =============================================================================
@@ -56,10 +90,13 @@ struct RocksEngine::Impl {
   static constexpr std::string_view kSysBlobGcPrefix = "blob_gc:";
 
   // Declared BEFORE `db` so C++ reverse member destruction destroys `db`
-  // before `block_cache`, `write_buffer_manager`, and `statistics`.
+  // before `block_cache`, `write_buffer_manager`, `statistics`, and the
+  // compaction-filter clock/counter holders.
   std::shared_ptr<rocksdb::Cache> block_cache;
   std::shared_ptr<rocksdb::WriteBufferManager> write_buffer_manager;
   std::shared_ptr<rocksdb::Statistics> statistics;
+  std::shared_ptr<KvClockHolder> kv_clock;
+  std::shared_ptr<std::atomic<uint64_t>> kv_ttl_compacted_keys;
 
   std::unique_ptr<rocksdb::DB> db;
   rocksdb::ColumnFamilyHandle* cf_default = nullptr;
@@ -68,6 +105,7 @@ struct RocksEngine::Impl {
   rocksdb::ColumnFamilyHandle* cf_index = nullptr;
   rocksdb::ColumnFamilyHandle* cf_sys = nullptr;
   rocksdb::ColumnFamilyHandle* cf_blob = nullptr;
+  rocksdb::ColumnFamilyHandle* cf_kv = nullptr;
 
   bool sync_wal = true;
   std::atomic<uint64_t> next_blob_id{1};
@@ -82,6 +120,10 @@ struct RocksEngine::Impl {
     // RocksDB mandates destroying every ColumnFamilyHandle opened via DB::Open
     // BEFORE closing or deleting the DB object; otherwise RocksDB leaks handles
     // and trips internal debug assertions on teardown.
+    if (cf_kv != nullptr) {
+      db->DestroyColumnFamilyHandle(cf_kv);
+      cf_kv = nullptr;
+    }
     if (cf_blob != nullptr) {
       db->DestroyColumnFamilyHandle(cf_blob);
       cf_blob = nullptr;

@@ -28,6 +28,7 @@
 
 #include <rocksdb/advanced_cache.h>
 #include <rocksdb/cache.h>
+#include <rocksdb/compaction_filter.h>
 #include <rocksdb/comparator.h>
 #include <rocksdb/convenience.h>
 #include <rocksdb/db.h>
@@ -47,6 +48,7 @@
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
 #include "storage/key_codec.hpp"
+#include "storage/kv_codec.hpp"
 #include "storage/rocks_engine_internal.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 
@@ -55,6 +57,97 @@ namespace {
 
 constexpr size_t kCfDataBlockSizeBytes = 16u * 1024u;
 constexpr size_t kCfIndexBlockSizeBytes = 4u * 1024u;
+
+// -----------------------------------------------------------------------------
+// `cf_kv` Prefix Extractor & Native TTL CompactionFilter
+// -----------------------------------------------------------------------------
+
+// Variable-length RocksDB SliceTransform extracting `[4B ns_len_be][ns][0x00]`
+// from every `cf_kv` key so prefix blooms accelerate namespace scans while
+// whole-key blooms accelerate `Get`/`MultiGet`.
+class KvNamespacePrefixTransform final : public rocksdb::SliceTransform {
+ public:
+  const char* Name() const override {
+    return "rocksql.KvNamespacePrefixTransform";
+  }
+
+  rocksdb::Slice Transform(const rocksdb::Slice& key) const override {
+    const size_t prefix_len = kv_codec::ExtractKvNamespacePrefixLen(
+        std::string_view(key.data(), key.size()));
+    return (prefix_len > 0u) ? rocksdb::Slice(key.data(), prefix_len) : key;
+  }
+
+  bool InDomain(const rocksdb::Slice& key) const override {
+    return kv_codec::ExtractKvNamespacePrefixLen(
+               std::string_view(key.data(), key.size())) > 0u;
+  }
+
+  bool SameResultWhenAppended(const rocksdb::Slice& prefix) const override {
+    return InDomain(prefix);
+  }
+};
+
+// Per-compaction-job TTL filter that drops expired `cf_kv` records (`expire_at_us
+// > 0 && compaction_now_us >= expire_at_us`) with zero per-key clock syscalls.
+class KvTtlCompactionFilter final : public rocksdb::CompactionFilter {
+ public:
+  KvTtlCompactionFilter(
+      int64_t compaction_now_us,
+      std::shared_ptr<std::atomic<uint64_t>> compacted_counter) noexcept
+      : compaction_now_us_(compaction_now_us),
+        compacted_counter_(std::move(compacted_counter)) {}
+
+  const char* Name() const override { return "rocksql.KvTtlCompactionFilter"; }
+
+  Decision FilterV2(int /*level*/, const rocksdb::Slice& /*key*/,
+                    ValueType value_type, const rocksdb::Slice& existing_value,
+                    std::string* /*new_value*/,
+                    std::string* /*skip_until*/) const override {
+    if (value_type != ValueType::kValue) {
+      return Decision::kKeep;
+    }
+    if (kv_codec::IsKvValueExpired(
+            std::string_view(existing_value.data(), existing_value.size()),
+            compaction_now_us_)) {
+      if (compacted_counter_ != nullptr) {
+        compacted_counter_->fetch_add(1u, std::memory_order_relaxed);
+      }
+      return Decision::kRemove;
+    }
+    return Decision::kKeep;
+  }
+
+ private:
+  int64_t compaction_now_us_ = 0;
+  std::shared_ptr<std::atomic<uint64_t>> compacted_counter_;
+};
+
+// Factory attached to `cf_kv_options.compaction_filter_factory`. Snapshots the
+// clock once per compaction job; holds shared ownership of `KvClockHolder` and
+// the compaction counter so background RocksDB threads never dangle on close.
+class KvTtlCompactionFilterFactory final
+    : public rocksdb::CompactionFilterFactory {
+ public:
+  KvTtlCompactionFilterFactory(
+      std::shared_ptr<KvClockHolder> clock,
+      std::shared_ptr<std::atomic<uint64_t>> compacted_counter) noexcept
+      : clock_(std::move(clock)),
+        compacted_counter_(std::move(compacted_counter)) {}
+
+  const char* Name() const override {
+    return "rocksql.KvTtlCompactionFilterFactory";
+  }
+
+  std::unique_ptr<rocksdb::CompactionFilter> CreateCompactionFilter(
+      const rocksdb::CompactionFilter::Context& /*context*/) override {
+    const int64_t now_us = (clock_ != nullptr) ? clock_->NowUnixUs() : 0;
+    return std::make_unique<KvTtlCompactionFilter>(now_us, compacted_counter_);
+  }
+
+ private:
+  std::shared_ptr<KvClockHolder> clock_;
+  std::shared_ptr<std::atomic<uint64_t>> compacted_counter_;
+};
 
 // -----------------------------------------------------------------------------
 // RocksDB Diagnostics Bridge: TeeRocksLogger & RocksEventListener
@@ -759,6 +852,30 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   cf_blob_options.blob_garbage_collection_force_threshold = 0.50;
   cf_blob_options.enable_blob_direct_write = false;
 
+  // `cf_kv` (non-UDT low-latency KV column family):
+  //   - 4 KiB blocks + 14-bit Whole-Key Full Bloom Filter
+  //     (`optimize_filters_for_hits = false` so bottommost negative lookups
+  //     still enjoy ~99.9% Bloom filtering).
+  //   - Variable-length namespace prefix extractor (`KvNamespacePrefixTransform`)
+  //     for prefix-bloom-accelerated namespace scans.
+  //   - All-level LZ4 compression + `KvTtlCompactionFilterFactory` for zero-cost
+  //     background expiration reclamation.
+  auto kv_clock = std::make_shared<KvClockHolder>();
+  auto kv_ttl_compacted_keys = std::make_shared<std::atomic<uint64_t>>(0u);
+
+  rocksdb::ColumnFamilyOptions cf_kv_options;
+  cf_kv_options.num_levels = 7;
+  cf_kv_options.compression = rocksdb::kLZ4Compression;
+  cf_kv_options.bottommost_compression = rocksdb::kLZ4Compression;
+  cf_kv_options.write_buffer_size = data_index_wbs;
+  cf_kv_options.max_write_buffer_number = 4;
+  cf_kv_options.prefix_extractor =
+      std::make_shared<KvNamespacePrefixTransform>();
+  cf_kv_options.compaction_filter_factory =
+      std::make_shared<KvTtlCompactionFilterFactory>(kv_clock,
+                                                     kv_ttl_compacted_keys);
+  configure_active_table_factory(&cf_kv_options, kCfIndexBlockSizeBytes, 14);
+
   const std::vector<rocksdb::ColumnFamilyDescriptor> descriptors = {
       {rocksdb::kDefaultColumnFamilyName, cf_default_options},
       {kCfMetaName, cf_meta_options},
@@ -766,6 +883,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
       {kCfIndexName, cf_index_options},
       {kCfSysName, cf_sys_options},
       {kCfBlobName, cf_blob_options},
+      {kCfKvName, cf_kv_options},
   };
 
   std::vector<rocksdb::ColumnFamilyHandle*> handles;
@@ -801,6 +919,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   rocksdb::ColumnFamilyHandle* cf_index = handles[3];
   rocksdb::ColumnFamilyHandle* cf_sys = handles[4];
   rocksdb::ColumnFamilyHandle* cf_blob = handles[5];
+  rocksdb::ColumnFamilyHandle* cf_kv = handles[6];
 
   // Recover MANIFEST-persisted `full_history_ts_low` across all three UDT
   // column families (`cf_data`, `cf_index`, `cf_meta`) and harmonize any
@@ -929,6 +1048,8 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   impl->block_cache = std::move(block_cache);
   impl->write_buffer_manager = std::move(write_buffer_manager);
   impl->statistics = std::move(statistics);
+  impl->kv_clock = std::move(kv_clock);
+  impl->kv_ttl_compacted_keys = std::move(kv_ttl_compacted_keys);
   impl->db = std::move(db);
   impl->cf_default = cf_default;
   impl->cf_meta = cf_meta;
@@ -936,6 +1057,7 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   impl->cf_index = cf_index;
   impl->cf_sys = cf_sys;
   impl->cf_blob = cf_blob;
+  impl->cf_kv = cf_kv;
   impl->sync_wal = opts.sync_wal;
   impl->next_blob_id.store(blob_lease_base, std::memory_order_relaxed);
   impl->leased_blob_id_end.store(blob_lease_base + Impl::kBlobIdLeaseStride,
@@ -1015,7 +1137,7 @@ RocksStorageStats RocksEngine::GetStorageStats() const noexcept {
   std::string prop_str;
   for (rocksdb::ColumnFamilyHandle* cf :
        {impl_->cf_data, impl_->cf_index, impl_->cf_meta, impl_->cf_blob,
-        impl_->cf_sys}) {
+        impl_->cf_sys, impl_->cf_kv}) {
     if (cf == nullptr) {
       continue;
     }
@@ -1165,6 +1287,75 @@ Status RocksEngine::CompactData(std::atomic<bool>* canceled) {
 
   manual_full_compactions_.fetch_add(1, std::memory_order_acq_rel);
   return Status::Ok();
+}
+
+Status RocksEngine::CompactKv(std::atomic<bool>* canceled) {
+  std::lock_guard<std::mutex> lock(compact_mu_);
+
+  if (canceled != nullptr && canceled->load(std::memory_order_acquire)) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "RocksDB CompactKv canceled");
+  }
+  if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngine::CompactKv called on uninitialized engine");
+  }
+
+  // Force bottommost compaction so `KvTtlCompactionFilter` runs even on
+  // Put-only bottommost SSTs and physically reclaims expired TTL keys as well
+  // as `DeleteRange` tombstones.
+  rocksdb::CompactRangeOptions compact_opts;
+  compact_opts.exclusive_manual_compaction = false;
+  compact_opts.bottommost_level_compaction =
+      rocksdb::BottommostLevelCompaction::kForce;
+  compact_opts.max_subcompactions = 4;
+  compact_opts.canceled = canceled;
+
+  return impl_->CompactCfRange(compact_opts, impl_->cf_kv, kCfKvName, nullptr,
+                               nullptr, "CompactKv", canceled);
+}
+
+void RocksEngine::SetKvClockForTest(std::function<int64_t()> clock_fn) {
+  if (impl_ != nullptr && impl_->kv_clock != nullptr) {
+    impl_->kv_clock->SetCustomClock(std::move(clock_fn));
+  }
+}
+
+int64_t RocksEngine::NowKvUnixUs() const noexcept {
+  if (impl_ != nullptr && impl_->kv_clock != nullptr) {
+    return impl_->kv_clock->NowUnixUs();
+  }
+  const auto now = std::chrono::system_clock::now().time_since_epoch();
+  return std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+}
+
+KvCfStorageStats RocksEngine::GetKvCfStats() const noexcept {
+  KvCfStorageStats out;
+  if (impl_ == nullptr) {
+    return out;
+  }
+  if (impl_->kv_ttl_compacted_keys != nullptr) {
+    out.ttl_compacted_keys =
+        impl_->kv_ttl_compacted_keys->load(std::memory_order_relaxed);
+  }
+  if (impl_->db == nullptr || impl_->cf_kv == nullptr) {
+    return out;
+  }
+
+  uint64_t val = 0;
+  if (impl_->db->GetIntProperty(
+          impl_->cf_kv, rocksdb::DB::Properties::kEstimateNumKeys, &val)) {
+    out.estimated_keys = val;
+  }
+  if (impl_->db->GetIntProperty(
+          impl_->cf_kv, rocksdb::DB::Properties::kTotalSstFilesSize, &val)) {
+    out.sst_bytes = val;
+  }
+  if (impl_->db->GetIntProperty(
+          impl_->cf_kv, rocksdb::DB::Properties::kCurSizeAllMemTables, &val)) {
+    out.memtable_bytes = val;
+  }
+  return out;
 }
 
 Status RocksEngine::CompactKeyRanges(

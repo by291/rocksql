@@ -39,6 +39,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -87,6 +88,14 @@ struct RocksStorageStats {
   uint64_t cur_size_all_mem_tables = 0;
 };
 
+// Point-in-time `cf_kv` storage properties exposed for `pg_catalog.rocksql_kv_stats`.
+struct KvCfStorageStats {
+  uint64_t estimated_keys = 0;
+  uint64_t sst_bytes = 0;
+  uint64_t memtable_bytes = 0;
+  uint64_t ttl_compacted_keys = 0;
+};
+
 // Opaque, RocksDB-free atomic write batch bound to a `RocksEngine` instance.
 // Supports savepoints for single-pass commit conflict isolation and auto-routes
 // UDT keys (`0x01` -> `cf_data`, `0x02` -> `cf_index`, `0x03` -> `cf_meta`).
@@ -116,6 +125,10 @@ class StorageWriteBatch {
   // Buffers a non-UDT Put/Delete into `cf_sys`.
   void PutSys(std::string_view key, std::string_view value);
   void DeleteSys(std::string_view key);
+
+  // Buffers a non-UDT Put/Delete into `cf_kv`.
+  void PutKv(std::string_view encoded_key, std::string_view encoded_value);
+  void DeleteKv(std::string_view encoded_key);
 
   // Buffers an immediate non-UDT Delete directly into `cf_blob` (strictly for
   // rolling back uncommitted orphan blobs in `RollbackPendingLargeTxn`).
@@ -155,6 +168,7 @@ class RocksEngine final : public StorageAccess {
   static constexpr const char* kCfIndexName = "cf_index";
   static constexpr const char* kCfSysName = "cf_sys";
   static constexpr const char* kCfBlobName = "cf_blob";
+  static constexpr const char* kCfKvName = "cf_kv";
 
   ~RocksEngine() override;
 
@@ -252,6 +266,44 @@ class RocksEngine final : public StorageAccess {
   [[nodiscard]] Status DeleteSys(std::string_view key, bool sync_wal = false);
   [[nodiscard]] std::unique_ptr<StorageIterator> NewSysPrefixIterator(
       std::string_view prefix) const;
+
+  // --- Dedicated Non-UDT Low-Latency KV (`cf_kv`) APIs ---
+
+  // Point-reads `encoded_key` directly from `cf_kv` via `DB::Get` (probing
+  // 14-bit Whole-Key Full Bloom Filters, zero iterator allocation).
+  [[nodiscard]] Result<std::optional<std::string>> GetKv(
+      std::string_view encoded_key) const;
+
+  // Batched point-read of ascending `sorted_encoded_keys` directly from `cf_kv`
+  // via native `DB::MultiGet(..., sorted_input = true)`.
+  [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetKv(
+      std::span<const std::string_view> sorted_encoded_keys) const;
+
+  // Writes or deletes a single `cf_kv` entry with WAL enabled.
+  [[nodiscard]] Status PutKv(std::string_view encoded_key,
+                             std::string_view encoded_value, bool sync_wal);
+  [[nodiscard]] Status DeleteKv(std::string_view encoded_key, bool sync_wal);
+
+  // O(1) RocksDB `DeleteRange` over half-open `[start_key, end_key)` in `cf_kv`.
+  [[nodiscard]] Status DeleteRangeKv(std::string_view start_key,
+                                     std::string_view end_key, bool sync_wal);
+
+  // Opens a prefix-bloom-accelerated iterator over half-open `[lower, upper)`
+  // inside `cf_kv` (all keys in `[lower, upper)` share one namespace prefix).
+  [[nodiscard]] std::unique_ptr<StorageIterator> NewKvRangeIterator(
+      std::string_view lower_bound, std::string_view upper_bound) const;
+
+  // Runs a non-exclusive manual compaction across `cf_kv` with
+  // `BottommostLevelCompaction::kForce` so `KvTtlCompactionFilter` physically
+  // reclaims expired bottommost SST keys and `DeleteRange` tombstones.
+  [[nodiscard]] Status CompactKv(std::atomic<bool>* canceled = nullptr);
+
+  // Injectable UTC Unix-microsecond clock shared with `KvTtlCompactionFilter`.
+  void SetKvClockForTest(std::function<int64_t()> clock_fn);
+  [[nodiscard]] int64_t NowKvUnixUs() const noexcept;
+
+  // Returns O(1) `cf_kv` storage properties + TTL compaction counter.
+  [[nodiscard]] KvCfStorageStats GetKvCfStats() const noexcept;
 
   // Atomically commits `batch` across one or more column families with WAL
   // enabled and configurable fsync durability (`sync_wal`).
