@@ -128,6 +128,41 @@ struct ColumnarManagerConfig {
   double compaction_delete_ratio_threshold = 0.20;
 };
 
+// Opaque streaming writer handle for Stage 2C `APPEND_ONLY` Direct-to-PAX
+// ingestion (`PhysicalInsert` / `AppendOnlyWriteBuffer`). Hides
+// `PaxSegmentWriter` and `PaxClusteringSorter` behind a PIMPL boundary so
+// `src/execution/` never includes internal PAX writer headers (Rule 3c).
+class AppendOnlySegmentStream {
+ public:
+  struct Impl;
+
+  explicit AppendOnlySegmentStream(std::unique_ptr<Impl> impl) noexcept;
+  ~AppendOnlySegmentStream() noexcept;
+
+  AppendOnlySegmentStream(const AppendOnlySegmentStream&) = delete;
+  AppendOnlySegmentStream& operator=(const AppendOnlySegmentStream&) = delete;
+  AppendOnlySegmentStream(AppendOnlySegmentStream&&) noexcept;
+  AppendOnlySegmentStream& operator=(AppendOnlySegmentStream&&) noexcept;
+
+  // Appends one full table-width row (including hidden `_rowid`) with its
+  // ascending MemComparable PK bytes (`KeyCodec::EncodeValueAsc(_rowid)`).
+  [[nodiscard]] Status AppendRow(std::string_view rowid_pk_bytes,
+                                 std::span<const Value> full_row);
+
+  // Flushes any buffered sort runs and active segment writer, fsyncs every
+  // created `.pax` file and the artifact directory, and transfers ownership of
+  // the finished `BuiltColdSegment` descriptors to the caller.
+  [[nodiscard]] Result<std::vector<BuiltColdSegment>> FinishAll();
+
+  // Aborts any active writer and unlinks all segments created by this stream.
+  void AbortAndUnlinkAll() noexcept;
+
+  [[nodiscard]] uint64_t rows_appended() const noexcept;
+
+ private:
+  std::unique_ptr<Impl> impl_;
+};
+
 class ColumnarManager final : public SidecarEngine {
  public:
   ColumnarManager(StorageAccess* storage, TxnManager* txn_mgr, Catalog* catalog,
@@ -364,6 +399,29 @@ class ColumnarManager final : public SidecarEngine {
       const std::shared_ptr<const TableCatalogEntry>& table,
       uint32_t patch_storage_id, uint64_t artifact_id, uint64_t snapshot_ts,
       uint64_t* next_segment_id_io, const ColdSegmentBuildOptions& opts = {});
+
+  // Opens a streaming Direct-to-PAX writer handle for Stage 2C `APPEND_ONLY`
+  // bulk ingestion (`PhysicalInsert` / `CopyExecutor`). Automatically clusters
+  // by `columnar_order_by` when configured, splits segments at target row/byte
+  // ceilings, and cleans up all staged files on error or abort.
+  [[nodiscard]] Result<std::unique_ptr<AppendOnlySegmentStream>>
+  OpenAppendOnlySegmentStream(
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      uint64_t artifact_id, RootMemoryPool* memory_pool = nullptr,
+      const ColdSegmentBuildOptions& opts = {});
+
+  // Builds compacted `.pax` segments for Stage 2C `APPEND_ONLY` `L2_OLAP`
+  // multi-segment compaction by streaming ONLY `source_segment_ids` visible at
+  // `snapshot_ts` into fresh sorted/PK-ordered `.pax` files (`uses_ledger_
+  // commit_ts = true`). Returns `40001 SERIALIZATION_FAILURE` if any requested
+  // source segment is no longer active at `snapshot_ts`. Unlinks all newly
+  // written segment files on error or cancellation.
+  [[nodiscard]] Result<std::vector<BuiltColdSegment>>
+  BuildCompactedSegmentsFromSegmentIds(
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      uint64_t artifact_id, std::span<const uint64_t> source_segment_ids,
+      uint64_t snapshot_ts, uint64_t* next_segment_id_io = nullptr,
+      const ColdSegmentBuildOptions& opts = {});
 
   // --- Watermark & Telemetry ------------------------------------------------
 

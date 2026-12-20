@@ -14,8 +14,13 @@
 
 #include "columnar/columnar_manager.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -26,6 +31,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog.hpp"
+#include "catalog/pax_segment_ledger.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/pax_clustering_sorter.hpp"
 #include "columnar/pax_codec.hpp"
@@ -321,7 +327,146 @@ class ColdSegmentStreamBuilder {
   return Status::Ok();
 }
 
+// Best-effort directory `fsync` ensuring newly renamed `.pax` directory entries
+// survive sudden power loss or `SIGKILL`.
+Status FsyncArtifactDirBestEffort(const std::string& dir_path) {
+  const int fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
+  if (fd < 0) {
+    return Status::Ok();
+  }
+  const int rc = ::fsync(fd);
+  const int saved_errno = errno;
+  ::close(fd);
+  if (rc != 0 && saved_errno != EINVAL && saved_errno != EBADF &&
+      saved_errno != EROFS) {
+    return Status::Errorf(SqlState::IO_ERROR,
+                          "fsync failed on PAX artifact directory {}: {}",
+                          dir_path, std::strerror(saved_errno));
+  }
+  return Status::Ok();
+}
+
 }  // namespace
+
+// =============================================================================
+// AppendOnlySegmentStream — Streaming Direct-to-PAX Writer (Stage 2C)
+// =============================================================================
+
+struct AppendOnlySegmentStream::Impl {
+  std::shared_ptr<const TableCatalogEntry> table;
+  std::string artifact_dir;
+  ColdSegmentBuildOptions opts;
+  bool do_sort = false;
+  std::unique_ptr<PaxClusteringSorter> sorter;
+  std::unique_ptr<ColdSegmentStreamBuilder> stream_builder;
+  uint64_t rows_appended = 0;
+  bool finished = false;
+
+  ~Impl() noexcept {
+    if (!finished) {
+      AbortAndUnlinkAll();
+    }
+  }
+
+  void AbortAndUnlinkAll() noexcept {
+    sorter.reset();
+    if (stream_builder != nullptr) {
+      stream_builder->AbortAndUnlinkAll();
+      stream_builder.reset();
+    }
+  }
+};
+
+AppendOnlySegmentStream::AppendOnlySegmentStream(
+    std::unique_ptr<Impl> impl) noexcept
+    : impl_(std::move(impl)) {}
+
+AppendOnlySegmentStream::~AppendOnlySegmentStream() noexcept = default;
+
+AppendOnlySegmentStream::AppendOnlySegmentStream(
+    AppendOnlySegmentStream&&) noexcept = default;
+
+AppendOnlySegmentStream& AppendOnlySegmentStream::operator=(
+    AppendOnlySegmentStream&&) noexcept = default;
+
+Status AppendOnlySegmentStream::AppendRow(std::string_view rowid_pk_bytes,
+                                          std::span<const Value> full_row) {
+  if (impl_ == nullptr || impl_->finished || impl_->stream_builder == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "AppendOnlySegmentStream::AppendRow called on closed stream");
+  }
+  if (impl_->do_sort && impl_->sorter != nullptr) {
+    if (Status st = impl_->sorter->AppendRow(rowid_pk_bytes, /*commit_ts=*/0,
+                                             full_row);
+        !st.ok()) {
+      return st;
+    }
+  } else {
+    if (Status st = impl_->stream_builder->AppendRow(rowid_pk_bytes, full_row);
+        !st.ok()) {
+      return st;
+    }
+  }
+  ++impl_->rows_appended;
+  return Status::Ok();
+}
+
+Result<std::vector<BuiltColdSegment>> AppendOnlySegmentStream::FinishAll() {
+  if (impl_ == nullptr || impl_->finished || impl_->stream_builder == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "AppendOnlySegmentStream::FinishAll called on closed stream");
+  }
+
+  if (impl_->do_sort && impl_->sorter != nullptr &&
+      impl_->sorter->total_rows() > 0) {
+    Status drain_st = impl_->sorter->DrainToCallback(
+        [&](std::string_view pk_bytes, uint64_t /*commit_ts*/,
+            std::span<const Value> values, PaxSortRowOrigin /*origin*/) {
+          return impl_->stream_builder->AppendRow(pk_bytes, values);
+        });
+    if (!drain_st.ok()) {
+      impl_->AbortAndUnlinkAll();
+      return drain_st;
+    }
+    impl_->sorter.reset();
+  }
+
+  auto built_res = impl_->stream_builder->FinishAll();
+  if (!built_res.ok()) {
+    impl_->AbortAndUnlinkAll();
+    return built_res.status();
+  }
+
+  std::vector<BuiltColdSegment> segments = std::move(built_res).value();
+  if (!segments.empty()) {
+    if (Status sync_st = FsyncArtifactDirBestEffort(impl_->artifact_dir);
+        !sync_st.ok()) {
+      std::error_code ec;
+      for (const BuiltColdSegment& seg : segments) {
+        if (!seg.full_path.empty()) {
+          fs::remove(seg.full_path, ec);
+        }
+      }
+      return sync_st;
+    }
+  }
+
+  impl_->finished = true;
+  return segments;
+}
+
+void AppendOnlySegmentStream::AbortAndUnlinkAll() noexcept {
+  if (impl_ != nullptr) {
+    impl_->AbortAndUnlinkAll();
+    impl_->finished = true;
+  }
+}
+
+uint64_t AppendOnlySegmentStream::rows_appended() const noexcept {
+  return (impl_ != nullptr) ? impl_->rows_appended : 0u;
+}
 
 // =============================================================================
 // Unified Cold Row PK Lookup
@@ -899,6 +1044,263 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
   }
 
   return stream_builder.FinishAll();
+}
+
+Result<std::unique_ptr<AppendOnlySegmentStream>>
+ColumnarManager::OpenAppendOnlySegmentStream(
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t artifact_id,
+    RootMemoryPool* memory_pool, const ColdSegmentBuildOptions& opts) {
+  if (table == nullptr || artifact_id == 0 || catalog_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManager::OpenAppendOnlySegmentStream: invalid arguments");
+  }
+
+  const std::string artifact_dir = ReplicaDirPath(artifact_id);
+  std::error_code ec;
+  fs::create_directories(artifact_dir, ec);
+  if (ec) {
+    return Status::Errorf(
+        SqlState::IO_ERROR,
+        "ColumnarManager::OpenAppendOnlySegmentStream: failed to create {}: {}",
+        artifact_dir, ec.message());
+  }
+
+  RootMemoryPool* eff_pool =
+      (memory_pool != nullptr) ? memory_pool : memory_pool_;
+  const PaxWriterOptions writer_opts = BuildColdPaxWriterOptions(*table);
+  const bool do_sort =
+      writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
+
+  auto impl = std::make_unique<AppendOnlySegmentStream::Impl>();
+  impl->table = table;
+  impl->artifact_dir = artifact_dir;
+  impl->opts = opts;
+  impl->do_sort = do_sort;
+
+  if (do_sort) {
+    PaxClusteringSortOptions sort_opts;
+    sort_opts.order_by_col_ids = writer_opts.order_by_col_ids;
+    sort_opts.order_by_desc = writer_opts.order_by_desc;
+    sort_opts.spill_dir = artifact_dir;
+    sort_opts.memory_pool = eff_pool;
+    sort_opts.scheduler = scheduler_;
+    sort_opts.stop_flag = opts.stop_flag != nullptr
+                              ? opts.stop_flag
+                              : &sync_driver_.stopped_flag();
+    impl->sorter =
+        std::make_unique<PaxClusteringSorter>(table, std::move(sort_opts));
+    if (Status st = impl->sorter->Init(); !st.ok()) {
+      return st;
+    }
+  }
+
+  impl->stream_builder = std::make_unique<ColdSegmentStreamBuilder>(
+      table, artifact_dir, writer_opts, /*next_segment_id_io=*/nullptr,
+      catalog_, opts.target_segment_rows, opts.target_segment_bytes, eff_pool);
+
+  return std::make_unique<AppendOnlySegmentStream>(std::move(impl));
+}
+
+Result<std::vector<BuiltColdSegment>>
+ColumnarManager::BuildCompactedSegmentsFromSegmentIds(
+    const std::shared_ptr<const TableCatalogEntry>& table, uint64_t artifact_id,
+    std::span<const uint64_t> source_segment_ids, uint64_t snapshot_ts,
+    uint64_t* next_segment_id_io, const ColdSegmentBuildOptions& opts) {
+  if (table == nullptr || artifact_id == 0 || catalog_ == nullptr ||
+      catalog_->pax_segment_ledger() == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManager::BuildCompactedSegmentsFromSegmentIds: invalid "
+        "arguments");
+  }
+  if (source_segment_ids.empty()) {
+    return std::vector<BuiltColdSegment>{};
+  }
+
+  // Verify every requested source segment is still active at `snapshot_ts` and
+  // open its cached `PaxSegmentReader` directly.
+  const std::vector<PaxLedgerEntry> active_entries =
+      catalog_->pax_segment_ledger()->GetActiveSegments(artifact_id,
+                                                        snapshot_ts);
+  ankerl::unordered_dense::map<uint64_t, PaxLedgerEntry> active_by_id;
+  active_by_id.reserve(active_entries.size());
+  for (const PaxLedgerEntry& e : active_entries) {
+    active_by_id.emplace(e.segment_id, e);
+  }
+
+  std::vector<PinnedLedgerSegment> pinned_sources;
+  pinned_sources.reserve(source_segment_ids.size());
+  for (uint64_t seg_id : source_segment_ids) {
+    const auto it = active_by_id.find(seg_id);
+    if (it == active_by_id.end()) {
+      return Status::Errorf(
+          SqlState::SERIALIZATION_FAILURE,
+          "ColumnarManager::BuildCompactedSegmentsFromSegmentIds: source "
+          "segment {} is no longer active at snapshot {}",
+          seg_id, snapshot_ts);
+    }
+    auto reader_res = OpenOrGetLedgerReader(artifact_id, it->second.segment_id,
+                                            it->second.pax_filename);
+    if (!reader_res.ok()) {
+      return reader_res.status();
+    }
+    pinned_sources.push_back(PinnedLedgerSegment{
+        .entry = it->second,
+        .reader = std::move(reader_res).value(),
+        .is_uncommitted_ryow = false,
+    });
+  }
+
+  const std::string artifact_dir = ReplicaDirPath(artifact_id);
+  std::error_code ec;
+  fs::create_directories(artifact_dir, ec);
+  if (ec) {
+    return Status::Errorf(
+        SqlState::IO_ERROR,
+        "ColumnarManager::BuildCompactedSegmentsFromSegmentIds: failed to "
+        "create {}: {}",
+        artifact_dir, ec.message());
+  }
+
+  const PaxWriterOptions writer_opts = BuildColdPaxWriterOptions(*table);
+  const bool do_sort =
+      writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
+
+  std::unique_ptr<PaxClusteringSorter> sorter;
+  if (do_sort) {
+    PaxClusteringSortOptions sort_opts;
+    sort_opts.order_by_col_ids = writer_opts.order_by_col_ids;
+    sort_opts.order_by_desc = writer_opts.order_by_desc;
+    sort_opts.spill_dir = artifact_dir;
+    sort_opts.memory_pool = memory_pool_;
+    sort_opts.scheduler = scheduler_;
+    sort_opts.stop_flag = opts.stop_flag != nullptr
+                              ? opts.stop_flag
+                              : &sync_driver_.stopped_flag();
+    sorter = std::make_unique<PaxClusteringSorter>(table, std::move(sort_opts));
+    if (Status st = sorter->Init(); !st.ok()) {
+      return st;
+    }
+  }
+
+  ColdSegmentStreamBuilder stream_builder(
+      table, artifact_dir, writer_opts, next_segment_id_io, catalog_,
+      opts.target_segment_rows, opts.target_segment_bytes, memory_pool_);
+
+  auto emit_row = [&](std::string_view pk_bytes,
+                      std::span<const Value> values) -> Status {
+    if (do_sort) {
+      return sorter->AppendRow(pk_bytes, /*commit_ts=*/0, values);
+    }
+    return stream_builder.AppendRow(pk_bytes, values);
+  };
+
+  const size_t ncols = table->columns.size();
+  std::vector<Vector> col_vecs;
+  col_vecs.reserve(ncols);
+  for (size_t c = 0; c < ncols; ++c) {
+    col_vecs.emplace_back(table->columns[c].type, kMiniBlockRows);
+  }
+  Vector pk_vec(LogicalType{TypeId::BYTEA}, kMiniBlockRows);
+  UnifiedVectorFormat pk_fmt;
+  SelectionVector sel;
+  std::vector<Value> row_vals(ncols);
+  PaxDecodeScratch scratch;
+  uint64_t yield_counter = 0;
+
+  for (const PinnedLedgerSegment& seg : pinned_sources) {
+    if (seg.reader == nullptr) {
+      continue;
+    }
+    const uint32_t rg_count = seg.reader->RowGroupCount();
+    for (uint32_t rg_idx = 0; rg_idx < rg_count; ++rg_idx) {
+      const RowGroupMeta& rg = seg.reader->RowGroup(rg_idx);
+      const uint32_t mb_count = rg.MiniBlockCount();
+      for (uint32_t mb_idx = 0; mb_idx < mb_count; ++mb_idx) {
+        if (Status st = CheckBuildCancelAndYield(
+                &yield_counter, &sync_driver_.stopped_flag(), opts, scheduler_);
+            !st.ok()) {
+          return st;
+        }
+
+        if (Status st = seg.reader->DecodeMiniBlockPkBytes(
+                rg_idx, mb_idx, &pk_vec, nullptr, 0, nullptr, &scratch);
+            !st.ok()) {
+          return st;
+        }
+
+        const uint64_t mb_start =
+            static_cast<uint64_t>(mb_idx) * rg.mini_block_rows;
+        const uint32_t mb_rows = static_cast<uint32_t>(
+            std::min<uint64_t>(rg.mini_block_rows, rg.row_count - mb_start));
+        if (mb_rows == 0) {
+          continue;
+        }
+
+        pk_vec.ToUnifiedFormat(mb_rows, &pk_fmt);
+        const auto* pks = pk_fmt.GetData<std::string_view>();
+
+        sel.indices.clear();
+        sel.indices.reserve(mb_rows);
+        for (uint32_t r = 0; r < mb_rows; ++r) {
+          sel.indices.push_back(r);
+        }
+
+        for (size_t c = 0; c < ncols; ++c) {
+          const ColumnDef& col = table->columns[c];
+          if (Status st = seg.reader->DecodeMiniBlockColumn(
+                  rg_idx, mb_idx, col.col_id, col.type, &col_vecs[c], &sel,
+                  mb_rows, col.missing_default_value, nullptr, &scratch);
+              !st.ok()) {
+            return st;
+          }
+        }
+
+        for (uint32_t r = 0; r < mb_rows; ++r) {
+          const uint32_t pk_phys = pk_fmt.get_index(r);
+          const std::string_view pk =
+              pk_fmt.IsValid(pk_phys) ? pks[pk_phys] : std::string_view{};
+          for (size_t c = 0; c < ncols; ++c) {
+            row_vals[c] = col_vecs[c].GetValue(r);
+          }
+          if (Status st = emit_row(pk, row_vals); !st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+  }
+
+  if (do_sort && sorter->total_rows() > 0) {
+    Status drain_st = sorter->DrainToCallback(
+        [&](std::string_view pk_bytes, uint64_t /*commit_ts*/,
+            std::span<const Value> values, PaxSortRowOrigin /*origin*/) {
+          return stream_builder.AppendRow(pk_bytes, values);
+        });
+    if (!drain_st.ok()) {
+      return drain_st;
+    }
+  }
+
+  auto built_res = stream_builder.FinishAll();
+  if (!built_res.ok()) {
+    return built_res.status();
+  }
+  std::vector<BuiltColdSegment> segments = std::move(built_res).value();
+  if (!segments.empty()) {
+    if (Status sync_st = FsyncArtifactDirBestEffort(artifact_dir);
+        !sync_st.ok()) {
+      std::error_code rm_ec;
+      for (const BuiltColdSegment& seg : segments) {
+        if (!seg.full_path.empty()) {
+          fs::remove(seg.full_path, rm_ec);
+        }
+      }
+      return sync_st;
+    }
+  }
+  return segments;
 }
 
 }  // namespace rocksql

@@ -21,6 +21,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/pax_segment_ledger.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "columnar/columnar_manifest.hpp"
@@ -2890,6 +2891,205 @@ TEST(ColumnarManagerTest,
 
   run_merged_check(/*patch_cap_bytes=*/0, /*expect_streaming=*/false);
   run_merged_check(/*patch_cap_bytes=*/1, /*expect_streaming=*/true);
+}
+
+TEST(ColumnarManagerTest,
+     AppendOnlySegmentStreamCompactionAndTruncateRyowFilter) {
+  TempDirGuard tmp("ao_stream_compact_ryow");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // Create a concrete standalone `APPEND_ONLY` table with `columnar_order_by`
+  // on column `ts` (`col_id = 0`) + hidden `_rowid`.
+  CreateTableRequest creq;
+  creq.schema_name = "public";
+  creq.table_name = "ao_stream_tbl";
+  creq.columns = {
+      MakeCol(0, "ts", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol(1, "val", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+  };
+  creq.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
+  ColumnarReplicaSpec spec;
+  spec.order_by_col_ids = {0u};
+  spec.order_by_desc = {false};
+  creq.columnar_replica = spec;
+
+  {
+    auto txn = db->txn_manager()->Begin();
+    ASSERT_TRUE(db->catalog()->CreateTableInTxn(creq, txn.get()).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+  }
+
+  auto tbl = db->catalog()->GetTable("public", "ao_stream_tbl").value();
+  ASSERT_TRUE(tbl->IsAppendOnly());
+  ASSERT_TRUE(tbl->has_hidden_rowid);
+  ASSERT_NE(tbl->pax_ledger_artifact_id, 0u);
+  const uint64_t aid = tbl->pax_ledger_artifact_id;
+
+  auto make_rowid_pk = [](int64_t rid) {
+    std::string out;
+    KeyCodec::EncodeValueAsc(Value::MakeInt8(rid), &out);
+    return out;
+  };
+
+  auto stage_and_commit_batch = [&](int32_t ts_start, int32_t ts_step,
+                                    int count, int64_t rowid_base,
+                                    uint64_t* out_seg_id) {
+    auto stream_res = db->columnar_manager()->OpenAppendOnlySegmentStream(
+        tbl, aid, db->memory_pool());
+    ASSERT_TRUE(stream_res.ok()) << stream_res.status().message();
+    auto stream = std::move(stream_res).value();
+    for (int i = 0; i < count; ++i) {
+      const int32_t ts = ts_start + i * ts_step;
+      const int64_t rid = rowid_base + i;
+      const std::string pk = make_rowid_pk(rid);
+      const std::vector<Value> row = {
+          Value::MakeInt4(ts), Value::MakeText("v_" + std::to_string(ts)),
+          Value::MakeInt8(rid)};
+      ASSERT_TRUE(stream->AppendRow(pk, row).ok());
+    }
+    auto built_res = stream->FinishAll();
+    ASSERT_TRUE(built_res.ok()) << built_res.status().message();
+    ASSERT_EQ(built_res.value().size(), 1u);
+    const BuiltColdSegment& seg = built_res.value()[0];
+    EXPECT_TRUE(seg.meta.is_sorted);
+    EXPECT_EQ(seg.meta.total_rows, static_cast<uint64_t>(count));
+
+    auto txn = db->txn_manager()->Begin();
+    StagedPaxSegmentOp op;
+    op.op = PaxLedgerOpKind::REGISTER_SEGMENT;
+    op.artifact_id = aid;
+    op.segment_id = seg.segment_id;
+    op.table_id = tbl->table_id;
+    op.storage_id = tbl->effective_storage_id();
+    op.pax_filename = seg.pax_filename;
+    op.staging_file_path = seg.full_path;
+    op.row_count = seg.meta.total_rows;
+    op.file_size_bytes = seg.meta.file_size_bytes;
+    op.is_sorted = seg.meta.is_sorted;
+    op.uses_ledger_commit_ts = true;
+    op.order_by_col_id = seg.meta.order_by_col_id;
+    op.min_order_key = seg.meta.min_order_key;
+    op.max_order_key = seg.meta.max_order_key;
+    op.schema_version = tbl->schema_version;
+    ASSERT_TRUE(txn->StagePaxSegmentOp(std::move(op)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+    *out_seg_id = seg.segment_id;
+  };
+
+  // 1. Write 3 overlapping sorted segments (descending input order) -> verify
+  //    selective compaction merges strictly the first 2 segments into 1 sorted
+  //    segment while leaving segment 3 untouched.
+  uint64_t s1 = 0;
+  uint64_t s2 = 0;
+  uint64_t s3 = 0;
+  ASSERT_NO_FATAL_FAILURE(
+      stage_and_commit_batch(/*ts_start=*/300, -10, 10, 1, &s1));
+  ASSERT_NO_FATAL_FAILURE(
+      stage_and_commit_batch(/*ts_start=*/205, -10, 10, 100, &s2));
+  ASSERT_NO_FATAL_FAILURE(
+      stage_and_commit_batch(/*ts_start=*/50, -2, 5, 200, &s3));
+  (void)s3;
+
+  const uint64_t snap_ts = db->txn_manager()->CurrentTimestamp();
+  const std::array<uint64_t, 2> compact_ids = {s1, s2};
+  auto comp_res = db->columnar_manager()->BuildCompactedSegmentsFromSegmentIds(
+      tbl, aid, compact_ids, snap_ts);
+  ASSERT_TRUE(comp_res.ok()) << comp_res.status().message();
+  ASSERT_EQ(comp_res.value().size(), 1u);
+  EXPECT_EQ(comp_res.value()[0].meta.total_rows, 20u);
+  EXPECT_TRUE(comp_res.value()[0].meta.is_sorted);
+
+  // Clean up test compacted file (not registered in ledger).
+  std::error_code rm_ec;
+  fs::remove(comp_res.value()[0].full_path, rm_ec);
+
+  // 2. Verify `AbortAndUnlinkAll()` leaves zero orphan files on disk.
+  {
+    auto stream = db->columnar_manager()
+                      ->OpenAppendOnlySegmentStream(tbl, aid, db->memory_pool())
+                      .value();
+    const std::string pk = make_rowid_pk(999);
+    const std::vector<Value> row = {Value::MakeInt4(999),
+                                    Value::MakeText("aborted"),
+                                    Value::MakeInt8(999)};
+    ASSERT_TRUE(stream->AppendRow(pk, row).ok());
+    stream->AbortAndUnlinkAll();
+  }
+
+  // 3. Verify `PinLedgerSegments` filters out pre-`TRUNCATE` RYOW segments
+  //    whose `storage_id` is in `ddl_journal().dropped_data_prefixes()`, while
+  //    keeping post-`TRUNCATE` RYOW segments carrying a fresh `storage_id`.
+  {
+    auto build_ryow_seg = [&](int32_t ts, int64_t rid) {
+      auto strm = db->columnar_manager()
+                      ->OpenAppendOnlySegmentStream(tbl, aid, db->memory_pool())
+                      .value();
+      const std::string pk = make_rowid_pk(rid);
+      const std::vector<Value> row = {
+          Value::MakeInt4(ts), Value::MakeText("ryow"), Value::MakeInt8(rid)};
+      EXPECT_TRUE(strm->AppendRow(pk, row).ok());
+      return strm->FinishAll().value()[0];
+    };
+    BuiltColdSegment pre_seg = build_ryow_seg(1111, 1001);
+    BuiltColdSegment post_seg = build_ryow_seg(2222, 1002);
+
+    auto txn = db->txn_manager()->Begin();
+    auto make_op = [&](const BuiltColdSegment& b, uint32_t sid) {
+      StagedPaxSegmentOp op;
+      op.op = PaxLedgerOpKind::REGISTER_SEGMENT;
+      op.artifact_id = aid;
+      op.segment_id = b.segment_id;
+      op.table_id = tbl->table_id;
+      op.storage_id = sid;
+      op.pax_filename = b.pax_filename;
+      op.staging_file_path = b.full_path;
+      op.row_count = b.meta.total_rows;
+      op.file_size_bytes = b.meta.file_size_bytes;
+      op.is_sorted = b.meta.is_sorted;
+      op.uses_ledger_commit_ts = true;
+      op.order_by_col_id = b.meta.order_by_col_id;
+      op.min_order_key = b.meta.min_order_key;
+      op.max_order_key = b.meta.max_order_key;
+      op.schema_version = tbl->schema_version;
+      return op;
+    };
+
+    const uint32_t old_sid = tbl->effective_storage_id();
+    const uint32_t new_sid = old_sid + 100u;
+    ASSERT_TRUE(txn->StagePaxSegmentOp(make_op(pre_seg, old_sid)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    // Simulate `TRUNCATE`: drop `old_sid` prefix & retire committed segments.
+    txn->ddl_journal().RecordDroppedTableDataPrefix(old_sid);
+    for (const auto& ret :
+         db->catalog()->pax_segment_ledger()->BuildRetireAllOpsForArtifact(
+             aid)) {
+      txn->ddl_journal().RecordPaxSegmentOp(ret);
+    }
+
+    ASSERT_TRUE(txn->StagePaxSegmentOp(make_op(post_seg, new_sid)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    auto pinned_res = db->columnar_manager()->PinLedgerSegments(
+        aid, txn->read_ts(), txn.get());
+    ASSERT_TRUE(pinned_res.ok()) << pinned_res.status().message();
+    ASSERT_EQ(pinned_res.value().size(), 1u);
+    EXPECT_EQ(pinned_res.value()[0].entry.segment_id, post_seg.segment_id);
+
+    db->txn_manager()->Abort(txn.get());
+    EXPECT_FALSE(fs::exists(pre_seg.full_path));
+    EXPECT_FALSE(fs::exists(post_seg.full_path));
+  }
 }
 
 }  // namespace

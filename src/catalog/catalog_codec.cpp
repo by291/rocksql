@@ -761,15 +761,17 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
   }
 
   // Persist optional native PAX columnar replica configuration (tag 21).
-  // Partitioned parents and `TIERED` concrete partitions without an active hot
-  // async replica carry config-only options (`order_by`, `compression`,
-  // `row_group_target_rows`, `hot_replica`) with `replica_id == 0`; concrete
-  // `REPLICA` tables require a non-zero monotonic `replica_id`.
+  // Partitioned parents, `TIERED` concrete partitions without an active hot
+  // async replica, and `APPEND_ONLY` (`USING pax`) tables carry config-only
+  // options (`order_by`, `compression`, `row_group_target_rows`,
+  // `hot_replica`) with `replica_id == 0`; concrete `REPLICA` tables require a
+  // non-zero monotonic `replica_id`.
   if (entry.columnar_replica.has_value()) {
     const ColumnarReplicaSpec& spec = *entry.columnar_replica;
     const bool allow_zero_replica_id =
         entry.is_partitioned ||
-        entry.columnar_mode == ColumnarStorageMode::TIERED;
+        entry.columnar_mode == ColumnarStorageMode::TIERED ||
+        entry.columnar_mode == ColumnarStorageMode::APPEND_ONLY;
     if ((!allow_zero_replica_id && spec.replica_id == 0) ||
         spec.row_group_target_rows == 0) {
       return Status::Error(
@@ -853,7 +855,8 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     const pb::ColumnarReplicaSpecPb& r_pb = doc.columnar_replica();
     const bool allow_zero_replica_id =
         doc.is_partitioned() ||
-        doc.columnar_mode() == pb::COLUMNAR_MODE_TIERED;
+        doc.columnar_mode() == pb::COLUMNAR_MODE_TIERED ||
+        doc.columnar_mode() == pb::COLUMNAR_MODE_APPEND_ONLY;
     if (!allow_zero_replica_id && r_pb.replica_id() == 0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

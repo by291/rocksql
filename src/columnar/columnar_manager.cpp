@@ -1296,10 +1296,28 @@ Result<std::vector<PinnedLedgerSegment>> ColumnarManager::PinLedgerSegments(
 
   // Collect same-transaction RYOW `REGISTER_SEGMENT` and `RETIRE_SEGMENT` ops
   // across both `pax_write_buffer()` (committed statements only, preserving
-  // Halloween safety) and `ddl_journal().pax_segment_ops()`.
+  // Halloween safety) and `ddl_journal().pax_segment_ops()`. Exclude any
+  // pre-`TRUNCATE` or dropped-table RYOW `REGISTER_SEGMENT` whose physical
+  // `storage_id` appears in `ddl_journal().dropped_data_prefixes()` or whose
+  // `table_id` was dropped in `ddl_journal().deferred_drops()`.
   ankerl::unordered_dense::set<uint64_t> ryow_retired_ids;
+  ankerl::unordered_dense::set<uint32_t> ryow_dropped_storage_ids;
+  ankerl::unordered_dense::set<uint32_t> ryow_dropped_table_ids;
   std::vector<const StagedPaxSegmentOp*> ryow_registered_ops;
   if (txn != nullptr) {
+    for (const TxnDdlJournal::DroppedDataPrefix& pref :
+         txn->ddl_journal().dropped_data_prefixes()) {
+      if (pref.kind == TxnDdlJournal::DroppedPrefixKind::TABLE &&
+          pref.table_id != 0) {
+        ryow_dropped_storage_ids.insert(pref.table_id);
+      }
+    }
+    for (const auto& drop : txn->ddl_journal().deferred_drops()) {
+      if (drop.dropped_committed_table_id != 0) {
+        ryow_dropped_table_ids.insert(drop.dropped_committed_table_id);
+      }
+    }
+
     auto collect_ops = [&](std::span<const StagedPaxSegmentOp> ops) {
       for (const StagedPaxSegmentOp& op : ops) {
         if (op.artifact_id != artifact_id) {
@@ -1308,7 +1326,16 @@ Result<std::vector<PinnedLedgerSegment>> ColumnarManager::PinLedgerSegments(
         if (op.op == PaxLedgerOpKind::RETIRE_SEGMENT) {
           ryow_retired_ids.insert(op.segment_id);
         } else if (op.op == PaxLedgerOpKind::REGISTER_SEGMENT) {
-          ryow_registered_ops.push_back(&op);
+          const bool dropped_by_table =
+              op.table_id != 0 && ryow_dropped_table_ids.contains(op.table_id);
+          const bool dropped_by_storage =
+              (op.storage_id != 0 &&
+               ryow_dropped_storage_ids.contains(op.storage_id)) ||
+              (op.storage_id == 0 && op.table_id != 0 &&
+               ryow_dropped_storage_ids.contains(op.table_id));
+          if (!dropped_by_table && !dropped_by_storage) {
+            ryow_registered_ops.push_back(&op);
+          }
         }
       }
     };
