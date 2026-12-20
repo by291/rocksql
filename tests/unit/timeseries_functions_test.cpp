@@ -332,5 +332,113 @@ TEST(TimeBucketPushdownTest, PartitionPruningJoinHavingCalendarOffsetAndDst) {
       << exp_h_text;
 }
 
+TEST(TimeSeriesAggregatesTest, FirstLastArgMinArgMaxCounterDeltaRateAndLttb) {
+  TimeSeriesFuncEnv env("ts_aggs");
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE telemetry ("
+              "  id INT PRIMARY KEY,"
+              "  dev INT,"
+              "  ts TIMESTAMPTZ,"
+              "  temp DOUBLE PRECISION,"
+              "  bytes BIGINT,"
+              "  label TEXT"
+              ")")
+          .ok());
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO telemetry VALUES "
+              "(1, 1, '2026-06-01 00:00:00+00', 20.0, 100, 'c'),"
+              "(2, 1, '2026-06-01 00:00:10+00', 25.0, 250, 'a'),"
+              "(3, 1, '2026-06-01 00:00:20+00', 22.0, 50,  'b'),"  // counter reset!
+              "(4, 1, '2026-06-01 00:00:30+00', NULL, 200, 'd'),"  // NULL val at latest ts!
+              "(5, 1, NULL,                     99.0, 999, NULL)," // NULL ts skipped!
+              "(6, 2, '2026-06-01 00:00:00+00', 10.0, 500, 'x')")  // single point group
+          .ok());
+
+  // 1. first/last/arg_min/arg_max: NULL ts skipped, NULL val preserved at
+  //    winning latest ts, TEXT key works cleanly with dynamic bytes tracking.
+  auto fl = env.session->Execute(
+      "SELECT dev, first(temp, ts), last(temp, ts), "
+      "       arg_min(id, label), arg_max(id, label) "
+      "FROM telemetry GROUP BY dev ORDER BY dev");
+  ASSERT_TRUE(fl.ok()) << fl.status().message();
+  ASSERT_EQ(fl.value()[0].rows.size(), 2u);
+  EXPECT_DOUBLE_EQ(fl.value()[0].rows[0][1].GetFloat8(), 20.0);
+  EXPECT_TRUE(fl.value()[0].rows[0][2].IsNull());
+  EXPECT_EQ(fl.value()[0].rows[0][3].GetInt4(), 2);  // 'a' -> id=2
+  EXPECT_EQ(fl.value()[0].rows[0][4].GetInt4(), 4);  // 'd' -> id=4
+  EXPECT_DOUBLE_EQ(fl.value()[0].rows[1][1].GetFloat8(), 10.0);
+  EXPECT_DOUBLE_EQ(fl.value()[0].rows[1][2].GetFloat8(), 10.0);
+
+  // 2. counter_delta & rate with counter reset:
+  //    dev=1: 100 -> 250 (+150), reset -> 50 (+50), 50 -> 200 (+150) => 350
+  //    over 30s => rate = 350 / 30.
+  //    dev=2: single point => counter_delta = 0.0, rate = NULL.
+  auto cr = env.session->Execute(
+      "SELECT dev, counter_delta(bytes, ts), rate(bytes, ts) "
+      "FROM telemetry GROUP BY dev ORDER BY dev");
+  ASSERT_TRUE(cr.ok()) << cr.status().message();
+  ASSERT_EQ(cr.value()[0].rows.size(), 2u);
+  EXPECT_DOUBLE_EQ(cr.value()[0].rows[0][1].GetFloat8(), 350.0);
+  EXPECT_NEAR(cr.value()[0].rows[0][2].GetFloat8(), 350.0 / 30.0, 1e-9);
+  EXPECT_DOUBLE_EQ(cr.value()[0].rows[1][1].GetFloat8(), 0.0);
+  EXPECT_TRUE(cr.value()[0].rows[1][2].IsNull());
+
+  // 3. Rolling Window frame verifies `const`-safety of Finalize (no in-place
+  //    state mutation!).
+  auto win = env.session->Execute(
+      "SELECT id, counter_delta(bytes, ts) OVER ("
+      "  PARTITION BY dev ORDER BY id "
+      "  ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW"
+      ") FROM telemetry WHERE dev = 1 AND ts IS NOT NULL ORDER BY id");
+  ASSERT_TRUE(win.ok()) << win.status().message();
+  ASSERT_EQ(win.value()[0].rows.size(), 4u);
+  EXPECT_DOUBLE_EQ(win.value()[0].rows[0][1].GetFloat8(), 0.0);
+  EXPECT_DOUBLE_EQ(win.value()[0].rows[1][1].GetFloat8(), 150.0);
+  EXPECT_DOUBLE_EQ(win.value()[0].rows[2][1].GetFloat8(), 200.0);
+  EXPECT_DOUBLE_EQ(win.value()[0].rows[3][1].GetFloat8(), 350.0);
+
+  // 4. LTTB downsampling (resolution = 3 on spike waveform preserves endpoints
+  //    + peak spike; resolution = 2 returns [first, last]).
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE wave (x BIGINT PRIMARY KEY, y DOUBLE PRECISION)")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO wave VALUES "
+              "(0, 0.0), (1, 0.1), (2, 100.0), (3, 0.2), (4, 0.0)")
+          .ok());
+
+  auto lttb3 = env.session->Execute("SELECT lttb(x, y, 3) FROM wave");
+  ASSERT_TRUE(lttb3.ok()) << lttb3.status().message();
+  EXPECT_EQ(lttb3.value()[0].rows[0][0].ToPgText(),
+            "[[0, 0], [2, 100], [4, 0]]");
+
+  auto lttb2 = env.session->Execute("SELECT lttb(x, y, 2) FROM wave");
+  ASSERT_TRUE(lttb2.ok()) << lttb2.status().message();
+  EXPECT_EQ(lttb2.value()[0].rows[0][0].ToPgText(), "[[0, 0], [4, 0]]");
+
+  // LTTB TIMESTAMPTZ output uses ISO-8601 string keys.
+  auto lttb_tz = env.session->Execute(
+      "SELECT lttb(ts, bytes, 2) FROM telemetry WHERE dev = 1");
+  ASSERT_TRUE(lttb_tz.ok()) << lttb_tz.status().message();
+  EXPECT_EQ(lttb_tz.value()[0].rows[0][0].ToPgText(),
+            "[[\"2026-06-01 00:00:00+00\", 100], "
+            "[\"2026-06-01 00:00:30+00\", 200]]");
+
+  // LTTB resolution < 2 rejected with 22023.
+  auto lttb_bad = env.session->Execute("SELECT lttb(x, y, 1) FROM wave");
+  ASSERT_FALSE(lttb_bad.ok());
+  EXPECT_EQ(lttb_bad.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+}
+
 }  // namespace
 }  // namespace rocksql

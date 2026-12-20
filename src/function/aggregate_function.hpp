@@ -228,7 +228,18 @@ struct AggregateFunction {
     return false;
   }
   if (spec.func->dynamic_growth == AggDynamicGrowthKind::BOUNDED_PER_GROUP) {
-    return TypeHasDynamicHeapBytes(spec.return_type.id);
+    if (TypeHasDynamicHeapBytes(spec.return_type.id)) {
+      return true;
+    }
+    // Multi-argument bounded aggregates (e.g. `first(INT8, TEXT)` /
+    // `arg_min(INT8, TEXT)`) can store a heap-allocated comparison key even
+    // when the return type is fixed-width.
+    for (const LogicalType& arg_t : spec.arg_types) {
+      if (TypeHasDynamicHeapBytes(arg_t.id)) {
+        return true;
+      }
+    }
+    return false;
   }
   return true;
 }

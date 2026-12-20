@@ -307,6 +307,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/agg_numeric.cpp
   src/function/builtins/agg_ordered.cpp
   src/function/builtins/agg_sql_json.cpp
+  src/function/builtins/agg_timeseries.cpp
   src/function/builtins/array_funcs.cpp
   src/function/builtins/array_ops.cpp
   src/function/builtins/bytea_uuid.cpp

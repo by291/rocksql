@@ -333,10 +333,11 @@ TEST(AggTableRegistryTest, AllBuiltinAggregatesRegisteredAndValid) {
   const FunctionRegistry& reg = FunctionRegistry::Instance();
   const auto& all = reg.AllAggregates();
 
-  // All 15 built-in aggregates: count, sum, avg, min, max, string_agg,
+  // All 20 built-in aggregates: count, sum, avg, min, max, string_agg,
   // bool_and (alias every), bool_or, array_agg, any_value, jsonb_agg,
-  // jsonb_object_agg, __sql_json_arrayagg, __sql_json_objectagg, st_extent.
-  ASSERT_EQ(all.size(), 15u);
+  // jsonb_object_agg, __sql_json_arrayagg, __sql_json_objectagg, st_extent,
+  // first (alias arg_min), last (alias arg_max), counter_delta, rate, lttb.
+  ASSERT_EQ(all.size(), 20u);
 
   std::unordered_set<std::string_view> seen;
   for (const auto& fn : all) {

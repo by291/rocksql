@@ -65,6 +65,7 @@ const FunctionRegistry& FunctionRegistry::Instance() {
     function_detail::RegisterAggGeometryBuiltins(*reg);
     function_detail::RegisterAggJsonbBuiltins(*reg);
     function_detail::RegisterAggSqlJsonBuiltins(*reg);
+    function_detail::RegisterAggTimeSeriesBuiltins(*reg);
     return reg;
   }();
   return *kInstance;
