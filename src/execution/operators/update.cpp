@@ -1361,6 +1361,10 @@ Status PhysicalUpdate::FinalizeSlowPath() {
     }
     if (has_local.value() ||
         txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+      if (table_->IsTieredCold() && key.size() >= 6 &&
+          static_cast<uint8_t>(key[0]) == KeyCodec::kTablePrefix) {
+        return detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_, key);
+      }
       auto existing = txn_->Get(key);
       if (!existing.ok()) {
         return existing.status();
@@ -1371,6 +1375,14 @@ Status PhysicalUpdate::FinalizeSlowPath() {
     auto latest = txn_->GetLatestCommittedRow(key);
     if (!latest.ok()) {
       return latest.status();
+    }
+    if (table_->IsTieredCold() && key.size() >= 6 &&
+        static_cast<uint8_t>(key[0]) == KeyCodec::kTablePrefix) {
+      if (latest.value().exists && latest.value().commit_ts > txn_->read_ts()) {
+        return !latest.value().is_tombstone &&
+               !RowCodec::IsColdPatchTombstone(latest.value().value);
+      }
+      return detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_, key);
     }
     return latest.value().exists && !latest.value().is_tombstone;
   };
@@ -1503,7 +1515,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   Status c1_st = slow_path_buffer_->ForEachPlan(
       [&](UpdatePlanBuffer::RowMutationPlan& plan) -> Status {
         if (plan.old_pk_key != plan.new_pk_key) {
-          if (Status st = txn_->BufferDelete(plan.old_pk_key); !st.ok()) {
+          if (Status st =
+                  detail::BufferTableRowDelete(*table_, plan.old_pk_key, txn_);
+              !st.ok()) {
             return st;
           }
         }

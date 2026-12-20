@@ -163,7 +163,8 @@ void AppendHiddenRowIdMetadata(TableCatalogEntry* updated);
 // -----------------------------------------------------------------------------
 
 [[nodiscard]] Result<bool> HasAnyLiveRow(const TableCatalogEntry& tbl,
-                                         const Transaction& txn);
+                                         const Transaction& txn,
+                                         const ExecContext* exec_ctx = nullptr);
 
 [[nodiscard]] Status StreamValidateTableRows(
     const TableCatalogEntry& tbl, const Transaction& txn,

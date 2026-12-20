@@ -469,7 +469,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     std::optional<bool> has_rows_opt;
     auto ensure_has_rows = [&]() -> Result<bool> {
       if (!has_rows_opt.has_value()) {
-        auto r = HasAnyLiveRow(cur, *txn);
+        auto r = HasAnyLiveRow(cur, *txn, exec_ctx);
         if (!r.ok()) {
           return r.status();
         }

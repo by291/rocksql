@@ -167,5 +167,32 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
 [[nodiscard]] Status BufferDeleteRowExternalBlobs(
     const TableCatalogEntry& table, std::string_view raw_row, Transaction* txn);
 
+// Buffers a logical deletion of `pk_key` on `table`:
+//   - On `table.IsTieredCold()`: writes the 2-byte `{0x00, 0x00}` cold-patch
+//     tombstone via `BufferPut(..., WriteIntent::COLD_DELETE)` so underlying
+//     sealed `.pax` rows remain masked across MVCC snapshots.
+//   - On hot / regular tables: calls `txn->BufferDelete(pk_key)`.
+[[nodiscard]] Status BufferTableRowDelete(const TableCatalogEntry& table,
+                                          std::string pk_key, Transaction* txn);
+
+// Probes whether a `0x01`-prefixed `logical_pk_key` is live on a cold tiered
+// partition (`table.IsTieredCold()`) across RYOW + `S_patch` + visible cold
+// `.pax` segments at `txn->read_ts()`. Returns `false` immediately when
+// `!table.IsTieredCold()` or when masked by `kColdPatchTombstone`.
+[[nodiscard]] Result<bool> ColdPkExistsAtSnapshot(
+    const TableCatalogEntry& table, const Transaction* txn,
+    const ExecContext* exec_ctx, std::string_view logical_pk_key);
+
+// Fetches a live cold-partition row (`S_patch` + RYOW or visible cold `.pax`
+// segment) for `ON CONFLICT DO UPDATE` post-lock materialization. Populates
+// `*out_full_row` and `*out_raw_row` (empty when row came from cold `.pax` and
+// holds zero `cf_blob` pointers). Returns `true` if live, `false` if absent or
+// tombstoned.
+[[nodiscard]] Result<bool> FetchColdRowForPostLockUpdate(
+    const TableCatalogEntry& table, const Transaction* txn,
+    const ExecContext* exec_ctx, std::string_view logical_pk_key,
+    std::span<const uint32_t> all_col_indices,
+    std::vector<Value>* out_full_row, std::string* out_raw_row);
+
 }  // namespace detail
 }  // namespace rocksql

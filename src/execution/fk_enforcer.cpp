@@ -593,6 +593,10 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
                                   const ForeignKeyConstraintDef& fk,
                                   const std::vector<Value>& parent_key_vals,
                                   TrackedReservation* match_res) {
+  if (child_table.IsTieredCold()) {
+    return FindMatchingColdChildRows(child_table, fk, parent_key_vals,
+                                     match_res);
+  }
   std::vector<MatchedChildRow> matches;
   if (AnyNull(parent_key_vals)) {
     // `MATCH SIMPLE`: a parent key containing NULL can never be matched by any
@@ -945,58 +949,76 @@ Status FkEnforcer::ApplyChildWaveDelete(
     }
 
     if (!has_stmt.value() && !has_local.value()) {
-      auto latest = txn_->GetLatestCommittedRow(m.pk_key);
-      if (!latest.ok()) {
-        return latest.status();
-      }
-      if (!latest.value().exists || latest.value().is_tombstone) {
-        if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
-            latest.value().exists &&
-            latest.value().commit_ts > txn_->read_ts()) {
-          return Status::Error(
-              SqlState::SERIALIZATION_FAILURE,
-              "could not serialize access due to concurrent delete on child "
-              "table");
+      if (child_table->IsTieredCold()) {
+        auto cold_post = VerifyColdChildPostLock(
+            *child_table, fk, m, full_types, all_indices, /*for_delete=*/true);
+        if (!cold_post.ok()) {
+          return cold_post.status();
         }
-        txn_->RollbackLocksToMark(lock_mark);
-        continue;
-      }
-      old_raw_row = latest.value().value;
-      if (latest.value().commit_ts > txn_->read_ts()) {
-        if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
-          return Status::Error(
-              SqlState::SERIALIZATION_FAILURE,
-              "could not serialize access due to concurrent update on child "
-              "table");
-        }
-        SnapshotToastResolver snap_resolver(
-            txn_->storage_access(),
-            std::max(latest.value().commit_ts, txn_->read_ts()));
-        auto fresh = DecodeTableRow(*child_table, latest.value().value,
-                                    full_types, all_indices, &snap_resolver);
-        if (!fresh.ok()) {
-          return fresh.status();
-        }
-        // Re-verify FK match after `READ COMMITTED` EPQ refresh: if a
-        // concurrent transaction repointed this child row away from the deleted
-        // parent key (or set it to NULL), skip deleting it!
-        if (!ChildRowMatchesConvertedKey(*child_table, fk, fresh.value(),
-                                         m.expected_child_vals)) {
+        if (cold_post.value().outcome == ColdChildPostLockOutcome::SKIP_ROW) {
           txn_->RollbackLocksToMark(lock_mark);
           continue;
         }
-        eff_row = std::move(fresh).value();
-        if (Status st = txn_->RecordReadCommittedConflictTs(
-                m.pk_key, latest.value().commit_ts);
-            !st.ok()) {
-          return st;
+        eff_row = std::move(cold_post.value().eff_row);
+        old_raw_row = std::move(cold_post.value().old_raw_row);
+        if (cold_post.value().outcome == ColdChildPostLockOutcome::REFRESHED) {
+          if (Status st = txn_->RecordReadCommittedConflictTs(
+                  m.pk_key, cold_post.value().commit_ts);
+              !st.ok()) {
+            return st;
+          }
         }
-        (void)detail::EncodePkFromRowValues(*child_table, eff_row, &pk_vals);
-        if (Status st = detail::RecordRowIndexConflictTs(
-                *child_table, eff_row, pk_vals, latest.value().commit_ts, txn_,
-                child_inline_idxs, child_user_types, exec_ctx_);
-            !st.ok()) {
-          return st;
+      } else {
+        auto latest = txn_->GetLatestCommittedRow(m.pk_key);
+        if (!latest.ok()) {
+          return latest.status();
+        }
+        if (!latest.value().exists || latest.value().is_tombstone) {
+          if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+              latest.value().exists &&
+              latest.value().commit_ts > txn_->read_ts()) {
+            return Status::Error(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent delete on child "
+                "table");
+          }
+          txn_->RollbackLocksToMark(lock_mark);
+          continue;
+        }
+        old_raw_row = latest.value().value;
+        if (latest.value().commit_ts > txn_->read_ts()) {
+          if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+            return Status::Error(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent update on child "
+                "table");
+          }
+          SnapshotToastResolver snap_resolver(
+              txn_->storage_access(),
+              std::max(latest.value().commit_ts, txn_->read_ts()));
+          auto fresh = DecodeTableRow(*child_table, latest.value().value,
+                                      full_types, all_indices, &snap_resolver);
+          if (!fresh.ok()) {
+            return fresh.status();
+          }
+          if (!ChildRowMatchesConvertedKey(*child_table, fk, fresh.value(),
+                                           m.expected_child_vals)) {
+            txn_->RollbackLocksToMark(lock_mark);
+            continue;
+          }
+          eff_row = std::move(fresh).value();
+          if (Status st = txn_->RecordReadCommittedConflictTs(
+                  m.pk_key, latest.value().commit_ts);
+              !st.ok()) {
+            return st;
+          }
+          (void)detail::EncodePkFromRowValues(*child_table, eff_row, &pk_vals);
+          if (Status st = detail::RecordRowIndexConflictTs(
+                  *child_table, eff_row, pk_vals, latest.value().commit_ts,
+                  txn_, child_inline_idxs, child_user_types, exec_ctx_);
+              !st.ok()) {
+            return st;
+          }
         }
       }
     } else if (child_table->HasToastEligibleColumn()) {
@@ -1036,7 +1058,8 @@ Status FkEnforcer::ApplyChildWaveDelete(
       }
       return st;
     }
-    if (Status st = txn_->BufferDelete(m.pk_key); !st.ok()) {
+    if (Status st = detail::BufferTableRowDelete(*child_table, m.pk_key, txn_);
+        !st.ok()) {
       deleted_tokens_res_.Release(tok_bytes);
       if (next_wave_res != nullptr) {
         next_wave_res->Release(ev_bytes);
@@ -1263,61 +1286,80 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     }
 
     if (!has_stmt.value() && !has_local.value()) {
-      auto latest = txn_->GetLatestCommittedRow(m.pk_key);
-      if (!latest.ok()) {
-        return latest.status();
-      }
-      if (!latest.value().exists || latest.value().is_tombstone) {
-        if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
-            latest.value().exists &&
-            latest.value().commit_ts > txn_->read_ts()) {
-          return Status::Error(
-              SqlState::SERIALIZATION_FAILURE,
-              "could not serialize access due to concurrent delete on child "
-              "table");
+      if (child_table->IsTieredCold()) {
+        auto cold_post = VerifyColdChildPostLock(
+            *child_table, fk, m, full_types, all_indices, /*for_delete=*/false);
+        if (!cold_post.ok()) {
+          return cold_post.status();
         }
-        txn_->RollbackLocksToMark(lock_mark);
-        continue;
-      }
-      if (child_table->HasToastEligibleColumn()) {
-        old_raw_row = latest.value().value;
-      }
-      if (latest.value().commit_ts > txn_->read_ts()) {
-        if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
-          return Status::Error(
-              SqlState::SERIALIZATION_FAILURE,
-              "could not serialize access due to concurrent update on child "
-              "table");
-        }
-        SnapshotToastResolver snap_resolver(
-            txn_->storage_access(),
-            std::max(latest.value().commit_ts, txn_->read_ts()));
-        auto fresh = DecodeTableRow(*child_table, latest.value().value,
-                                    full_types, all_indices, &snap_resolver);
-        if (!fresh.ok()) {
-          return fresh.status();
-        }
-        // Re-verify FK match after `READ COMMITTED` EPQ refresh: if a
-        // concurrent transaction repointed this child row away from the target
-        // parent key (or set it to NULL), skip updating it!
-        if (!ChildRowMatchesConvertedKey(*child_table, fk, fresh.value(),
-                                         m.expected_child_vals)) {
+        if (cold_post.value().outcome == ColdChildPostLockOutcome::SKIP_ROW) {
           txn_->RollbackLocksToMark(lock_mark);
           continue;
         }
-        old_row = std::move(fresh).value();
-        if (Status st = txn_->RecordReadCommittedConflictTs(
-                m.pk_key, latest.value().commit_ts);
-            !st.ok()) {
-          return st;
+        old_row = std::move(cold_post.value().eff_row);
+        old_raw_row = std::move(cold_post.value().old_raw_row);
+        if (cold_post.value().outcome == ColdChildPostLockOutcome::REFRESHED) {
+          if (Status st = txn_->RecordReadCommittedConflictTs(
+                  m.pk_key, cold_post.value().commit_ts);
+              !st.ok()) {
+            return st;
+          }
         }
-        std::vector<Value> fresh_pks;
-        (void)detail::EncodePkFromRowValues(*child_table, old_row, &fresh_pks);
-        if (Status st = detail::RecordRowIndexConflictTs(
-                *child_table, old_row, fresh_pks, latest.value().commit_ts,
-                txn_, child_inline_idxs, child_idx_user_types, exec_ctx_);
-            !st.ok()) {
-          return st;
+      } else {
+        auto latest = txn_->GetLatestCommittedRow(m.pk_key);
+        if (!latest.ok()) {
+          return latest.status();
+        }
+        if (!latest.value().exists || latest.value().is_tombstone) {
+          if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+              latest.value().exists &&
+              latest.value().commit_ts > txn_->read_ts()) {
+            return Status::Error(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent delete on child "
+                "table");
+          }
+          txn_->RollbackLocksToMark(lock_mark);
+          continue;
+        }
+        if (child_table->HasToastEligibleColumn()) {
+          old_raw_row = latest.value().value;
+        }
+        if (latest.value().commit_ts > txn_->read_ts()) {
+          if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+            return Status::Error(
+                SqlState::SERIALIZATION_FAILURE,
+                "could not serialize access due to concurrent update on child "
+                "table");
+          }
+          SnapshotToastResolver snap_resolver(
+              txn_->storage_access(),
+              std::max(latest.value().commit_ts, txn_->read_ts()));
+          auto fresh = DecodeTableRow(*child_table, latest.value().value,
+                                      full_types, all_indices, &snap_resolver);
+          if (!fresh.ok()) {
+            return fresh.status();
+          }
+          if (!ChildRowMatchesConvertedKey(*child_table, fk, fresh.value(),
+                                           m.expected_child_vals)) {
+            txn_->RollbackLocksToMark(lock_mark);
+            continue;
+          }
+          old_row = std::move(fresh).value();
+          if (Status st = txn_->RecordReadCommittedConflictTs(
+                  m.pk_key, latest.value().commit_ts);
+              !st.ok()) {
+            return st;
+          }
+          std::vector<Value> fresh_pks;
+          (void)detail::EncodePkFromRowValues(*child_table, old_row,
+                                              &fresh_pks);
+          if (Status st = detail::RecordRowIndexConflictTs(
+                  *child_table, old_row, fresh_pks, latest.value().commit_ts,
+                  txn_, child_inline_idxs, child_idx_user_types, exec_ctx_);
+              !st.ok()) {
+            return st;
+          }
         }
       }
     } else if (child_table->HasToastEligibleColumn()) {
@@ -1471,7 +1513,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     }
     const PlannedChildMutation& pm = plan[idx];
     if (pm.old_pk_key != pm.new_pk_key) {
-      if (Status st = txn_->BufferDelete(pm.old_pk_key); !st.ok()) {
+      if (Status st =
+              detail::BufferTableRowDelete(*child_table, pm.old_pk_key, txn_);
+          !st.ok()) {
         return st;
       }
     }
@@ -1546,6 +1590,10 @@ Status FkEnforcer::ApplyChildWaveUpdate(
       return Status::Ok();
     }
 
+    if (child_table->IsTieredCold() && key.size() >= 6 &&
+        static_cast<uint8_t>(key[0]) == KeyCodec::kTablePrefix) {
+      return CheckColdChildDestPkUnique(*child_table, key, constraint_name);
+    }
     auto latest = txn_->GetLatestCommittedRow(key);
     if (!latest.ok()) {
       return latest.status();
@@ -1787,7 +1835,9 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
   if (!cur_row_res.ok()) {
     return cur_row_res.status();
   }
-  if (!cur_row_res.value().has_value()) {
+  if (!cur_row_res.value().has_value() ||
+      (child_table.IsTieredCold() &&
+       RowCodec::IsColdPatchTombstone(*cur_row_res.value()))) {
     return Status::Ok();
   }
 

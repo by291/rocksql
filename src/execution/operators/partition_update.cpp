@@ -776,7 +776,9 @@ Status PhysicalPartitionUpdate::DeleteMovedSourceRow(
     }
   }
 
-  if (Status st = txn_->BufferDelete(std::string(old_pk_key)); !st.ok()) {
+  if (Status st = detail::BufferTableRowDelete(src_tbl, std::string(old_pk_key),
+                                               txn_);
+      !st.ok()) {
     return st;
   }
   if (epq_conflict_ts.has_value()) {

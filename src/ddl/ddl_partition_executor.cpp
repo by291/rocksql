@@ -42,6 +42,7 @@
 #include "common/obs/logging.hpp"
 #include "ddl/index_backfill.hpp"
 #include "execution/expression_executor.hpp"
+#include "execution/scan/columnar_scan_session.hpp"
 #include "graph_index/graph_index_manager.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "parser/parser.hpp"
@@ -139,6 +140,62 @@ void EncodeRowPartitionKeys(
   for (uint32_t i = 0; i < static_cast<uint32_t>(tbl.columns.size()); ++i) {
     full_schema.push_back(tbl.columns[i].type);
     all_cols.push_back(i);
+  }
+
+  if (tbl.IsTieredCold()) {
+    if (exec_ctx.services.columnar_manager == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ScanConcreteTableRows: ColumnarManager unavailable for cold tiered "
+          "partition");
+    }
+    TableScanRequest req;
+    req.table = std::make_shared<TableCatalogEntry>(tbl);
+    req.projected_col_indices = all_cols;
+    req.txn = txn;
+    req.memory_pool = exec_ctx.services.memory_pool;
+    req.activity = exec_ctx.services.activity;
+
+    ColumnarScanSession scan(exec_ctx.services.columnar_manager);
+    if (Status st = scan.Open(req); !st.ok()) {
+      return st;
+    }
+    if (Status st = scan.OpenWorker(0, 1); !st.ok()) {
+      scan.Close();
+      return st;
+    }
+
+    DataChunk chunk;
+    std::vector<Value> row_vals(all_cols.size());
+    uint64_t scanned = 0;
+    Status final_st = Status::Ok();
+    for (;;) {
+      final_st = scan.NextChunk(0, &chunk);
+      if (!final_st.ok() || chunk.size() == 0) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        if ((++scanned % kDdlCancelCheckStride) == 0) {
+          final_st = exec_ctx.CheckCancelled();
+          if (!final_st.ok()) {
+            break;
+          }
+        }
+        for (size_t c = 0; c < all_cols.size(); ++c) {
+          row_vals[c] = chunk.data(c).GetValue(r);
+        }
+        final_st = visitor(row_vals);
+        if (!final_st.ok()) {
+          break;
+        }
+      }
+      if (!final_st.ok()) {
+        break;
+      }
+    }
+    scan.CloseWorker(0);
+    scan.Close();
+    return final_st;
   }
 
   const uint32_t read_sid = tbl.effective_storage_id_for_read_ts(txn->read_ts());

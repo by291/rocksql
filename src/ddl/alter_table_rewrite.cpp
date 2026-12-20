@@ -37,6 +37,7 @@
 #include "runtime/spill_engine.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "execution/scan/columnar_scan_session.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -48,8 +49,42 @@ namespace rocksql::ddl::alter_detail {
 
 // O(1) check returning `true` iff `tbl` has at least one live row visible in
 // `txn` (opens one prefix seek and closes immediately).
-Result<bool> HasAnyLiveRow(const TableCatalogEntry& tbl,
-                           const Transaction& txn) {
+Result<bool> HasAnyLiveRow(const TableCatalogEntry& tbl, const Transaction& txn,
+                           const ExecContext* exec_ctx) {
+  if (tbl.IsTieredCold()) {
+    if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ALTER TABLE HasAnyLiveRow: ColumnarManager unavailable for cold "
+          "tiered partition");
+    }
+    TableScanRequest req;
+    req.table = std::make_shared<TableCatalogEntry>(tbl);
+    req.projected_col_indices = {};
+    req.txn = &txn;
+    req.max_batch_rows = 1;
+    req.memory_pool = exec_ctx->services.memory_pool;
+    req.activity = exec_ctx->services.activity;
+
+    ColumnarScanSession scan(exec_ctx->services.columnar_manager);
+    if (Status st = scan.Open(req); !st.ok()) {
+      return st;
+    }
+    if (Status st = scan.OpenWorker(0, 1); !st.ok()) {
+      scan.Close();
+      return st;
+    }
+    DataChunk chunk;
+    Status next_st = scan.NextChunk(0, &chunk);
+    const bool found = next_st.ok() && chunk.size() > 0;
+    scan.CloseWorker(0);
+    scan.Close();
+    if (!next_st.ok()) {
+      return next_st;
+    }
+    return found;
+  }
+
   const uint32_t sid = tbl.effective_storage_id_for_read_ts(txn.read_ts());
   txn.RecordStorageTableMapping(sid, tbl.table_id);
   auto iter =
@@ -76,6 +111,62 @@ Status StreamValidateTableRows(
   std::vector<uint32_t> full_indices;
   std::vector<LogicalType> user_types;
   BuildTableTypes(tbl, &full_types, &full_indices, &user_types);
+
+  if (tbl.IsTieredCold()) {
+    if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ALTER TABLE StreamValidateTableRows: ColumnarManager unavailable "
+          "for cold tiered partition");
+    }
+    TableScanRequest req;
+    req.table = std::make_shared<TableCatalogEntry>(tbl);
+    req.projected_col_indices = full_indices;
+    req.txn = &txn;
+    req.memory_pool = exec_ctx->services.memory_pool;
+    req.activity = exec_ctx->services.activity;
+
+    ColumnarScanSession scan(exec_ctx->services.columnar_manager);
+    if (Status st = scan.Open(req); !st.ok()) {
+      return st;
+    }
+    if (Status st = scan.OpenWorker(0, 1); !st.ok()) {
+      scan.Close();
+      return st;
+    }
+
+    DataChunk chunk;
+    std::vector<Value> row_vals(full_indices.size());
+    uint64_t rows_scanned = 0;
+    Status final_st = Status::Ok();
+    for (;;) {
+      final_st = scan.NextChunk(0, &chunk);
+      if (!final_st.ok() || chunk.size() == 0) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        if ((rows_scanned++ % ddl::kDdlCancelCheckStride) == 0) {
+          final_st = exec_ctx->CheckCancelled();
+          if (!final_st.ok()) {
+            break;
+          }
+        }
+        for (size_t c = 0; c < full_indices.size(); ++c) {
+          row_vals[c] = chunk.data(c).GetValue(r);
+        }
+        final_st = validator(row_vals);
+        if (!final_st.ok()) {
+          break;
+        }
+      }
+      if (!final_st.ok()) {
+        break;
+      }
+    }
+    scan.CloseWorker(0);
+    scan.Close();
+    return final_st;
+  }
 
   const uint32_t sid = tbl.effective_storage_id_for_read_ts(txn.read_ts());
   txn.RecordStorageTableMapping(sid, tbl.table_id);

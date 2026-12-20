@@ -315,11 +315,12 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       return st;
     }
 
-    // Buffer tombstone for the clustered table row PK. Because `TxnIterator`
-    // scans `(RocksDB @ read_ts_) MERGE txn_write_set_` and ignores
-    // `stmt_write_set_`, buffering deletes in `Consume()` never perturbs the
-    // upstream scan.
-    if (Status st = txn_->BufferDelete(old_pk_key); !st.ok()) {
+    // Buffer tombstone for the clustered table row PK (2-byte `{0x00, 0x00}`
+    // cold-patch tombstone on `COLD` tiered partitions; RocksDB UDT delete on
+    // hot/regular tables). Because `TxnIterator` ignores `stmt_write_set_`,
+    // buffering deletes in `Consume()` never perturbs the upstream scan.
+    if (Status st = detail::BufferTableRowDelete(*table_, old_pk_key, txn_);
+        !st.ok()) {
       return st;
     }
     if (epq_conflict_ts.has_value()) {

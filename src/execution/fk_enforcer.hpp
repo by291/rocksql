@@ -175,6 +175,43 @@ class FkEnforcer {
       const std::vector<MatchedChildRow>& matches,
       std::vector<ParentEvent>* next_wave, TrackedReservation* next_wave_res);
 
+  // --- Stage 2B Cold Tiered Child FK Helpers (`fk_enforcer_cold.cpp`) -------
+
+  enum class ColdChildPostLockOutcome : uint8_t {
+    KEEP_ORIGINAL = 0,
+    SKIP_ROW = 1,
+    REFRESHED = 2,
+  };
+
+  struct ColdChildPostLockResult {
+    ColdChildPostLockOutcome outcome = ColdChildPostLockOutcome::KEEP_ORIGINAL;
+    std::vector<Value> eff_row;
+    std::string old_raw_row;
+    uint64_t commit_ts = 0;
+  };
+
+  // Scans a `COLD` tiered child partition (`ColumnarScanSession::OpenTieredCold`
+  // merged with `S_patch` statement-local + post-snapshot committed writes) to
+  // find all child rows matching `parent_key_vals`.
+  [[nodiscard]] Result<std::vector<MatchedChildRow>> FindMatchingColdChildRows(
+      const TableCatalogEntry& child_table, const ForeignKeyConstraintDef& fk,
+      const std::vector<Value>& parent_key_vals,
+      TrackedReservation* match_res = nullptr);
+
+  // Post-lock MVCC / EPQ verification for a locked cold-partition child row
+  // (distinguishing an unpatched cold `.pax` row absent from `S_patch` from a
+  // concurrent `kColdPatchTombstone` delete or `S_patch` update).
+  [[nodiscard]] Result<ColdChildPostLockResult> VerifyColdChildPostLock(
+      const TableCatalogEntry& child_table, const ForeignKeyConstraintDef& fk,
+      const MatchedChildRow& match, std::span<const LogicalType> full_types,
+      std::span<const uint32_t> all_indices, bool for_delete);
+
+  // Verifies destination PK uniqueness on a `COLD` tiered child partition
+  // during `ON UPDATE CASCADE` / `SET DEFAULT` when a child PK changes.
+  [[nodiscard]] Status CheckColdChildDestPkUnique(
+      const TableCatalogEntry& child_table, const std::string& key,
+      const std::string& constraint_name);
+
   void ResetTrackedState() noexcept;
 
   Transaction* txn_ = nullptr;

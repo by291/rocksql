@@ -522,7 +522,9 @@ Result<bool> PhysicalInsert::KeyExistsForInsertCheck(
     return local_res.status();
   }
   if (local_res.value()) {
-    return get_res.value().has_value();
+    return get_res.value().has_value() &&
+           (!table_->IsTieredCold() ||
+            !RowCodec::IsColdPatchTombstone(*get_res.value()));
   }
 
   // 3. Inspect the latest committed version across ALL isolation levels
@@ -536,7 +538,15 @@ Result<bool> PhysicalInsert::KeyExistsForInsertCheck(
   }
   if (latest_res.value().exists &&
       latest_res.value().commit_ts > txn_->read_ts()) {
-    return !latest_res.value().is_tombstone;
+    return !latest_res.value().is_tombstone &&
+           (!table_->IsTieredCold() ||
+            !RowCodec::IsColdPatchTombstone(latest_res.value().value));
+  }
+
+  if (table_->IsTieredCold() && logical_key.size() >= 6 &&
+      static_cast<uint8_t>(logical_key[0]) == KeyCodec::kTablePrefix) {
+    return detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_,
+                                          logical_key);
   }
 
   return get_res.value().has_value();
@@ -734,13 +744,12 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
         const Transaction::LatestCommittedRow& latest = latest_res.value();
         if (latest.exists && latest.commit_ts > txn_->read_ts()) {
+          const bool is_effective_tombstone =
+              latest.is_tombstone ||
+              (table_->IsTieredCold() && cand.is_pk &&
+               RowCodec::IsColdPatchTombstone(latest.value));
           if (on_conflict_->action == OnConflictAction::DO_NOTHING) {
-            // PostgreSQL `REPEATABLE READ` / `SERIALIZABLE` semantics:
-            // `ON CONFLICT DO NOTHING` skips any live conflicting tuple
-            // (including one concurrently inserted or updated after our
-            // snapshot) without raising `40001`, and treats a committed
-            // tombstone as non-conflicting.
-            if (!latest.is_tombstone) {
+            if (!is_effective_tombstone) {
               conflict_found = true;
               hit_arbiter = &cand;
               conflict_val = latest.value;
@@ -754,7 +763,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
                 SqlState::SERIALIZATION_FAILURE,
                 "could not serialize access due to concurrent update");
           }
-          if (!latest.is_tombstone) {
+          if (!is_effective_tombstone) {
             conflict_found = true;
             hit_arbiter = &cand;
             conflict_val = latest.value;
@@ -763,6 +772,30 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           // Concurrent `DELETE` left a tombstone: no conflict on this key.
           continue;
         }
+      }
+
+      if (table_->IsTieredCold() && cand.is_pk) {
+        if (get_res.value().has_value()) {
+          if (RowCodec::IsColdPatchTombstone(*get_res.value())) {
+            continue;
+          }
+          conflict_found = true;
+          hit_arbiter = &cand;
+          conflict_val = std::move(*get_res.value());
+          break;
+        }
+        auto cold_hit = detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_,
+                                                       cand.key);
+        if (!cold_hit.ok()) {
+          return cold_hit.status();
+        }
+        if (cold_hit.value()) {
+          conflict_found = true;
+          hit_arbiter = &cand;
+          conflict_val.clear();
+          break;
+        }
+        continue;
       }
 
       if (get_res.value().has_value()) {
@@ -949,6 +982,17 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         epq_conflict_ts = epq_res.value().commit_ts;
         existing_full_row = std::move(epq_res.value().fresh_row);
         existing_raw_row = std::move(epq_res.value().fresh_raw_row);
+      } else if (table_->IsTieredCold()) {
+        auto cold_row = detail::FetchColdRowForPostLockUpdate(
+            *table_, txn_, exec_ctx_, conflict_pk_key, all_col_indices_,
+            &existing_full_row, &existing_raw_row);
+        if (!cold_row.ok()) {
+          return cold_row.status();
+        }
+        if (!cold_row.value()) {
+          txn_->RollbackLocksToMark(row_lock_mark);
+          continue;
+        }
       } else {
         auto cur_row_res = txn_->Get(conflict_pk_key);
         if (!cur_row_res.ok()) {
@@ -1087,7 +1131,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             !blob_st.ok()) {
           return blob_st;
         }
-        if (Status del_st = txn_->BufferDelete(conflict_pk_key); !del_st.ok()) {
+        if (Status del_st =
+                detail::BufferTableRowDelete(*table_, conflict_pk_key, txn_);
+            !del_st.ok()) {
           return del_st;
         }
         if (epq_conflict_ts.has_value()) {
@@ -1437,7 +1483,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       }
 
       if (new_pk_key != conflict_pk_key) {
-        if (Status st = txn_->BufferDelete(conflict_pk_key); !st.ok()) {
+        if (Status st =
+                detail::BufferTableRowDelete(*table_, conflict_pk_key, txn_);
+            !st.ok()) {
           return st;
         }
         if (epq_conflict_ts.has_value()) {
@@ -1874,15 +1922,34 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
     // vacated `pk_key`, so the pre-statement row returned by `txn_->Get()` is
     // no longer live.
     if (pending_pk.value() == PendingWriteKind::NONE) {
-      auto existing = txn_->Get(pk_key);
-      if (!existing.ok()) {
-        return existing.status();
-      }
-      if (existing.value().has_value()) {
-        return Status::Error(
-            SqlState::UNIQUE_VIOLATION,
-            "duplicate key value violates unique constraint \"" +
-                table_->table_name + "_pkey\"");
+      if (table_->IsTieredCold()) {
+        // Keyless tables allocate fresh monotonic `_rowid`s that never collide
+        // with sealed cold `.pax` segments; explicit-PK cold tables probe
+        // RYOW + `S_patch` + cold `.pax` segments via `LookupColdRowByPk()`.
+        if (!table_->has_hidden_rowid) {
+          auto cold_exists = detail::ColdPkExistsAtSnapshot(*table_, txn_,
+                                                            exec_ctx_, pk_key);
+          if (!cold_exists.ok()) {
+            return cold_exists.status();
+          }
+          if (cold_exists.value()) {
+            return Status::Error(
+                SqlState::UNIQUE_VIOLATION,
+                "duplicate key value violates unique constraint \"" +
+                    table_->table_name + "_pkey\"");
+          }
+        }
+      } else {
+        auto existing = txn_->Get(pk_key);
+        if (!existing.ok()) {
+          return existing.status();
+        }
+        if (existing.value().has_value()) {
+          return Status::Error(
+              SqlState::UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint \"" +
+                  table_->table_name + "_pkey\"");
+        }
       }
     }
 
@@ -2147,7 +2214,11 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       return has_local.status();
     }
     if (has_local.value()) {
-      if (existing.value().has_value()) {
+      const bool live_local =
+          existing.value().has_value() &&
+          (!table_->IsTieredCold() ||
+           !RowCodec::IsColdPatchTombstone(*existing.value()));
+      if (live_local) {
         return Status::Error(
             SqlState::UNIQUE_VIOLATION,
             "duplicate key value violates unique constraint \"" +
@@ -2164,10 +2235,22 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
     if (!latest.ok()) {
       return latest.status();
     }
-    const bool live_exists =
-        (latest.value().exists && latest.value().commit_ts > txn_->read_ts())
-            ? !latest.value().is_tombstone
-            : existing.value().has_value();
+    bool live_exists = false;
+    if (latest.value().exists && latest.value().commit_ts > txn_->read_ts()) {
+      live_exists = !latest.value().is_tombstone &&
+                    (!table_->IsTieredCold() ||
+                     !RowCodec::IsColdPatchTombstone(latest.value().value));
+    } else if (table_->IsTieredCold() && key.size() >= 6 &&
+               static_cast<uint8_t>(key[0]) == KeyCodec::kTablePrefix) {
+      auto cold_exists =
+          detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_, key);
+      if (!cold_exists.ok()) {
+        return cold_exists.status();
+      }
+      live_exists = cold_exists.value();
+    } else {
+      live_exists = existing.value().has_value();
+    }
     if (live_exists) {
       return Status::Error(
           SqlState::UNIQUE_VIOLATION,

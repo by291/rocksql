@@ -38,6 +38,7 @@
 #include "common/vector/vector.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "execution/scan/columnar_scan_session.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -1631,6 +1632,198 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
   }
   uint64_t total_raw_scanned_bytes = 0u;
 
+  auto accumulate_scanned_row =
+      [&](std::span<const Value> row_vals) -> Status {
+    for (size_t c = 0; c < user_col_count; ++c) {
+      if (Status st = AccumulateSingleColumnValue(
+              row_vals[c], &out.accs[c], &encoded_key, &rng,
+              reservoir_soft_budget, &out.reservation);
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    if (!compiled_index_specs.empty()) {
+      detail::PopulateOneRowChunk(
+          user_schema_types,
+          std::span<const Value>(row_vals.data(), user_col_count),
+          &reusable_eval_chunk);
+      for (size_t ii = 0; ii < compiled_index_specs.size(); ++ii) {
+        const CompiledAnalyzeIndexSpec& spec = compiled_index_specs[ii];
+        IndexStatsAccumulator& iacc = out.index_accs[ii];
+        if (spec.predicate != nullptr) {
+          Vector pred_vec(LogicalType{TypeId::BOOLEAN}, 1);
+          if (Status st = ExpressionExecutor::Evaluate(
+                  *spec.predicate, reusable_eval_chunk, &pred_vec, exec_ctx);
+              !st.ok()) {
+            return st;
+          }
+          if (pred_vec.IsNull(0) || !pred_vec.GetBool(0)) {
+            continue;
+          }
+        }
+
+        ++iacc.matched_rows;
+        for (size_t ki = 0; ki < spec.expr_keys.size(); ++ki) {
+          const CompiledAnalyzeIndexSpec::ExprKey& ek = spec.expr_keys[ki];
+          if (ek.expr == nullptr) {
+            continue;
+          }
+          Vector key_vec(ek.type, 1);
+          if (Status st = ExpressionExecutor::Evaluate(
+                  *ek.expr, reusable_eval_chunk, &key_vec, exec_ctx);
+              !st.ok()) {
+            return st;
+          }
+          const Value key_val = key_vec.GetValue(0);
+          if (Status st = AccumulateSingleColumnValue(
+                  key_val, &iacc.expr_keys[ki].acc, &encoded_key, &rng,
+                  reservoir_soft_budget, &out.reservation);
+              !st.ok()) {
+            return st;
+          }
+        }
+      }
+    }
+
+    if (!out.ext_col_indices.empty()) {
+      auto make_row_entry = [&]() {
+        RowReservoirEntry entry;
+        entry.values.reserve(out.ext_col_indices.size());
+        entry.eligible.reserve(out.ext_col_indices.size());
+        for (uint32_t cidx : out.ext_col_indices) {
+          const Value& v = row_vals[cidx];
+          if (v.IsNull()) {
+            entry.values.push_back(v);
+            entry.eligible.push_back(1);
+          } else if (IsEligibleForValueSummary(v)) {
+            entry.values.push_back(v);
+            entry.eligible.push_back(1);
+          } else {
+            entry.values.push_back(Value::Null(table.columns[cidx].type));
+            entry.eligible.push_back(0);
+          }
+        }
+        return entry;
+      };
+
+      if (!out.row_sample_capped &&
+          out.row_sample.size() < kAnalyzeSampleRows) {
+        RowReservoirEntry entry = make_row_entry();
+        const uint64_t entry_bytes = EstimateRowReservoirEntryBytes(entry);
+        bool capped = false;
+        bool oom = false;
+        if (TryPrepareSampleAppend(
+                &out.row_sample, entry_bytes, reservoir_soft_budget,
+                kAnalyzeSampleRows, &out.reservation,
+                &out.tracked_row_sample_bytes, &capped, &oom)) {
+          out.row_sample.push_back(std::move(entry));
+        } else if (oom) {
+          return Status::Error(
+              SqlState::OUT_OF_MEMORY,
+              "StatsAnalyzer memory pool exhausted buffering row sample");
+        } else if (capped) {
+          out.row_sample_capped = true;
+        }
+      } else if (out.row_sample_capped ||
+                 out.row_sample.size() >= kAnalyzeSampleRows) {
+        const size_t cap_rows = out.row_sample.size();
+        if (cap_rows > 0u) {
+          std::uniform_int_distribution<uint64_t> dist(0, out.rows_scanned - 1);
+          const uint64_t slot = dist(ext_rng);
+          if (slot < cap_rows) {
+            const size_t idx = static_cast<size_t>(slot);
+            RowReservoirEntry entry = make_row_entry();
+            const uint64_t old_bytes =
+                EstimateRowReservoirEntryBytes(out.row_sample[idx]);
+            const uint64_t new_bytes = EstimateRowReservoirEntryBytes(entry);
+            bool replace_ok = true;
+            if (new_bytes > old_bytes) {
+              const uint64_t add = new_bytes - old_bytes;
+              if (out.reservation.TryAdd(add).ok()) {
+                out.tracked_row_sample_bytes += add;
+              } else {
+                replace_ok = false;
+              }
+            } else if (old_bytes > new_bytes) {
+              const uint64_t sub = old_bytes - new_bytes;
+              const uint64_t rel =
+                  std::min(sub, out.tracked_row_sample_bytes);
+              out.reservation.Release(rel);
+              out.tracked_row_sample_bytes -= rel;
+            }
+            if (replace_ok) {
+              out.row_sample[idx] = std::move(entry);
+            }
+          }
+        }
+      }
+    }
+    return Status::Ok();
+  };
+
+  // Authoritative cold tiered partitions scan merged cold `.pax` + `S_patch`
+  // rows directly via `ColumnarScanSession::OpenTieredCold()`.
+  if (table.IsTieredCold()) {
+    if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ScanAndSampleTable: ColumnarManager unavailable for cold tiered "
+          "partition");
+    }
+    plan.is_sampled = false;
+    TableScanRequest req;
+    req.table = std::make_shared<TableCatalogEntry>(table);
+    req.projected_col_indices = projected_cols;
+    req.txn = &txn;
+    req.memory_pool = exec_ctx->services.memory_pool;
+    req.workload_budget = exec_ctx->state.workload_budget;
+    req.activity = exec_ctx->services.activity;
+    req.cancel_flag = stop_flag;
+
+    ColumnarScanSession scan(exec_ctx->services.columnar_manager);
+    if (Status st = scan.Open(req); !st.ok()) {
+      return st;
+    }
+    if (Status st = scan.OpenWorker(0, 1); !st.ok()) {
+      scan.Close();
+      return st;
+    }
+
+    DataChunk chunk;
+    std::vector<Value> row_vals(projected_cols.size());
+    Status cold_st = Status::Ok();
+    for (;;) {
+      cold_st = scan.NextChunk(0, &chunk);
+      if (!cold_st.ok() || chunk.size() == 0) {
+        break;
+      }
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        if ((out.rows_scanned % kAnalyzeCancelCheckStride) == 0) {
+          cold_st = CheckAnalyzeCancelled(exec_ctx, stop_flag);
+          if (!cold_st.ok()) {
+            break;
+          }
+        }
+        for (size_t c = 0; c < projected_cols.size(); ++c) {
+          row_vals[c] = chunk.data(c).GetValue(r);
+        }
+        ++out.rows_scanned;
+        cold_st = accumulate_scanned_row(row_vals);
+        if (!cold_st.ok()) {
+          break;
+        }
+      }
+      if (!cold_st.ok()) {
+        break;
+      }
+    }
+    scan.CloseWorker(0);
+    scan.Close();
+    if (!cold_st.ok()) {
+      return cold_st;
+    }
+  } else {
   // Unified single-path scan loop across all planned ranges (`1` full range
   // for small tables; `K` disjoint byte-weighted buckets for sampled tables).
   const SessionActivity* activity =
@@ -1653,9 +1846,6 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
                                     kOlapScanReadOptions);
 
     for (; iter->Valid(); iter->Next()) {
-      // Check bucket cap BEFORE decoding the next row so an interval that ends
-      // naturally right at `max_rows_per_bucket` is classified as exhausted
-      // (`[lo_i, hi_i)`) rather than truncated.
       if (plan.is_sampled && bucket_rows >= max_rows_per_bucket &&
           (bucket_raw_bytes >= kMinBucketScanRawBytes ||
            bucket_rows >= hard_cap_per_bucket)) {
@@ -1694,138 +1884,8 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
         }
       }
 
-      const std::vector<Value>& row_vals = decoded.value();
-
-      for (size_t c = 0; c < user_col_count; ++c) {
-        if (Status st = AccumulateSingleColumnValue(
-                row_vals[c], &out.accs[c], &encoded_key, &rng,
-                reservoir_soft_budget, &out.reservation);
-            !st.ok()) {
-          return st;
-        }
-      }
-
-      // Evaluate expression and partial index specs over the same scanned row
-      // (zero extra table I/O). Partial predicates execute first so excluded
-      // rows never evaluate expression keys or skew conditional distributions.
-      if (!compiled_index_specs.empty()) {
-        detail::PopulateOneRowChunk(
-            user_schema_types,
-            std::span<const Value>(row_vals.data(), user_col_count),
-            &reusable_eval_chunk);
-        for (size_t ii = 0; ii < compiled_index_specs.size(); ++ii) {
-          const CompiledAnalyzeIndexSpec& spec = compiled_index_specs[ii];
-          IndexStatsAccumulator& iacc = out.index_accs[ii];
-          if (spec.predicate != nullptr) {
-            Vector pred_vec(LogicalType{TypeId::BOOLEAN}, 1);
-            if (Status st = ExpressionExecutor::Evaluate(
-                    *spec.predicate, reusable_eval_chunk, &pred_vec, exec_ctx);
-                !st.ok()) {
-              return st;
-            }
-            if (pred_vec.IsNull(0) || !pred_vec.GetBool(0)) {
-              continue;
-            }
-          }
-
-          ++iacc.matched_rows;
-          for (size_t ki = 0; ki < spec.expr_keys.size(); ++ki) {
-            const CompiledAnalyzeIndexSpec::ExprKey& ek = spec.expr_keys[ki];
-            if (ek.expr == nullptr) {
-              continue;
-            }
-            Vector key_vec(ek.type, 1);
-            if (Status st = ExpressionExecutor::Evaluate(
-                    *ek.expr, reusable_eval_chunk, &key_vec, exec_ctx);
-                !st.ok()) {
-              return st;
-            }
-            const Value key_val = key_vec.GetValue(0);
-            if (Status st = AccumulateSingleColumnValue(
-                    key_val, &iacc.expr_keys[ki].acc, &encoded_key, &rng,
-                    reservoir_soft_budget, &out.reservation);
-                !st.ok()) {
-              return st;
-            }
-          }
-        }
-      }
-
-      // Feed aligned row projection into the row-level reservoir when extended
-      // statistics are defined on `table`.
-      if (!out.ext_col_indices.empty()) {
-        auto make_row_entry = [&]() {
-          RowReservoirEntry entry;
-          entry.values.reserve(out.ext_col_indices.size());
-          entry.eligible.reserve(out.ext_col_indices.size());
-          for (uint32_t cidx : out.ext_col_indices) {
-            const Value& v = row_vals[cidx];
-            if (v.IsNull()) {
-              entry.values.push_back(v);
-              entry.eligible.push_back(1);
-            } else if (IsEligibleForValueSummary(v)) {
-              entry.values.push_back(v);
-              entry.eligible.push_back(1);
-            } else {
-              entry.values.push_back(Value::Null(table.columns[cidx].type));
-              entry.eligible.push_back(0);
-            }
-          }
-          return entry;
-        };
-
-        if (!out.row_sample_capped &&
-            out.row_sample.size() < kAnalyzeSampleRows) {
-          RowReservoirEntry entry = make_row_entry();
-          const uint64_t entry_bytes = EstimateRowReservoirEntryBytes(entry);
-          bool capped = false;
-          bool oom = false;
-          if (TryPrepareSampleAppend(
-                  &out.row_sample, entry_bytes, reservoir_soft_budget,
-                  kAnalyzeSampleRows, &out.reservation,
-                  &out.tracked_row_sample_bytes, &capped, &oom)) {
-            out.row_sample.push_back(std::move(entry));
-          } else if (oom) {
-            return Status::Error(
-                SqlState::OUT_OF_MEMORY,
-                "StatsAnalyzer memory pool exhausted buffering row sample");
-          } else if (capped) {
-            out.row_sample_capped = true;
-          }
-        } else if (out.row_sample_capped ||
-                   out.row_sample.size() >= kAnalyzeSampleRows) {
-          const size_t cap_rows = out.row_sample.size();
-          if (cap_rows > 0u) {
-            std::uniform_int_distribution<uint64_t> dist(0,
-                                                         out.rows_scanned - 1);
-            const uint64_t slot = dist(ext_rng);
-            if (slot < cap_rows) {
-              const size_t idx = static_cast<size_t>(slot);
-              RowReservoirEntry entry = make_row_entry();
-              const uint64_t old_bytes =
-                  EstimateRowReservoirEntryBytes(out.row_sample[idx]);
-              const uint64_t new_bytes = EstimateRowReservoirEntryBytes(entry);
-              bool replace_ok = true;
-              if (new_bytes > old_bytes) {
-                const uint64_t add = new_bytes - old_bytes;
-                if (out.reservation.TryAdd(add).ok()) {
-                  out.tracked_row_sample_bytes += add;
-                } else {
-                  replace_ok = false;
-                }
-              } else if (old_bytes > new_bytes) {
-                const uint64_t sub = old_bytes - new_bytes;
-                const uint64_t rel =
-                    std::min(sub, out.tracked_row_sample_bytes);
-                out.reservation.Release(rel);
-                out.tracked_row_sample_bytes -= rel;
-              }
-              if (replace_ok) {
-                out.row_sample[idx] = std::move(entry);
-              }
-            }
-          }
-        }
+      if (Status st = accumulate_scanned_row(decoded.value()); !st.ok()) {
+        return st;
       }
     }
 
@@ -1843,6 +1903,7 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
             KeyRangeSpec{range_lo, range_hi, /*inclusive_end=*/false});
       }
     }
+  }
   }
 
   // Finalize `row_count` and `scale_factor`: exact count when `!is_sampled`, or

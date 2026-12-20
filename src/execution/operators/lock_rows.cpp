@@ -19,6 +19,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/partition_directory.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "columnar/columnar_manager.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
@@ -248,7 +249,7 @@ Result<PostLockCheckResult> CheckPostLockRow(
                          "could not serialize access due to concurrent update");
   }
 
-  if (latest.is_tombstone) {
+  if (latest.is_tombstone || RowCodec::IsColdPatchTombstone(latest.value)) {
     return PostLockCheckResult{PostLockCheckAction::SKIP_ROW, 0, {}, {}};
   }
 
@@ -341,7 +342,8 @@ Status AnalyzeOldRowToastCells(
   if (out_old_blob_keys_to_delete != nullptr) {
     out_old_blob_keys_to_delete->clear();
   }
-  if (!table.HasToastEligibleColumn() || old_raw_row.empty()) {
+  if (!table.HasToastEligibleColumn() || old_raw_row.empty() ||
+      RowCodec::IsColdPatchTombstone(old_raw_row)) {
     return Status::Ok();
   }
 
@@ -437,6 +439,7 @@ Status BufferDeleteRowExternalBlobs(const TableCatalogEntry& table,
                                     std::string_view raw_row,
                                     Transaction* txn) {
   if (!table.HasToastEligibleColumn() || raw_row.empty() ||
+      RowCodec::IsColdPatchTombstone(raw_row) ||
       !RowCodec::HasToastMeta(raw_row)) {
     return Status::Ok();
   }
@@ -456,6 +459,77 @@ Status BufferDeleteRowExternalBlobs(const TableCatalogEntry& table,
     }
   }
   return Status::Ok();
+}
+
+Status BufferTableRowDelete(const TableCatalogEntry& table, std::string pk_key,
+                            Transaction* txn) {
+  if (txn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "BufferTableRowDelete: null transaction");
+  }
+  if (table.IsTieredCold()) {
+    return txn->BufferPut(std::move(pk_key),
+                          std::string(RowCodec::ColdPatchTombstoneView()),
+                          WriteIntent::COLD_DELETE);
+  }
+  return txn->BufferDelete(std::move(pk_key));
+}
+
+Result<bool> ColdPkExistsAtSnapshot(const TableCatalogEntry& table,
+                                    const Transaction* txn,
+                                    const ExecContext* exec_ctx,
+                                    std::string_view logical_pk_key) {
+  if (!table.IsTieredCold() || logical_pk_key.size() < 6 ||
+      static_cast<uint8_t>(logical_pk_key[0]) != KeyCodec::kTablePrefix) {
+    return false;
+  }
+  if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColdPkExistsAtSnapshot: ColumnarManager unavailable for cold tiered "
+        "partition");
+  }
+  auto res = exec_ctx->services.columnar_manager->LookupColdRowByPk(
+      table, txn, txn->read_ts(), logical_pk_key.substr(6), {},
+      /*include_statement=*/false, kOltpScanReadOptions);
+  if (!res.ok()) {
+    return res.status();
+  }
+  return res.value().status == ColdPkLookupStatus::FOUND_IN_PATCH ||
+         res.value().status == ColdPkLookupStatus::FOUND_IN_COLD_PAX;
+}
+
+Result<bool> FetchColdRowForPostLockUpdate(
+    const TableCatalogEntry& table, const Transaction* txn,
+    const ExecContext* exec_ctx, std::string_view logical_pk_key,
+    std::span<const uint32_t> all_col_indices, std::vector<Value>* out_full_row,
+    std::string* out_raw_row) {
+  if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "FetchColdRowForPostLockUpdate: ColumnarManager unavailable for cold "
+        "tiered partition");
+  }
+  if (logical_pk_key.size() < 6) {
+    return false;
+  }
+  auto res = exec_ctx->services.columnar_manager->LookupColdRowByPk(
+      table, txn, txn->read_ts(), logical_pk_key.substr(6), all_col_indices,
+      /*include_statement=*/false, kOltpScanReadOptions);
+  if (!res.ok()) {
+    return res.status();
+  }
+  if (res.value().status == ColdPkLookupStatus::NOT_FOUND ||
+      res.value().status == ColdPkLookupStatus::TOMBSTONED_IN_PATCH) {
+    return false;
+  }
+  *out_full_row = std::move(res.value().decoded_needed);
+  if (res.value().status == ColdPkLookupStatus::FOUND_IN_PATCH) {
+    *out_raw_row = std::move(res.value().raw_row_value);
+  } else {
+    out_raw_row->clear();
+  }
+  return true;
 }
 
 Status EvaluateCheckConstraints(
