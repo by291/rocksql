@@ -635,6 +635,7 @@ class CatalogStore {
   struct RyowCacheEntry {
     uint64_t meta_mutation_epoch = 0;
     uint64_t base_ddl_epoch = 0;
+    uint64_t adopted_partition_epoch = 0;
     std::shared_ptr<const CatalogSnapshot> snapshot;
   };
 
@@ -649,10 +650,12 @@ class CatalogStore {
 
   [[nodiscard]] std::shared_ptr<const CatalogSnapshot> GetOrBuildRyowSnapshot(
       const std::shared_ptr<const CatalogSnapshot>& base,
+      const std::shared_ptr<const CatalogSnapshot>& latest,
       const Transaction& txn) const;
 
   [[nodiscard]] std::shared_ptr<const CatalogSnapshot> BuildRyowSnapshot(
       const std::shared_ptr<const CatalogSnapshot>& base,
+      const std::shared_ptr<const CatalogSnapshot>& latest,
       const Transaction& txn) const;
 
   RocksEngine* engine_ = nullptr;

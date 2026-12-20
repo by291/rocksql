@@ -624,30 +624,158 @@ uint64_t CatalogStore::GetViewSchemaEpoch(
   return (it != snap->view_schema_epochs.end()) ? it->second : 0;
 }
 
+namespace {
+
+// Tests whether two single-column `RANGE` partition bounds `[lo1, hi1)` and
+// `[lo2, hi2)` overlap (used when overlaying an adopted post-snapshot child
+// partition onto an older `base` snapshot whose stale dropped sibling might
+// occupy the same range under a different partition name).
+bool RangeBoundsOverlapForOverlay(const PartitionBoundSpec& a,
+                                  const PartitionBoundSpec& b) noexcept {
+  if (a.is_default || b.is_default || a.range_lower.empty() ||
+      a.range_upper.empty() || b.range_lower.empty() || b.range_upper.empty()) {
+    return false;
+  }
+  auto cmp_bound = [](const PartitionBoundDatum& x,
+                      const PartitionBoundDatum& y) -> int {
+    if (x.kind != y.kind) {
+      if (x.kind == PartitionBoundKind::MINVALUE ||
+          y.kind == PartitionBoundKind::MAXVALUE) {
+        return -1;
+      }
+      return 1;
+    }
+    if (x.kind != PartitionBoundKind::VALUE) {
+      return 0;
+    }
+    return x.encoded_asc_key.compare(y.encoded_asc_key);
+  };
+  return cmp_bound(a.range_lower[0], b.range_upper[0]) < 0 &&
+         cmp_bound(b.range_lower[0], a.range_upper[0]) < 0;
+}
+
+}  // namespace
+
 std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
     const std::shared_ptr<const CatalogSnapshot>& base,
+    const std::shared_ptr<const CatalogSnapshot>& latest,
     const Transaction& txn) const {
-  std::vector<CatalogSnapshot::ObjectDelta> deltas;
+  std::vector<CatalogSnapshot::ObjectDelta> adopted_deltas;
+  if (txn.HasAdoptedAutoPartitions() && latest != nullptr) {
+    const std::vector<uint32_t> adopted_ids = txn.CopyAdoptedAutoPartitionIds();
+    ankerl::unordered_dense::set<uint32_t> erased_stale_tids;
+
+    auto schedule_stale_delete = [&](uint32_t old_tid, uint32_t adopted_tid) {
+      if (old_tid == 0 || old_tid == adopted_tid ||
+          latest->tables_by_id.contains(old_tid)) {
+        return;
+      }
+      if (erased_stale_tids.insert(old_tid).second) {
+        CatalogSnapshot::ObjectDelta del;
+        del.kind = KeyCodec::kMetaTableKind;
+        del.obj_id = old_tid;
+        del.is_delete = true;
+        adopted_deltas.push_back(std::move(del));
+      }
+    };
+
+    for (uint32_t adopted_tid : adopted_ids) {
+      const auto lat_it = latest->tables_by_id.find(adopted_tid);
+      if (lat_it == latest->tables_by_id.end() || lat_it->second == nullptr) {
+        continue;
+      }
+      const std::shared_ptr<const TableCatalogEntry>& adopted_tbl =
+          lat_it->second;
+
+      if (const auto base_it = base->tables_by_id.find(adopted_tid);
+          base_it != base->tables_by_id.end() && base_it->second != nullptr &&
+          *base_it->second == *adopted_tbl) {
+        continue;
+      }
+
+      // Drop+recreate collision cleanup: remove any table in `base` that no
+      // longer exists in `latest` and collides with `adopted_tbl`'s relation
+      // name, PK index name, cloned secondary index names, or range bound.
+      if (const auto it = base->table_id_by_name.find(CatalogSchemaObjectView{
+              adopted_tbl->schema_name, adopted_tbl->table_name});
+          it != base->table_id_by_name.end()) {
+        schedule_stale_delete(it->second, adopted_tid);
+      }
+
+      const std::string pk_name = adopted_tbl->EffectivePkName();
+      if (!pk_name.empty()) {
+        if (const auto it = base->pk_table_id_by_name.find(
+                CatalogSchemaObjectView{adopted_tbl->schema_name, pk_name});
+            it != base->pk_table_id_by_name.end()) {
+          schedule_stale_delete(it->second, adopted_tid);
+        }
+      }
+
+      for (const IndexCatalogEntry& idx : adopted_tbl->indexes) {
+        if (const auto it = base->index_loc_by_name.find(
+                CatalogSchemaObjectView{adopted_tbl->schema_name,
+                                        idx.index_name});
+            it != base->index_loc_by_name.end()) {
+          schedule_stale_delete(it->second.table_id, adopted_tid);
+        }
+      }
+
+      if (adopted_tbl->parent_table_id != 0 &&
+          adopted_tbl->partition_bound.has_value()) {
+        if (const auto pit =
+                base->partitions_by_parent_id.find(adopted_tbl->parent_table_id);
+            pit != base->partitions_by_parent_id.end()) {
+          for (uint32_t old_child_tid : pit->second) {
+            if (old_child_tid == adopted_tid ||
+                latest->tables_by_id.contains(old_child_tid)) {
+              continue;
+            }
+            const auto old_it = base->tables_by_id.find(old_child_tid);
+            if (old_it != base->tables_by_id.end() &&
+                old_it->second != nullptr &&
+                old_it->second->partition_bound.has_value() &&
+                RangeBoundsOverlapForOverlay(*old_it->second->partition_bound,
+                                             *adopted_tbl->partition_bound)) {
+              schedule_stale_delete(old_child_tid, adopted_tid);
+            }
+          }
+        }
+      }
+
+      CatalogSnapshot::ObjectDelta put;
+      put.kind = KeyCodec::kMetaTableKind;
+      put.obj_id = adopted_tid;
+      put.is_delete = false;
+      put.table = adopted_tbl;
+      adopted_deltas.push_back(std::move(put));
+    }
+  }
+
+  std::vector<CatalogSnapshot::ObjectDelta> meta_deltas;
   Status apply_st = Status::Ok();
-  const Status scan_st = txn.ForEachMetaWriteIncludingStatement(
-      [&](std::string_view key, const WriteEntry& entry) -> bool {
-        char kind = 0;
-        uint32_t obj_id = 0;
-        if (!KeyCodec::DecodeMetaKey(key, &kind, &obj_id) || obj_id == 0) {
-          apply_st = Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "CatalogStore::BuildRyowSnapshot encountered malformed 0x03 key");
-          return false;
-        }
-        CatalogSnapshot::ObjectDelta delta;
-        apply_st = catalog_detail::DecodeMetaWriteToDelta(
-            kind, obj_id, entry.is_delete, entry.value, &delta);
-        if (!apply_st.ok()) {
-          return false;
-        }
-        deltas.push_back(std::move(delta));
-        return true;
-      });
+  Status scan_st = Status::Ok();
+  if (txn.HasMetaWrites()) {
+    scan_st = txn.ForEachMetaWriteIncludingStatement(
+        [&](std::string_view key, const WriteEntry& entry) -> bool {
+          char kind = 0;
+          uint32_t obj_id = 0;
+          if (!KeyCodec::DecodeMetaKey(key, &kind, &obj_id) || obj_id == 0) {
+            apply_st = Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "CatalogStore::BuildRyowSnapshot encountered malformed 0x03 "
+                "key");
+            return false;
+          }
+          CatalogSnapshot::ObjectDelta delta;
+          apply_st = catalog_detail::DecodeMetaWriteToDelta(
+              kind, obj_id, entry.is_delete, entry.value, &delta);
+          if (!apply_st.ok()) {
+            return false;
+          }
+          meta_deltas.push_back(std::move(delta));
+          return true;
+        });
+  }
 
   if (!scan_st.ok() || !apply_st.ok()) {
     // Defensive fallback: should never happen because all staged `0x03` writes
@@ -661,25 +789,42 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
     return base;
   }
 
-  // Shallow-copy `*base` (zero `TableCatalogEntry` deep copies) and apply only
-  // this transaction's uncommitted deltas incrementally.
-  auto merged = std::make_shared<CatalogSnapshot>(*base);
-  if (const Status merge_st = merged->ApplyIncrementalMetaDelta(deltas);
-      !merge_st.ok()) {
-    RSQL_LOG(TXN, ERROR, "catalog_ryow_snapshot_fallback",
-             KV("txn_id", txn.txn_id()), KV("sqlstate", merge_st.sql_state()),
-             KV("msg", merge_st.message()));
+  if (adopted_deltas.empty() && meta_deltas.empty()) {
     return base;
+  }
+
+  // Shallow-copy `*base` (zero `TableCatalogEntry` deep copies) and apply
+  // adopted auto-partition deltas first, followed by uncommitted `0x03` deltas.
+  auto merged = std::make_shared<CatalogSnapshot>(*base);
+  if (!adopted_deltas.empty()) {
+    if (const Status merge_st = merged->ApplyIncrementalMetaDelta(adopted_deltas);
+        !merge_st.ok()) {
+      RSQL_LOG(TXN, ERROR, "catalog_adopted_partition_overlay_fallback",
+               KV("txn_id", txn.txn_id()), KV("sqlstate", merge_st.sql_state()),
+               KV("msg", merge_st.message()));
+      return base;
+    }
+  }
+  if (!meta_deltas.empty()) {
+    if (const Status merge_st = merged->ApplyIncrementalMetaDelta(meta_deltas);
+        !merge_st.ok()) {
+      RSQL_LOG(TXN, ERROR, "catalog_ryow_snapshot_fallback",
+               KV("txn_id", txn.txn_id()), KV("sqlstate", merge_st.sql_state()),
+               KV("msg", merge_st.message()));
+      return base;
+    }
   }
   return merged;
 }
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::GetOrBuildRyowSnapshot(
     const std::shared_ptr<const CatalogSnapshot>& base,
+    const std::shared_ptr<const CatalogSnapshot>& latest,
     const Transaction& txn) const {
   const uint64_t tid = txn.txn_id();
   const uint64_t meta_epoch = txn.MetaMutationEpoch();
   const uint64_t base_epoch = base->ddl_epoch;
+  const uint64_t adopted_epoch = txn.AdoptedPartitionEpoch();
 
   {
     std::lock_guard<std::mutex> cache_lock(ryow_cache_mu_);
@@ -687,19 +832,22 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::GetOrBuildRyowSnapshot(
         it != ryow_cache_.end() &&
         it->second.meta_mutation_epoch == meta_epoch &&
         it->second.base_ddl_epoch == base_epoch &&
+        it->second.adopted_partition_epoch == adopted_epoch &&
         it->second.snapshot != nullptr) {
       return it->second.snapshot;
     }
   }
 
-  std::shared_ptr<const CatalogSnapshot> built = BuildRyowSnapshot(base, txn);
+  std::shared_ptr<const CatalogSnapshot> built =
+      BuildRyowSnapshot(base, latest, txn);
 
   {
     std::lock_guard<std::mutex> cache_lock(ryow_cache_mu_);
     if (ryow_cache_.size() >= 64) {
       ryow_cache_.clear();
     }
-    ryow_cache_[tid] = RyowCacheEntry{meta_epoch, base_epoch, built};
+    ryow_cache_[tid] =
+        RyowCacheEntry{meta_epoch, base_epoch, adopted_epoch, built};
   }
   return built;
 }
@@ -720,11 +868,12 @@ CatalogStore::VisibleAndCommittedSnapshots(
     base = SnapshotForReadTsLocked(viewer_txn->read_ts());
   }
 
-  if (!viewer_txn->HasMetaWrites()) {
+  if (!viewer_txn->HasMetaWrites() && !viewer_txn->HasAdoptedAutoPartitions()) {
     return {std::move(base), std::move(latest)};
   }
 
-  return {GetOrBuildRyowSnapshot(base, *viewer_txn), std::move(latest)};
+  auto vis = GetOrBuildRyowSnapshot(base, latest, *viewer_txn);
+  return {std::move(vis), std::move(latest)};
 }
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::LatestSnapshotWithRyow(
@@ -738,7 +887,7 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::LatestSnapshotWithRyow(
   if (viewer_txn == nullptr || !viewer_txn->HasMetaWrites()) {
     return latest;
   }
-  return GetOrBuildRyowSnapshot(latest, *viewer_txn);
+  return GetOrBuildRyowSnapshot(latest, latest, *viewer_txn);
 }
 
 std::shared_ptr<const CatalogSnapshot> CatalogStore::VisibleSnapshot(

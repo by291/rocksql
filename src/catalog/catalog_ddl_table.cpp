@@ -86,6 +86,7 @@ namespace {
   entry.partition_policy = req.partition_policy;
   entry.columnar_mode = req.columnar_mode;
   entry.storage_tier = req.storage_tier;
+  entry.auto_created_partition = req.auto_created_partition;
   entry.columns.reserve(req.columns.size() +
                         (req.pk_column_names.empty() ? 1u : 0u));
 

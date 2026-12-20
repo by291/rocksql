@@ -38,6 +38,7 @@
 #include "catalog/catalog.hpp"
 #include "catalog/index_am.hpp"
 #include "catalog/partition_directory.hpp"
+#include "catalog/partition_interval_math.hpp"
 
 namespace rocksql::pg_catalog_detail {
 
@@ -339,6 +340,23 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
     elems.push_back(Value::MakeText(
         std::string("toast_compression=") +
         std::string(ToastCodec::CompressionName(tbl.toast_options.compression))));
+  }
+
+  if (tbl.partition_policy.has_value()) {
+    const PartitionLifecyclePolicy& pol = *tbl.partition_policy;
+    if (pol.partition_interval.is_set) {
+      elems.push_back(Value::MakeText(
+          "partition_interval=" +
+          FormatPartitionIntervalValue(pol.partition_interval)));
+    }
+    if (pol.retention.is_set) {
+      elems.push_back(Value::MakeText(
+          "retention=" + FormatPartitionIntervalValue(pol.retention)));
+    }
+    if (pol.partition_interval.is_set || pol.auto_create_lookahead != 2u) {
+      elems.push_back(Value::MakeText(
+          "partition_precreate=" + std::to_string(pol.auto_create_lookahead)));
+    }
   }
 
   if (elems.empty()) {

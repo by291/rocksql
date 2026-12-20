@@ -1171,6 +1171,7 @@ struct CreateTableRequest {
   std::optional<PartitionLifecyclePolicy> partition_policy;
   ColumnarStorageMode columnar_mode = ColumnarStorageMode::NONE;
   PartitionStorageTier storage_tier = PartitionStorageTier::HOT;
+  bool auto_created_partition = false;
 
   // When true (set for `CREATE TABLE ... PARTITION OF`), `CreateTableInTxn`
   // preserves the caller-supplied `ColumnDef::col_id` values and initializes

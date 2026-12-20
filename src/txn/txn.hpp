@@ -228,6 +228,42 @@ class Transaction {
     return ddl_journal_;
   }
 
+  // --- Adopted Autonomous Auto-Partitions (Stage 1C) -------------------------
+  // Records a child partition `table_id` created (or discovered post-snapshot)
+  // via autonomous on-demand auto-partitioning so this transaction's
+  // `CatalogStore::VisibleSnapshot()` overlays that partition across subsequent
+  // statements under `REPEATABLE READ` / `SERIALIZABLE` WITHOUT setting
+  // `HasMetaWrites()` or entering the global DDL commit barrier.
+  void RecordAdoptedAutoPartition(uint32_t child_table_id) {
+    if (child_table_id == 0) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(adopted_partitions_mu_);
+    for (uint32_t existing : adopted_auto_partition_ids_) {
+      if (existing == child_table_id) {
+        return;
+      }
+    }
+    adopted_auto_partition_ids_.push_back(child_table_id);
+    adopted_partition_epoch_.fetch_add(1, std::memory_order_release);
+  }
+
+  [[nodiscard]] bool HasAdoptedAutoPartitions() const noexcept {
+    return adopted_partition_epoch_.load(std::memory_order_acquire) != 0;
+  }
+
+  [[nodiscard]] uint64_t AdoptedPartitionEpoch() const noexcept {
+    return adopted_partition_epoch_.load(std::memory_order_acquire);
+  }
+
+  [[nodiscard]] std::vector<uint32_t> CopyAdoptedAutoPartitionIds() const {
+    if (!HasAdoptedAutoPartitions()) {
+      return {};
+    }
+    std::lock_guard<std::mutex> lock(adopted_partitions_mu_);
+    return adopted_auto_partition_ids_;
+  }
+
   // Promotes all writes in the statement tier into `write_buffer_`'s committed
   // state and clears the statement tier. Preserves write-intent conflict
   // semantics across sequential statements (e.g., DELETE followed by INSERT on
@@ -549,6 +585,13 @@ class Transaction {
   mutable std::atomic<bool> has_storage_table_mappings_{false};
   mutable std::shared_mutex storage_table_map_mu_;
   mutable ankerl::unordered_dense::map<uint32_t, uint32_t> storage_to_table_id_;
+
+  // Thread-safe set of autonomously created / post-snapshot child partition
+  // `table_id`s adopted by this transaction for `REPEATABLE READ` RYOW
+  // visibility. Fast-path readers pay only one acquire load of `0`.
+  std::atomic<uint64_t> adopted_partition_epoch_{0};
+  mutable std::mutex adopted_partitions_mu_;
+  std::vector<uint32_t> adopted_auto_partition_ids_;
 };
 
 // Transaction-scoped `ToastResolver` supporting RYOW + MVCC snapshot blob

@@ -253,5 +253,193 @@ TEST_F(CatalogPartitionEpochTest,
   txn_mgr_->Abort(rr_txn.get());
 }
 
+TEST_F(CatalogPartitionEpochTest,
+       AdoptedAutoPartitionsOverlayRepeatableReadAndPreserveHasMetaWrites) {
+  // 1. Create partitioned parent via `CreateTableInTxn`.
+  CreateTableRequest parent_req;
+  parent_req.schema_name = "public";
+  parent_req.table_name = "metrics";
+  parent_req.columns = {ColumnDef(0, "k", LogicalType{TypeId::INT4}, false),
+                        ColumnDef(1, "v", LogicalType{TypeId::TEXT}, true)};
+  parent_req.pk_column_names = {"k"};
+  parent_req.is_partitioned = true;
+  parent_req.partition_spec = PartitionSpec{PartitionStrategy::RANGE, {0}};
+
+  auto route_int4 = [](const PartitionDirectory& dir, int32_t v) -> uint32_t {
+    const std::string enc = EncodeInt4Asc(v);
+    const std::array<std::optional<std::string_view>, 1> keys = {
+        std::optional<std::string_view>{enc}};
+    return dir.RouteRow(keys);
+  };
+
+  uint32_t parent_tid = 0;
+  {
+    auto txn = txn_mgr_->Begin();
+    auto res = catalog_->CreateTableInTxn(parent_req, txn.get());
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    parent_tid = res.value()->table_id;
+    ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+  }
+
+  // 2. Open a REPEATABLE READ transaction BEFORE any child partitions exist.
+  auto rr_txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ);
+  auto dir_before = catalog_->GetPartitionDirectory(parent_tid, rr_txn.get());
+  ASSERT_NE(dir_before, nullptr);
+  EXPECT_EQ(route_int4(*dir_before, 50), 0u);
+  EXPECT_FALSE(rr_txn->HasMetaWrites());
+
+  auto create_auto_child = [&](std::string name, int32_t lo,
+                               int32_t hi) -> uint32_t {
+    CreateTableRequest req;
+    req.schema_name = "public";
+    req.table_name = std::move(name);
+    req.columns = {ColumnDef(0, "k", LogicalType{TypeId::INT4}, false),
+                   ColumnDef(1, "v", LogicalType{TypeId::TEXT}, true)};
+    req.pk_column_names = {"k"};
+    req.parent_table_id = parent_tid;
+    req.preserve_column_ids = true;
+    req.initial_next_col_id = 2;
+    req.auto_created_partition = true;
+    PartitionBoundSpec bound;
+    bound.range_lower = {MakeInt4Bound(lo)};
+    bound.range_upper = {MakeInt4Bound(hi)};
+    req.partition_bound = bound;
+
+    auto txn = txn_mgr_->Begin();
+    auto res = catalog_->CreateTableInTxn(req, txn.get());
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+    return res.value()->table_id;
+  };
+
+  // 3. Create 1st auto-partition post-snapshot, verify `auto_created_partition`
+  //    persists, and adopt it into `rr_txn` without touching `HasMetaWrites()`.
+  const uint32_t c1_tid = create_auto_child("metrics__p_0", 0, 100);
+  auto c1_latest = catalog_->GetTableById(c1_tid);
+  ASSERT_TRUE(c1_latest.ok());
+  EXPECT_TRUE(c1_latest.value()->auto_created_partition);
+
+  // Before adoption, `rr_txn` does not see `c1_tid`.
+  EXPECT_FALSE(
+      catalog_->GetTableById(c1_tid, CatalogReadContext{rr_txn.get()}).ok());
+
+  rr_txn->RecordAdoptedAutoPartition(c1_tid);
+  EXPECT_FALSE(rr_txn->HasMetaWrites());
+  EXPECT_TRUE(rr_txn->HasAdoptedAutoPartitions());
+  EXPECT_EQ(rr_txn->AdoptedPartitionEpoch(), 1u);
+
+  auto dir_after_1 = catalog_->GetPartitionDirectory(parent_tid, rr_txn.get());
+  ASSERT_NE(dir_after_1, nullptr);
+  EXPECT_EQ(route_int4(*dir_after_1, 50), c1_tid);
+  EXPECT_TRUE(
+      catalog_->GetTableById(c1_tid, CatalogReadContext{rr_txn.get()}).ok());
+
+  // 4. Create & adopt a 2nd post-snapshot partition: `RyowCacheEntry` must
+  //    invalidate on `adopted_partition_epoch` so BOTH partitions are visible.
+  const uint32_t c2_tid = create_auto_child("metrics__p_100", 100, 200);
+  rr_txn->RecordAdoptedAutoPartition(c2_tid);
+  EXPECT_EQ(rr_txn->AdoptedPartitionEpoch(), 2u);
+  EXPECT_FALSE(rr_txn->HasMetaWrites());
+
+  auto dir_after_2 = catalog_->GetPartitionDirectory(parent_tid, rr_txn.get());
+  ASSERT_NE(dir_after_2, nullptr);
+  EXPECT_EQ(route_int4(*dir_after_2, 50), c1_tid);
+  EXPECT_EQ(route_int4(*dir_after_2, 150), c2_tid);
+
+  txn_mgr_->Abort(rr_txn.get());
+
+  // 5. Verify `auto_created_partition` survives fresh `Catalog::Load()` reopen.
+  ReopenCatalog();
+  auto c1_reloaded = catalog_->GetTableById(c1_tid);
+  ASSERT_TRUE(c1_reloaded.ok());
+  EXPECT_TRUE(c1_reloaded.value()->auto_created_partition);
+}
+
+TEST_F(CatalogPartitionEpochTest,
+       AdoptedAutoPartitionOverlayHandlesDropAndRecreateCollision) {
+  auto route_int4 = [](const PartitionDirectory& dir, int32_t v) -> uint32_t {
+    const std::string enc = EncodeInt4Asc(v);
+    const std::array<std::optional<std::string_view>, 1> keys = {
+        std::optional<std::string_view>{enc}};
+    return dir.RouteRow(keys);
+  };
+
+  CreateTableRequest parent_req;
+  parent_req.schema_name = "public";
+  parent_req.table_name = "logs";
+  parent_req.columns = {ColumnDef(0, "k", LogicalType{TypeId::INT4}, false)};
+  parent_req.pk_column_names = {"k"};
+  parent_req.is_partitioned = true;
+  parent_req.partition_spec = PartitionSpec{PartitionStrategy::RANGE, {0}};
+
+  uint32_t parent_tid = 0;
+  {
+    auto txn = txn_mgr_->Begin();
+    parent_tid =
+        catalog_->CreateTableInTxn(parent_req, txn.get()).value()->table_id;
+    ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+  }
+
+  auto make_child_req = [&](std::string name) {
+    CreateTableRequest req;
+    req.schema_name = "public";
+    req.table_name = std::move(name);
+    req.columns = {ColumnDef(0, "k", LogicalType{TypeId::INT4}, false)};
+    req.pk_column_names = {"k"};
+    req.parent_table_id = parent_tid;
+    req.preserve_column_ids = true;
+    req.initial_next_col_id = 1;
+    req.auto_created_partition = true;
+    PartitionBoundSpec bound;
+    bound.range_lower = {MakeInt4Bound(0)};
+    bound.range_upper = {MakeInt4Bound(100)};
+    req.partition_bound = bound;
+    return req;
+  };
+
+  // Create initial child `logs__p_0` (tid_old), then start `rr_txn`.
+  uint32_t old_tid = 0;
+  {
+    auto txn = txn_mgr_->Begin();
+    old_tid = catalog_->CreateTableInTxn(make_child_req("logs__p_0"), txn.get())
+                  .value()
+                  ->table_id;
+    ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+  }
+
+  auto rr_txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ);
+
+  // Drop `logs__p_0` and recreate it with the same name & range (`new_tid`).
+  {
+    auto txn = txn_mgr_->Begin();
+    ASSERT_TRUE(
+        catalog_->DropTableInTxn("public", "logs__p_0", false, txn.get()).ok());
+    ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+  }
+
+  uint32_t new_tid = 0;
+  {
+    auto txn = txn_mgr_->Begin();
+    new_tid = catalog_->CreateTableInTxn(make_child_req("logs__p_0"), txn.get())
+                  .value()
+                  ->table_id;
+    ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+  }
+  ASSERT_NE(new_tid, old_tid);
+
+  // Adopting `new_tid` onto `rr_txn` (whose `base` still holds `old_tid` under
+  // the same name & range) must cleanly supersede `old_tid` without error.
+  rr_txn->RecordAdoptedAutoPartition(new_tid);
+  auto dir = catalog_->GetPartitionDirectory(parent_tid, rr_txn.get());
+  ASSERT_NE(dir, nullptr);
+  EXPECT_EQ(route_int4(*dir, 42), new_tid);
+  auto resolved =
+      catalog_->GetTable("public", "logs__p_0", CatalogReadContext{rr_txn.get()});
+  ASSERT_TRUE(resolved.ok());
+  EXPECT_EQ(resolved.value()->table_id, new_tid);
+
+  txn_mgr_->Abort(rr_txn.get());
+}
+
 }  // namespace
 }  // namespace rocksql
