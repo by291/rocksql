@@ -116,6 +116,12 @@ message PaxSegmentFooterPb {
   uint64 min_commit_ts = 7;
   uint64 max_commit_ts = 8;
   repeated RowGroupMetaPb row_groups = 9;
+
+  // Stage 2A clustering sort key metadata and authoritative ledger flag.
+  repeated uint32 order_by_col_ids = 10;
+  repeated bool order_by_desc = 11;
+  bool is_sorted = 12;
+  bool uses_ledger_commit_ts = 13;
 }
 
 // =============================================================================

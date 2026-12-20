@@ -171,4 +171,29 @@ struct PaxDecodeScratch {
     std::span<const PushedSpatialPredicate> pushed_spatial_predicates,
     const TableCatalogEntry* table = nullptr);
 
+// Evaluates segment-wide ZoneMap and RuntimeFilter pruning on an opened
+// sorted `.pax` segment's leading clustering column (`order_by_col_ids[0]`).
+// Synthesizes exact segment-wide `[min, max]` and `total_null_count` across
+// all RowGroups so `IS NULL` / `IS NOT NULL` and range predicates prune in O(R)
+// without scanning any Mini-Blocks.
+[[nodiscard]] ZoneMapPruneResult EvaluateSegmentZoneMapPruning(
+    const PaxSegmentFooter& footer,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs = {},
+    const TableCatalogEntry* table = nullptr);
+
+// Evaluates pre-open segment-level pruning directly from `PaxLedgerEntry`
+// metadata (`is_sorted`, `order_by_col_id`, MemComparable ascending
+// `[min_order_key, max_order_key]`) BEFORE opening the `.pax` file on disk.
+//
+// NULL-Safety Invariant:
+//   Because `PaxLedgerEntry` does not store per-segment `null_count`, this
+//   helper strictly skips `IS_NULL` / `IS_NOT_NULL` and only prunes predicates
+//   and inner/semi Runtime Filters that evaluate to falsy/UNKNOWN on SQL NULL.
+[[nodiscard]] ZoneMapPruneResult EvaluateLedgerBoundsPruning(
+    bool is_sorted, uint32_t order_by_col_id, std::string_view min_order_key,
+    std::string_view max_order_key,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs = {});
+
 }  // namespace rocksql

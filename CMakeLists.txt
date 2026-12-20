@@ -353,6 +353,7 @@ add_library(rocksql_execution STATIC
   src/columnar/columnar_replica.cpp
   src/columnar/delta_store.cpp
   src/columnar/pax_bitpack.cpp
+  src/columnar/pax_clustering_sorter.cpp
   src/columnar/pax_decoder.cpp
   src/columnar/pax_encoder.cpp
   src/columnar/pax_segment_reader.cpp
@@ -756,6 +757,7 @@ if(BUILD_TESTING)
     tests/unit/spatial_index_test.cpp
     tests/unit/spatial_index_scan_test.cpp
     tests/unit/spatial_join_operator_test.cpp
+    tests/unit/pax_clustering_sorter_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE

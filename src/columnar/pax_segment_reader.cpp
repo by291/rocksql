@@ -350,7 +350,9 @@ void PaxSegmentReader::Close() noexcept {
 }
 
 uint64_t PaxSegmentReader::EstimateMetadataBytes() const noexcept {
-  uint64_t bytes = sizeof(PaxSegmentReader) + file_path_.size();
+  uint64_t bytes = sizeof(PaxSegmentReader) + file_path_.size() +
+                   footer_.order_by_col_ids.size() * sizeof(uint32_t) +
+                   footer_.order_by_desc.size();
   for (const RowGroupMeta& rg : footer_.row_groups) {
     bytes += sizeof(RowGroupMeta);
     for (const ColumnChunkMeta& col : rg.columns) {
@@ -386,6 +388,23 @@ const ColumnChunkMeta* PaxSegmentReader::FindColumn(
     return nullptr;
   }
   return &footer_.row_groups[rg_idx].columns[it->second];
+}
+
+ZoneMapPruneResult PaxSegmentReader::CanPruneSegment(
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs,
+    const TableCatalogEntry* table) const {
+  return EvaluateSegmentZoneMapPruning(footer_, pushed_predicates, pushed_rfs,
+                                       table);
+}
+
+ZoneMapPruneResult PaxSegmentReader::CanPruneSortedSegmentByLedgerBounds(
+    const PaxLedgerEntry& entry,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs) {
+  return EvaluateLedgerBoundsPruning(
+      entry.is_sorted, entry.order_by_col_id, entry.min_order_key,
+      entry.max_order_key, pushed_predicates, pushed_rfs);
 }
 
 ZoneMapPruneResult PaxSegmentReader::CanPruneRowGroup(
@@ -541,7 +560,8 @@ Status PaxSegmentReader::DecodeMiniBlockColumn(
 
 Status PaxSegmentReader::DecodeMiniBlockCommitTs(
     uint32_t rg_idx, uint32_t mb_idx, std::vector<uint64_t>* out_ts,
-    uint64_t* bytes_read_out, PaxDecodeScratch* scratch) const {
+    uint64_t* bytes_read_out, PaxDecodeScratch* scratch,
+    uint64_t ledger_commit_ts) const {
   if (fd_ < 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -561,6 +581,17 @@ Status PaxSegmentReader::DecodeMiniBlockCommitTs(
   if (mb_idx >= rg.MiniBlockCount()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PaxSegmentReader: Mini-Block index out of range");
+  }
+
+  // Zero-I/O fast path for authoritative ledger segments where all rows share
+  // `PaxLedgerEntry::created_commit_ts` and `kSystemCommitTsColId` is omitted.
+  if (footer_.uses_ledger_commit_ts) {
+    const uint64_t mb_start =
+        static_cast<uint64_t>(mb_idx) * rg.mini_block_rows;
+    const uint32_t mb_row_count = static_cast<uint32_t>(
+        std::min<uint64_t>(rg.mini_block_rows, rg.row_count - mb_start));
+    out_ts->assign(mb_row_count, ledger_commit_ts);
+    return Status::Ok();
   }
 
   const ColumnChunkMeta* col = FindColumn(rg_idx, kSystemCommitTsColId);

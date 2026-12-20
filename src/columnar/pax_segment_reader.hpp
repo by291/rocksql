@@ -78,6 +78,22 @@ class PaxSegmentReader {
   [[nodiscard]] const ColumnChunkMeta* FindColumn(
       uint32_t rg_idx, uint32_t col_id) const noexcept;
 
+  // Evaluates segment-wide ZoneMap & RuntimeFilter pruning on this opened
+  // segment's leading clustering column (`order_by_col_ids[0]`).
+  [[nodiscard]] ZoneMapPruneResult CanPruneSegment(
+      std::span<const PushedColumnPredicate> pushed_predicates,
+      std::span<const PushedRuntimeFilter> pushed_rfs = {},
+      const TableCatalogEntry* table = nullptr) const;
+
+  // Evaluates pre-open segment-level pruning directly against a committed or
+  // uncommitted `PaxLedgerEntry`'s persisted bounds (`entry.order_by_col_id`,
+  // `min_order_key`, `max_order_key`) without touching the `.pax` file on disk.
+  // Strictly NULL-safe (never prunes `IS NULL` / `IS NOT NULL`).
+  [[nodiscard]] static ZoneMapPruneResult CanPruneSortedSegmentByLedgerBounds(
+      const PaxLedgerEntry& entry,
+      std::span<const PushedColumnPredicate> pushed_predicates,
+      std::span<const PushedRuntimeFilter> pushed_rfs = {});
+
   // Evaluates RowGroup ZoneMap, RuntimeFilter & spatial ZoneMap pruning for
   // `rg_idx`.
   [[nodiscard]] ZoneMapPruneResult CanPruneRowGroup(
@@ -116,10 +132,12 @@ class PaxSegmentReader {
       PaxDecodeScratch* scratch = nullptr) const;
 
   // Convenience decoder for system `_commit_ts` (`kSystemCommitTsColId`).
+  // When `footer_.uses_ledger_commit_ts == true`, performs ZERO disk I/O and
+  // fills `*out_ts` with `ledger_commit_ts` across all Mini-Block rows.
   [[nodiscard]] Status DecodeMiniBlockCommitTs(
       uint32_t rg_idx, uint32_t mb_idx, std::vector<uint64_t>* out_ts,
-      uint64_t* bytes_read_out = nullptr,
-      PaxDecodeScratch* scratch = nullptr) const;
+      uint64_t* bytes_read_out = nullptr, PaxDecodeScratch* scratch = nullptr,
+      uint64_t ledger_commit_ts = 0) const;
 
   // Convenience decoder for system `_pk_bytes` (`kSystemPkColId`) into a
   // `TypeId::BYTEA` `Vector`.

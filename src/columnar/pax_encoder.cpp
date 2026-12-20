@@ -1095,6 +1095,13 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
 // =============================================================================
 
 Result<std::string> EncodePaxFooter(const PaxSegmentFooter& footer) {
+  if (footer.order_by_col_ids.size() != footer.order_by_desc.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PAX footer: order_by_col_ids count {} != order_by_desc count {}",
+        footer.order_by_col_ids.size(), footer.order_by_desc.size());
+  }
+
   pb::PaxSegmentFooterPb msg;
   msg.set_format_version(footer.format_version);
   msg.set_segment_id(footer.segment_id);
@@ -1104,6 +1111,15 @@ Result<std::string> EncodePaxFooter(const PaxSegmentFooter& footer) {
   msg.set_total_rows(footer.total_rows);
   msg.set_min_commit_ts(footer.min_commit_ts);
   msg.set_max_commit_ts(footer.max_commit_ts);
+
+  for (uint32_t col_id : footer.order_by_col_ids) {
+    msg.add_order_by_col_ids(col_id);
+  }
+  for (bool desc : footer.order_by_desc) {
+    msg.add_order_by_desc(desc);
+  }
+  msg.set_is_sorted(footer.is_sorted);
+  msg.set_uses_ledger_commit_ts(footer.uses_ledger_commit_ts);
 
   for (const RowGroupMeta& rg : footer.row_groups) {
     auto* rg_pb = msg.add_row_groups();
@@ -1172,6 +1188,13 @@ Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
                           msg.format_version());
   }
 
+  if (msg.order_by_col_ids_size() != msg.order_by_desc_size()) {
+    return Status::Errorf(
+        SqlState::DATA_CORRUPTED,
+        "PAX footer: order_by_col_ids count {} != order_by_desc count {}",
+        msg.order_by_col_ids_size(), msg.order_by_desc_size());
+  }
+
   PaxSegmentFooter out;
   out.format_version = msg.format_version();
   out.segment_id = msg.segment_id();
@@ -1181,6 +1204,17 @@ Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
   out.total_rows = msg.total_rows();
   out.min_commit_ts = msg.min_commit_ts();
   out.max_commit_ts = msg.max_commit_ts();
+
+  out.order_by_col_ids.reserve(static_cast<size_t>(msg.order_by_col_ids_size()));
+  for (uint32_t col_id : msg.order_by_col_ids()) {
+    out.order_by_col_ids.push_back(col_id);
+  }
+  out.order_by_desc.reserve(static_cast<size_t>(msg.order_by_desc_size()));
+  for (bool desc : msg.order_by_desc()) {
+    out.order_by_desc.push_back(desc);
+  }
+  out.is_sorted = msg.is_sorted();
+  out.uses_ledger_commit_ts = msg.uses_ledger_commit_ts();
 
   out.row_groups.reserve(static_cast<size_t>(msg.row_groups_size()));
   for (const auto& rg_pb : msg.row_groups()) {
@@ -1378,6 +1412,208 @@ bool EvaluateMiniBlockSpatialPruning(
                                     rg, mb_idx, col_id, table, out_zm,
                                     out_has_zm, out_null_count);
                               });
+}
+
+ZoneMapPruneResult EvaluateSegmentZoneMapPruning(
+    const PaxSegmentFooter& footer,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs,
+    const TableCatalogEntry* table) {
+  // Check unconditional always-false Runtime Filters first.
+  for (const PushedRuntimeFilter& rf : pushed_rfs) {
+    if (rf.always_false) {
+      return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+  }
+
+  if (!footer.is_sorted || footer.order_by_col_ids.empty() ||
+      footer.row_groups.empty()) {
+    return ZoneMapPruneResult::KEEP;
+  }
+
+  const uint32_t lead_col_id = footer.order_by_col_ids[0];
+
+  // Quick exit if no predicate or Runtime Filter targets `lead_col_id`.
+  bool any_relevant = false;
+  for (const PushedColumnPredicate& pred : pushed_predicates) {
+    if (pred.col_id == lead_col_id) {
+      any_relevant = true;
+      break;
+    }
+  }
+  if (!any_relevant) {
+    for (const PushedRuntimeFilter& rf : pushed_rfs) {
+      if (rf.col_id == lead_col_id) {
+        any_relevant = true;
+        break;
+      }
+    }
+  }
+  if (!any_relevant) {
+    return ZoneMapPruneResult::KEEP;
+  }
+
+  // Synthesize exact segment-wide ZoneMap across all non-empty RowGroups for
+  // `lead_col_id`. An all-NULL RowGroup has `has_non_null == false` and does
+  // not widen non-NULL `[min, max]`, whereas any RowGroup with non-NULL values
+  // whose ZoneMap was dropped (key > 128B) disables min/max pruning while
+  // keeping exact `has_non_null` and `null_count`.
+  uint64_t total_nulls = 0;
+  bool any_non_null = false;
+  bool all_non_null_rgs_have_zm = true;
+  bool saw_non_empty_rg = false;
+  std::string seg_min;
+  std::string seg_max;
+
+  const ColumnDef* missing_col_def = nullptr;
+  if (table != nullptr) {
+    for (const ColumnDef& col_def : table->columns) {
+      if (col_def.col_id == lead_col_id) {
+        missing_col_def = &col_def;
+        break;
+      }
+    }
+  }
+
+  for (const RowGroupMeta& rg : footer.row_groups) {
+    if (rg.row_count == 0) {
+      continue;
+    }
+    saw_non_empty_rg = true;
+
+    ColumnZoneMap synth_zm;
+    const ColumnZoneMap* zm = nullptr;
+    if (const ColumnChunkMeta* col = rg.FindColumn(lead_col_id);
+        col != nullptr) {
+      zm = &col->zone_map;
+    } else if (missing_col_def != nullptr) {
+      synth_zm = SynthesizeMissingColumnZoneMap(*missing_col_def, rg.row_count);
+      zm = &synth_zm;
+    } else {
+      // Cannot safely bound an absent column without catalog default metadata.
+      return ZoneMapPruneResult::KEEP;
+    }
+
+    total_nulls += zm->null_count;
+    if (zm->has_non_null) {
+      if (!zm->has_zone_map) {
+        all_non_null_rgs_have_zm = false;
+      } else if (!any_non_null) {
+        seg_min = zm->min_encoded_key;
+        seg_max = zm->max_encoded_key;
+      } else {
+        if (zm->min_encoded_key < seg_min) {
+          seg_min = zm->min_encoded_key;
+        }
+        if (zm->max_encoded_key > seg_max) {
+          seg_max = zm->max_encoded_key;
+        }
+      }
+      any_non_null = true;
+    }
+  }
+
+  if (!saw_non_empty_rg) {
+    return ZoneMapPruneResult::KEEP;
+  }
+
+  ColumnZoneMap seg_zm;
+  seg_zm.has_non_null = any_non_null;
+  seg_zm.null_count = static_cast<uint32_t>(
+      std::min<uint64_t>(total_nulls, std::numeric_limits<uint32_t>::max()));
+  seg_zm.has_zone_map = (any_non_null && all_non_null_rgs_have_zm);
+  if (seg_zm.has_zone_map) {
+    seg_zm.min_encoded_key = std::move(seg_min);
+    seg_zm.max_encoded_key = std::move(seg_max);
+  }
+
+  for (const PushedColumnPredicate& pred : pushed_predicates) {
+    if (pred.col_id != lead_col_id) {
+      continue;
+    }
+    if (PredicatePrunesZoneMap(pred, seg_zm)) {
+      return ZoneMapPruneResult::PRUNED_BY_PREDICATE;
+    }
+  }
+
+  for (const PushedRuntimeFilter& rf : pushed_rfs) {
+    if (rf.col_id != lead_col_id) {
+      continue;
+    }
+    if (!seg_zm.has_non_null) {
+      return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+    if (seg_zm.has_zone_map) {
+      if (rf.encoded_min_key.has_value() &&
+          seg_zm.max_encoded_key < *rf.encoded_min_key) {
+        return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+      }
+      if (rf.encoded_max_key.has_value() &&
+          seg_zm.min_encoded_key > *rf.encoded_max_key) {
+        return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+      }
+    }
+  }
+
+  return ZoneMapPruneResult::KEEP;
+}
+
+ZoneMapPruneResult EvaluateLedgerBoundsPruning(
+    bool is_sorted, uint32_t order_by_col_id, std::string_view min_order_key,
+    std::string_view max_order_key,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs) {
+  for (const PushedRuntimeFilter& rf : pushed_rfs) {
+    if (rf.always_false) {
+      return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+  }
+
+  if (!is_sorted || order_by_col_id == 0 || min_order_key.empty() ||
+      max_order_key.empty()) {
+    return ZoneMapPruneResult::KEEP;
+  }
+
+  // Construct a conservative ZoneMap representing the segment's non-NULL range
+  // while assuming SQL NULLs may exist (`null_count = 1`), so `IS NULL` is
+  // never falsely pruned before opening the segment.
+  ColumnZoneMap seg_zm;
+  seg_zm.has_zone_map = true;
+  seg_zm.has_non_null = true;
+  seg_zm.null_count = 1;
+  seg_zm.min_encoded_key.assign(min_order_key.data(), min_order_key.size());
+  seg_zm.max_encoded_key.assign(max_order_key.data(), max_order_key.size());
+
+  for (const PushedColumnPredicate& pred : pushed_predicates) {
+    if (pred.col_id != order_by_col_id) {
+      continue;
+    }
+    // Pre-open ledger metadata does not track `null_count`; strictly skip
+    // nullability predicates and only evaluate comparisons that yield falsy
+    // UNKNOWN on SQL NULL.
+    if (pred.op == ScanPredOp::IS_NULL || pred.op == ScanPredOp::IS_NOT_NULL) {
+      continue;
+    }
+    if (PredicatePrunesZoneMap(pred, seg_zm)) {
+      return ZoneMapPruneResult::PRUNED_BY_PREDICATE;
+    }
+  }
+
+  for (const PushedRuntimeFilter& rf : pushed_rfs) {
+    if (rf.col_id != order_by_col_id) {
+      continue;
+    }
+    if (rf.encoded_min_key.has_value() &&
+        seg_zm.max_encoded_key < *rf.encoded_min_key) {
+      return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+    if (rf.encoded_max_key.has_value() &&
+        seg_zm.min_encoded_key > *rf.encoded_max_key) {
+      return ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER;
+    }
+  }
+
+  return ZoneMapPruneResult::KEEP;
 }
 
 }  // namespace rocksql

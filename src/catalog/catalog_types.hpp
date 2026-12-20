@@ -709,6 +709,38 @@ struct ColumnarReplicaSpec {
   bool operator==(const ColumnarReplicaSpec&) const = default;
 };
 
+// Maximum number of columns permitted in a `columnar_order_by` clustering key.
+inline constexpr size_t kMaxColumnarOrderByColumns = 32;
+
+// Returns true iff `id` is a 1D MemComparable scalar type supported by PAX
+// clustering sort keys (`columnar_order_by`) and 1D ZoneMap segment bounds.
+// Rejects spatial, vector, semi-structured, and composite types (`GEOMETRY`,
+// `VECTOR`, `JSONB`, `JSONPATH`, `ARRAY`, `STRUCT`).
+[[nodiscard]] constexpr bool IsColumnarOrderByType(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::BOOLEAN:
+    case TypeId::INT4:
+    case TypeId::INT8:
+    case TypeId::FLOAT8:
+    case TypeId::NUMERIC:
+    case TypeId::DATE:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+    case TypeId::TEXT:
+    case TypeId::BYTEA:
+      return true;
+    default:
+      return false;
+  }
+}
+
+[[nodiscard]] inline bool IsColumnarOrderByType(
+    const LogicalType& type) noexcept {
+  return IsColumnarOrderByType(type.id);
+}
+
 // One endpoint datum inside a `RANGE` or `LIST` partition bound.
 // Stores canonical ascending MemComparable bytes (`KeyCodec::EncodeValueAsc`)
 // for fast O(log P)/O(1) comparison alongside the optional typed `Value` used

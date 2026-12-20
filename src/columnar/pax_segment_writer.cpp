@@ -198,7 +198,8 @@ PaxSegmentWriter::~PaxSegmentWriter() noexcept {
 
 void PaxSegmentWriter::InitColumnBuffers() {
   col_buffers_.clear();
-  col_buffers_.reserve(2u + table_->columns.size());
+  user_col_offset_ = options_.uses_ledger_commit_ts ? 1u : 2u;
+  col_buffers_.reserve(user_col_offset_ + table_->columns.size());
 
   // System column 0: raw MemComparable logical PK bytes (`kSystemPkColId`).
   {
@@ -210,8 +211,10 @@ void PaxSegmentWriter::InitColumnBuffers() {
     col_buffers_.push_back(std::move(pk_buf));
   }
 
-  // System column 1: MVCC `_commit_ts` (`kSystemCommitTsColId`).
-  {
+  // System column 1: MVCC `_commit_ts` (`kSystemCommitTsColId`). Omitted
+  // completely (`0` bytes on disk) for authoritative ledger segments where all
+  // rows share `PaxLedgerEntry::created_commit_ts`.
+  if (!options_.uses_ledger_commit_ts) {
     ColumnBuffer ts_buf;
     ts_buf.col_id = kSystemCommitTsColId;
     ts_buf.type = LogicalType{TypeId::INT8};
@@ -238,6 +241,13 @@ Status PaxSegmentWriter::Open() {
   if (table_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PaxSegmentWriter::Open: null table catalog entry");
+  }
+  if (options_.order_by_col_ids.size() != options_.order_by_desc.size()) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "PaxSegmentWriter::Open: order_by_col_ids count {} != order_by_desc "
+        "count {}",
+        options_.order_by_col_ids.size(), options_.order_by_desc.size());
   }
 
   const fs::path parent = fs::path(staging_path_).parent_path();
@@ -404,7 +414,7 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
       if (v.IsNull()) {
         continue;
       }
-      const ColumnBuffer& buf = col_buffers_[2u + c];
+      const ColumnBuffer& buf = col_buffers_[user_col_offset_ + c];
       size_t add_bytes = 0;
       switch (buf.type.id) {
         case TypeId::TEXT:
@@ -440,14 +450,17 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
     }
   }
 
-  // Update segment-wide commit timestamp range.
-  if (!has_commit_ts_) {
-    min_commit_ts_ = commit_ts;
-    max_commit_ts_ = commit_ts;
-    has_commit_ts_ = true;
-  } else {
-    min_commit_ts_ = std::min(min_commit_ts_, commit_ts);
-    max_commit_ts_ = std::max(max_commit_ts_, commit_ts);
+  // Update segment-wide commit timestamp range (skipped when the segment relies
+  // on authoritative ledger-level `created_commit_ts`).
+  if (!options_.uses_ledger_commit_ts) {
+    if (!has_commit_ts_) {
+      min_commit_ts_ = commit_ts;
+      max_commit_ts_ = commit_ts;
+      has_commit_ts_ = true;
+    } else {
+      min_commit_ts_ = std::min(min_commit_ts_, commit_ts);
+      max_commit_ts_ = std::max(max_commit_ts_, commit_ts);
+    }
   }
 
   // System column 0: `_pk_bytes`.
@@ -460,8 +473,8 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
     UpdateZoneMapNonNull(&pk_buf, pk_bytes);
   }
 
-  // System column 1: `_commit_ts`.
-  {
+  // System column 1: `_commit_ts` (omitted when `uses_ledger_commit_ts`).
+  if (!options_.uses_ledger_commit_ts) {
     ColumnBuffer& ts_buf = col_buffers_[1];
     ts_buf.valid.push_back(1);
     ts_buf.u64s.push_back(commit_ts);
@@ -472,7 +485,7 @@ Status PaxSegmentWriter::AppendRow(std::string_view pk_bytes,
 
   // User columns + hidden `_rowid`.
   for (size_t c = 0; c < values.size(); ++c) {
-    ColumnBuffer& buf = col_buffers_[2u + c];
+    ColumnBuffer& buf = col_buffers_[user_col_offset_ + c];
     const Value& v = values[c];
 
     if (v.IsNull()) {
@@ -700,13 +713,13 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
     size_t take = 0;
     size_t pk_accum = col_buffers_[0].varlen_bytes.size();
     for (size_t c = 0; c < ncols; ++c) {
-      slice_varlen[c] = col_buffers_[2u + c].varlen_bytes.size();
+      slice_varlen[c] = col_buffers_[user_col_offset_ + c].varlen_bytes.size();
     }
     for (size_t i = 0; i < max_take; ++i) {
       const size_t r = row + i;
       bool exceeds = (pk_accum + pk_bytes[r].size() > kEarlyFlushVarlenBytes);
       for (size_t c = 0; !exceeds && c < ncols; ++c) {
-        const TypeId tid = col_buffers_[2u + c].type.id;
+        const TypeId tid = col_buffers_[user_col_offset_ + c].type.id;
         if (tid != TypeId::TEXT && tid != TypeId::BYTEA &&
             tid != TypeId::JSONB && tid != TypeId::JSONPATH &&
             tid != TypeId::GEOMETRY) {
@@ -737,7 +750,7 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
       }
       pk_accum += pk_bytes[r].size();
       for (size_t c = 0; c < ncols; ++c) {
-        const TypeId tid = col_buffers_[2u + c].type.id;
+        const TypeId tid = col_buffers_[user_col_offset_ + c].type.id;
         if (tid != TypeId::TEXT && tid != TypeId::BYTEA &&
             tid != TypeId::JSONB && tid != TypeId::JSONPATH &&
             tid != TypeId::GEOMETRY) {
@@ -755,37 +768,41 @@ Status PaxSegmentWriter::AppendBatch(const DataChunk& chunk,
       continue;
     }
 
-    // Append system columns `_pk_bytes` and `_commit_ts`.
+    // Append system columns `_pk_bytes` and (when materialized) `_commit_ts`.
     ColumnBuffer& pk_buf = col_buffers_[0];
-    ColumnBuffer& ts_buf = col_buffers_[1];
+    ColumnBuffer* ts_buf =
+        options_.uses_ledger_commit_ts ? nullptr : &col_buffers_[1];
     for (size_t i = 0; i < take; ++i) {
       const size_t r = row + i;
-      const uint64_t ts = commit_ts[r];
-      if (!has_commit_ts_) {
-        min_commit_ts_ = ts;
-        max_commit_ts_ = ts;
-        has_commit_ts_ = true;
-      } else {
-        min_commit_ts_ = std::min(min_commit_ts_, ts);
-        max_commit_ts_ = std::max(max_commit_ts_, ts);
-      }
 
       pk_buf.valid.push_back(1);
       pk_buf.varlen_bytes.append(pk_bytes[r].data(), pk_bytes[r].size());
       pk_buf.varlen_offsets.push_back(
-          static_cast<uint32_t>(pk_buf.varlen_bytes.size()));
+          static_cast<uint64_t>(pk_buf.varlen_bytes.size()));
       UpdateZoneMapNonNull(&pk_buf, pk_bytes[r]);
 
-      ts_buf.valid.push_back(1);
-      ts_buf.u64s.push_back(ts);
-      key_scratch_.clear();
-      binary_codec::AppendU64Be(&key_scratch_, ts);
-      UpdateZoneMapNonNull(&ts_buf, key_scratch_);
+      if (ts_buf != nullptr) {
+        const uint64_t ts = commit_ts[r];
+        if (!has_commit_ts_) {
+          min_commit_ts_ = ts;
+          max_commit_ts_ = ts;
+          has_commit_ts_ = true;
+        } else {
+          min_commit_ts_ = std::min(min_commit_ts_, ts);
+          max_commit_ts_ = std::max(max_commit_ts_, ts);
+        }
+
+        ts_buf->valid.push_back(1);
+        ts_buf->u64s.push_back(ts);
+        key_scratch_.clear();
+        binary_codec::AppendU64Be(&key_scratch_, ts);
+        UpdateZoneMapNonNull(ts_buf, key_scratch_);
+      }
     }
 
     // Append each column vector directly using `UnifiedVectorFormat`.
     for (size_t c = 0; c < ncols; ++c) {
-      ColumnBuffer& buf = col_buffers_[2u + c];
+      ColumnBuffer& buf = col_buffers_[user_col_offset_ + c];
       const UnifiedVectorFormat& uf = ufs[c];
       const Vector& vec = chunk.data(c);
 
@@ -1152,9 +1169,15 @@ Result<PaxSegmentMeta> PaxSegmentWriter::Finish() {
   footer.storage_id = table_->effective_storage_id();
   footer.schema_version = table_->schema_version;
   footer.total_rows = total_rows_flushed_;
-  footer.min_commit_ts = has_commit_ts_ ? min_commit_ts_ : 0;
-  footer.max_commit_ts = has_commit_ts_ ? max_commit_ts_ : 0;
+  footer.min_commit_ts =
+      (!options_.uses_ledger_commit_ts && has_commit_ts_) ? min_commit_ts_ : 0;
+  footer.max_commit_ts =
+      (!options_.uses_ledger_commit_ts && has_commit_ts_) ? max_commit_ts_ : 0;
   footer.row_groups = std::move(row_groups_);
+  footer.order_by_col_ids = options_.order_by_col_ids;
+  footer.order_by_desc = options_.order_by_desc;
+  footer.is_sorted = options_.is_sorted;
+  footer.uses_ledger_commit_ts = options_.uses_ledger_commit_ts;
 
   auto footer_bytes_res = EncodePaxFooter(footer);
   if (!footer_bytes_res.ok()) {
@@ -1239,6 +1262,58 @@ Result<PaxSegmentMeta> PaxSegmentWriter::Finish() {
   meta.min_commit_ts = footer.min_commit_ts;
   meta.max_commit_ts = footer.max_commit_ts;
   meta.row_group_count = static_cast<uint32_t>(footer.row_groups.size());
+  meta.is_sorted = footer.is_sorted;
+
+  // Compute segment-wide MemComparable ascending bounds for the leading
+  // clustering column (`order_by_col_ids[0]`) across all RowGroups so ledger
+  // entries can prune entire segments before opening the `.pax` file.
+  if (footer.is_sorted && !footer.order_by_col_ids.empty() &&
+      !footer.row_groups.empty()) {
+    const uint32_t lead_col_id = footer.order_by_col_ids[0];
+    bool all_valid = true;
+    bool any_non_null = false;
+    std::string seg_min;
+    std::string seg_max;
+
+    for (const RowGroupMeta& rg : footer.row_groups) {
+      if (rg.row_count == 0) {
+        continue;
+      }
+      const ColumnChunkMeta* col = rg.FindColumn(lead_col_id);
+      if (col == nullptr) {
+        all_valid = false;
+        break;
+      }
+      if (!col->zone_map.has_non_null) {
+        // An all-NULL RowGroup contributes zero non-NULL values and does not
+        // invalidate non-NULL bounds from sibling RowGroups.
+        continue;
+      }
+      if (!col->zone_map.has_zone_map) {
+        all_valid = false;
+        break;
+      }
+      if (!any_non_null) {
+        seg_min = col->zone_map.min_encoded_key;
+        seg_max = col->zone_map.max_encoded_key;
+        any_non_null = true;
+      } else {
+        if (col->zone_map.min_encoded_key < seg_min) {
+          seg_min = col->zone_map.min_encoded_key;
+        }
+        if (col->zone_map.max_encoded_key > seg_max) {
+          seg_max = col->zone_map.max_encoded_key;
+        }
+      }
+    }
+
+    if (all_valid && any_non_null) {
+      meta.order_by_col_id = lead_col_id;
+      meta.min_order_key = std::move(seg_min);
+      meta.max_order_key = std::move(seg_max);
+    }
+  }
+
   meta.footer = std::move(footer);
   return meta;
 }

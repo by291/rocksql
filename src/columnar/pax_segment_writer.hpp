@@ -132,6 +132,10 @@ class PaxSegmentWriter {
   uint64_t current_offset_ = 0;
 
   std::vector<ColumnBuffer> col_buffers_;
+  // Index of the first user column in `col_buffers_` (`2` when `_commit_ts` is
+  // materialized per row, or `1` when `options_.uses_ledger_commit_ts` omits
+  // `kSystemCommitTsColId`).
+  size_t user_col_offset_ = 2;
   uint32_t buffered_rows_ = 0;
   uint64_t total_rows_flushed_ = 0;
   bool has_commit_ts_ = false;

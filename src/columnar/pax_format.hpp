@@ -155,6 +155,13 @@ struct PaxSegmentFooter {
   uint64_t max_commit_ts = 0;
   std::vector<RowGroupMeta> row_groups;
 
+  // Stage 2A clustering sort key metadata (`order_by_col_ids.size() ==
+  // order_by_desc.size()`) and authoritative ledger commit-ts optimization flag.
+  std::vector<uint32_t> order_by_col_ids;
+  std::vector<bool> order_by_desc;
+  bool is_sorted = false;
+  bool uses_ledger_commit_ts = false;
+
   bool operator==(const PaxSegmentFooter&) const = default;
 };
 
@@ -167,11 +174,22 @@ struct PaxSegmentMeta {
   uint64_t min_commit_ts = 0;
   uint64_t max_commit_ts = 0;
   uint32_t row_group_count = 0;
+
+  // Stage 2A segment-wide clustering summary for `order_by_col_ids[0]`.
+  // `min_order_key` and `max_order_key` always store MemComparable ASCENDING
+  // (`KeyCodec::EncodeValueAsc`) bounds across all non-NULL values of
+  // `order_by_col_id` (capped at `kMaxZoneMapKeyBytes`), regardless of
+  // `order_by_desc[0]`, so segment-level pruning reuses exact ZoneMap bounds.
+  bool is_sorted = false;
+  uint32_t order_by_col_id = 0;
+  std::string min_order_key;
+  std::string max_order_key;
+
   PaxSegmentFooter footer;
 };
 
 // Configuration options governing `PaxSegmentWriter` RowGroup/Mini-Block sizing,
-// outer block compression, and durability.
+// outer block compression, clustering metadata, and durability.
 struct PaxWriterOptions {
   uint32_t row_group_target_rows = kDefaultRowGroupRows;
   uint32_t mini_block_rows = kMiniBlockRows;
@@ -184,6 +202,17 @@ struct PaxWriterOptions {
   // structurally compatible with the column type (default `std::nullopt` uses
   // adaptive automatic selection).
   std::optional<PaxEncoding> forced_encoding = std::nullopt;
+
+  // Stage 2A clustering sort key metadata stamped into `PaxSegmentFooterPb`.
+  std::vector<uint32_t> order_by_col_ids;
+  std::vector<bool> order_by_desc;
+  bool is_sorted = false;
+
+  // When true, all rows in this segment share a single authoritative ledger
+  // commit timestamp (`PaxLedgerEntry::created_commit_ts`). The writer omits
+  // `kSystemCommitTsColId` completely on disk (`0` bytes) and writes
+  // `min_commit_ts = max_commit_ts = 0` in the footer.
+  bool uses_ledger_commit_ts = false;
 };
 
 // Outcome of RowGroup-level ZoneMap and RuntimeFilter pruning.
