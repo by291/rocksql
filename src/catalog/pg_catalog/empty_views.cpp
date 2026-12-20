@@ -17,13 +17,6 @@
 namespace rocksql::pg_catalog_detail {
 namespace {
 
-const VirtualColumnDef kPgInheritsCols[] = {
-    {"inhrelid", LogicalType{TypeId::INT8}},
-    {"inhparent", LogicalType{TypeId::INT8}},
-    {"inhseqno", LogicalType{TypeId::INT4}},
-    {"inhdetachpending", LogicalType{TypeId::BOOLEAN}},
-};
-
 const VirtualColumnDef kPgTablespaceCols[] = {
     {"oid", LogicalType{TypeId::INT8}},
     {"spcname", LogicalType{TypeId::TEXT}},
@@ -103,7 +96,6 @@ const VirtualColumnDef kPgRulesCols[] = {
 // -----------------------------------------------------------------------------
 
 void RegisterEmptyPgCatalogViews(VirtualCatalogRegistry& registry) {
-  registry.RegisterTable(VirtualTable{"pg_inherits", kPgInheritsCols});
   registry.RegisterTable(VirtualTable{"pg_tablespace", kPgTablespaceCols});
   registry.RegisterTable(VirtualTable{"pg_publication", kPgPublicationCols});
   registry.RegisterTable(

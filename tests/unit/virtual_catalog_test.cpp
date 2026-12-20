@@ -58,14 +58,11 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 39 PostgreSQL compatibility and telemetry virtual relations must be
+  // All 40 PostgreSQL compatibility and telemetry virtual relations must be
   // registered (including live `pg_namespace`, `pg_views`, `pg_sequence`,
-  // `pg_depend`, `pg_statistic_ext`, `pg_stats_ext`, and 13 `rocksql_*`
-  // telemetry views including `rocksql_vector_indexes`, `rocksql_text_indexes`,
-  // `rocksql_graph_indexes`, `rocksql_spatial_indexes`,
-  // `rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, and
-  // `rocksql_flight_recorder`).
-  EXPECT_EQ(all.size(), 39u);
+  // `pg_depend`, `pg_inherits`, `pg_partitioned_table`, `pg_statistic_ext`,
+  // `pg_stats_ext`, and 13 `rocksql_*` telemetry views).
+  EXPECT_EQ(all.size(), 40u);
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {
@@ -141,7 +138,7 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       2.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_am"),
                                             CatalogView{}),
-                   8.0);
+                   9.0);
   EXPECT_DOUBLE_EQ(
       EstimateVirtualTableRows(LookupVirtualCatalogTable("pg_collation"),
                                CatalogView{}),
@@ -161,7 +158,11 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
       16.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
                        LookupVirtualCatalogTable("pg_inherits"), CatalogView{}),
-                   0.0);
+                   16.0);
+  EXPECT_DOUBLE_EQ(
+      EstimateVirtualTableRows(
+          LookupVirtualCatalogTable("pg_partitioned_table"), CatalogView{}),
+      16.0);
   EXPECT_DOUBLE_EQ(EstimateVirtualTableRows(
                        LookupVirtualCatalogTable("pg_class"), CatalogView{}),
                    16.0);

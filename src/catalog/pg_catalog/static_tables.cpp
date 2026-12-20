@@ -55,7 +55,7 @@ const VirtualColumnDef kPgAmCols[] = {
 };
 
 double EstimatePgAmRows(const CatalogView& /*catalog*/) noexcept {
-  return static_cast<double>(1 + AllIndexAmDescriptors().size());
+  return static_cast<double>(2 + AllIndexAmDescriptors().size());
 }
 
 std::vector<std::vector<Value>> MaterializePgAm(
@@ -63,13 +63,19 @@ std::vector<std::vector<Value>> MaterializePgAm(
     std::span<const uint32_t> projected_col_indices) {
   const auto index_ams = AllIndexAmDescriptors();
   std::vector<std::vector<Value>> rows;
-  rows.reserve(1 + index_ams.size());
+  rows.reserve(2 + index_ams.size());
 
-  // Table access method (`amtype = 't'`).
+  // Table access methods (`amtype = 't'`): PostgreSQL built-in `heap` (OID 2)
+  // and RockSQL native columnar `pax` (OID 3301).
   const std::vector<Value> heap_row = {
-      Value::MakeInt8(kHeapAmOid), Value::MakeText("heap"), Value::MakeInt8(0),
-      Value::MakeText("t")};
+      Value::MakeInt8(kPgHeapTableAmOid), Value::MakeText("heap"),
+      Value::MakeInt8(0), Value::MakeText("t")};
   rows.push_back(ProjectVirtualRow(heap_row, projected_col_indices));
+
+  const std::vector<Value> pax_row = {
+      Value::MakeInt8(kPgPaxTableAmOid), Value::MakeText("pax"),
+      Value::MakeInt8(0), Value::MakeText("t")};
+  rows.push_back(ProjectVirtualRow(pax_row, projected_col_indices));
 
   // Registered secondary index access methods (`amtype = 'i'`) in canonical
   // registration order (`403`, `600`, `601`, `602`, `603`, `2742`, `783`).

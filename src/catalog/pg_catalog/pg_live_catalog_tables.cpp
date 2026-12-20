@@ -37,6 +37,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/index_am.hpp"
+#include "catalog/partition_directory.hpp"
 
 namespace rocksql::pg_catalog_detail {
 
@@ -346,11 +347,92 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
   return Value::MakeArray(text_arr_t, std::move(elems));
 }
 
+// Formats a human-readable PostgreSQL-style `relpartbound` string for one
+// child partition (`DEFAULT`, `FOR VALUES FROM (...) TO (...)`, `FOR VALUES IN
+// (...)`, or `FOR VALUES WITH (modulus m, remainder r)`).
+std::string FormatPartitionBoundExpr(PartitionStrategy strategy,
+                                     const PartitionBoundSpec& bound) {
+  if (bound.is_default) {
+    return "DEFAULT";
+  }
+
+  auto format_datum = [](const PartitionBoundDatum& d) -> std::string {
+    if (d.kind == PartitionBoundKind::MINVALUE) {
+      return "MINVALUE";
+    }
+    if (d.kind == PartitionBoundKind::MAXVALUE) {
+      return "MAXVALUE";
+    }
+    if (!d.typed_value.has_value() || d.typed_value->IsNull()) {
+      return "NULL";
+    }
+    auto txt_res = d.typed_value->CastTo(LogicalType{TypeId::TEXT});
+    const std::string rendered =
+        txt_res.ok() ? txt_res.value().GetText() : std::string("?");
+    if (d.typed_value->Type().id == TypeId::TEXT ||
+        d.typed_value->Type().id == TypeId::DATE ||
+        d.typed_value->Type().id == TypeId::TIMESTAMP ||
+        d.typed_value->Type().id == TypeId::TIMESTAMPTZ ||
+        d.typed_value->Type().id == TypeId::UUID) {
+      return "'" + rendered + "'";
+    }
+    return rendered;
+  };
+
+  if (strategy == PartitionStrategy::RANGE) {
+    std::string out = "FOR VALUES FROM (";
+    for (size_t i = 0; i < bound.range_lower.size(); ++i) {
+      if (i > 0) {
+        out += ", ";
+      }
+      out += format_datum(bound.range_lower[i]);
+    }
+    out += ") TO (";
+    for (size_t i = 0; i < bound.range_upper.size(); ++i) {
+      if (i > 0) {
+        out += ", ";
+      }
+      out += format_datum(bound.range_upper[i]);
+    }
+    out += ")";
+    return out;
+  }
+
+  if (strategy == PartitionStrategy::LIST) {
+    std::string out = "FOR VALUES IN (";
+    bool first = true;
+    for (const PartitionBoundDatum& d : bound.list_values) {
+      if (!first) {
+        out += ", ";
+      }
+      first = false;
+      out += format_datum(d);
+    }
+    if (bound.list_has_null) {
+      if (!first) {
+        out += ", ";
+      }
+      out += "NULL";
+    }
+    out += ")";
+    return out;
+  }
+
+  if (strategy == PartitionStrategy::HASH) {
+    return "FOR VALUES WITH (modulus " + std::to_string(bound.hash_modulus) +
+           ", remainder " + std::to_string(bound.hash_remainder) + ")";
+  }
+
+  return "";
+}
+
 std::vector<Value> MakePgClassRow(
     int64_t oid, const std::string& relname, int64_t relnamespace,
     int64_t relam, bool relhasindex, std::string relkind, int32_t relnatts,
     int32_t relchecks, double reltuples, std::string relreplident,
-    std::optional<Value> reloptions = std::nullopt) {
+    std::optional<Value> reloptions = std::nullopt,
+    bool relispartition = false, bool relhassubclass = false,
+    std::optional<std::string> relpartbound = std::nullopt) {
   const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
   return {
       Value::MakeInt8(oid),
@@ -374,18 +456,20 @@ std::vector<Value> MakePgClassRow(
       Value::MakeInt4(relchecks),
       Value::MakeBool(false),  // relhasrules
       Value::MakeBool(false),  // relhastriggers
-      Value::MakeBool(false),  // relhassubclass
+      Value::MakeBool(relhassubclass),
       Value::MakeBool(false),  // relrowsecurity
       Value::MakeBool(false),  // relforcerowsecurity
       Value::MakeBool(true),   // relispopulated
       Value::MakeText(std::move(relreplident)),
-      Value::MakeBool(false),  // relispartition
-      Value::MakeInt8(0),      // relrewrite
-      Value::MakeInt8(0),      // relfrozenxid
-      Value::MakeInt8(0),      // relminmxid
+      Value::MakeBool(relispartition),
+      Value::MakeInt8(0),  // relrewrite
+      Value::MakeInt8(0),  // relfrozenxid
+      Value::MakeInt8(0),  // relminmxid
       reloptions.has_value() ? std::move(*reloptions)
                              : Value::Null(text_arr_t),  // reloptions
-      Value::Null(LogicalType{TypeId::TEXT}),            // relpartbound
+      relpartbound.has_value()
+          ? Value::MakeText(std::move(*relpartbound))
+          : Value::Null(LogicalType{TypeId::TEXT}),  // relpartbound
   };
 }
 
@@ -414,25 +498,47 @@ std::vector<std::vector<Value>> MaterializePgClass(
       reltuples = static_cast<double>(stats->row_count);
     }
 
-    // Emit the table relation itself (`relkind = 'r'`).
-    const std::vector<Value> tbl_row =
-        MakePgClassRow(PgTableOid(tbl->table_id), tbl->table_name, ns_oid,
-                       kHeapAmOid, has_index, "r", natts, nchecks, reltuples,
-                       "d", MakeTableRelOptionsArray(*tbl));
+    // Emit the table relation itself (`relkind = 'p'` for partitioned parent,
+    // `'r'` for concrete table or child partition; `relam = 0` on logical
+    // partitioned parents).
+    const bool is_part_parent = tbl->IsPartitionedParent();
+    const bool is_part_child = tbl->IsPartitionChild();
+    const int64_t tbl_relam =
+        is_part_parent
+            ? 0
+            : (tbl->EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY
+                   ? kPgPaxTableAmOid
+                   : kPgHeapTableAmOid);
+    const bool has_subclass =
+        is_part_parent && !catalog.GetChildPartitionIds(tbl->table_id).empty();
+    std::optional<std::string> part_bound_str;
+    if (is_part_child && tbl->partition_bound.has_value()) {
+      part_bound_str = FormatPartitionBoundExpr(tbl->self_partition_strategy,
+                                                *tbl->partition_bound);
+    }
+
+    const std::vector<Value> tbl_row = MakePgClassRow(
+        PgTableOid(tbl->table_id), tbl->table_name, ns_oid, tbl_relam,
+        has_index, is_part_parent ? "p" : "r", natts, nchecks, reltuples, "d",
+        MakeTableRelOptionsArray(*tbl), is_part_child, has_subclass,
+        std::move(part_bound_str));
     rows.push_back(ProjectVirtualRow(tbl_row, projected_col_indices));
 
-    // Emit the explicit primary-key index (`relkind = 'i'`) when present,
-    // using `EffectivePkName()` so custom and rename-frozen PK names match PG.
+    // Emit the explicit primary-key index (`relkind = 'I'` on partitioned
+    // parents, `'i'` on concrete tables) when present, using `EffectivePkName()`
+    // so custom and rename-frozen PK names match PostgreSQL.
     if (has_pk) {
       const std::vector<Value> pk_row = MakePgClassRow(
           PgPkIndexOid(tbl->table_id), tbl->EffectivePkName(), ns_oid,
-          kBtreeAmOid, false, "i",
-          static_cast<int32_t>(tbl->pk_col_indices.size()), 0, reltuples, "n");
+          kBtreeAmOid, false, is_part_parent ? "I" : "i",
+          static_cast<int32_t>(tbl->pk_col_indices.size()), 0, reltuples, "n",
+          std::nullopt, is_part_child);
       rows.push_back(ProjectVirtualRow(pk_row, projected_col_indices));
     }
 
-    // Emit each secondary index (`relkind = 'i'`), sourcing both `relam` and
-    // `reloptions` from the AM's static `IndexAmDescriptor`.
+    // Emit each secondary index (`relkind = 'I'` on partitioned parents, `'i'`
+    // on concrete tables), sourcing both `relam` and `reloptions` from the
+    // AM's static `IndexAmDescriptor`.
     for (const IndexCatalogEntry& idx : tbl->indexes) {
       const IndexAmDescriptor& am = GetIndexAmDescriptor(idx.access_method);
       std::optional<Value> idx_reloptions;
@@ -451,8 +557,9 @@ std::vector<std::vector<Value>> MaterializePgClass(
 
       const std::vector<Value> idx_row = MakePgClassRow(
           PgIndexOid(idx.index_id), idx.index_name, ns_oid, am.pg_am_oid, false,
-          "i", static_cast<int32_t>(idx.key_columns.size()), 0, reltuples, "n",
-          std::move(idx_reloptions));
+          is_part_parent ? "I" : "i",
+          static_cast<int32_t>(idx.key_columns.size()), 0, reltuples, "n",
+          std::move(idx_reloptions), idx.parent_index_id != 0);
       rows.push_back(ProjectVirtualRow(idx_row, projected_col_indices));
     }
   }
@@ -1304,6 +1411,123 @@ std::vector<std::vector<Value>> MaterializePgDepend(
   return rows;
 }
 
+// =============================================================================
+// 9. pg_inherits (live declarative partition table & index inheritance links)
+// =============================================================================
+
+const VirtualColumnDef kPgInheritsCols[] = {
+    {"inhrelid", LogicalType{TypeId::INT8}},
+    {"inhparent", LogicalType{TypeId::INT8}},
+    {"inhseqno", LogicalType{TypeId::INT4}},
+    {"inhdetachpending", LogicalType{TypeId::BOOLEAN}},
+};
+
+std::vector<std::vector<Value>> MaterializePgInherits(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog) {
+    return rows;
+  }
+
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl == nullptr) {
+      continue;
+    }
+
+    if (tbl->IsPartitionChild()) {
+      const std::vector<Value> tbl_inh = {
+          Value::MakeInt8(PgTableOid(tbl->table_id)),
+          Value::MakeInt8(PgTableOid(tbl->parent_table_id)),
+          Value::MakeInt4(1),
+          Value::MakeBool(false),
+      };
+      rows.push_back(ProjectVirtualRow(tbl_inh, projected_col_indices));
+
+      if (HasExplicitPrimaryKey(*tbl)) {
+        const std::vector<Value> pk_inh = {
+            Value::MakeInt8(PgPkIndexOid(tbl->table_id)),
+            Value::MakeInt8(PgPkIndexOid(tbl->parent_table_id)),
+            Value::MakeInt4(1),
+            Value::MakeBool(false),
+        };
+        rows.push_back(ProjectVirtualRow(pk_inh, projected_col_indices));
+      }
+    }
+
+    for (const IndexCatalogEntry& idx : tbl->indexes) {
+      if (idx.parent_index_id == 0) {
+        continue;
+      }
+      const std::vector<Value> idx_inh = {
+          Value::MakeInt8(PgIndexOid(idx.index_id)),
+          Value::MakeInt8(PgIndexOid(idx.parent_index_id)),
+          Value::MakeInt4(1),
+          Value::MakeBool(false),
+      };
+      rows.push_back(ProjectVirtualRow(idx_inh, projected_col_indices));
+    }
+  }
+
+  return rows;
+}
+
+// =============================================================================
+// 10. pg_partitioned_table (live partitioned parent strategy & key columns)
+// =============================================================================
+
+const VirtualColumnDef kPgPartitionedTableCols[] = {
+    {"partrelid", LogicalType{TypeId::INT8}},
+    {"partstrat", LogicalType{TypeId::TEXT}},
+    {"partnatts", LogicalType{TypeId::INT4}},
+    {"partdefid", LogicalType{TypeId::INT8}},
+    {"partattrs", LogicalType::Array(LogicalType{TypeId::INT4})},
+};
+
+std::vector<std::vector<Value>> MaterializePgPartitionedTable(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog) {
+    return rows;
+  }
+
+  const LogicalType int4_arr_t = LogicalType::Array(LogicalType{TypeId::INT4});
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl == nullptr || !tbl->IsPartitionedParent() ||
+        !tbl->partition_spec.has_value()) {
+      continue;
+    }
+
+    const PartitionSpec& spec = *tbl->partition_spec;
+    int64_t partdefid = 0;
+    if (auto dir = catalog.GetPartitionDirectory(tbl->table_id);
+        dir != nullptr && dir->default_partition_id() != 0) {
+      partdefid = PgTableOid(dir->default_partition_id());
+    }
+
+    std::vector<Value> attr_nums;
+    attr_nums.reserve(spec.key_col_ids.size());
+    for (uint32_t key_cid : spec.key_col_ids) {
+      const auto col_idx = tbl->FindColumnIndexById(key_cid);
+      const int32_t attnum =
+          col_idx.has_value() ? static_cast<int32_t>(*col_idx + 1u) : 0;
+      attr_nums.push_back(Value::MakeInt4(attnum));
+    }
+
+    const std::vector<Value> row = {
+        Value::MakeInt8(PgTableOid(tbl->table_id)),
+        Value::MakeText(std::string(PartitionStrategyPgCode(spec.strategy))),
+        Value::MakeInt4(static_cast<int32_t>(spec.key_col_ids.size())),
+        Value::MakeInt8(partdefid),
+        Value::MakeArray(int4_arr_t, std::move(attr_nums)),
+    };
+    rows.push_back(ProjectVirtualRow(row, projected_col_indices));
+  }
+
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1379,6 +1603,20 @@ void RegisterLivePgCatalogTables(VirtualCatalogRegistry& registry) {
       .columns = kPgDependCols,
       .estimate_rows = &EstimatePgDependRows,
       .materialize = &MaterializePgDepend,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_inherits",
+      .columns = kPgInheritsCols,
+      .estimate_rows = &EstimateLiveCatalogRows,
+      .materialize = &MaterializePgInherits,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "pg_partitioned_table",
+      .columns = kPgPartitionedTableCols,
+      .estimate_rows = &EstimateLiveCatalogRows,
+      .materialize = &MaterializePgPartitionedTable,
   });
 }
 

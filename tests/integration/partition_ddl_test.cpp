@@ -21,19 +21,33 @@
 
 #include <gtest/gtest.h>
 
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+#include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/partition_directory.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+
+extern char** environ;
 
 namespace rocksql {
 namespace {
@@ -427,6 +441,380 @@ TEST(PartitionDdlTest, ChildGuardsDetachUnlinkingAndSidecarTxnBlockGuard) {
   t.MustExec("ALTER TABLE t_p DETACH PARTITION t_c");
   t.MustExec("ALTER TABLE t_c DROP CONSTRAINT chk_ts");
   t.MustExec("ALTER TABLE t_c ADD COLUMN x INT");
+}
+
+TEST(PartitionDdlTest, PgCatalogIntrospectionAcrossLifecycle) {
+  PartitionTestDb t("pg_catalog");
+
+  // 1. `pg_am` exposes both `heap` (OID 2) and `pax` (OID 3301) with
+  //    `amtype = 't'`.
+  {
+    auto am_qr = t.MustExec(
+        "SELECT oid, amname, amtype FROM pg_catalog.pg_am "
+        "WHERE amtype = 't' ORDER BY oid");
+    ASSERT_EQ(am_qr.rows.size(), 2u);
+    EXPECT_EQ(am_qr.rows[0][0].GetInt8(), 2);
+    EXPECT_EQ(am_qr.rows[0][1].GetText(), "heap");
+    EXPECT_EQ(am_qr.rows[1][0].GetInt8(), 3301);
+    EXPECT_EQ(am_qr.rows[1][1].GetText(), "pax");
+  }
+
+  // 2. Create partitioned parent + RANGE child + DEFAULT child + cascading
+  //    index and verify `pg_class`, `pg_inherits`, and `pg_partitioned_table`.
+  t.MustExec(
+      "CREATE TABLE sales (ts INT NOT NULL, region TEXT NOT NULL, amt INT, "
+      "PRIMARY KEY (ts, region)) PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE sales_p1 PARTITION OF sales FOR VALUES FROM (0) TO (100)");
+  t.MustExec("CREATE TABLE sales_def PARTITION OF sales DEFAULT");
+  t.MustExec("CREATE INDEX idx_sales_amt ON sales (amt)");
+
+  // `pg_class`: parent has `relkind = 'p'`, `relam = 0`, `relhassubclass = true`,
+  // `relispartition = false`; parent index has `relkind = 'I'`; children have
+  // `relkind = 'r'`, `relam = 2`, `relispartition = true`, non-NULL `relpartbound`.
+  {
+    auto cls_qr = t.MustExec(
+        "SELECT relname, relkind, relam, relispartition, relhassubclass, "
+        "relpartbound FROM pg_catalog.pg_class "
+        "WHERE relname IN ('sales', 'sales_p1', 'sales_def', 'idx_sales_amt', "
+        "'sales_p1_idx_sales_amt') ORDER BY relname");
+    ASSERT_EQ(cls_qr.rows.size(), 5u);
+
+    // Row 0: `idx_sales_amt` (logical partitioned parent index)
+    EXPECT_EQ(cls_qr.rows[0][0].GetText(), "idx_sales_amt");
+    EXPECT_EQ(cls_qr.rows[0][1].GetText(), "I");
+    EXPECT_FALSE(cls_qr.rows[0][3].GetBool());
+
+    // Row 1: `sales` (partitioned parent)
+    EXPECT_EQ(cls_qr.rows[1][0].GetText(), "sales");
+    EXPECT_EQ(cls_qr.rows[1][1].GetText(), "p");
+    EXPECT_EQ(cls_qr.rows[1][2].GetInt8(), 0);
+    EXPECT_FALSE(cls_qr.rows[1][3].GetBool());
+    EXPECT_TRUE(cls_qr.rows[1][4].GetBool());
+    EXPECT_TRUE(cls_qr.rows[1][5].IsNull());
+
+    // Row 2: `sales_def` (`DEFAULT` child)
+    EXPECT_EQ(cls_qr.rows[2][0].GetText(), "sales_def");
+    EXPECT_EQ(cls_qr.rows[2][1].GetText(), "r");
+    EXPECT_EQ(cls_qr.rows[2][2].GetInt8(), 2);
+    EXPECT_TRUE(cls_qr.rows[2][3].GetBool());
+    EXPECT_EQ(cls_qr.rows[2][5].GetText(), "DEFAULT");
+
+    // Row 3: `sales_p1` (`RANGE` child)
+    EXPECT_EQ(cls_qr.rows[3][0].GetText(), "sales_p1");
+    EXPECT_EQ(cls_qr.rows[3][1].GetText(), "r");
+    EXPECT_TRUE(cls_qr.rows[3][3].GetBool());
+    EXPECT_EQ(cls_qr.rows[3][5].GetText(), "FOR VALUES FROM (0) TO (100)");
+
+    // Row 4: `sales_p1_idx_sales_amt` (linked child index)
+    EXPECT_EQ(cls_qr.rows[4][0].GetText(), "sales_p1_idx_sales_amt");
+    EXPECT_EQ(cls_qr.rows[4][1].GetText(), "i");
+    EXPECT_TRUE(cls_qr.rows[4][3].GetBool());
+  }
+
+  // `pg_partitioned_table`: strategy `'r'`, 1 key col (attnum 1), `partdefid`
+  // pointing to `sales_def`'s OID!
+  {
+    auto pt_qr = t.MustExec(
+        "SELECT c.relname, pt.partstrat, pt.partnatts, d.relname "
+        "FROM pg_catalog.pg_partitioned_table pt "
+        "JOIN pg_catalog.pg_class c ON c.oid = pt.partrelid "
+        "JOIN pg_catalog.pg_class d ON d.oid = pt.partdefid");
+    ASSERT_EQ(pt_qr.rows.size(), 1u);
+    EXPECT_EQ(pt_qr.rows[0][0].GetText(), "sales");
+    EXPECT_EQ(pt_qr.rows[0][1].GetText(), "r");
+    EXPECT_EQ(pt_qr.rows[0][2].GetInt4(), 1);
+    EXPECT_EQ(pt_qr.rows[0][3].GetText(), "sales_def");
+  }
+
+  // `pg_inherits`: lists both child tables, their PKs, and their linked
+  // secondary indexes; after `DETACH PARTITION sales_p1`, `sales_p1`'s table
+  // and index inheritance rows disappear cleanly!
+  {
+    auto inh_before = t.MustExec(
+        "SELECT c.relname, p.relname FROM pg_catalog.pg_inherits i "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid "
+        "JOIN pg_catalog.pg_class p ON p.oid = i.inhparent "
+        "WHERE p.relname = 'sales' ORDER BY c.relname");
+    ASSERT_EQ(inh_before.rows.size(), 2u);
+    EXPECT_EQ(inh_before.rows[0][0].GetText(), "sales_def");
+    EXPECT_EQ(inh_before.rows[1][0].GetText(), "sales_p1");
+
+    t.MustExec("ALTER TABLE sales DETACH PARTITION sales_p1");
+
+    auto inh_after = t.MustExec(
+        "SELECT c.relname FROM pg_catalog.pg_inherits i "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid "
+        "JOIN pg_catalog.pg_class p ON p.oid = i.inhparent "
+        "WHERE p.relname = 'sales'");
+    ASSERT_EQ(inh_after.rows.size(), 1u);
+    EXPECT_EQ(inh_after.rows[0][0].GetText(), "sales_def");
+  }
+}
+
+namespace {
+
+std::string ResolveCurrentExePath() {
+#if defined(__APPLE__)
+  uint32_t sz = 0;
+  (void)::_NSGetExecutablePath(nullptr, &sz);
+  std::string buf(sz, '\0');
+  if (::_NSGetExecutablePath(buf.data(), &sz) == 0) {
+    return std::string(buf.c_str());
+  }
+#elif defined(__linux__)
+  char buf[4096];
+  const ssize_t n = ::readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+  if (n > 0) {
+    buf[n] = '\0';
+    return std::string(buf);
+  }
+#endif
+  return {};
+}
+
+}  // namespace
+
+TEST(PartitionDdlTest,
+     SigkillCrashRecoveryRestoresPartitionTopologyAndPgInherits) {
+  constexpr const char* kEnvFlag = "ROCKSQL_PART_SIGKILL_CHILD";
+  constexpr const char* kEnvDir = "ROCKSQL_PART_SIGKILL_DIR";
+
+  if (const char* flag = std::getenv(kEnvFlag);
+      flag != nullptr && std::strcmp(flag, "1") == 0) {
+    const char* dir_str = std::getenv(kEnvDir);
+    if (dir_str == nullptr) {
+      ::_exit(91);
+    }
+    DbConfig cfg;
+    cfg.data_dir = dir_str;
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ::_exit(92);
+    }
+    auto db = std::move(db_res).value();
+    auto s = db->CreateSession();
+
+    const char* stmts[] = {
+        "CREATE TABLE k_events (ts INT NOT NULL, id INT NOT NULL, note TEXT, "
+        "PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)",
+        "CREATE TABLE k_events_p1 PARTITION OF k_events "
+        "FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE k_events_def PARTITION OF k_events DEFAULT",
+        "CREATE INDEX idx_k_note ON k_events (note)",
+        "INSERT INTO k_events_p1 VALUES (10, 1, 'persisted')",
+        "INSERT INTO k_events_def VALUES (500, 2, 'default_row')",
+        "CREATE TABLE k_stage (ts INT NOT NULL, id INT NOT NULL, note TEXT, "
+        "PRIMARY KEY (ts, id))",
+        "INSERT INTO k_stage VALUES (150, 3, 'attached_row')",
+        "ALTER TABLE k_events ATTACH PARTITION k_stage "
+        "FOR VALUES FROM (100) TO (200)",
+    };
+    for (const char* sql : stmts) {
+      if (!s->Execute(sql).ok()) {
+        ::_exit(93);
+      }
+    }
+    // Real abrupt crash without closing `Database` or flushing in-memory state!
+    ::raise(SIGKILL);
+    ::_exit(94);
+  }
+
+  const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+  const std::filesystem::path crash_dir =
+      std::filesystem::temp_directory_path() /
+      ("rocksql_part_sigkill_" + std::to_string(ts));
+  std::error_code ec;
+  std::filesystem::remove_all(crash_dir, ec);
+  std::filesystem::create_directories(crash_dir, ec);
+
+  const std::string exe_path = ResolveCurrentExePath();
+  ASSERT_FALSE(exe_path.empty());
+
+  std::vector<std::string> env_storage;
+  for (char** ep = environ; ep != nullptr && *ep != nullptr; ++ep) {
+    if (std::strncmp(*ep, kEnvFlag, std::strlen(kEnvFlag)) == 0 ||
+        std::strncmp(*ep, kEnvDir, std::strlen(kEnvDir)) == 0) {
+      continue;
+    }
+    env_storage.emplace_back(*ep);
+  }
+  env_storage.push_back(std::string(kEnvFlag) + "=1");
+  env_storage.push_back(std::string(kEnvDir) + "=" + crash_dir.string());
+  std::vector<char*> envp;
+  envp.reserve(env_storage.size() + 1u);
+  for (std::string& s : env_storage) {
+    envp.push_back(s.data());
+  }
+  envp.push_back(nullptr);
+
+  std::string filter_arg =
+      "--gtest_filter=PartitionDdlTest."
+      "SigkillCrashRecoveryRestoresPartitionTopologyAndPgInherits";
+  std::string arg0 = exe_path;
+  char* argv[] = {arg0.data(), filter_arg.data(), nullptr};
+
+  const pid_t pid = ::fork();
+  ASSERT_GE(pid, 0);
+  if (pid == 0) {
+    ::execve(exe_path.c_str(), argv, envp.data());
+    ::_exit(99);
+  }
+
+  int wstatus = 0;
+  ASSERT_EQ(::waitpid(pid, &wstatus, 0), pid);
+  ASSERT_TRUE(WIFSIGNALED(wstatus)) << "expected SIGKILL, wstatus=" << wstatus;
+  EXPECT_EQ(WTERMSIG(wstatus), SIGKILL);
+
+  // Reopen the crashed directory and verify complete recovery of parent,
+  // children, PartitionDirectory, cascading indexes, `pg_inherits`, and
+  // direct bound enforcement!
+  {
+    DbConfig cfg;
+    cfg.data_dir = crash_dir.string();
+    cfg.gc_interval_ms = 0;
+    auto db_res = Database::Open(cfg);
+    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+    auto db = std::move(db_res).value();
+    auto s = db->CreateSession();
+
+    auto parent = db->catalog()->GetTable("public", "k_events").value();
+    EXPECT_TRUE(parent->IsPartitionedParent());
+    auto dir = db->catalog()->GetPartitionDirectory(parent->table_id);
+    ASSERT_NE(dir, nullptr);
+    EXPECT_EQ(dir->PartitionCount(), 3u);
+    EXPECT_NE(dir->default_partition_id(), 0u);
+
+    auto inh = s->Execute(
+        "SELECT c.relname FROM pg_catalog.pg_inherits i "
+        "JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid "
+        "JOIN pg_catalog.pg_class p ON p.oid = i.inhparent "
+        "WHERE p.relname = 'k_events' ORDER BY c.relname");
+    ASSERT_TRUE(inh.ok()) << inh.status().message();
+    ASSERT_EQ(inh.value().back().rows.size(), 3u);
+    EXPECT_EQ(inh.value().back().rows[0][0].GetText(), "k_events_def");
+    EXPECT_EQ(inh.value().back().rows[1][0].GetText(), "k_events_p1");
+    EXPECT_EQ(inh.value().back().rows[2][0].GetText(), "k_stage");
+
+    // Bound checks & recovered rows work immediately after SIGKILL recovery!
+    auto oob = s->Execute("INSERT INTO k_stage VALUES (50, 99, 'oob')");
+    ASSERT_FALSE(oob.ok());
+    EXPECT_EQ(oob.status().sql_state(), SqlState::CHECK_VIOLATION);
+
+    auto rows = s->Execute("SELECT note FROM k_stage");
+    ASSERT_TRUE(rows.ok());
+    ASSERT_EQ(rows.value().back().rows.size(), 1u);
+    EXPECT_EQ(rows.value().back().rows[0][0].GetText(), "attached_row");
+  }
+
+  std::filesystem::remove_all(crash_dir, ec);
+}
+
+TEST(PartitionDdlTest, ConcurrentTopologyDdlAndRepeatableReadSiblingDml) {
+  PartitionTestDb t("concurrency_rr");
+
+  t.MustExec(
+      "CREATE TABLE stream_events (ts INT NOT NULL, seq INT NOT NULL, "
+      "payload TEXT, PRIMARY KEY (ts, seq)) PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE stream_hot PARTITION OF stream_events "
+      "FOR VALUES FROM (0) TO (1000)");
+  t.MustExec("CREATE INDEX idx_stream_payload ON stream_events (payload)");
+
+  std::atomic<bool> stop{false};
+  std::atomic<int> rr_commits{0};
+  std::atomic<int> spurious_40001{0};
+  std::atomic<int> other_errors{0};
+
+  // Worker 1 & 2: continuous `REPEATABLE READ` writers/readers on sibling
+  // `stream_hot` (`[0, 1000)`). Because peer partition topology DDL bumps ONLY
+  // `parent.topology_epoch` (never `parent.schema_epoch` or `stream_hot`'s
+  // epochs) and acquires only `SHARE_UPDATE_EXCLUSIVE` on parent, these
+  // transactions MUST see ZERO `40001` aborts and ZERO deadlocks!
+  auto rr_worker = [&](int worker_id) {
+    auto s = t.db->CreateSession();
+    int seq = worker_id * 10000;
+    while (!stop.load(std::memory_order_relaxed)) {
+      ++seq;
+      auto b = s->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ");
+      if (!b.ok()) {
+        other_errors.fetch_add(1);
+        continue;
+      }
+      auto ins = s->Execute("INSERT INTO stream_hot VALUES (" +
+                            std::to_string(seq % 900) + ", " +
+                            std::to_string(seq) + ", 'w" +
+                            std::to_string(worker_id) + "')");
+      if (!ins.ok()) {
+        if (ins.status().sql_state() == SqlState::SERIALIZATION_FAILURE) {
+          spurious_40001.fetch_add(1);
+        } else {
+          other_errors.fetch_add(1);
+        }
+        (void)s->Execute("ROLLBACK");
+        continue;
+      }
+      auto sel = s->Execute("SELECT COUNT(*) FROM stream_hot WHERE seq = " +
+                            std::to_string(seq));
+      if (!sel.ok()) {
+        other_errors.fetch_add(1);
+        (void)s->Execute("ROLLBACK");
+        continue;
+      }
+      auto c = s->Execute("COMMIT");
+      if (!c.ok()) {
+        if (c.status().sql_state() == SqlState::SERIALIZATION_FAILURE) {
+          spurious_40001.fetch_add(1);
+        } else {
+          other_errors.fetch_add(1);
+        }
+        (void)s->Execute("ROLLBACK");
+        continue;
+      }
+      rr_commits.fetch_add(1);
+    }
+  };
+
+  std::thread w1(rr_worker, 1);
+  std::thread w2(rr_worker, 2);
+
+  // Topology DDL thread: create, detach, re-attach, and drop disjoint sibling
+  // partitions `[1000*k, 1000*(k+1))` while `w1`/`w2` hammer `stream_hot`.
+  auto ddl_sess = t.db->CreateSession();
+  for (int k = 1; k <= 8; ++k) {
+    const std::string pname = "stream_p" + std::to_string(k);
+    const int lo = k * 1000;
+    const int hi = (k + 1) * 1000;
+
+    auto s1 = ddl_sess->Execute("CREATE TABLE " + pname +
+                                " PARTITION OF stream_events FOR VALUES FROM (" +
+                                std::to_string(lo) + ") TO (" +
+                                std::to_string(hi) + ")");
+    EXPECT_TRUE(s1.ok()) << s1.status().message();
+
+    auto s2 = ddl_sess->Execute(
+        "ALTER TABLE stream_events DETACH PARTITION " + pname);
+    EXPECT_TRUE(s2.ok()) << s2.status().message();
+
+    auto s3 = ddl_sess->Execute(
+        "ALTER TABLE stream_events ATTACH PARTITION " + pname +
+        " FOR VALUES FROM (" + std::to_string(lo) + ") TO (" +
+        std::to_string(hi) + ")");
+    EXPECT_TRUE(s3.ok()) << s3.status().message();
+
+    auto s4 = ddl_sess->Execute("DROP TABLE " + pname);
+    EXPECT_TRUE(s4.ok()) << s4.status().message();
+  }
+
+  stop.store(true, std::memory_order_relaxed);
+  w1.join();
+  w2.join();
+
+  EXPECT_GT(rr_commits.load(), 0);
+  EXPECT_EQ(spurious_40001.load(), 0);
+  EXPECT_EQ(other_errors.load(), 0);
 }
 
 }  // namespace
