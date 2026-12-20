@@ -50,6 +50,7 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/sidecar_coordinator.hpp"
+#include "server/tiered_storage_manager.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -183,6 +184,100 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
   ctx.conn_id = conn_id_;
   ctx.in_explicit_txn = (active_txn() == txn && txn != nullptr);
   return ctx;
+}
+
+Result<QueryResult> Session::ExecuteAlterColumnarTier(
+    const ast::AlterTableStmt& stmt) {
+  if (db_ == nullptr || db_->catalog() == nullptr ||
+      db_->tiered_storage() == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Session::ExecuteAlterColumnarTier called on uninitialized Database");
+  }
+
+  if (stmt.actions.size() != 1u ||
+      stmt.actions[0].storage_options.size() != 1u) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot combine columnar_tier transition with other ALTER TABLE "
+        "actions or storage options");
+  }
+
+  const ast::AlterTableAction& act = stmt.actions[0];
+  const bool is_reset =
+      (act.kind == ast::AlterTableActionKind::RESET_RELOPTIONS);
+  auto opts_res =
+      Binder::BindTableStorageOptions(act.storage_options, is_reset);
+  if (!opts_res.ok()) {
+    return opts_res.status();
+  }
+  const BoundTableStorageOptions& opts = opts_res.value();
+  if (!opts.columnar_tier.has_value()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "ExecuteAlterColumnarTier missing columnar_tier");
+  }
+  const PartitionStorageTier target_tier = *opts.columnar_tier;
+
+  if (stmt.schema_name == "pg_catalog") {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot alter system catalog relation in schema \"pg_catalog\"");
+  }
+
+  const CatalogView cat_view =
+      db_->catalog()->View(/*txn=*/nullptr, config_.effective().search_path);
+  auto rel_res = cat_view.ResolveRelation(stmt.schema_name, stmt.table_name);
+  if (!rel_res.ok()) {
+    if (stmt.if_exists &&
+        rel_res.status().sql_state() == SqlState::INVALID_SCHEMA_NAME) {
+      return QueryResult{.command_tag = "ALTER TABLE"};
+    }
+    return rel_res.status();
+  }
+
+  const ResolvedRelation& rel = rel_res.value();
+  if (rel.kind == ResolvedRelationKind::VIEW ||
+      rel.kind == ResolvedRelationKind::SEQUENCE ||
+      rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
+    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE, "\"{}\" is not a table",
+                          stmt.table_name);
+  }
+  if (rel.kind == ResolvedRelationKind::NONE || rel.table == nullptr) {
+    if (stmt.if_exists) {
+      return QueryResult{.command_tag = "ALTER TABLE"};
+    }
+    return Status::Errorf(
+        SqlState::UNDEFINED_TABLE, "relation \"{}\" does not exist",
+        stmt.schema_name.empty() ? stmt.table_name
+                                 : (stmt.schema_name + "." + stmt.table_name));
+  }
+
+  const TableCatalogEntry& tbl = *rel.table;
+  if (!tbl.IsPartitionChild() ||
+      tbl.EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_tier can only be set on a child partition of a tiered "
+        "partitioned table");
+  }
+
+  if (target_tier == PartitionStorageTier::COLD) {
+    auto res = db_->tiered_storage()->SealPartitionToCold(
+        tbl.table_id, /*non_blocking_mdl=*/false, activity_.get(),
+        /*stop_flag=*/nullptr, config_.effective().lock_timeout_ms, conn_id_);
+    if (!res.ok()) {
+      return res.status();
+    }
+  } else {
+    auto res = db_->tiered_storage()->ThawPartitionToHot(
+        tbl.table_id, /*non_blocking_mdl=*/false, activity_.get(),
+        /*stop_flag=*/nullptr, config_.effective().lock_timeout_ms, conn_id_);
+    if (!res.ok()) {
+      return res.status();
+    }
+  }
+
+  return QueryResult{.command_tag = "ALTER TABLE"};
 }
 
 Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,

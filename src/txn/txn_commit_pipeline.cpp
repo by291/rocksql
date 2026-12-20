@@ -521,6 +521,8 @@ Status TxnManager::StageAndValidateTxnWrites(
           TableCommitStatsDelta& delta = out->table_mutations[*tid];
           delta.commit_ts = candidate_ts;
           ++delta.total_modifications;
+          delta.written_bytes +=
+              item.logical_key.size() + item.write_entry.value.size();
 
           if (!item.write_entry.is_delete &&
               item.write_entry.intent == WriteIntent::INSERT) {

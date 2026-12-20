@@ -184,6 +184,17 @@ class StatsManager {
   void ResetTableMutations(uint32_t table_id) noexcept;
   void EraseTableMutations(uint32_t table_id) noexcept;
 
+  // Returns `(writes_since_storage_swap, bytes_since_storage_swap)` for O(1)
+  // Stage 2B cold `S_patch` automatic re-compaction trigger evaluation.
+  [[nodiscard]] std::pair<uint64_t, uint64_t> GetColdPatchCounters(
+      uint32_t table_id) const noexcept;
+
+  // Resets the cold `S_patch` write/byte counters for `table_id` after a
+  // `storage_id` swap (Seal / Re-Compact / Thaw / Truncate), seeding with any
+  // tail-replayed delta writes/bytes copied into the new `S_patch`.
+  void ResetColdPatchCounters(uint32_t table_id, uint64_t initial_writes = 0,
+                              uint64_t initial_bytes = 0);
+
   // Returns sorted `table_id`s eligible for `AUTO-ANALYZE`, using
   // `is_eligible_table(tid)` to verify the table still exists outside
   // `pg_catalog`. Never nests shard locks and `mu_`.
@@ -203,6 +214,8 @@ class StatsManager {
     std::atomic<uint64_t> total_modifications{0};
     std::atomic<uint64_t> analyzed_at_modifications{0};
     std::atomic<int64_t> live_row_delta{0};
+    std::atomic<uint64_t> writes_since_storage_swap{0};
+    std::atomic<uint64_t> bytes_since_storage_swap{0};
     std::atomic<bool> dirty_for_persist{false};
 
     mutable std::mutex overlay_mu;

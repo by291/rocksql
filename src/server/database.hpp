@@ -34,6 +34,7 @@
 #include "notify/notification_broker.hpp"
 #include "runtime/spill_engine.hpp"
 #include "server/partition_lifecycle_manager.hpp"
+#include "server/tiered_storage_manager.hpp"
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {
@@ -181,6 +182,9 @@ class Database final : public EngineTelemetryProvider {
       const noexcept {
     return partition_lifecycle_.get();
   }
+  [[nodiscard]] TieredStorageManager* tiered_storage() const noexcept {
+    return tiered_storage_.get();
+  }
   [[nodiscard]] ColumnarManager* columnar_manager() const noexcept;
   [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept;
   [[nodiscard]] TextIndexManager* text_index_manager() const noexcept;
@@ -305,6 +309,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<SidecarCoordinator> sidecars_;
   std::unique_ptr<PartitionLifecycleManager> partition_lifecycle_;
+  std::unique_ptr<TieredStorageManager> tiered_storage_;
 
   // High-water marks observed on the most recent successful GC sweep (guarded
   // by `resource_scheduler_`'s GC serialization mutex). Used by background GC

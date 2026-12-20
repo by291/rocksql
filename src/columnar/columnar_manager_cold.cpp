@@ -25,6 +25,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "catalog/catalog.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/pax_clustering_sorter.hpp"
 #include "columnar/pax_codec.hpp"
@@ -155,7 +156,7 @@ class ColdSegmentStreamBuilder {
   ColdSegmentStreamBuilder(std::shared_ptr<const TableCatalogEntry> table,
                            std::string artifact_dir,
                            PaxWriterOptions writer_opts,
-                           uint64_t* next_segment_id_io,
+                           uint64_t* next_segment_id_io, Catalog* catalog,
                            uint64_t target_segment_rows,
                            uint64_t target_segment_bytes,
                            RootMemoryPool* memory_pool)
@@ -163,6 +164,7 @@ class ColdSegmentStreamBuilder {
         artifact_dir_(std::move(artifact_dir)),
         writer_opts_(std::move(writer_opts)),
         next_segment_id_io_(next_segment_id_io),
+        catalog_(catalog),
         target_segment_rows_(target_segment_rows),
         target_segment_bytes_(target_segment_bytes),
         memory_pool_(memory_pool) {}
@@ -231,7 +233,19 @@ class ColdSegmentStreamBuilder {
 
  private:
   [[nodiscard]] Status OpenNextWriter() {
-    cur_seg_id_ = (*next_segment_id_io_)++;
+    if (next_segment_id_io_ != nullptr) {
+      cur_seg_id_ = (*next_segment_id_io_)++;
+    } else if (catalog_ != nullptr) {
+      auto sid_res = catalog_->AllocatePaxSegmentId();
+      if (!sid_res.ok()) {
+        return sid_res.status();
+      }
+      cur_seg_id_ = sid_res.value();
+    } else {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "ColdSegmentStreamBuilder: missing segment ID allocator");
+    }
     cur_pax_filename_ = FormatPaxFilename(cur_seg_id_);
     cur_full_path_ = (fs::path(artifact_dir_) / cur_pax_filename_).string();
     cur_est_bytes_ = 0;
@@ -265,6 +279,7 @@ class ColdSegmentStreamBuilder {
   std::string artifact_dir_;
   PaxWriterOptions writer_opts_;
   uint64_t* next_segment_id_io_ = nullptr;
+  Catalog* catalog_ = nullptr;
   uint64_t target_segment_rows_ = 0;
   uint64_t target_segment_bytes_ = 0;
   RootMemoryPool* memory_pool_ = nullptr;
@@ -418,7 +433,7 @@ ColumnarManager::BuildColdSegmentsFromRowStore(
     uint32_t source_storage_id, uint64_t artifact_id, uint64_t snapshot_ts,
     uint64_t* next_segment_id_io, const ColdSegmentBuildOptions& opts) {
   if (table == nullptr || source_storage_id == 0 || artifact_id == 0 ||
-      next_segment_id_io == nullptr) {
+      (next_segment_id_io == nullptr && catalog_ == nullptr)) {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
         "ColumnarManager::BuildColdSegmentsFromRowStore: invalid argument");
@@ -489,7 +504,7 @@ ColumnarManager::BuildColdSegmentsFromRowStore(
   }
 
   ColdSegmentStreamBuilder stream_builder(
-      table, artifact_dir, writer_opts, next_segment_id_io,
+      table, artifact_dir, writer_opts, next_segment_id_io, catalog_,
       opts.target_segment_rows, opts.target_segment_bytes, memory_pool_);
 
   SnapshotToastResolver toast_resolver(storage_, snapshot_ts,
@@ -557,7 +572,7 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
     uint32_t patch_storage_id, uint64_t artifact_id, uint64_t snapshot_ts,
     uint64_t* next_segment_id_io, const ColdSegmentBuildOptions& opts) {
   if (table == nullptr || patch_storage_id == 0 || artifact_id == 0 ||
-      next_segment_id_io == nullptr) {
+      (next_segment_id_io == nullptr && catalog_ == nullptr)) {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
         "ColumnarManager::BuildColdSegmentsFromColdMerged: invalid argument");
@@ -694,7 +709,7 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
   }
 
   ColdSegmentStreamBuilder stream_builder(
-      table, artifact_dir, writer_opts, next_segment_id_io,
+      table, artifact_dir, writer_opts, next_segment_id_io, catalog_,
       opts.target_segment_rows, opts.target_segment_bytes, memory_pool_);
 
   auto emit_row = [&](std::string_view pk_bytes,

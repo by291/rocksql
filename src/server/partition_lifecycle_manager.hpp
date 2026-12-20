@@ -55,7 +55,8 @@ struct PartitionMaintenanceStats {
   uint64_t partitions_skipped_locked = 0;
   uint64_t partitions_skipped_fk = 0;
   uint64_t partitions_skipped_views = 0;
-  uint64_t partitions_sealed = 0;  // Reserved for Stage 2B `columnar_tier_after`
+  uint64_t partitions_sealed = 0;
+  uint64_t partitions_patch_compacted = 0;
   uint64_t errors = 0;
 };
 

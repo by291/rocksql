@@ -35,6 +35,7 @@
 #include "server/database.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/sidecar_coordinator.hpp"
+#include "server/tiered_storage_manager.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
@@ -1259,16 +1260,73 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
     }
 
     // -------------------------------------------------------------------------
-    // Phase 3: Stage 2B `TIERED` Hot-to-Cold Sealing Hook (Reserved)
+    // Phase 3: Stage 2B `TIERED` Hot-to-Cold Auto-Tiering (`columnar_tier_after`)
     // -------------------------------------------------------------------------
-    // Reserved extension point for Stage 2B (`columnar_tier_after`): seals cold
-    // partitions into immutable PAX segments and increments
-    // `stats.partitions_sealed`. Intentionally a clean no-op in Stage 1C.
+    if (!is_stopped() &&
+        parent_peek->EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
+        policy_peek.tier_after.is_set && db_->tiered_storage() != nullptr) {
+      std::vector<uint32_t> hot_aged_child_ids;
+      if (auto dir = catalog->GetPartitionDirectory(parent_tid);
+          dir != nullptr) {
+        // `range_entries()` inherently excludes `DEFAULT` partitions.
+        for (const PartitionDirectory::RangeEntry& re : dir->range_entries()) {
+          auto child_res = catalog->GetTableById(re.table_id);
+          if (!child_res.ok() || child_res.value() == nullptr ||
+              !child_res.value()->partition_bound.has_value() ||
+              child_res.value()->storage_tier != PartitionStorageTier::HOT) {
+            continue;
+          }
+          auto aged_res = IsPartitionExpiredByRetention(
+              *child_res.value()->partition_bound, key_type,
+              policy_peek.tier_after, now_utc);
+          if (aged_res.ok() && aged_res.value()) {
+            hot_aged_child_ids.push_back(re.table_id);
+          }
+        }
+      }
+
+      for (uint32_t child_tid : hot_aged_child_ids) {
+        if (is_stopped()) {
+          break;
+        }
+        auto seal_res = db_->tiered_storage()->SealPartitionToCold(
+            child_tid, /*non_blocking_mdl=*/true, /*activity=*/nullptr,
+            stop_flag);
+        if (!seal_res.ok()) {
+          if (seal_res.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
+            ++stats.partitions_skipped_locked;
+          } else {
+            ++stats.errors;
+            LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                       "partition_tiered_auto_seal_failed", seal_res.status(),
+                       KV("parent_id", parent_tid), KV("child_id", child_tid));
+          }
+          continue;
+        }
+        if (seal_res.value().transitioned) {
+          ++stats.partitions_sealed;
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Phase 3b: Automatic Cold-Partition `S_patch` Re-Compaction Trigger
+  // ---------------------------------------------------------------------------
+  if (!is_stopped() && db_->tiered_storage() != nullptr) {
+    const ColdCompactSweepStats compact_stats =
+        db_->tiered_storage()->CompactAllEligibleColdPartitions(
+            /*force_if_any_patch_or_stale_order=*/false,
+            /*non_blocking_mdl=*/true, stop_flag);
+    stats.partitions_patch_compacted += compact_stats.partitions_compacted;
+    stats.partitions_skipped_locked += compact_stats.partitions_skipped_locked;
+    stats.errors += compact_stats.errors;
   }
 
   if (stats.partitions_precreated > 0 || stats.partitions_dropped_ttl > 0 ||
       stats.partitions_skipped_locked > 0 || stats.partitions_skipped_fk > 0 ||
-      stats.partitions_skipped_views > 0 || stats.errors > 0) {
+      stats.partitions_skipped_views > 0 || stats.partitions_sealed > 0 ||
+      stats.partitions_patch_compacted > 0 || stats.errors > 0) {
     RSQL_LOG(GOVERNANCE, INFO, "partition_lifecycle_tick",
              KV("parents_scanned", stats.parents_scanned),
              KV("precreated", stats.partitions_precreated),
@@ -1277,6 +1335,7 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
              KV("skipped_fk", stats.partitions_skipped_fk),
              KV("skipped_views", stats.partitions_skipped_views),
              KV("sealed", stats.partitions_sealed),
+             KV("patch_compacted", stats.partitions_patch_compacted),
              KV("errors", stats.errors));
   }
 

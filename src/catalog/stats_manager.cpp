@@ -1112,12 +1112,19 @@ void StatsManager::RecordCommittedTableMutations(
       continue;
     }
 
-    // 1. Always increment cumulative `AUTO-ANALYZE` modification counter
-    //    atomically so delayed callbacks still trigger future refreshes.
+    // 1. Always increment cumulative `AUTO-ANALYZE` and cold `S_patch`
+    //    modification counters atomically so delayed callbacks still trigger
+    //    future refreshes and patch re-compactions.
     if (delta.total_modifications > 0) {
       slot->total_modifications.fetch_add(delta.total_modifications,
                                           std::memory_order_relaxed);
+      slot->writes_since_storage_swap.fetch_add(delta.total_modifications,
+                                                std::memory_order_relaxed);
       slot->dirty_for_persist.store(true, std::memory_order_release);
+    }
+    if (delta.written_bytes > 0) {
+      slot->bytes_since_storage_swap.fetch_add(delta.written_bytes,
+                                               std::memory_order_relaxed);
     }
 
     // 2. Update online incremental row delta and leading-PK bounds under the
@@ -1196,6 +1203,8 @@ void StatsManager::ResetTableMutations(uint32_t table_id) noexcept {
   const uint64_t total =
       slot->total_modifications.load(std::memory_order_relaxed);
   slot->analyzed_at_modifications.store(total, std::memory_order_relaxed);
+  slot->writes_since_storage_swap.store(0, std::memory_order_relaxed);
+  slot->bytes_since_storage_swap.store(0, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> ov_lock(slot->overlay_mu);
     ++slot->reset_generation;
@@ -1204,6 +1213,31 @@ void StatsManager::ResetTableMutations(uint32_t table_id) noexcept {
     slot->live_max_pk_suffix.clear();
   }
   slot->dirty_for_persist.store(true, std::memory_order_release);
+}
+
+std::pair<uint64_t, uint64_t> StatsManager::GetColdPatchCounters(
+    uint32_t table_id) const noexcept {
+  auto slot = FindMutationSlot(table_id);
+  if (!slot) {
+    return {0u, 0u};
+  }
+  return {slot->writes_since_storage_swap.load(std::memory_order_relaxed),
+          slot->bytes_since_storage_swap.load(std::memory_order_relaxed)};
+}
+
+void StatsManager::ResetColdPatchCounters(uint32_t table_id,
+                                          uint64_t initial_writes,
+                                          uint64_t initial_bytes) {
+  auto slot = (initial_writes > 0 || initial_bytes > 0)
+                  ? GetOrCreateMutationSlot(table_id)
+                  : FindMutationSlot(table_id);
+  if (!slot) {
+    return;
+  }
+  slot->writes_since_storage_swap.store(initial_writes,
+                                        std::memory_order_relaxed);
+  slot->bytes_since_storage_swap.store(initial_bytes,
+                                       std::memory_order_relaxed);
 }
 
 void StatsManager::EraseTableMutations(uint32_t table_id) noexcept {

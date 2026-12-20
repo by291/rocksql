@@ -34,6 +34,7 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "common/base/status.hpp"
+#include "common/base/text_utils.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "execution/exec_context.hpp"
@@ -1135,8 +1136,44 @@ Result<QueryResult> Session::ExecuteInIdleState(
   }
 
   // ---------------------------------------------------------------------------
-  // DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`)
+  // DDL (`CREATE/DROP TABLE`, `CREATE/DROP INDEX`, `ALTER TABLE`)
   // ---------------------------------------------------------------------------
+  // Intercept `ALTER TABLE <child> SET/RESET (columnar_tier = ...)` strictly
+  // BEFORE `TxnStatementScope` / `ExecuteDdl` so `TieredStorageManager` owns
+  // its two-phase `SUE -> AE` MDL lifecycle with zero self-deadlock.
+  if (stmt.kind == ast::StmtKind::ALTER_TABLE) {
+    const auto& alter_stmt = static_cast<const ast::AlterTableStmt&>(stmt);
+    bool mentions_columnar_tier = false;
+    for (const ast::AlterTableAction& act : alter_stmt.actions) {
+      if (act.kind != ast::AlterTableActionKind::SET_RELOPTIONS &&
+          act.kind != ast::AlterTableActionKind::RESET_RELOPTIONS) {
+        continue;
+      }
+      for (const ast::TableStorageOption& opt : act.storage_options) {
+        std::string key;
+        key.reserve(opt.key.size());
+        for (char ch : opt.key) {
+          key.push_back(text_utils::ToLowerAscii(ch));
+        }
+        if (key == "columnar_tier") {
+          mentions_columnar_tier = true;
+          break;
+        }
+      }
+      if (mentions_columnar_tier) {
+        break;
+      }
+    }
+    if (mentions_columnar_tier) {
+      if (Status ro_st = CheckReadOnlyReject(
+              stmt, config_.default_txn_chars().access_mode);
+          !ro_st.ok()) {
+        return ro_st;
+      }
+      return ExecuteAlterColumnarTier(alter_stmt);
+    }
+  }
+
   if (IsDdlStmt(stmt.kind)) {
     if (Status ro_st =
             CheckReadOnlyReject(stmt, config_.default_txn_chars().access_mode);
@@ -1348,6 +1385,32 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
         SqlState::FEATURE_NOT_SUPPORTED,
         "{} cannot run inside a transaction block",
         stmt.kind == ast::StmtKind::VACUUM ? "VACUUM" : "ANALYZE");
+  }
+
+  // Disallow `ALTER TABLE ... SET/RESET (columnar_tier = ...)` inside an
+  // explicit transaction block (`25001 ACTIVE_SQL_TRANSACTION`) strictly BEFORE
+  // acquiring DDL MDL so two-phase online seal/thaw never runs inside a txn.
+  if (stmt.kind == ast::StmtKind::ALTER_TABLE) {
+    const auto& alter_stmt = static_cast<const ast::AlterTableStmt&>(stmt);
+    for (const ast::AlterTableAction& act : alter_stmt.actions) {
+      if (act.kind != ast::AlterTableActionKind::SET_RELOPTIONS &&
+          act.kind != ast::AlterTableActionKind::RESET_RELOPTIONS) {
+        continue;
+      }
+      for (const ast::TableStorageOption& opt : act.storage_options) {
+        std::string key;
+        key.reserve(opt.key.size());
+        for (char ch : opt.key) {
+          key.push_back(text_utils::ToLowerAscii(ch));
+        }
+        if (key == "columnar_tier") {
+          return FailInTxn(Status::Error(
+              SqlState::ACTIVE_SQL_TRANSACTION,
+              "ALTER TABLE ... SET (columnar_tier = ...) cannot run inside a "
+              "transaction block"));
+        }
+      }
+    }
   }
 
   // ---------------------------------------------------------------------------

@@ -606,6 +606,8 @@ class Session {
       Transaction* txn, const ExecContext* exec_ctx) noexcept;
   [[nodiscard]] Result<QueryResult> ExecuteDdl(
       const ast::Statement& stmt, const ExecContext* exec_ctx = nullptr);
+  [[nodiscard]] Result<QueryResult> ExecuteAlterColumnarTier(
+      const ast::AlterTableStmt& stmt);
   [[nodiscard]] Result<QueryResult> ExecuteDdlInTxn(
       const ast::Statement& stmt, const ExecContext* exec_ctx = nullptr);
   [[nodiscard]] Result<QueryResult> ExecuteAnalyze(const ast::Statement& stmt);

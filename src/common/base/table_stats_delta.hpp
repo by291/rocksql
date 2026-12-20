@@ -25,8 +25,12 @@ struct TableCommitStatsDelta {
   uint64_t commit_ts = 0;
 
   // Total committed row modifications (`INSERT` + `UPDATE` + `DELETE`) on
-  // `0x01` table row keys driving `AUTO-ANALYZE` triggers.
+  // `0x01` table row keys driving `AUTO-ANALYZE` and cold-patch compaction.
   uint64_t total_modifications = 0;
+
+  // Approximate committed key + value bytes written to `0x01` table row keys
+  // driving Stage 2B cold `S_patch` byte-threshold re-compaction.
+  uint64_t written_bytes = 0;
 
   // Signed net row-count change (+1 per `INSERT`, -1 per `DELETE` targeting a
   // previously live committed row, 0 per in-place `UPDATE` or same-transaction
@@ -45,6 +49,7 @@ struct TableCommitStatsDelta {
       commit_ts = other.commit_ts;
     }
     total_modifications += other.total_modifications;
+    written_bytes += other.written_bytes;
     net_row_delta += other.net_row_delta;
 
     if (!other.min_pk_prefix.empty() &&
@@ -58,8 +63,8 @@ struct TableCommitStatsDelta {
   }
 
   [[nodiscard]] bool Empty() const noexcept {
-    return total_modifications == 0 && net_row_delta == 0 &&
-           min_pk_prefix.empty() && max_pk_prefix.empty();
+    return total_modifications == 0 && written_bytes == 0 &&
+           net_row_delta == 0 && min_pk_prefix.empty() && max_pk_prefix.empty();
   }
 };
 

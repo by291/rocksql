@@ -67,6 +67,7 @@ Database::Database(
       catalog_(std::move(catalog)),
       sidecars_(std::move(sidecars)),
       partition_lifecycle_(std::make_unique<PartitionLifecycleManager>(this)),
+      tiered_storage_(std::make_unique<TieredStorageManager>(this)),
       resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {
@@ -1159,6 +1160,16 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
     LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
                "vacuum_flush_mutation_counters_failed",
                catalog_->FlushDirtyMutationCounters(), KV("trigger", trigger));
+  }
+
+  // On explicit bare `VACUUM;`, compact any `COLD` tiered partitions carrying
+  // non-empty `S_patch` overlays or stale `columnar_order_by` segments strictly
+  // BEFORE computing RocksDB's MVCC GC watermark so retired old `.pax` segments
+  // and `S_patch_old` ranges reclaim in the same `VACUUM` sweep.
+  if (trigger == "vacuum" && tiered_storage_ != nullptr) {
+    (void)tiered_storage_->CompactAllEligibleColdPartitions(
+        /*force_if_any_patch_or_stale_order=*/true,
+        /*non_blocking_mdl=*/false);
   }
 
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();

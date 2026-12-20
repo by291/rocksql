@@ -254,9 +254,15 @@ class Catalog final : public TxnCommitParticipant {
       const TableOverlayMutationFlags& flags);
 
   [[nodiscard]] Result<uint32_t> AllocateIndexId();
+  [[nodiscard]] Result<uint32_t> AllocateStorageId();
   [[nodiscard]] Result<uint64_t> AllocateSidecarArtifactId();
   [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId();
   [[nodiscard]] Result<uint64_t> AllocatePaxSegmentId();
+
+  [[nodiscard]] std::pair<uint64_t, uint64_t> GetColdPatchCounters(
+      uint32_t table_id) const noexcept;
+  void ResetColdPatchCounters(uint32_t table_id, uint64_t initial_writes = 0,
+                              uint64_t initial_bytes = 0);
 
   [[nodiscard]] Status DropOwnedSequenceInTxn(uint32_t seq_id,
                                               Transaction* txn);

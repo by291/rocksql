@@ -608,6 +608,7 @@ add_library(rocksql_server STATIC
   src/server/database.cpp
   src/server/mdl_extractor.cpp
   src/server/partition_lifecycle_manager.cpp
+  src/server/tiered_storage_manager.cpp
   src/server/resource_scheduler.cpp
   src/server/session.cpp
   src/server/session_txn.cpp

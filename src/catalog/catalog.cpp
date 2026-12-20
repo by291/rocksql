@@ -357,6 +357,10 @@ Result<uint32_t> Catalog::AllocateIndexId() {
   return seq_mgr_->AllocateIndexId();
 }
 
+Result<uint32_t> Catalog::AllocateStorageId() {
+  return seq_mgr_->AllocateTableId();
+}
+
 Result<uint64_t> Catalog::AllocateSidecarArtifactId() {
   return store_->AllocateSidecarArtifactId();
 }
@@ -367,6 +371,16 @@ Result<uint64_t> Catalog::AllocateColumnarReplicaId() {
 
 Result<uint64_t> Catalog::AllocatePaxSegmentId() {
   return seq_mgr_->AllocatePaxSegmentId();
+}
+
+std::pair<uint64_t, uint64_t> Catalog::GetColdPatchCounters(
+    uint32_t table_id) const noexcept {
+  return stats_mgr_->GetColdPatchCounters(table_id);
+}
+
+void Catalog::ResetColdPatchCounters(uint32_t table_id, uint64_t initial_writes,
+                                     uint64_t initial_bytes) {
+  stats_mgr_->ResetColdPatchCounters(table_id, initial_writes, initial_bytes);
 }
 
 Status Catalog::DropOwnedSequenceInTxn(uint32_t seq_id, Transaction* txn) {
