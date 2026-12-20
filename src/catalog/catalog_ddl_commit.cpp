@@ -61,7 +61,52 @@ namespace {
          old_tbl.extended_stats == new_tbl.extended_stats &&
          old_tbl.schema_history == new_tbl.schema_history &&
          old_tbl.storage_id == new_tbl.storage_id &&
-         old_tbl.storage_history == new_tbl.storage_history;
+         old_tbl.storage_history == new_tbl.storage_history &&
+         old_tbl.is_partitioned == new_tbl.is_partitioned &&
+         old_tbl.parent_table_id == new_tbl.parent_table_id &&
+         old_tbl.partition_spec == new_tbl.partition_spec &&
+         old_tbl.partition_bound == new_tbl.partition_bound &&
+         old_tbl.columnar_mode == new_tbl.columnar_mode &&
+         old_tbl.storage_tier == new_tbl.storage_tier &&
+         old_tbl.pax_ledger_artifact_id == new_tbl.pax_ledger_artifact_id &&
+         old_tbl.auto_created_partition == new_tbl.auto_created_partition;
+}
+
+// Returns true iff `old_tbl` and `new_tbl` differ strictly in `storage_id` /
+// `storage_history` (used by Stage 2C `APPEND_ONLY` `S_stage` micro-batch
+// flushes so `storage_gen_epoch` bumps cleanly without bumping `schema_epoch`).
+[[nodiscard]] bool TableDiffersOnlyInStorageGeneration(
+    const TableCatalogEntry& old_tbl,
+    const TableCatalogEntry& new_tbl) noexcept {
+  return old_tbl.table_id == new_tbl.table_id &&
+         old_tbl.schema_name == new_tbl.schema_name &&
+         old_tbl.table_name == new_tbl.table_name &&
+         old_tbl.schema_version == new_tbl.schema_version &&
+         old_tbl.next_col_id == new_tbl.next_col_id &&
+         old_tbl.next_fk_id == new_tbl.next_fk_id &&
+         old_tbl.min_compatible_read_ts == new_tbl.min_compatible_read_ts &&
+         old_tbl.pending_min_compatible_read_ts_stamp ==
+             new_tbl.pending_min_compatible_read_ts_stamp &&
+         old_tbl.pk_constraint_name == new_tbl.pk_constraint_name &&
+         old_tbl.columns == new_tbl.columns &&
+         old_tbl.pk_col_indices == new_tbl.pk_col_indices &&
+         old_tbl.has_hidden_rowid == new_tbl.has_hidden_rowid &&
+         old_tbl.indexes == new_tbl.indexes &&
+         old_tbl.check_constraints == new_tbl.check_constraints &&
+         old_tbl.foreign_keys == new_tbl.foreign_keys &&
+         old_tbl.extended_stats == new_tbl.extended_stats &&
+         old_tbl.schema_history == new_tbl.schema_history &&
+         old_tbl.columnar_replica == new_tbl.columnar_replica &&
+         old_tbl.toast_options == new_tbl.toast_options &&
+         old_tbl.is_partitioned == new_tbl.is_partitioned &&
+         old_tbl.parent_table_id == new_tbl.parent_table_id &&
+         old_tbl.partition_spec == new_tbl.partition_spec &&
+         old_tbl.partition_bound == new_tbl.partition_bound &&
+         old_tbl.partition_policy == new_tbl.partition_policy &&
+         old_tbl.columnar_mode == new_tbl.columnar_mode &&
+         old_tbl.storage_tier == new_tbl.storage_tier &&
+         old_tbl.pax_ledger_artifact_id == new_tbl.pax_ledger_artifact_id &&
+         old_tbl.auto_created_partition == new_tbl.auto_created_partition;
 }
 
 }  // namespace
@@ -234,11 +279,14 @@ Status CatalogStore::ValidateStageAndCommitDdl(
 
   // Aggregate per-table epoch mutation flags across the transaction so a
   // multi-action `ALTER TABLE` mixing schema DDL + replica options still bumps
-  // `schema_epoch` alongside `replica_epoch`, while pure replica-option DDL
-  // bumps strictly `replica_epoch`.
+  // `schema_epoch` alongside `replica_epoch`, while pure replica-option,
+  // partition-topology, and `APPEND_ONLY` staging-generation mutations bump
+  // only their isolated epochs without aborting concurrent snapshot writers.
   struct AggEpochMutation {
     bool schema_mutated = false;
     bool replica_mutated = false;
+    bool topology_mutated = false;
+    bool storage_gen_mutated = false;
   };
   ankerl::unordered_dense::map<uint32_t, AggEpochMutation> table_epoch_muts;
   for (const TxnDdlJournal::TableEpochMutation& mut :
@@ -246,6 +294,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     auto& slot = table_epoch_muts[mut.table_id];
     slot.schema_mutated = slot.schema_mutated || mut.schema_mutated;
     slot.replica_mutated = slot.replica_mutated || mut.replica_mutated;
+    slot.topology_mutated = slot.topology_mutated || mut.topology_mutated;
+    slot.storage_gen_mutated =
+        slot.storage_gen_mutated || mut.storage_gen_mutated;
   }
 
   for (const StagedMetaWrite& mw : meta_writes) {
@@ -286,7 +337,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         upserted_table_ids.push_back(obj_id);
         const auto ep_it = next_snap->table_epochs.find(obj_id);
         if (ep_it == next_snap->table_epochs.end()) {
-          next_snap->table_epochs.emplace(obj_id, TableEpochPair{1u, 1u});
+          next_snap->table_epochs.emplace(obj_id,
+                                          TableEpochState{1u, 1u, 1u, 1u});
           bumped_table_ids.insert(obj_id);
         } else {
           const auto mut_it = table_epoch_muts.find(obj_id);
@@ -295,8 +347,11 @@ Status CatalogStore::ValidateStageAndCommitDdl(
               (old_tbl_it != committed->tables_by_id.end() &&
                old_tbl_it->second != nullptr && delta.table != nullptr);
           const bool replica_spec_changed =
-              has_old_and_new && (old_tbl_it->second->columnar_replica !=
-                                  delta.table->columnar_replica);
+              has_old_and_new &&
+              (old_tbl_it->second->columnar_replica !=
+                   delta.table->columnar_replica ||
+               old_tbl_it->second->partition_policy !=
+                   delta.table->partition_policy);
           const bool toast_opts_changed =
               has_old_and_new &&
               (old_tbl_it->second->toast_options != delta.table->toast_options);
@@ -310,6 +365,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                 mut_it->second.replica_mutated) ||
                (toast_opts_changed && (mut_it == table_epoch_muts.end() ||
                                        !mut_it->second.schema_mutated)));
+          const bool storage_gen_only =
+              has_old_and_new && mut_it != table_epoch_muts.end() &&
+              !mut_it->second.schema_mutated &&
+              mut_it->second.storage_gen_mutated &&
+              TableDiffersOnlyInStorageGeneration(*old_tbl_it->second,
+                                                  *delta.table);
 
           if (online_relopt_only) {
             if (replica_spec_changed ||
@@ -317,6 +378,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                  mut_it->second.replica_mutated)) {
               ++ep_it->second.replica_epoch;
             }
+          } else if (storage_gen_only) {
+            ++ep_it->second.storage_gen_epoch;
           } else {
             ++ep_it->second.schema_epoch;
             if ((mut_it != table_epoch_muts.end() &&
@@ -325,6 +388,15 @@ Status CatalogStore::ValidateStageAndCommitDdl(
               ++ep_it->second.replica_epoch;
             }
             bumped_table_ids.insert(obj_id);
+          }
+
+          if (mut_it != table_epoch_muts.end() &&
+              mut_it->second.topology_mutated) {
+            ++ep_it->second.topology_epoch;
+          }
+          if (mut_it != table_epoch_muts.end() &&
+              mut_it->second.storage_gen_mutated && !storage_gen_only) {
+            ++ep_it->second.storage_gen_epoch;
           }
         }
       }
@@ -865,7 +937,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       }
       const auto ep_it = next_snap->table_epochs.find(parent_tid);
       if (ep_it == next_snap->table_epochs.end()) {
-        next_snap->table_epochs.emplace(parent_tid, TableEpochPair{1u, 1u});
+        next_snap->table_epochs.emplace(parent_tid,
+                                        TableEpochState{1u, 1u, 1u, 1u});
       } else {
         ++ep_it->second.schema_epoch;
       }
@@ -887,6 +960,35 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   }
   for (uint32_t tid : dropped_committed_table_ids) {
     bump_fk_targets_if_changed(tid);
+  }
+
+  // Apply standalone `topology_mutated` / `storage_gen_mutated` epoch bumps on
+  // surviving tables whose own `cf_meta` bytes were NOT rewritten (e.g.,
+  // partitioned parents when a child partition is created, attached, detached,
+  // or dropped). Crucially, this leaves `schema_epoch` untouched so concurrent
+  // `REPEATABLE READ` / `SERIALIZABLE` writers on sibling partitions never hit
+  // spurious `40001 SERIALIZATION_FAILURE` aborts.
+  ankerl::unordered_dense::set<uint32_t> upserted_tid_set(
+      upserted_table_ids.begin(), upserted_table_ids.end());
+  for (const auto& [tid, mut] : table_epoch_muts) {
+    if (upserted_tid_set.contains(tid) || !next_snap->tables_by_id.contains(tid)) {
+      continue;
+    }
+    auto ep_it = next_snap->table_epochs.find(tid);
+    if (ep_it == next_snap->table_epochs.end()) {
+      ep_it =
+          next_snap->table_epochs.emplace(tid, TableEpochState{1u, 1u, 1u, 1u})
+              .first;
+    }
+    if (mut.topology_mutated) {
+      ++ep_it->second.topology_epoch;
+    }
+    if (mut.storage_gen_mutated) {
+      ++ep_it->second.storage_gen_epoch;
+    }
+    if (mut.replica_mutated) {
+      ++ep_it->second.replica_epoch;
+    }
   }
 
   // Filter `staged_rowid_next` to keyless tables that actually survived in

@@ -693,6 +693,7 @@ if(BUILD_TESTING)
     tests/unit/str_tree_test.cpp
     tests/unit/toast_storage_test.cpp
     tests/unit/partition_directory_test.cpp
+    tests/unit/catalog_partition_epoch_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE

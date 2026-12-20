@@ -1399,6 +1399,26 @@ uint64_t Catalog::GetTableReplicaEpoch(
   return store_->GetTableReplicaEpoch(table_id, viewer_txn);
 }
 
+uint64_t Catalog::GetTableTopologyEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  return store_->GetTableTopologyEpoch(table_id, viewer_txn);
+}
+
+uint64_t Catalog::GetTableStorageGenEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  return store_->GetTableStorageGenEpoch(table_id, viewer_txn);
+}
+
+std::vector<uint32_t> Catalog::GetChildPartitionIds(
+    uint32_t parent_table_id, const Transaction* viewer_txn) const {
+  return store_->GetChildPartitionIds(parent_table_id, viewer_txn);
+}
+
+std::shared_ptr<const PartitionDirectory> Catalog::GetPartitionDirectory(
+    uint32_t parent_table_id, const Transaction* viewer_txn) const {
+  return store_->GetPartitionDirectory(parent_table_id, viewer_txn);
+}
+
 uint64_t Catalog::GetViewSchemaEpoch(
     uint32_t view_id, const Transaction* viewer_txn) const noexcept {
   return store_->GetViewSchemaEpoch(view_id, viewer_txn);

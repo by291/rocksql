@@ -385,6 +385,118 @@ Status CatalogSnapshot::RebuildDerivedIndexes() {
         CatalogSchemaObjectKey{ct->schema_name, ct->type_name}, typid);
   }
 
+  // 6. Partition topology directories & child self-bound lookup descriptors.
+  if (Status st = RebuildAllPartitionIndexes(); !st.ok()) {
+    return st;
+  }
+
+  return Status::Ok();
+}
+
+Status CatalogSnapshot::RebuildAllPartitionIndexes() {
+  partitions_by_parent_id.clear();
+  partition_dirs_by_parent_id.clear();
+
+  ankerl::unordered_dense::set<uint32_t> parent_ids;
+  for (const auto& [tid, tbl] : tables_by_id) {
+    if (tbl != nullptr && tbl->is_partitioned) {
+      parent_ids.insert(tid);
+    }
+  }
+  return RebuildPartitionIndexesForParents(parent_ids);
+}
+
+Status CatalogSnapshot::RebuildPartitionIndexesForParents(
+    const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids) {
+  if (affected_parent_ids.empty()) {
+    return Status::Ok();
+  }
+
+  // Collect surviving children for all affected parents in one pass over
+  // `tables_by_id` (zero cost when `affected_parent_ids` is empty).
+  ankerl::unordered_dense::map<uint32_t, std::vector<const TableCatalogEntry*>>
+      children_by_parent;
+  children_by_parent.reserve(affected_parent_ids.size());
+
+  for (const auto& [tid, tbl] : tables_by_id) {
+    (void)tid;
+    if (tbl != nullptr && tbl->parent_table_id != 0 &&
+        affected_parent_ids.contains(tbl->parent_table_id)) {
+      children_by_parent[tbl->parent_table_id].push_back(tbl.get());
+    }
+  }
+
+  for (uint32_t parent_tid : affected_parent_ids) {
+    const auto pit = tables_by_id.find(parent_tid);
+    if (pit == tables_by_id.end() || pit->second == nullptr ||
+        !pit->second->is_partitioned ||
+        !pit->second->partition_spec.has_value()) {
+      partitions_by_parent_id.erase(parent_tid);
+      partition_dirs_by_parent_id.erase(parent_tid);
+      continue;
+    }
+
+    const TableCatalogEntry& parent = *pit->second;
+    const PartitionSpec& ps = *parent.partition_spec;
+
+    // Resolve parent's partition key column names so child positional indices
+    // work accurately even for `ATTACH`ed children with shifted `col_id`s.
+    std::vector<std::string_view> parent_key_col_names;
+    parent_key_col_names.reserve(ps.key_col_ids.size());
+    for (uint32_t cid : ps.key_col_ids) {
+      const auto p_idx = parent.FindColumnIndexById(cid);
+      if (!p_idx.has_value()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "CatalogSnapshot: partition_spec references unknown parent col_id");
+      }
+      parent_key_col_names.push_back(parent.columns[*p_idx].name);
+    }
+
+    std::vector<const TableCatalogEntry*> child_ptrs;
+    if (const auto cit = children_by_parent.find(parent_tid);
+        cit != children_by_parent.end()) {
+      child_ptrs = cit->second;
+    }
+
+    auto dir_res = PartitionDirectory::Build(parent, child_ptrs);
+    if (!dir_res.ok()) {
+      return dir_res.status();
+    }
+
+    auto dir_ptr =
+        std::make_shared<const PartitionDirectory>(std::move(dir_res).value());
+    partitions_by_parent_id[parent_tid] = dir_ptr->all_child_ids();
+    partition_dirs_by_parent_id[parent_tid] = std::move(dir_ptr);
+
+    // Populate derived `self_partition_strategy` and
+    // `self_partition_key_col_indices` on each child via copy-on-write so
+    // direct child `INSERT`/`UPDATE`/`COPY` validates `partition_bound` in O(1)
+    // without touching parent catalog metadata.
+    for (const TableCatalogEntry* cptr : child_ptrs) {
+      std::vector<uint32_t> child_key_indices;
+      child_key_indices.reserve(parent_key_col_names.size());
+      for (std::string_view col_name : parent_key_col_names) {
+        const auto c_idx = cptr->FindColumnIndex(col_name);
+        if (!c_idx.has_value()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "CatalogSnapshot: child partition missing parent key column '" +
+                  std::string(col_name) + "'");
+        }
+        child_key_indices.push_back(*c_idx);
+      }
+
+      if (cptr->self_partition_strategy != ps.strategy ||
+          cptr->self_partition_key_col_indices != child_key_indices) {
+        auto copy = std::make_shared<TableCatalogEntry>(*cptr);
+        copy->self_partition_strategy = ps.strategy;
+        copy->self_partition_key_col_indices = std::move(child_key_indices);
+        tables_by_id[copy->table_id] = std::move(copy);
+      }
+    }
+  }
+
   return Status::Ok();
 }
 
@@ -624,7 +736,29 @@ Status CatalogSnapshot::ApplyIncrementalMetaDelta(
   // in `deltas` and update primary ID maps first so multi-object renames,
   // swaps, and drop-recreate pairs within one transaction never trigger false
   // self-collisions regardless of object-ID ordering.
+  ankerl::unordered_dense::set<uint32_t> affected_parent_ids;
+
   for (const ObjectDelta& delta : deltas) {
+    if (delta.kind == KeyCodec::kMetaTableKind) {
+      if (const auto old_it = tables_by_id.find(delta.obj_id);
+          old_it != tables_by_id.end() && old_it->second != nullptr) {
+        if (old_it->second->is_partitioned) {
+          affected_parent_ids.insert(delta.obj_id);
+        }
+        if (old_it->second->parent_table_id != 0) {
+          affected_parent_ids.insert(old_it->second->parent_table_id);
+        }
+      }
+      if (!delta.is_delete && delta.table != nullptr) {
+        if (delta.table->is_partitioned) {
+          affected_parent_ids.insert(delta.obj_id);
+        }
+        if (delta.table->parent_table_id != 0) {
+          affected_parent_ids.insert(delta.table->parent_table_id);
+        }
+      }
+    }
+
     RemoveObjectFromDerivedIndexes(delta.kind, delta.obj_id);
 
     switch (delta.kind) {
@@ -679,6 +813,16 @@ Status CatalogSnapshot::ApplyIncrementalMetaDelta(
   // entries strictly for surviving upserted objects.
   for (const ObjectDelta& delta : deltas) {
     if (Status st = InsertObjectIntoDerivedIndexes(delta); !st.ok()) {
+      return st;
+    }
+  }
+
+  // Phase 3: Incrementally rebuild derived `PartitionDirectory` and child
+  // self-bound metadata strictly for affected partitioned parents (no-op for
+  // ordinary non-partitioned table DDL).
+  if (!affected_parent_ids.empty()) {
+    if (Status st = RebuildPartitionIndexesForParents(affected_parent_ids);
+        !st.ok()) {
       return st;
     }
   }

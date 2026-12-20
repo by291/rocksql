@@ -247,16 +247,19 @@ Status CatalogStore::LoadFromDisk() {
     return st;
   }
 
-  // Initialize every loaded live table to `{1, 1}` and view to `1` (`0`
+  // Initialize every loaded live table to `{1, 1, 1, 1}` and view to `1` (`0`
   // remains the sentinel for dropped or absent objects).
   uint64_t max_replica_id = 0;
   snap->table_epochs.reserve(snap->tables_by_id.size());
   for (const auto& [tid, tbl] : snap->tables_by_id) {
-    snap->table_epochs.emplace(tid, TableEpochPair{1u, 1u});
+    snap->table_epochs.emplace(tid, TableEpochState{1u, 1u, 1u, 1u});
     if (tbl != nullptr) {
       if (tbl->columnar_replica.has_value()) {
         max_replica_id =
             std::max(max_replica_id, tbl->columnar_replica->replica_id);
+      }
+      if (tbl->pax_ledger_artifact_id != 0) {
+        max_replica_id = std::max(max_replica_id, tbl->pax_ledger_artifact_id);
       }
       for (const IndexCatalogEntry& idx : tbl->indexes) {
         max_replica_id = std::max(max_replica_id, idx.sidecar_artifact_id);
@@ -523,6 +526,60 @@ uint64_t CatalogStore::GetTableReplicaEpoch(
   }
   const auto it = snap->table_epochs.find(table_id);
   return (it != snap->table_epochs.end()) ? it->second.replica_epoch : 0;
+}
+
+uint64_t CatalogStore::GetTableTopologyEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
+  const std::shared_ptr<const CatalogSnapshot>& snap =
+      (viewer_txn == nullptr) ? committed_history_.back().snapshot
+                              : SnapshotForReadTsLocked(viewer_txn->read_ts());
+  if (snap == nullptr) {
+    return 0;
+  }
+  const auto it = snap->table_epochs.find(table_id);
+  return (it != snap->table_epochs.end()) ? it->second.topology_epoch : 0;
+}
+
+uint64_t CatalogStore::GetTableStorageGenEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
+  const std::shared_ptr<const CatalogSnapshot>& snap =
+      (viewer_txn == nullptr) ? committed_history_.back().snapshot
+                              : SnapshotForReadTsLocked(viewer_txn->read_ts());
+  if (snap == nullptr) {
+    return 0;
+  }
+  const auto it = snap->table_epochs.find(table_id);
+  return (it != snap->table_epochs.end()) ? it->second.storage_gen_epoch : 0;
+}
+
+std::vector<uint32_t> CatalogStore::GetChildPartitionIds(
+    uint32_t parent_table_id, const Transaction* viewer_txn) const {
+  auto snap = VisibleSnapshot(viewer_txn);
+  if (snap == nullptr) {
+    return {};
+  }
+  const auto it = snap->partitions_by_parent_id.find(parent_table_id);
+  if (it == snap->partitions_by_parent_id.end()) {
+    return {};
+  }
+  return it->second;
+}
+
+std::shared_ptr<const PartitionDirectory> CatalogStore::GetPartitionDirectory(
+    uint32_t parent_table_id, const Transaction* viewer_txn) const {
+  auto snap = VisibleSnapshot(viewer_txn);
+  if (snap == nullptr) {
+    return nullptr;
+  }
+  const auto it = snap->partition_dirs_by_parent_id.find(parent_table_id);
+  if (it == snap->partition_dirs_by_parent_id.end()) {
+    return nullptr;
+  }
+  return it->second;
 }
 
 Result<uint64_t> CatalogStore::AllocateSidecarArtifactId() {

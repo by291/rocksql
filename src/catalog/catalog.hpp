@@ -34,6 +34,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "catalog/partition_directory.hpp"
 #include "common/base/status.hpp"
 #include "common/base/table_stats_delta.hpp"
 #include "txn/txn_commit_participant.hpp"
@@ -488,6 +489,18 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] uint64_t GetTableReplicaEpoch(
       uint32_t table_id,
       const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableTopologyEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableStorageGenEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
+
+  // Partition topology lookup helpers (Stage 1A).
+  [[nodiscard]] std::vector<uint32_t> GetChildPartitionIds(
+      uint32_t parent_table_id, const Transaction* viewer_txn = nullptr) const;
+  [[nodiscard]] std::shared_ptr<const PartitionDirectory> GetPartitionDirectory(
+      uint32_t parent_table_id, const Transaction* viewer_txn = nullptr) const;
   [[nodiscard]] uint64_t GetViewSchemaEpoch(
       uint32_t view_id, const Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] uint64_t GetTableStatsVersion(uint32_t table_id) const noexcept;
@@ -809,6 +822,26 @@ class CatalogView {
       uint32_t table_id) const noexcept {
     return catalog_->GetTableReplicaEpoch(
         table_id, use_latest_committed_ ? nullptr : txn_);
+  }
+  [[nodiscard]] uint64_t GetTableTopologyEpoch(
+      uint32_t table_id) const noexcept {
+    return catalog_->GetTableTopologyEpoch(
+        table_id, use_latest_committed_ ? nullptr : txn_);
+  }
+  [[nodiscard]] uint64_t GetTableStorageGenEpoch(
+      uint32_t table_id) const noexcept {
+    return catalog_->GetTableStorageGenEpoch(
+        table_id, use_latest_committed_ ? nullptr : txn_);
+  }
+  [[nodiscard]] std::vector<uint32_t> GetChildPartitionIds(
+      uint32_t parent_table_id) const {
+    return catalog_->GetChildPartitionIds(
+        parent_table_id, use_latest_committed_ ? nullptr : txn_);
+  }
+  [[nodiscard]] std::shared_ptr<const PartitionDirectory> GetPartitionDirectory(
+      uint32_t parent_table_id) const {
+    return catalog_->GetPartitionDirectory(
+        parent_table_id, use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept {
     return catalog_->GetViewSchemaEpoch(view_id,

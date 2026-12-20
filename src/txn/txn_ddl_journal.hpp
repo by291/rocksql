@@ -89,14 +89,21 @@ class TxnDdlJournal {
   };
 
   // Per-table catalog epoch mutation classification staged alongside `0x03`
-  // table upserts so commit-time epoch bumping distinguishes pure columnar
-  // replica option updates (`!schema_mutated && replica_mutated`, bumping ONLY
-  // `TableEpochPair::replica_epoch`) from schema-level DDL (`schema_mutated`,
-  // bumping `schema_epoch` and, when `replica_mutated`, also `replica_epoch`).
+  // table upserts (or standalone parent topology updates) so commit-time epoch
+  // bumping cleanly separates:
+  //   - `schema_mutated`: schema/index/FK/TRUNCATE/TIERED swap -> bumps
+  //     `schema_epoch` (aborts stale snapshot writers via `40001`).
+  //   - `replica_mutated`: online reloptions -> bumps `replica_epoch` only.
+  //   - `topology_mutated`: parent partition list add/drop/attach/detach ->
+  //     bumps `topology_epoch` only (invalidates PlanCache without `40001`).
+  //   - `storage_gen_mutated`: `APPEND_ONLY` `S_stage` flush swap -> bumps
+  //     `storage_gen_epoch` only (transparent to snapshot writers).
   struct TableEpochMutation {
     uint32_t table_id = 0;
     bool schema_mutated = false;
     bool replica_mutated = false;
+    bool topology_mutated = false;
+    bool storage_gen_mutated = false;
   };
 
   // Staged runtime state for an uncommitted sequence created in this
@@ -215,12 +222,16 @@ class TxnDdlJournal {
   }
 
   // Records whether an in-transaction table mutation changed schema metadata
-  // (`schema_mutated`) and/or columnar replica metadata (`replica_mutated`).
-  // Coalesced above the active savepoint watermark so `ROLLBACK TO SAVEPOINT`
-  // unwinds speculative schema/replica mutations cleanly.
+  // (`schema_mutated`), columnar replica options (`replica_mutated`), parent
+  // partition topology (`topology_mutated`), and/or `APPEND_ONLY` staging
+  // generation (`storage_gen_mutated`). Coalesced above the active savepoint
+  // watermark so `ROLLBACK TO SAVEPOINT` unwinds cleanly.
   void RecordTableEpochMutation(uint32_t table_id, bool schema_mutated,
-                                bool replica_mutated) {
-    if (table_id == 0 || (!schema_mutated && !replica_mutated)) {
+                                bool replica_mutated,
+                                bool topology_mutated = false,
+                                bool storage_gen_mutated = false) {
+    if (table_id == 0 || (!schema_mutated && !replica_mutated &&
+                          !topology_mutated && !storage_gen_mutated)) {
       return;
     }
     const size_t floor =
@@ -230,11 +241,15 @@ class TxnDdlJournal {
       if (cur.table_id == table_id) {
         cur.schema_mutated = cur.schema_mutated || schema_mutated;
         cur.replica_mutated = cur.replica_mutated || replica_mutated;
+        cur.topology_mutated = cur.topology_mutated || topology_mutated;
+        cur.storage_gen_mutated =
+            cur.storage_gen_mutated || storage_gen_mutated;
         return;
       }
     }
     table_epoch_mutations_.push_back(
-        TableEpochMutation{table_id, schema_mutated, replica_mutated});
+        TableEpochMutation{table_id, schema_mutated, replica_mutated,
+                           topology_mutated, storage_gen_mutated});
   }
 
   // Records logical `table_id` as truncated within this transaction (coalesced

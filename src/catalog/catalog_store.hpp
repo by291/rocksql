@@ -49,6 +49,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
+#include "catalog/partition_directory.hpp"
 #include "common/base/status.hpp"
 #include "txn/txn_commit_participant.hpp"
 
@@ -89,6 +90,12 @@ struct CatalogSchemaObjectHash {
       const CatalogSchemaObjectView& v) const noexcept {
     return HashPair(v.schema, v.name);
   }
+
+  // Rebuilds derived partition topology and child self-bound descriptors for
+  // all partitioned parents (startup) or a specific affected subset (delta).
+  [[nodiscard]] Status RebuildAllPartitionIndexes();
+  [[nodiscard]] Status RebuildPartitionIndexesForParents(
+      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
 
  private:
   [[nodiscard]] static uint64_t HashPair(std::string_view a,
@@ -137,22 +144,26 @@ struct CatalogTransparentStringEqual {
   }
 };
 
-// Unified per-table monotonic epoch pair separating schema-level DDL mutations
-// (`schema_epoch`) from non-breaking columnar-replica metadata updates
-// (`replica_epoch`).
+// Unified per-table 4-epoch state separating schema-level DDL (`schema_epoch`)
+// from non-breaking replica reloptions (`replica_epoch`), parent partition
+// topology changes (`topology_epoch`), and `APPEND_ONLY` staging generation
+// swaps (`storage_gen_epoch`).
 //
 // - `schema_epoch` governs `CheckTableWriteCompatible` (`40001`),
 //   `IsTableStatsVisibleForTxn`, and plan invalidation on schema/index/FK DDL.
-// - `replica_epoch` governs `PlanCacheManager` invalidation when a table's
-//   columnar replica is enabled, disabled, or reconfigured without aborting
-//   concurrent `REPEATABLE READ` / `SERIALIZABLE` OLTP writers or hiding
-//   table statistics.
-struct TableEpochPair {
+// - `replica_epoch`, `topology_epoch`, and `storage_gen_epoch` invalidate
+//   `PlanCacheManager` without aborting concurrent `REPEATABLE READ` /
+//   `SERIALIZABLE` writers on untouched partitions or hiding table statistics.
+struct TableEpochState {
   uint64_t schema_epoch = 1;
   uint64_t replica_epoch = 1;
+  uint64_t topology_epoch = 1;
+  uint64_t storage_gen_epoch = 1;
 
-  bool operator==(const TableEpochPair&) const = default;
+  bool operator==(const TableEpochState&) const = default;
 };
+
+using TableEpochPair = TableEpochState;
 
 // Immutable point-in-time snapshot of all catalog definitions and derived
 // lookup indexes (`ankerl::unordered_dense`). Shared lock-free across readers
@@ -207,6 +218,14 @@ struct CatalogSnapshot {
   SchemaObjMap<uint32_t> seq_id_by_name;
   ankerl::unordered_dense::map<uint32_t, std::vector<ReverseFkEntry>>
       referencing_fks_by_target_id;
+
+  // Derived partition topology maps rebuilt atomically on snapshot bootstrap
+  // and incrementally on partition DDL (`ApplyIncrementalMetaDelta`).
+  ankerl::unordered_dense::map<uint32_t, std::vector<uint32_t>>
+      partitions_by_parent_id;
+  ankerl::unordered_dense::map<uint32_t,
+                               std::shared_ptr<const PartitionDirectory>>
+      partition_dirs_by_parent_id;
 
   uint64_t ddl_epoch = 0;
 
@@ -263,6 +282,12 @@ struct CatalogSnapshot {
   // explicit PK constraint name).
   [[nodiscard]] bool RelationNameExists(std::string_view norm_schema,
                                         std::string_view name) const noexcept;
+
+  // Rebuilds derived partition topology and child self-bound descriptors for
+  // all partitioned parents (startup) or a specific affected subset (delta).
+  [[nodiscard]] Status RebuildAllPartitionIndexes();
+  [[nodiscard]] Status RebuildPartitionIndexesForParents(
+      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
 
  private:
   void RemoveTableFromDerivedIndexes(uint32_t table_id,
@@ -385,6 +410,22 @@ class CatalogStore {
   [[nodiscard]] uint64_t GetTableReplicaEpoch(
       uint32_t table_id,
       const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableTopologyEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableStorageGenEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
+
+  // Returns sorted child partition `table_id`s attached to `parent_table_id`
+  // (empty vector if absent or not partitioned).
+  [[nodiscard]] std::vector<uint32_t> GetChildPartitionIds(
+      uint32_t parent_table_id, const Transaction* viewer_txn = nullptr) const;
+
+  // Returns the immutable derived `PartitionDirectory` for `parent_table_id`,
+  // or `nullptr` if not a partitioned parent.
+  [[nodiscard]] std::shared_ptr<const PartitionDirectory> GetPartitionDirectory(
+      uint32_t parent_table_id, const Transaction* viewer_txn = nullptr) const;
 
   // Allocates the next strictly monotonic columnar replica ID, persisted
   // durably under `cf_sys["next_columnar_replica_id"]` so replica directory
@@ -548,7 +589,13 @@ class CatalogStore {
       ReadGuard(ReadGuard&&) = delete;
       ReadGuard& operator=(ReadGuard&&) = delete;
 
-     private:
+      // Rebuilds derived partition topology and child self-bound descriptors for
+  // all partitioned parents (startup) or a specific affected subset (delta).
+  [[nodiscard]] Status RebuildAllPartitionIndexes();
+  [[nodiscard]] Status RebuildPartitionIndexesForParents(
+      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
+
+ private:
       std::mutex& mu_;
     };
 
@@ -572,11 +619,23 @@ class CatalogStore {
       WriteGuard(WriteGuard&&) = delete;
       WriteGuard& operator=(WriteGuard&&) = delete;
 
-     private:
+      // Rebuilds derived partition topology and child self-bound descriptors for
+  // all partitioned parents (startup) or a specific affected subset (delta).
+  [[nodiscard]] Status RebuildAllPartitionIndexes();
+  [[nodiscard]] Status RebuildPartitionIndexesForParents(
+      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
+
+ private:
       const StripedSnapshotLock& lock_;
     };
 
-   private:
+    // Rebuilds derived partition topology and child self-bound descriptors for
+  // all partitioned parents (startup) or a specific affected subset (delta).
+  [[nodiscard]] Status RebuildAllPartitionIndexes();
+  [[nodiscard]] Status RebuildPartitionIndexesForParents(
+      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
+
+ private:
     struct alignas(128) Stripe {
       mutable std::mutex mu;
     };
@@ -595,6 +654,12 @@ class CatalogStore {
   static_assert(alignof(StripedSnapshotLock) == 128);
   static_assert(sizeof(StripedSnapshotLock) ==
                 StripedSnapshotLock::kNumStripes * 128);
+
+  // Rebuilds derived partition topology and child self-bound descriptors for
+  // all partitioned parents (startup) or a specific affected subset (delta).
+  [[nodiscard]] Status RebuildAllPartitionIndexes();
+  [[nodiscard]] Status RebuildPartitionIndexesForParents(
+      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
 
  private:
   struct RyowCacheEntry {

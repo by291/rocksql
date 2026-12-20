@@ -625,7 +625,10 @@ class AstDependencyCollector {
       const uint64_t schema_epoch = cat_.GetTableSchemaEpoch(tid);
       if (schema_epoch != 0) {
         const uint64_t replica_epoch = cat_.GetTableReplicaEpoch(tid);
-        deps.tables.push_back(TableEpochDep{tid, schema_epoch, replica_epoch});
+        const uint64_t topology_epoch = cat_.GetTableTopologyEpoch(tid);
+        const uint64_t storage_gen_epoch = cat_.GetTableStorageGenEpoch(tid);
+        deps.tables.push_back(TableEpochDep{tid, schema_epoch, replica_epoch,
+                                            topology_epoch, storage_gen_epoch});
       }
     }
     std::sort(deps.tables.begin(), deps.tables.end(),
@@ -1066,7 +1069,9 @@ bool PlanCacheManager::ValidateDependencies(const CatalogView& cat,
   for (const TableEpochDep& dep : deps->tables) {
     if (dep.schema_epoch == 0 ||
         cat.GetTableSchemaEpoch(dep.table_id) != dep.schema_epoch ||
-        cat.GetTableReplicaEpoch(dep.table_id) != dep.replica_epoch) {
+        cat.GetTableReplicaEpoch(dep.table_id) != dep.replica_epoch ||
+        cat.GetTableTopologyEpoch(dep.table_id) != dep.topology_epoch ||
+        cat.GetTableStorageGenEpoch(dep.table_id) != dep.storage_gen_epoch) {
       return false;
     }
   }
