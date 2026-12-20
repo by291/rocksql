@@ -741,6 +741,10 @@ Status PhysicalUpdate::EmitOrBufferRow(
                                    extra_returning_vals, old_raw_row,
                                    preserved_toast, old_blob_keys_to_delete,
                                    epq_commit_ts);
+    if (st.ok()) {
+      detail::RecordCaggDirtyTableRowPair(txn_, catalog_, *table_, old_row,
+                                          new_row);
+    }
   }
   if (!st.ok()) {
     return st;
@@ -1754,22 +1758,6 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           }
           pk_intent = vac_res.value() ? WriteIntent::UPDATE_OR_DELETE
                                       : WriteIntent::INSERT;
-        }
-        const auto slow_cagg_bindings =
-            detail::ResolveCaggDirtyBindings(catalog_, txn_, *table_);
-        if (!slow_cagg_bindings.empty()) {
-          // `ts_col` is always fixed-width non-TOAST (`TIMESTAMP`/`TIMESTAMPTZ`/
-          // `INT8`), so decoding without a TOAST resolver is O(1) and exact.
-          auto old_r = DecodeTableRow(*table_, plan.old_encoded_row,
-                                      full_schema_types_, all_col_indices_);
-          if (old_r.ok()) {
-            detail::RecordCaggDirtyRow(txn_, slow_cagg_bindings, old_r.value());
-          }
-          auto new_r = DecodeTableRow(*table_, plan.new_encoded_row,
-                                      full_schema_types_, all_col_indices_);
-          if (new_r.ok()) {
-            detail::RecordCaggDirtyRow(txn_, slow_cagg_bindings, new_r.value());
-          }
         }
         if (Status st =
                 txn_->BufferPut(std::move(plan.new_pk_key),

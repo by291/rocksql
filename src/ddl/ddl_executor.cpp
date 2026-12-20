@@ -1967,6 +1967,15 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         if (Status st = catalog->TruncateTableInTxn(tid, txn); !st.ok()) {
           return st;
         }
+      } else if (!tbl.is_internal_backing) {
+        // Root partitioned parent `TRUNCATE` emits a `full_resync` sentinel
+        // for every dependent Continuous Aggregate (even if the parent has
+        // zero attached children or earlier partitions were detached).
+        for (const auto& mv : cat_view.ListDependentMatviewsOfTable(tid)) {
+          if (mv != nullptr) {
+            txn->cagg_dirty_tracker().RecordCommittedFullResync(mv->matview_id);
+          }
+        }
       }
 
       if (trunc.restart_identity) {

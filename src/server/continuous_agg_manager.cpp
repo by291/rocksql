@@ -371,29 +371,17 @@ Result<std::optional<int64_t>> ComputeEffectiveCutoff(
   }
 
   // 2. Backing table's own temporal `retention` cutoff (buckets already past
-  //    rollup retention do not need to be re-materialized).
+  //    rollup retention do not need to be re-materialized). Note: we strictly
+  //    rely on persisted `ttl_dropped_upper:<source_tid>` (step 1) for raw-TTL
+  //    clamping rather than `source_table->partition_policy->retention` so
+  //    still-live raw partitions that have not been TTL-dropped yet remain
+  //    eligible for initial materialization.
+  (void)source_table;
   if (mv.bucket_spec.IsTemporal() && mv.policy.has_retention) {
     const PgInterval neg_ret{-mv.policy.retention_months,
                              -mv.policy.retention_days,
                              -mv.policy.retention_micros};
     if (auto cut_res = datetime_utils::AddIntervalToTimestamp(now_usecs, neg_ret);
-        cut_res.ok()) {
-      if (Status st = raise_cutoff(cut_res.value()); !st.ok()) {
-        return st;
-      }
-    }
-  }
-
-  // 3. Live `source_table` temporal `retention` cutoff (in case raw data is
-  //    eligible for imminent TTL drop).
-  if (mv.bucket_spec.IsTemporal() && source_table != nullptr &&
-      source_table->partition_policy.has_value() &&
-      source_table->partition_policy->retention.is_set &&
-      source_table->partition_policy->retention.is_time_interval) {
-    const PgInterval& r =
-        source_table->partition_policy->retention.time_interval;
-    const PgInterval neg_r{-r.months, -r.days, -r.usecs};
-    if (auto cut_res = datetime_utils::AddIntervalToTimestamp(now_usecs, neg_r);
         cut_res.ok()) {
       if (Status st = raise_cutoff(cut_res.value()); !st.ok()) {
         return st;
@@ -445,11 +433,11 @@ std::unique_ptr<ast::Expr> MakeRangePredicateAst(std::string_view col_name,
                                                  TypeId type_id) {
   auto ge = std::make_unique<ast::BinaryOpExpr>(
       ast::BinaryOp::GE,
-      std::make_unique<ast::ColumnRefExpr>("", std::string(col_name)),
+      std::make_unique<ast::ColumnRefExpr>(std::string(col_name)),
       std::make_unique<ast::LiteralExpr>(MakeTypedBucketValue(lo, type_id)));
   auto lt = std::make_unique<ast::BinaryOpExpr>(
       ast::BinaryOp::LT,
-      std::make_unique<ast::ColumnRefExpr>("", std::string(col_name)),
+      std::make_unique<ast::ColumnRefExpr>(std::string(col_name)),
       std::make_unique<ast::LiteralExpr>(MakeTypedBucketValue(hi, type_id)));
   return MakeAndExprAst(std::move(ge), std::move(lt));
 }
@@ -458,7 +446,7 @@ std::unique_ptr<ast::Expr> MakeGtePredicateAst(std::string_view col_name,
                                                int64_t lo, TypeId type_id) {
   return std::make_unique<ast::BinaryOpExpr>(
       ast::BinaryOp::GE,
-      std::make_unique<ast::ColumnRefExpr>("", std::string(col_name)),
+      std::make_unique<ast::ColumnRefExpr>(std::string(col_name)),
       std::make_unique<ast::LiteralExpr>(MakeTypedBucketValue(lo, type_id)));
 }
 
@@ -594,7 +582,7 @@ QueryMinMaxInTxn(Database* db, Transaction* txn, std::string_view schema_name,
   {
     std::vector<std::unique_ptr<ast::Expr>> min_args;
     min_args.push_back(
-        std::make_unique<ast::ColumnRefExpr>("", std::string(col_name)));
+        std::make_unique<ast::ColumnRefExpr>(std::string(col_name)));
     sel.targets.push_back(ast::TargetEntry{
         std::make_unique<ast::FuncCallExpr>("min", std::move(min_args)),
         "min_ts"});
@@ -602,7 +590,7 @@ QueryMinMaxInTxn(Database* db, Transaction* txn, std::string_view schema_name,
   {
     std::vector<std::unique_ptr<ast::Expr>> max_args;
     max_args.push_back(
-        std::make_unique<ast::ColumnRefExpr>("", std::string(col_name)));
+        std::make_unique<ast::ColumnRefExpr>(std::string(col_name)));
     sel.targets.push_back(ast::TargetEntry{
         std::make_unique<ast::FuncCallExpr>("max", std::move(max_args)),
         "max_ts"});
@@ -616,7 +604,7 @@ QueryMinMaxInTxn(Database* db, Transaction* txn, std::string_view schema_name,
   } else if (filter_hi.has_value()) {
     sel.where_clause = std::make_unique<ast::BinaryOpExpr>(
         ast::BinaryOp::LT,
-        std::make_unique<ast::ColumnRefExpr>("", std::string(col_name)),
+        std::make_unique<ast::ColumnRefExpr>(std::string(col_name)),
         std::make_unique<ast::LiteralExpr>(
             MakeTypedBucketValue(*filter_hi, col_type)));
   }
@@ -823,7 +811,7 @@ Status ExecuteChunkDmlInTxn(Database* db, Transaction* txn,
       std::make_unique<ast::SubqueryTableExpr>(std::move(inner), "__cagg_src");
   for (const ViewColumnDef& col : mv.columns) {
     outer->targets.push_back(ast::TargetEntry{
-        std::make_unique<ast::ColumnRefExpr>("__cagg_src", col.name),
+        std::make_unique<ast::ColumnRefExpr>(col.name, "__cagg_src"),
         col.name});
   }
   outer->where_clause =
