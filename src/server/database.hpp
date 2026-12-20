@@ -33,6 +33,7 @@
 #include "common/obs/session_activity.hpp"
 #include "notify/notification_broker.hpp"
 #include "runtime/spill_engine.hpp"
+#include "server/partition_lifecycle_manager.hpp"
 #include "txn/mvcc_gc.hpp"
 
 namespace rocksql {
@@ -148,6 +149,17 @@ class Database final : public EngineTelemetryProvider {
   // blocked. Serialized with the background auto-analyze thread via
   // `resource_scheduler_`.
   [[nodiscard]] Result<AutoAnalyzeStats> RunAutoAnalyzeOnce();
+
+  // Installs a custom UTC clock for `PartitionLifecycleManager` (used by
+  // deterministic lookahead & TTL retention tests; `nullptr` restores real
+  // UTC wall-clock time). Thread-safe.
+  void SetPartitionClockForTest(PartitionClockFn fn);
+
+  // Executes one synchronous 3-phase partition lifecycle maintenance pass
+  // (temporal lookahead pre-creation + TTL retention reclamation + Stage 2B
+  // tiering slot), serialized with the background `PartitionLifecycleWorker`
+  // via `resource_scheduler_`.
+  [[nodiscard]] Result<PartitionMaintenanceStats> RunPartitionMaintenanceNow();
 
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_.get(); }
   [[nodiscard]] StorageAccess* storage_access() const noexcept;

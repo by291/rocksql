@@ -13,6 +13,8 @@
 
 #include "server/partition_lifecycle_manager.hpp"
 
+#include <algorithm>
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -141,6 +143,46 @@ std::vector<MdlLockTarget> BuildAutoCreateMdlTargets(
         LockResourceKind::OBJECT, parent.schema_name,
         std::string(child_name) + "_" + pidx.index_name,
         RowLockMode::ACCESS_EXCLUSIVE, MdlObjectDomain::INDEX);
+  }
+
+  CanonicalizeMdlTargets(&targets);
+  return targets;
+}
+
+// Builds the full canonical sorted `NOWAIT` MDL target list required to drop
+// expired child partition `child` under `parent`, covering all child-owned
+// indexes, sequences, and extended statistics (matching
+// `AppendTableOwnedResourcesMdl`).
+std::vector<MdlLockTarget> BuildTtlDropMdlTargets(
+    const TableCatalogEntry& parent, const TableCatalogEntry& child,
+    std::span<const SequenceCatalogEntry> owned_seqs) {
+  std::vector<MdlLockTarget> targets;
+  targets.reserve(3u + child.indexes.size() + owned_seqs.size() +
+                  child.extended_stats.size());
+
+  targets.emplace_back(LockResourceKind::OBJECT, parent.schema_name, "",
+                       RowLockMode::ACCESS_SHARE, MdlObjectDomain::SCHEMA);
+  targets.emplace_back(LockResourceKind::RELATION, parent.schema_name,
+                       parent.table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                       MdlObjectDomain::TABLE);
+  targets.emplace_back(LockResourceKind::RELATION, child.schema_name,
+                       child.table_name, RowLockMode::ACCESS_EXCLUSIVE,
+                       MdlObjectDomain::TABLE);
+
+  for (const IndexCatalogEntry& idx : child.indexes) {
+    targets.emplace_back(LockResourceKind::OBJECT, idx.schema_name,
+                         idx.index_name, RowLockMode::ACCESS_EXCLUSIVE,
+                         MdlObjectDomain::INDEX);
+  }
+  for (const SequenceCatalogEntry& seq : owned_seqs) {
+    targets.emplace_back(LockResourceKind::OBJECT, seq.schema_name,
+                         seq.seq_name, RowLockMode::EXCLUSIVE,
+                         MdlObjectDomain::SEQUENCE);
+  }
+  for (const ExtendedStatDef& stx : child.extended_stats) {
+    targets.emplace_back(LockResourceKind::OBJECT, stx.schema_name,
+                         stx.stat_name, RowLockMode::EXCLUSIVE,
+                         MdlObjectDomain::STATISTIC);
   }
 
   CanonicalizeMdlTargets(&targets);
@@ -694,9 +736,440 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
 }
 
 PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
-    const std::atomic<bool>* /*stop_flag*/) {
-  // Populated in Task 6 (lookahead pre-creation + TTL retention reclamation).
-  return PartitionMaintenanceStats{};
+    const std::atomic<bool>* stop_flag) {
+  PartitionMaintenanceStats stats;
+  if (db_ == nullptr || db_->catalog() == nullptr ||
+      db_->txn_manager() == nullptr) {
+    return stats;
+  }
+
+  Catalog* catalog = db_->catalog();
+  TxnManager* txn_mgr = db_->txn_manager();
+  LockManager* lock_mgr = txn_mgr->lock_manager();
+  if (lock_mgr == nullptr) {
+    return stats;
+  }
+
+  auto is_stopped = [stop_flag]() noexcept {
+    return stop_flag != nullptr && stop_flag->load(std::memory_order_acquire);
+  };
+
+  const int64_t now_utc = NowUtcPgUsecs();
+
+  // Snapshot all user partitioned parents that carry a declarative
+  // `PartitionLifecyclePolicy`.
+  std::vector<uint32_t> parent_ids;
+  for (const std::shared_ptr<const TableCatalogEntry>& tbl :
+       catalog->ListTables()) {
+    if (tbl != nullptr && tbl->IsPartitionedParent() &&
+        tbl->partition_policy.has_value() &&
+        tbl->schema_name != Catalog::kPgCatalogSchema) {
+      parent_ids.push_back(tbl->table_id);
+    }
+  }
+  std::sort(parent_ids.begin(), parent_ids.end());
+  stats.parents_scanned = parent_ids.size();
+
+  for (uint32_t parent_tid : parent_ids) {
+    if (is_stopped()) {
+      break;
+    }
+
+    auto parent_peek_res = catalog->GetTableById(parent_tid);
+    if (!parent_peek_res.ok() || parent_peek_res.value() == nullptr) {
+      continue;
+    }
+    const std::shared_ptr<const TableCatalogEntry> parent_peek =
+        std::move(parent_peek_res).value();
+    if (!parent_peek->IsPartitionedParent() ||
+        !parent_peek->partition_policy.has_value()) {
+      continue;
+    }
+
+    auto key_type_res = ResolveSingleRangeKeyType(*parent_peek);
+    if (!key_type_res.ok()) {
+      continue;
+    }
+    const LogicalType key_type = key_type_res.value();
+    const PartitionLifecyclePolicy policy_peek = *parent_peek->partition_policy;
+
+    // -------------------------------------------------------------------------
+    // Phase 1: Temporal Lookahead Pre-Creation (`0 .. auto_create_lookahead`)
+    // -------------------------------------------------------------------------
+    // `auto_create_lookahead == 0` explicitly disables background pre-creation
+    // while keeping on-demand auto-creation active.
+    if (policy_peek.partition_interval.is_set &&
+        policy_peek.partition_interval.is_time_interval &&
+        policy_peek.auto_create_lookahead > 0) {
+      for (uint32_t offset = 0; offset <= policy_peek.auto_create_lookahead;
+           ++offset) {
+        if (is_stopped()) {
+          break;
+        }
+
+        auto bucket_res = ComputeLookaheadBucket(
+            now_utc, key_type, policy_peek.partition_interval, offset);
+        if (!bucket_res.ok()) {
+          ++stats.errors;
+          break;
+        }
+        const ComputedPartitionBucket bucket = std::move(bucket_res).value();
+        const std::array<std::optional<std::string_view>, 1> lo_probe = {
+            std::optional<std::string_view>{
+                bucket.bound_spec.range_lower[0].encoded_asc_key}};
+
+        // Lock-free fast check: skip immediately when a child already covers
+        // this bucket.
+        if (auto dir = catalog->GetPartitionDirectory(parent_tid);
+            dir != nullptr && dir->RouteRow(lo_probe) != 0) {
+          continue;
+        }
+
+        // Refresh live parent before picking child name & MDL targets.
+        auto fresh_parent_res = catalog->GetTableById(parent_tid);
+        if (!fresh_parent_res.ok() || fresh_parent_res.value() == nullptr) {
+          break;
+        }
+        const std::shared_ptr<const TableCatalogEntry>& fresh_parent =
+            fresh_parent_res.value();
+        if (!fresh_parent->IsPartitionedParent() ||
+            !fresh_parent->partition_policy.has_value() ||
+            !fresh_parent->partition_policy->partition_interval.is_set) {
+          break;
+        }
+
+        const std::string child_name = PickUnusedAutoPartitionName(
+            *catalog, *fresh_parent, bucket.canonical_tag);
+        const std::vector<MdlLockTarget> mdl_targets =
+            BuildAutoCreateMdlTargets(*catalog, *fresh_parent, child_name);
+
+        ScopedAutoTxnAbort auto_guard{
+            txn_mgr,
+            txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
+                           AccessMode::READ_WRITE, /*deferrable=*/false,
+                           /*session_pid=*/0)};
+        if (auto_guard.txn == nullptr) {
+          ++stats.errors;
+          break;
+        }
+
+        const Status mdl_st = AcquireCanonicalMdlTargets(
+            *lock_mgr, mdl_targets, auto_guard.txn->txn_id(),
+            /*session_pid=*/0, LockWaitPolicy::NOWAIT, /*lock_timeout_ms=*/0,
+            /*activity=*/nullptr, /*delegating_owner_id=*/0);
+        if (!mdl_st.ok()) {
+          if (mdl_st.sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
+            ++stats.partitions_skipped_locked;
+          } else {
+            ++stats.errors;
+          }
+          break;
+        }
+
+        // Re-verify parent & directory under MDL (TOCTOU guard).
+        auto ver_parent_res = catalog->GetTableById(parent_tid);
+        if (!ver_parent_res.ok() || ver_parent_res.value() == nullptr) {
+          break;
+        }
+        const std::shared_ptr<const TableCatalogEntry>& parent_ver =
+            ver_parent_res.value();
+        if (!ParentCreateMdlClosureUnchanged(*fresh_parent, *parent_ver) ||
+            !parent_ver->partition_policy.has_value() ||
+            !parent_ver->partition_policy->partition_interval.is_set) {
+          break;
+        }
+        if (auto dir_locked = catalog->GetPartitionDirectory(parent_tid);
+            dir_locked != nullptr && dir_locked->RouteRow(lo_probe) != 0) {
+          continue;
+        }
+        if (!IsRelationNameUnusedInLatest(*catalog, parent_ver->schema_name,
+                                          child_name)) {
+          continue;
+        }
+
+        auto req_res = BuildAutoPartitionCreateRequest(
+            *catalog, *parent_ver, child_name, bucket);
+        if (!req_res.ok()) {
+          ++stats.errors;
+          continue;
+        }
+
+        ExecContext bg_exec_ctx;
+        bg_exec_ctx.services.catalog = catalog;
+        bg_exec_ctx.services.columnar_manager = db_->columnar_manager();
+        bg_exec_ctx.services.vector_index_manager = db_->vector_index_manager();
+        bg_exec_ctx.services.text_index_manager = db_->text_index_manager();
+        bg_exec_ctx.services.graph_index_manager = db_->graph_index_manager();
+        bg_exec_ctx.services.spatial_index_manager =
+            db_->spatial_index_manager();
+        bg_exec_ctx.services.memory_pool = db_->memory_pool();
+        bg_exec_ctx.services.spill_engine = db_->spill_engine();
+        bg_exec_ctx.services.scheduler = db_->scheduler();
+        bg_exec_ctx.services.session_registry = db_->session_registry();
+        bg_exec_ctx.config.txn = auto_guard.txn.get();
+        bg_exec_ctx.config.spill_dir = db_->spill_dir();
+
+        const ddl::DdlContext ddl_ctx = BuildAutonomousDdlContext(
+            db_, auto_guard.txn.get(), &bg_exec_ctx, /*session_pid=*/0,
+            /*lock_timeout_ms=*/0, /*activity=*/nullptr);
+
+        auto ddl_res =
+            ddl::ExecuteCreatePartitionChildInTxn(req_res.value(), ddl_ctx);
+        if (!ddl_res.ok()) {
+          ++stats.errors;
+          LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                     "partition_lookahead_create_failed", ddl_res.status(),
+                     KV("parent", parent_ver->table_name),
+                     KV("child", child_name));
+          continue;
+        }
+
+        auto staged_child_res = catalog->GetTable(
+            parent_ver->schema_name, child_name,
+            CatalogReadContext{auto_guard.txn.get()});
+        const uint32_t created_child_tid =
+            (staged_child_res.ok() && staged_child_res.value() != nullptr)
+                ? staged_child_res.value()->table_id
+                : 0u;
+
+        const Status commit_st = txn_mgr->Commit(auto_guard.txn.get(), catalog);
+        auto_guard.txn.reset();
+        if (!commit_st.ok()) {
+          ++stats.errors;
+          LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                     "partition_lookahead_commit_failed", commit_st,
+                     KV("parent", parent_ver->table_name),
+                     KV("child", child_name));
+          continue;
+        }
+
+        if (SidecarCoordinator* sidecars = db_->sidecar_coordinator();
+            sidecars != nullptr) {
+          for (ddl::PrebuiltSidecarBackfill& pb :
+               ddl_res.value().extra_prebuilt_sidecar_backfills) {
+            sidecars->ActivatePrebuiltBackfill(pb, catalog, txn_mgr);
+          }
+        }
+
+        ++stats.partitions_precreated;
+        RSQL_LOG(AUDIT, INFO, "partition_auto_created",
+                 KV("parent_id", parent_ver->table_id),
+                 KV("parent", parent_ver->table_name),
+                 KV("child_id", created_child_tid), KV("child", child_name),
+                 KV("lower", bucket.lower_val.ToPgText()),
+                 KV("upper", bucket.upper_val.ToPgText()),
+                 KV("trigger", "lookahead"));
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 2: TTL `retention` Reclamation (`range_upper <= now() - retention`)
+    // -------------------------------------------------------------------------
+    if (policy_peek.retention.is_set &&
+        policy_peek.retention.is_time_interval && !is_stopped()) {
+      std::vector<uint32_t> expired_child_ids;
+      if (auto dir = catalog->GetPartitionDirectory(parent_tid);
+          dir != nullptr) {
+        // `range_entries()` inherently excludes any `DEFAULT` partition.
+        for (const PartitionDirectory::RangeEntry& re : dir->range_entries()) {
+          auto child_res = catalog->GetTableById(re.table_id);
+          if (!child_res.ok() || child_res.value() == nullptr ||
+              !child_res.value()->partition_bound.has_value()) {
+            continue;
+          }
+          auto exp_res = IsPartitionExpiredByRetention(
+              *child_res.value()->partition_bound, key_type,
+              policy_peek.retention, now_utc);
+          if (exp_res.ok() && exp_res.value()) {
+            expired_child_ids.push_back(re.table_id);
+          }
+        }
+      }
+
+      for (uint32_t child_tid : expired_child_ids) {
+        if (is_stopped()) {
+          break;
+        }
+
+        auto parent_now_res = catalog->GetTableById(parent_tid);
+        auto child_now_res = catalog->GetTableById(child_tid);
+        if (!parent_now_res.ok() || parent_now_res.value() == nullptr ||
+            !child_now_res.ok() || child_now_res.value() == nullptr) {
+          continue;
+        }
+        const std::shared_ptr<const TableCatalogEntry>& parent_now =
+            parent_now_res.value();
+        const std::shared_ptr<const TableCatalogEntry>& child_now =
+            child_now_res.value();
+        if (child_now->parent_table_id != parent_tid) {
+          continue;
+        }
+
+        // Guard 1: never drop a child partition referenced by an incoming FK.
+        if (!catalog->ListReferencingForeignKeys(child_tid).empty()) {
+          ++stats.partitions_skipped_fk;
+          RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 60000,
+                              "partition_ttl_skipped_referencing_fk",
+                              KV("parent_id", parent_tid),
+                              KV("parent", parent_now->table_name),
+                              KV("child_id", child_tid),
+                              KV("child", child_now->table_name));
+          continue;
+        }
+
+        // Guard 2: never drop a child partition referenced directly by a view.
+        if (!catalog->ListDependentViewsOfTable(child_tid).empty()) {
+          ++stats.partitions_skipped_views;
+          RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 60000,
+                              "partition_ttl_skipped_dependent_view",
+                              KV("parent_id", parent_tid),
+                              KV("parent", parent_now->table_name),
+                              KV("child_id", child_tid),
+                              KV("child", child_now->table_name));
+          continue;
+        }
+
+        const std::vector<SequenceCatalogEntry> owned_seqs =
+            catalog->ListOwnedSequences(child_tid);
+        const std::vector<MdlLockTarget> drop_targets =
+            BuildTtlDropMdlTargets(*parent_now, *child_now, owned_seqs);
+
+        ScopedAutoTxnAbort drop_guard{
+            txn_mgr,
+            txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
+                           AccessMode::READ_WRITE, /*deferrable=*/false,
+                           /*session_pid=*/0)};
+        if (drop_guard.txn == nullptr) {
+          ++stats.errors;
+          continue;
+        }
+
+        // Strictly non-blocking (`NOWAIT`): active SELECT/DML on the child or
+        // DDL on the parent causes an immediate skip with zero OLTP stalling.
+        const Status mdl_st = AcquireCanonicalMdlTargets(
+            *lock_mgr, drop_targets, drop_guard.txn->txn_id(),
+            /*session_pid=*/0, LockWaitPolicy::NOWAIT, /*lock_timeout_ms=*/0,
+            /*activity=*/nullptr, /*delegating_owner_id=*/0);
+        if (!mdl_st.ok()) {
+          if (mdl_st.sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
+            ++stats.partitions_skipped_locked;
+          } else {
+            ++stats.errors;
+          }
+          continue;
+        }
+
+        // Full TOCTOU re-verification under MDL.
+        auto parent_ver_res = catalog->GetTableById(parent_tid);
+        auto child_ver_res = catalog->GetTableById(child_tid);
+        if (!parent_ver_res.ok() || parent_ver_res.value() == nullptr ||
+            !child_ver_res.ok() || child_ver_res.value() == nullptr) {
+          continue;
+        }
+        const std::shared_ptr<const TableCatalogEntry>& parent_ver =
+            parent_ver_res.value();
+        const std::shared_ptr<const TableCatalogEntry>& child_ver =
+            child_ver_res.value();
+
+        if (parent_ver->schema_name != parent_now->schema_name ||
+            parent_ver->table_name != parent_now->table_name ||
+            child_ver->schema_name != child_now->schema_name ||
+            child_ver->table_name != child_now->table_name ||
+            child_ver->parent_table_id != parent_tid ||
+            !child_ver->partition_bound.has_value() ||
+            child_ver->indexes.size() != child_now->indexes.size() ||
+            child_ver->extended_stats.size() !=
+                child_now->extended_stats.size() ||
+            catalog->ListOwnedSequences(child_tid).size() !=
+                owned_seqs.size()) {
+          continue;
+        }
+
+        if (!parent_ver->partition_policy.has_value() ||
+            !parent_ver->partition_policy->retention.is_set) {
+          continue;
+        }
+
+        auto still_expired = IsPartitionExpiredByRetention(
+            *child_ver->partition_bound, key_type,
+            parent_ver->partition_policy->retention, now_utc);
+        if (!still_expired.ok() || !still_expired.value()) {
+          continue;
+        }
+
+        if (!catalog->ListReferencingForeignKeys(child_tid).empty()) {
+          ++stats.partitions_skipped_fk;
+          continue;
+        }
+        if (!catalog->ListDependentViewsOfTable(child_tid).empty()) {
+          ++stats.partitions_skipped_views;
+          continue;
+        }
+
+        // Route through `Catalog::DropTableInTxn`: stages O(1)
+        // `DeferredDropQueue` ranges, bumps ONLY `parent.topology_epoch`, and
+        // `TxnManager::Commit` automatically invokes
+        // `SidecarCoordinator::OnDdlOpsCommitted` to retire live child sidecars.
+        const Status drop_st = catalog->DropTableInTxn(
+            child_ver->schema_name, child_ver->table_name, /*if_exists=*/true,
+            drop_guard.txn.get());
+        if (!drop_st.ok()) {
+          ++stats.errors;
+          LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                     "partition_ttl_drop_failed", drop_st,
+                     KV("parent", parent_ver->table_name),
+                     KV("child", child_ver->table_name));
+          continue;
+        }
+
+        const Status commit_st = txn_mgr->Commit(drop_guard.txn.get(), catalog);
+        drop_guard.txn.reset();
+        if (!commit_st.ok()) {
+          ++stats.errors;
+          LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
+                     "partition_ttl_commit_failed", commit_st,
+                     KV("parent", parent_ver->table_name),
+                     KV("child", child_ver->table_name));
+          continue;
+        }
+
+        ++stats.partitions_dropped_ttl;
+        std::string upper_text;
+        if (!child_ver->partition_bound->range_upper.empty() &&
+            child_ver->partition_bound->range_upper[0].typed_value.has_value()) {
+          upper_text = child_ver->partition_bound->range_upper[0]
+                           .typed_value->ToPgText();
+        }
+        RSQL_LOG(AUDIT, INFO, "partition_ttl_dropped",
+                 KV("parent_id", parent_ver->table_id),
+                 KV("parent", parent_ver->table_name), KV("child_id", child_tid),
+                 KV("child", child_ver->table_name), KV("upper", upper_text));
+      }
+    }
+
+    // -------------------------------------------------------------------------
+    // Phase 3: Stage 2B `TIERED` Hot-to-Cold Sealing Hook (Reserved)
+    // -------------------------------------------------------------------------
+    // Reserved extension point for Stage 2B (`columnar_tier_after`): seals cold
+    // partitions into immutable PAX segments and increments
+    // `stats.partitions_sealed`. Intentionally a clean no-op in Stage 1C.
+  }
+
+  if (stats.partitions_precreated > 0 || stats.partitions_dropped_ttl > 0 ||
+      stats.partitions_skipped_locked > 0 || stats.partitions_skipped_fk > 0 ||
+      stats.partitions_skipped_views > 0 || stats.errors > 0) {
+    RSQL_LOG(GOVERNANCE, INFO, "partition_lifecycle_tick",
+             KV("parents_scanned", stats.parents_scanned),
+             KV("precreated", stats.partitions_precreated),
+             KV("dropped_ttl", stats.partitions_dropped_ttl),
+             KV("skipped_locked", stats.partitions_skipped_locked),
+             KV("skipped_fk", stats.partitions_skipped_fk),
+             KV("skipped_views", stats.partitions_skipped_views),
+             KV("sealed", stats.partitions_sealed),
+             KV("errors", stats.errors));
+  }
+
+  return stats;
 }
 
 }  // namespace rocksql

@@ -189,6 +189,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   constexpr uint64_t kMaxAutoAnalyzeThreshold = 100000000;
   normalized.auto_analyze_interval_ms =
       std::min(normalized.auto_analyze_interval_ms, kMaxAutoAnalyzeIntervalMs);
+  normalized.partition_maintenance_interval_ms = std::min(
+      normalized.partition_maintenance_interval_ms, kMaxAutoAnalyzeIntervalMs);
   normalized.auto_analyze_threshold = std::clamp<uint64_t>(
       normalized.auto_analyze_threshold, 1, kMaxAutoAnalyzeThreshold);
   if (!std::isfinite(normalized.auto_analyze_scale_factor) ||
@@ -595,6 +597,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       KV("olap_max_cores", concurrency_policy.olap_max_cores),
       KV("interactive_max_cores", concurrency_policy.interactive_max_cores),
       KV("auto_analyze_interval_ms", normalized.auto_analyze_interval_ms),
+      KV("partition_maintenance_interval_ms",
+         normalized.partition_maintenance_interval_ms),
       KV("health_log_interval_ms", normalized.health_log_interval_ms),
       KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
@@ -623,7 +627,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
                      "background_auto_analyze_failed", res.status());
         }
       },
-      [raw_db]() { (void)raw_db->EmitHealthSummaryNow(/*force=*/false); });
+      [raw_db]() { (void)raw_db->EmitHealthSummaryNow(/*force=*/false); },
+      [raw_db]() {
+        if (raw_db->partition_lifecycle_ != nullptr) {
+          (void)raw_db->partition_lifecycle_->RunMaintenancePass(
+              raw_db->resource_scheduler_->partition_maintenance_stop_flag());
+        }
+      });
 
   return db;
 }
@@ -954,6 +964,23 @@ Status Database::FlushSpatialIndexes() {
 Result<GcStats> Database::RunVacuum() {
   return resource_scheduler_->RunGcSerialized(
       [this]() { return RunVacuumBody("vacuum"); });
+}
+
+void Database::SetPartitionClockForTest(PartitionClockFn fn) {
+  if (partition_lifecycle_ != nullptr) {
+    partition_lifecycle_->SetClockForTest(std::move(fn));
+  }
+}
+
+Result<PartitionMaintenanceStats> Database::RunPartitionMaintenanceNow() {
+  if (partition_lifecycle_ == nullptr || resource_scheduler_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "partition lifecycle manager not initialized");
+  }
+  return resource_scheduler_->RunPartitionMaintenanceSerialized([this]() {
+    return partition_lifecycle_->RunMaintenancePass(
+        resource_scheduler_->partition_maintenance_stop_flag());
+  });
 }
 
 Result<GcStats> Database::RunGcNow() {

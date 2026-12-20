@@ -359,6 +359,14 @@ struct DbConfig {
   uint64_t analyze_sampling_threshold_bytes =
       kDefaultAnalyzeSamplingThresholdBytes;
 
+  // Background `PartitionLifecycleWorker` polling interval in milliseconds
+  // (lookahead pre-creation + TTL `retention` reclamation + future Stage 2B
+  // tiering). Defaults to `0` (disabled) in embedded `DbConfig{}` so unit
+  // tests remain deterministic (`Database::RunPartitionMaintenanceNow()` runs
+  // passes synchronously); standalone `rocksql-server` CLI defaults to `10000`
+  // ms (10 seconds).
+  uint64_t partition_maintenance_interval_ms = 0;
+
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.
   //   - `enable_runtime_filter`: session GUC default (`on`/`off`).

@@ -119,6 +119,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   cfg.rocksdb_rate_limit_bytes_per_sec = kCliDefaultRocksDbRateLimitBytesPerSec;
   cfg.temp_file_limit_bytes = kCliDefaultTempFileLimitBytes;
   cfg.auto_analyze_interval_ms = 5000;
+  cfg.partition_maintenance_interval_ms = 10000;
   cfg.unix_socket_dir = "/tmp";
   cfg.log_async = true;
   cfg.health_log_interval_ms = 60000;
@@ -408,6 +409,16 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->envname("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS")
           ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
           ->capture_default_str();
+
+  CLI::Option* opt_partition_maint_interval =
+      app.add_option("--partition-maintenance-interval-ms",
+                     cfg.partition_maintenance_interval_ms,
+                     "Background partition lifecycle maintenance polling "
+                     "interval in ms (0 disables)")
+          ->envname("ROCKSQL_PARTITION_MAINTENANCE_INTERVAL_MS")
+          ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
+          ->capture_default_str();
+  (void)opt_partition_maint_interval;
 
   CLI::Option* opt_auto_analyze_threshold =
       app.add_option("--auto-analyze-threshold", cfg.auto_analyze_threshold,

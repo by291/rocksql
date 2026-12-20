@@ -945,6 +945,19 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   });
 
   d.push_back(GucDescriptor{
+      "partition_maintenance_interval_ms",
+      GucMutability::POSTMASTER_RO,
+      nullptr,
+      [](const GucShowContext& ctx) -> std::string {
+        const uint64_t ms =
+            (ctx.db_config != nullptr)
+                ? ctx.db_config->partition_maintenance_interval_ms
+                : 0u;
+        return std::to_string(ms);
+      },
+  });
+
+  d.push_back(GucDescriptor{
       "worker_threads",
       GucMutability::POSTMASTER_RO,
       nullptr,

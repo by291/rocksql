@@ -60,6 +60,7 @@ struct ResourceSchedulerSnapshot {
   CooperativeSchedulerStats scheduler_stats;
   bool gc_thread_running = false;
   bool auto_analyze_thread_running = false;
+  bool partition_maintenance_thread_running = false;
 };
 
 class ResourceScheduler {
@@ -78,11 +79,14 @@ class ResourceScheduler {
 
   // Registers periodic maintenance callbacks and spawns `gc_thread_` (when
   // `policy_.gc_interval_ms > 0`), `auto_analyze_thread_` (when
-  // `policy_.auto_analyze_interval_ms > 0`), and `health_thread_` (when
-  // `config_.health_log_interval_ms > 0`). No-op if already started or stopped.
+  // `policy_.auto_analyze_interval_ms > 0`), `health_thread_` (when
+  // `config_.health_log_interval_ms > 0`), and `partition_maint_thread_` (when
+  // `policy_.partition_maintenance_interval_ms > 0`). No-op if already started
+  // or stopped.
   void StartMaintenance(std::function<void()> gc_tick_fn,
                         std::function<void()> auto_analyze_tick_fn,
-                        std::function<void()> health_tick_fn = {});
+                        std::function<void()> health_tick_fn = {},
+                        std::function<void()> partition_maint_tick_fn = {});
 
   // Executes `fn` serialized against periodic background GC sweeps under
   // `gc_run_mu_`.
@@ -100,6 +104,14 @@ class ResourceScheduler {
     return std::forward<Fn>(fn)();
   }
 
+  // Executes `fn` serialized against periodic background partition lifecycle
+  // passes under `partition_maint_run_mu_`.
+  template <typename Fn>
+  decltype(auto) RunPartitionMaintenanceSerialized(Fn&& fn) {
+    std::lock_guard<std::mutex> lock(partition_maint_run_mu_);
+    return std::forward<Fn>(fn)();
+  }
+
   // Synchronously triggers the registered GC callback once under `gc_run_mu_`.
   void RunGcNow();
 
@@ -107,6 +119,11 @@ class ResourceScheduler {
   // `auto_analyze_run_mu_`, dispatched onto `CooperativeScheduler` at
   // `WorkloadTier::L2_OLAP`.
   void RunAutoAnalyzeNow();
+
+  // Synchronously triggers the registered partition lifecycle callback once
+  // under `partition_maint_run_mu_`, dispatched onto `CooperativeScheduler` at
+  // `WorkloadTier::L2_OLAP`.
+  void RunPartitionMaintenanceNow();
 
   // Live-updates the shared `CooperativeScheduler` limits and stored policy
   // snapshot (used when `PgServer::Start()` applies explicit non-zero
@@ -128,6 +145,10 @@ class ResourceScheduler {
       const noexcept {
     return &auto_analyze_stop_;
   }
+  [[nodiscard]] const std::atomic<bool>* partition_maintenance_stop_flag()
+      const noexcept {
+    return &partition_maint_stop_;
+  }
 
   [[nodiscard]] ResourceSchedulerSnapshot GetSnapshot() const noexcept;
 
@@ -135,10 +156,12 @@ class ResourceScheduler {
   void GcLoop();
   void AutoAnalyzeLoop();
   void HealthLoop();
+  void PartitionMaintenanceLoop();
 
   void StopGcThread();
   void StopAutoAnalyzeThread();
   void StopHealthThread();
+  void StopPartitionMaintenanceThread();
 
   DbConfig config_;
 
@@ -179,6 +202,15 @@ class ResourceScheduler {
   bool health_stop_ = false;
   std::function<void()> health_tick_fn_;
   std::thread health_thread_;
+
+  // Background `PartitionLifecycleWorker` loop synchronization & stop flag.
+  std::mutex partition_maint_cv_mu_;
+  std::condition_variable partition_maint_cv_;
+  std::atomic<bool> partition_maint_stop_{false};
+  std::mutex partition_maint_run_mu_;
+  std::function<void()> partition_maint_tick_fn_;
+  std::thread partition_maint_thread_;
+  std::atomic<bool> partition_maint_thread_running_{false};
 };
 
 }  // namespace rocksql

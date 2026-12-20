@@ -50,6 +50,7 @@ struct ConcurrencyPolicy {
 
   uint64_t gc_interval_ms = 30'000;
   uint64_t auto_analyze_interval_ms = 0;
+  uint64_t partition_maintenance_interval_ms = 0;
 
   // Resolves baseline concurrent compute cores (`0` => `max(4, hw_threads)`).
   [[nodiscard]] static uint32_t ResolveComputeCores(
@@ -143,6 +144,8 @@ struct ConcurrencyPolicy {
 
     policy.gc_interval_ms = cfg.gc_interval_ms;
     policy.auto_analyze_interval_ms = cfg.auto_analyze_interval_ms;
+    policy.partition_maintenance_interval_ms =
+        cfg.partition_maintenance_interval_ms;
 
     return policy;
   }
