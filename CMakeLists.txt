@@ -426,6 +426,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/seq_scan.cpp
   src/execution/operators/virtual_scan.cpp
   src/execution/operators/filter.cpp
+  src/execution/operators/gapfill.cpp
   src/execution/operators/projection.cpp
   src/execution/operators/values.cpp
   src/execution/operators/append_only_write_buffer.cpp
@@ -1012,6 +1013,7 @@ if(BUILD_TESTING)
     tests/integration/columnar_stage2a_test.cpp
     tests/integration/columnar_stage2b_test.cpp
     tests/integration/columnar_stage2c_test.cpp
+    tests/integration/timeseries_stage3a_test.cpp
     tests/integration/graph_index_lifecycle_integration_test.cpp
     tests/integration/graph_sql_query_integration_test.cpp
     tests/integration/htap_columnar_benchmark_test.cpp

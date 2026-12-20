@@ -19,6 +19,7 @@
 #include <utility>
 #include <vector>
 
+#include "execution/operators/gapfill.hpp"
 #include "execution/operators/hash_agg_distinct_operators.hpp"
 #include "execution/operators/sort_topn_operators.hpp"
 #include "execution/operators/stream_agg_distinct_operators.hpp"
@@ -45,10 +46,55 @@ namespace {
 Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
                                         LowerChainContext& ctx) {
   switch (node.kind) {
-    case PhysicalPlanKind::GAPFILL:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "PhysicalGapfillOperator execution not yet wired");
+    case PhysicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const PhysicalGapfillNode&>(node);
+      if (gf.children.size() != 1 || gf.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PipelineBuilder: PhysicalGapfillNode expected 1 child");
+      }
+
+      auto child_res = BuildPipelineChain(*gf.children[0], ctx);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+
+      LoweredChain out = std::move(child_res).value();
+      out.dml_returning_state.reset();
+      out.row_count_fn = nullptr;
+      // Streaming stateful globally-ordered operator MUST run serially so a
+      // device/entity group is never split across parallel workers.
+      out.must_run_serial = true;
+
+      std::vector<LogicalType> child_types =
+          ExtractSchemaTypes(gf.children[0]->schema);
+      std::vector<LogicalType> out_types = ExtractSchemaTypes(gf.schema);
+
+      std::vector<PhysicalGapfillFillSpec> cloned_fills;
+      cloned_fills.reserve(gf.fill_specs.size());
+      for (const PhysicalGapfillFillSpec& fs : gf.fill_specs) {
+        cloned_fills.push_back(PhysicalGapfillFillSpec{
+            .func_kind = fs.func_kind,
+            .treat_null_as_missing = fs.treat_null_as_missing,
+            .input_expr = fs.input_expr ? fs.input_expr->Clone() : nullptr,
+            .return_type = fs.return_type,
+            .col_name = fs.col_name,
+        });
+      }
+
+      out.ops.push_back(std::make_unique<PhysicalGapfillOperator>(
+          gf.bucket_col_idx, gf.group_key_col_indices,
+          gf.width_expr ? gf.width_expr->Clone() : nullptr,
+          gf.start_expr ? gf.start_expr->Clone() : nullptr,
+          gf.finish_expr ? gf.finish_expr->Clone() : nullptr,
+          gf.origin_expr ? gf.origin_expr->Clone() : nullptr,
+          gf.offset_expr ? gf.offset_expr->Clone() : nullptr,
+          gf.timezone_expr ? gf.timezone_expr->Clone() : nullptr,
+          gf.start_exclusive, gf.finish_inclusive, std::move(cloned_fills),
+          std::move(child_types), std::move(out_types), ctx.exec_ctx));
+      out.op_plans.push_back(&node);
+      return out;
+    }
 
     case PhysicalPlanKind::WINDOW: {
       const auto& win = static_cast<const PhysicalWindowNode&>(node);
