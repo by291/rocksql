@@ -1022,6 +1022,12 @@ void StatsManager::OnStatsCleared(uint32_t table_id, bool reset_mutations) {
       const uint64_t total =
           slot->total_modifications.load(std::memory_order_relaxed);
       slot->analyzed_at_modifications.store(total, std::memory_order_relaxed);
+      // `TRUNCATE TABLE` swaps to a fresh empty physical storage generation;
+      // clear staging/patch counters so background flush workers never spin at
+      // 1 Hz on an empty truncated table.
+      slot->writes_since_storage_swap.store(0, std::memory_order_relaxed);
+      slot->bytes_since_storage_swap.store(0, std::memory_order_relaxed);
+      slot->first_stage_write_steady_ns.store(0, std::memory_order_relaxed);
     }
     slot->dirty_for_persist.store(false, std::memory_order_release);
   }

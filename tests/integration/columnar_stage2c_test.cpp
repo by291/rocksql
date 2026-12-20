@@ -857,6 +857,9 @@ TEST(ColumnarStage2CTest,
   ASSERT_TRUE(hook_flush.ok()) << hook_flush.status().message();
   EXPECT_TRUE(hook_flush.value().flushed);
   EXPECT_EQ(hook_flush.value().tail_deltas_replayed, 1u);
+  // Tail-delta replay must NOT double-count `writes_since_storage_swap`: only
+  // the 1 replayed tail row should remain pending in `S_stage`.
+  EXPECT_EQ(db->catalog()->GetColdPatchCounters(hook_tid).first, 1u);
 
   // Flush the replayed tail row into a 2nd `.pax` segment so compaction runs.
   db->append_only_storage()->SetPhase1CompleteHookForTest(nullptr);
@@ -864,6 +867,7 @@ TEST(ColumnarStage2CTest,
       hook_tid, /*force=*/true, /*non_blocking_mdl=*/false);
   ASSERT_TRUE(hook_flush2.ok()) << hook_flush2.status().message();
   EXPECT_TRUE(hook_flush2.value().flushed);
+  EXPECT_EQ(db->catalog()->GetColdPatchCounters(hook_tid).first, 0u);
 
   // Re-arm hook for `"compact"` to inject a concurrent Direct-to-PAX segment!
   db->append_only_storage()->SetPhase1CompleteHookForTest(
@@ -1044,7 +1048,17 @@ TEST(ColumnarStage2CTest,
     EXPECT_EQ(ExecStatus(sess.get(), "VACUUM v_ao").sql_state(),
               SqlState::WRONG_OBJECT_TYPE);
 
-    // Targeted `VACUUM ao_vac_p;` flushes BOTH child partitions to `.pax`.
+    // Unrelated `APPEND_ONLY` table with 1 staging row must NOT be flushed by
+    // targeted `VACUUM ao_vac_p;`.
+    MustExec(sess.get(), "CREATE TABLE ao_vac_other (id INT) USING pax");
+    MustExec(sess.get(), "INSERT INTO ao_vac_other VALUES (42)");
+    auto other_tbl = db->catalog()->GetTable("public", "ao_vac_other").value();
+    EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
+                  other_tbl->pax_ledger_artifact_id),
+              0u);
+
+    // Targeted `VACUUM ao_vac_p;` flushes BOTH child partitions to `.pax`
+    // without touching unrelated `ao_vac_other`.
     MustExec(sess.get(), "VACUUM ao_vac_p");
     auto c1 = db->catalog()->GetTable("public", "ao_vac_c1").value();
     auto c2 = db->catalog()->GetTable("public", "ao_vac_c2").value();
@@ -1054,10 +1068,44 @@ TEST(ColumnarStage2CTest,
     EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   c2->pax_ledger_artifact_id),
               1u);
+    EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
+                  other_tbl->pax_ledger_artifact_id),
+              0u);
     EXPECT_EQ(MustExec(sess.get(), "SELECT COUNT(*) FROM ao_vac_p")
                   .rows[0][0]
                   .GetInt8(),
               2);
+
+    // `TRUNCATE TABLE` clears `StatsManager` staging counters so background
+    // maintenance never spins at 1 Hz on an empty truncated table.
+    EXPECT_GE(db->catalog()->GetColdPatchCounters(other_tbl->table_id).first,
+              1u);
+    MustExec(sess.get(), "TRUNCATE TABLE ao_vac_other");
+    EXPECT_EQ(db->catalog()->GetColdPatchCounters(other_tbl->table_id).first,
+              0u);
+    EXPECT_EQ(db->catalog()->GetFirstStageWriteSteadyNs(other_tbl->table_id),
+              0);
+
+    // Wide-row insert hitting `stage_flush_byte_cap_` (`min(work_mem, 8 MiB)`)
+    // promotes directly to Direct-to-PAX with zero `S_stage` keys written to
+    // RocksDB `cf_data` even when row count (`200`) is far below `4,096`.
+    MustExec(sess.get(),
+             "CREATE TABLE ao_wide_promo (id INT, body TEXT) USING pax");
+    MustExec(sess.get(), "SET work_mem = '1MB'");
+    MustExec(sess.get(),
+             "INSERT INTO ao_wide_promo "
+             "SELECT i, repeat('abcdef', 1500) FROM generate_series(1, 200) AS i");
+    MustExec(sess.get(), "RESET work_mem");
+    auto wide_tbl = db->catalog()->GetTable("public", "ao_wide_promo").value();
+    EXPECT_EQ(CountKeysInTablePrefix(db.get(), wide_tbl->effective_storage_id()),
+              0u);
+    EXPECT_GE(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
+                  wide_tbl->pax_ledger_artifact_id),
+              1u);
+    EXPECT_EQ(MustExec(sess.get(), "SELECT COUNT(*) FROM ao_wide_promo")
+                  .rows[0][0]
+                  .GetInt8(),
+              200);
   }
 }
 

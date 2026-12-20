@@ -1559,12 +1559,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       stmt_touched_pks_.insert(conflict_pk_key);
       stmt_touched_pks_.insert(new_pk_key);
 
-      if (append_only_buf_ != nullptr) {
-    if (Status ao_st = append_only_buf_->Finalize(); !ao_st.ok()) {
-      return ao_st;
-    }
-  }
-  if (fk_enforcer_ != nullptr) {
+      if (fk_enforcer_ != nullptr) {
         if (!table_->foreign_keys.empty()) {
           if (Status st =
                   fk_enforcer_->RecordChildRow(table_, updated_full_row);

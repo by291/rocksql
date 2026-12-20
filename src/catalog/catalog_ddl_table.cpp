@@ -931,7 +931,11 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       updated.columnar_replica->state = ColumnarReplicaState::READY;
     } else {
       updated.columnar_replica->replica_id = 0;
-      updated.columnar_replica->state = ColumnarReplicaState::BACKFILLING;
+      updated.columnar_replica->state =
+          (old_table->EffectiveColumnarMode() ==
+           ColumnarStorageMode::APPEND_ONLY)
+              ? ColumnarReplicaState::READY
+              : ColumnarReplicaState::BACKFILLING;
     }
   }
 

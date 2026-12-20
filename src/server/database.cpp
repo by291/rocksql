@@ -205,6 +205,23 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized.partition_maintenance_interval_ms, kMaxAutoAnalyzeIntervalMs);
   normalized.append_only_maintenance_interval_ms = std::min(
       normalized.append_only_maintenance_interval_ms, kMaxAutoAnalyzeIntervalMs);
+  // Clamp `APPEND_ONLY` (`USING pax`) dual-path write, staging flush, and L2
+  // compaction knobs so embedded C++ callers cannot pass degenerate bounds.
+  normalized.pax_direct_write_min_rows = std::clamp<uint64_t>(
+      normalized.pax_direct_write_min_rows, kMinPaxDirectWriteMinRows,
+      kMaxPaxDirectWriteMinRows);
+  normalized.pax_staging_flush_rows = std::clamp<uint64_t>(
+      normalized.pax_staging_flush_rows, kMinPaxStagingFlushRows,
+      kMaxPaxStagingFlushRows);
+  normalized.pax_staging_flush_bytes = std::clamp<uint64_t>(
+      normalized.pax_staging_flush_bytes, kMinPaxStagingFlushBytes,
+      kMaxPaxStagingFlushBytes);
+  normalized.pax_staging_flush_interval_ms = std::clamp<uint64_t>(
+      normalized.pax_staging_flush_interval_ms, kMinPaxStagingFlushIntervalMs,
+      kMaxPaxStagingFlushIntervalMs);
+  normalized.pax_compaction_min_segments = std::clamp<uint64_t>(
+      normalized.pax_compaction_min_segments, kMinPaxCompactionMinSegments,
+      kMaxPaxCompactionMinSegments);
   normalized.auto_analyze_threshold = std::clamp<uint64_t>(
       normalized.auto_analyze_threshold, 1, kMaxAutoAnalyzeThreshold);
   if (!std::isfinite(normalized.auto_analyze_scale_factor) ||
@@ -1253,8 +1270,10 @@ Result<GcStats> Database::RunVacuumTable(
     }
   }
 
-  // Reclaim any newly retired `.pax` segments and `DeferredDropQueue` ranges.
-  return RunVacuum();
+  // Reclaim any newly retired `.pax` segments and `DeferredDropQueue` ranges
+  // without triggering DB-wide flushes/compactions on unrelated tables.
+  return resource_scheduler_->RunGcSerialized(
+      [this]() { return RunVacuumBody("vacuum_table"); });
 }
 
 Result<GcStats> Database::RunGcNow() {
@@ -1279,7 +1298,7 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
   if (trigger == "vacuum" && tiered_storage_ != nullptr) {
     (void)tiered_storage_->CompactAllEligibleColdPartitions(
         /*force_if_any_patch_or_stale_order=*/true,
-        /*non_blocking_mdl=*/false);
+        /*non_blocking_mdl=*/true);
   }
   if (trigger == "vacuum" && append_only_storage_ != nullptr) {
     (void)append_only_storage_->MaintainAllAppendOnlyTables(

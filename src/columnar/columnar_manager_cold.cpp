@@ -708,7 +708,23 @@ ColumnarManager::BuildColdSegmentsFromRowStore(
     }
   }
 
-  return stream_builder.FinishAll();
+  auto built_res = stream_builder.FinishAll();
+  if (!built_res.ok()) {
+    return built_res.status();
+  }
+  if (!built_res.value().empty()) {
+    if (Status sync_st = FsyncArtifactDirBestEffort(artifact_dir);
+        !sync_st.ok()) {
+      std::error_code rm_ec;
+      for (const BuiltColdSegment& seg : built_res.value()) {
+        if (!seg.full_path.empty()) {
+          fs::remove(seg.full_path, rm_ec);
+        }
+      }
+      return sync_st;
+    }
+  }
+  return built_res;
 }
 
 Result<std::vector<BuiltColdSegment>>
@@ -1043,7 +1059,23 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
     }
   }
 
-  return stream_builder.FinishAll();
+  auto built_res = stream_builder.FinishAll();
+  if (!built_res.ok()) {
+    return built_res.status();
+  }
+  if (!built_res.value().empty()) {
+    if (Status sync_st = FsyncArtifactDirBestEffort(artifact_dir);
+        !sync_st.ok()) {
+      std::error_code rm_ec;
+      for (const BuiltColdSegment& seg : built_res.value()) {
+        if (!seg.full_path.empty()) {
+          fs::remove(seg.full_path, rm_ec);
+        }
+      }
+      return sync_st;
+    }
+  }
+  return built_res;
 }
 
 Result<std::unique_ptr<AppendOnlySegmentStream>>

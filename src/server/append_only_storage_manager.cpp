@@ -5,9 +5,7 @@
 
 #include "server/append_only_storage_manager.hpp"
 
-#include <fcntl.h>
 #include <signal.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <chrono>
@@ -47,8 +45,13 @@ constexpr int kMaxAppendOnlyTransitionRetries = 3;
 constexpr size_t kTableKeyPrefixBytes = 6;
 
 // Bounded background compaction window limits (spec §3.5): avoids rewriting
-// huge cold segments on every small flush unless `force` or `stale_order`.
+// huge or already-full segments on every small flush unless `force` or
+// `stale_order`. A segment is considered "small" only when BOTH its compressed
+// on-disk size is below 64 MiB AND its row count is below half of
+// `ColdSegmentBuildOptions::target_segment_rows` (2,000,000 rows), preventing
+// infinite 1 Hz rewrites of compressible 4M-row ZSTD segments.
 constexpr uint64_t kTargetCompactedSegmentBytes = 64ULL * 1024ULL * 1024ULL;
+constexpr uint64_t kSmallSegmentMaxRows = 2'000'000ULL;
 constexpr uint64_t kMaxCompactionInputBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxCompactionInputSegments = 64u;
 
@@ -59,24 +62,6 @@ void MaybeTriggerTestCrashPoint(std::string_view point_name) noexcept {
   if (env_val != nullptr && std::string_view(env_val) == point_name) {
     (void)::raise(SIGKILL);
   }
-}
-
-Status FsyncDirectoryBestEffort(const std::string& dir_path) {
-  if (dir_path.empty()) {
-    return Status::Ok();
-  }
-  const int fd = ::open(dir_path.c_str(), O_RDONLY);
-  if (fd < 0) {
-    return Status::Ok();
-  }
-  const int rc = ::fsync(fd);
-  ::close(fd);
-  if (rc != 0) {
-    return Status::Errorf(
-        SqlState::IO_ERROR,
-        "AppendOnlyStorageManager: fsync failed on directory {}", dir_path);
-  }
-  return Status::Ok();
 }
 
 void UnlinkBuiltSegments(
@@ -332,6 +317,24 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
   });
 }
 
+[[nodiscard]] bool ColumnarReplicaOptionsEqual(
+    const TableCatalogEntry& v1, const TableCatalogEntry& v2) noexcept {
+  const bool h1 = v1.columnar_replica.has_value();
+  const bool h2 = v2.columnar_replica.has_value();
+  if (h1 != h2) {
+    return false;
+  }
+  if (!h1) {
+    return true;
+  }
+  const ColumnarReplicaSpec& s1 = *v1.columnar_replica;
+  const ColumnarReplicaSpec& s2 = *v2.columnar_replica;
+  return s1.compression == s2.compression &&
+         s1.row_group_target_rows == s2.row_group_target_rows &&
+         s1.order_by_col_ids == s2.order_by_col_ids &&
+         s1.order_by_desc == s2.order_by_desc;
+}
+
 [[nodiscard]] bool FlushPreconditionsUnchanged(
     const TableCatalogEntry& v1, const TableCatalogEntry& v2) noexcept {
   if (!v2.IsAppendOnly() || v1.schema_version != v2.schema_version ||
@@ -340,22 +343,35 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
       v1.parent_table_id != v2.parent_table_id) {
     return false;
   }
-  const bool h1 = v1.columnar_replica.has_value();
-  const bool h2 = v2.columnar_replica.has_value();
-  if (h1 != h2) {
-    return false;
-  }
-  if (h1) {
-    const ColumnarReplicaSpec& s1 = *v1.columnar_replica;
-    const ColumnarReplicaSpec& s2 = *v2.columnar_replica;
-    if (s1.compression != s2.compression ||
-        s1.row_group_target_rows != s2.row_group_target_rows ||
-        s1.order_by_col_ids != s2.order_by_col_ids ||
-        s1.order_by_desc != s2.order_by_desc) {
-      return false;
+  return ColumnarReplicaOptionsEqual(v1, v2);
+}
+
+[[nodiscard]] bool IsSmallCompactionCandidate(
+    const PaxLedgerEntry& seg) noexcept {
+  return seg.file_size_bytes < kTargetCompactedSegmentBytes &&
+         seg.row_count < kSmallSegmentMaxRows;
+}
+
+[[nodiscard]] size_t CountOverlappingKeyRangePairs(
+    std::span<const std::pair<std::string_view, std::string_view>>
+        ranges) noexcept {
+  size_t overlaps = 0;
+  for (size_t i = 0; i < ranges.size(); ++i) {
+    if (ranges[i].first.empty() || ranges[i].second.empty()) {
+      continue;
+    }
+    for (size_t j = i + 1; j < ranges.size(); ++j) {
+      if (ranges[j].first.empty() || ranges[j].second.empty()) {
+        continue;
+      }
+      const bool disjoint = (ranges[i].second < ranges[j].first) ||
+                            (ranges[j].second < ranges[i].first);
+      if (!disjoint) {
+        ++overlaps;
+      }
     }
   }
-  return true;
+  return overlaps;
 }
 
 [[nodiscard]] bool IsAnySegmentOrderStale(
@@ -413,13 +429,17 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
     return out;
   }
 
-  // Mark segments that are smaller than the target compacted segment size OR
-  // whose primary `order_by` key range overlaps another sorted segment.
+  // Mark segments that are genuinely small (`< 64 MiB` AND `< 2M` rows) OR
+  // whose primary `order_by` key range has an improvable overlap with another
+  // sorted segment (excluding pairs of already-full segments that contain only
+  // the exact same single key value, which compaction cannot separate).
   const bool has_order = tbl.columnar_replica.has_value() &&
                          !tbl.columnar_replica->order_by_col_ids.empty();
+  std::vector<bool> is_small(active_segs.size(), false);
   std::vector<bool> eligible(active_segs.size(), false);
   for (size_t i = 0; i < active_segs.size(); ++i) {
-    if (active_segs[i].file_size_bytes < kTargetCompactedSegmentBytes) {
+    if (IsSmallCompactionCandidate(active_segs[i])) {
+      is_small[i] = true;
       eligible[i] = true;
     }
   }
@@ -438,8 +458,15 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
             (active_segs[i].max_order_key < active_segs[j].min_order_key) ||
             (active_segs[j].max_order_key < active_segs[i].min_order_key);
         if (!disjoint) {
-          eligible[i] = true;
-          eligible[j] = true;
+          const bool both_full_same_singleton =
+              !is_small[i] && !is_small[j] &&
+              active_segs[i].min_order_key == active_segs[i].max_order_key &&
+              active_segs[j].min_order_key == active_segs[j].max_order_key &&
+              active_segs[i].min_order_key == active_segs[j].min_order_key;
+          if (!both_full_same_singleton) {
+            eligible[i] = true;
+            eligible[j] = true;
+          }
         }
       }
     }
@@ -677,6 +704,13 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
       s_stage_old = tbl_v1->effective_storage_id();
       artifact_id = tbl_v1->pax_ledger_artifact_id;
 
+      // Sample pre-`t0` staging counters strictly BEFORE opening `pin_txn` so
+      // if `0x01[s_stage_old]` is already empty at `t0` (e.g. concurrent swap
+      // or stale startup seed), we subtract only the pre-`t0` snapshot without
+      // erasing writes arriving after `t0` (spec §6.2(2)).
+      const auto [pre_t0_writes, pre_t0_bytes] =
+          catalog->GetColdPatchCounters(table_id);
+
       // Open `pin_txn` at `t0` so `FullHistoryTsLow() <= t0` remains pinned
       // across Phase-2 tail-delta replay.
       pin_guard.txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
@@ -691,7 +725,7 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
       t0 = pin_guard.txn->read_ts();
 
       // O(1) prefix seek check: if `0x01[s_stage_old]` has zero rows at `t0`,
-      // skip building empty segments cleanly.
+      // clear stale pre-`t0` staging counters and skip building empty segments.
       {
         const std::string old_prefix = KeyCodec::EncodeTablePrefix(s_stage_old);
         const std::string old_end = KeyCodec::PrefixUpperBound(old_prefix);
@@ -707,6 +741,10 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
           return probe->status();
         }
         if (!probe->Valid() || !probe->Key().starts_with(old_prefix)) {
+          if (pre_t0_writes > 0 || pre_t0_bytes > 0) {
+            catalog->SubtractColdPatchCounters(table_id, pre_t0_writes,
+                                               pre_t0_bytes);
+          }
           return AppendOnlyFlushResult{.flushed = false};
         }
       }
@@ -722,15 +760,6 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
         return built_res.status();
       }
       built_segments = std::move(built_res).value();
-
-      if (!built_segments.empty()) {
-        if (Status sync_st =
-                FsyncDirectoryBestEffort(col_mgr->ReplicaDirPath(artifact_id));
-            !sync_st.ok()) {
-          UnlinkBuiltSegments(built_segments);
-          return sync_st;
-        }
-      }
     }  // Release Phase-1 `SUE` MDL while keeping `pin_txn` alive!
 
     MaybeTriggerTestCrashPoint("stage_flush_phase1_before_commit");
@@ -1048,10 +1077,27 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
 
       const std::vector<PaxLedgerEntry> active_at_t0 =
           ledger->GetActiveSegments(artifact_id, t0);
+      const bool is_stale_order = IsAnySegmentOrderStale(*tbl_v1, active_at_t0);
       source_segment_ids = SelectCompactionSourceSegments(*tbl_v1, active_at_t0,
                                                           force, min_segments);
       if (source_segment_ids.empty()) {
         return AppendOnlyCompactionResult{.compacted = false};
+      }
+
+      const bool has_order = tbl_v1->columnar_replica.has_value() &&
+                             !tbl_v1->columnar_replica->order_by_col_ids.empty();
+      size_t source_overlap_pairs = 0;
+      if (has_order && !force && !is_stale_order) {
+        ankerl::unordered_dense::set<uint64_t> src_id_set(
+            source_segment_ids.begin(), source_segment_ids.end());
+        std::vector<std::pair<std::string_view, std::string_view>> src_ranges;
+        src_ranges.reserve(source_segment_ids.size());
+        for (const PaxLedgerEntry& e : active_at_t0) {
+          if (src_id_set.contains(e.segment_id)) {
+            src_ranges.emplace_back(e.min_order_key, e.max_order_key);
+          }
+        }
+        source_overlap_pairs = CountOverlappingKeyRangePairs(src_ranges);
       }
 
       ColdSegmentBuildOptions build_opts;
@@ -1065,6 +1111,30 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
         return built_res.status();
       }
       built_segments = std::move(built_res).value();
+
+      // Defense-in-depth guard against zero-progress background write
+      // amplification: when neither `force` nor `stale_order` requested a full
+      // rewrite, skip committing if compaction neither reduced segment count
+      // nor reduced `order_by` key-range overlap.
+      if (!force && !is_stale_order &&
+          built_segments.size() >= source_segment_ids.size()) {
+        bool overlap_improved = false;
+        if (has_order && source_overlap_pairs > 0) {
+          std::vector<std::pair<std::string_view, std::string_view>>
+              built_ranges;
+          built_ranges.reserve(built_segments.size());
+          for (const BuiltColdSegment& seg : built_segments) {
+            built_ranges.emplace_back(seg.meta.min_order_key,
+                                      seg.meta.max_order_key);
+          }
+          overlap_improved =
+              CountOverlappingKeyRangePairs(built_ranges) < source_overlap_pairs;
+        }
+        if (!overlap_improved) {
+          UnlinkBuiltSegments(built_segments);
+          return AppendOnlyCompactionResult{.compacted = false};
+        }
+      }
     }  // Release Phase-1 `SUE` MDL while keeping `pin_txn` alive!
 
     MaybeTriggerTestCrashPoint("compaction_phase1_before_commit");
@@ -1114,9 +1184,20 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
     const std::shared_ptr<const TableCatalogEntry>& tbl_v2 = v2_res.value();
     if (tbl_v2->schema_name != tbl_v1->schema_name ||
         tbl_v2->table_name != tbl_v1->table_name ||
-        tbl_v2->schema_version != tbl_v1->schema_version) {
+        tbl_v2->schema_version != tbl_v1->schema_version ||
+        tbl_v2->parent_table_id != tbl_v1->parent_table_id ||
+        !ColumnarReplicaOptionsEqual(*tbl_v1, *tbl_v2)) {
       UnlinkBuiltSegments(built_segments);
       continue;
+    }
+    if (parent_peek != nullptr) {
+      auto pv2_res = catalog->GetTableById(tbl_v2->parent_table_id);
+      if (!pv2_res.ok() || pv2_res.value() == nullptr ||
+          pv2_res.value()->schema_name != parent_peek->schema_name ||
+          pv2_res.value()->table_name != parent_peek->table_name) {
+        UnlinkBuiltSegments(built_segments);
+        continue;
+      }
     }
 
     // Verify every compacted source segment is still active (`retired_commit_ts

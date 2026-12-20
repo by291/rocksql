@@ -979,6 +979,18 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
 
   std::unordered_set<uint32_t> suppress_auto_analyze_tids =
       dropped_committed_table_ids;
+  // Suppress `StatsManager` mutation and staging-byte accounting on internal
+  // storage-generation-only swaps (`AppendOnlyStorageManager::FlushStagingToPax`
+  // Phase-2 tail-delta replay) so replayed rows neither double-count
+  // `writes_since_storage_swap` / `bytes_since_storage_swap` nor inflate
+  // `total_modifications` for `AUTO-ANALYZE`.
+  for (const TxnDdlJournal::TableEpochMutation& em :
+       journal.table_epoch_mutations()) {
+    if (em.storage_gen_mutated && !em.schema_mutated && !em.replica_mutated &&
+        !em.topology_mutated) {
+      suppress_auto_analyze_tids.insert(em.table_id);
+    }
+  }
   std::unordered_set<uint32_t> suppress_change_capture_tids;
   for (const auto& [tid, eff] : table_effects) {
     if (eff.clear_stats && !eff.mark_rewritten) {

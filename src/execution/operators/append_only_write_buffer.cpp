@@ -291,12 +291,15 @@ Status AppendOnlyWriteBuffer::AppendValidatedRow(
   // Buffer the validated row in memory under `OperatorMemoryPool`.
   const uint64_t est_bytes = EstimateBufferedRowBytes(user_row);
   if (!mem_tracker_.TryReserve(est_bytes)) {
-    // Under memory pressure, flush existing buffered rows to `S_stage` first
-    // so peak RAM stays bounded without aborting valid bulk inserts.
+    // Reaching `OperatorMemoryPool` capacity during `BUFFERING` (e.g., wide-row
+    // bulk `INSERT ... SELECT` / `COPY FROM` filling `work_mem` before 4,096
+    // rows): promote directly into streaming `DIRECT_PAX` (releasing buffered
+    // RAM) so bulk wide-row loads write zero payloads to `cf_data` / `cf_blob`.
     if (!buffered_rows_.empty()) {
-      if (Status st = FlushToStageIfBuffering(); !st.ok()) {
+      if (Status st = PromoteToDirectPax(); !st.ok()) {
         return st;
       }
+      return AppendValidatedRow(user_row);
     }
     mem_tracker_.Reserve(est_bytes);
   }
@@ -308,16 +311,13 @@ Status AppendOnlyWriteBuffer::AppendValidatedRow(
   buffered_rows_.push_back(std::move(copy));
   ++total_rows_;
 
-  // Crossed `pax_direct_write_min_rows`: promote buffered + future rows into
-  // streaming Direct-to-PAX.
-  if (total_rows_ >= direct_write_min_rows_) {
+  // Crossed `pax_direct_write_min_rows` or the per-buffer resident byte cap
+  // (e.g., wide-row bulk `INSERT ... SELECT` / `COPY FROM` reaching 8 MiB
+  // before 4,096 rows): promote directly into streaming Direct-to-PAX so bulk
+  // wide-row loads write zero payloads to RocksDB `cf_data` / `cf_blob`.
+  if (total_rows_ >= direct_write_min_rows_ ||
+      (stage_flush_byte_cap_ > 0 && buffered_bytes_ >= stage_flush_byte_cap_)) {
     return PromoteToDirectPax();
-  }
-
-  // Keep per-buffer resident bytes bounded for wide-row small inserts (e.g.
-  // 100 rows x 100 KB = 10 MiB) by flushing early to `S_stage`.
-  if (stage_flush_byte_cap_ > 0 && buffered_bytes_ >= stage_flush_byte_cap_) {
-    return FlushToStageIfBuffering();
   }
 
   return Status::Ok();
