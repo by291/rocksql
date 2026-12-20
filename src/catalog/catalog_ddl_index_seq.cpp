@@ -245,7 +245,15 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
   };
   new_index.predicate_sql = req.predicate_sql;
   new_index.predicate_ref_col_ids = req.predicate_ref_col_ids;
+  new_index.parent_index_id = req.parent_index_id;
   new_index.pending_commit_ts_stamp = true;
+
+  // Logical partitioned parents never own physical `cf_index` entries or
+  // sidecar artifacts (`sidecar_artifact_id = 0`). Stage only the catalog
+  // template entry so child partitions inherit/link against `index_id`.
+  if (old_table_ptr->IsPartitionedParent()) {
+    new_index.sidecar_artifact_id = 0;
+  }
 
   TableCatalogEntry updated_table = *old_table_ptr;
   updated_table.indexes.push_back(new_index);
@@ -254,11 +262,7 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
     return tbl_pb.status();
   }
 
-  // Sidecar-backed indexes (`HNSW`, `BM25`, `TRIGRAM`, and any future sidecar
-  // AM) do NOT store `cf_index` key-value entries; their persistent artifacts
-  // are pre-built off-line via their owning sidecar manager and activated on
-  // commit. Skip the synchronous B-Tree KV backfill.
-  if (new_index.IsSidecarIndex()) {
+  if (old_table_ptr->IsPartitionedParent() || new_index.IsSidecarIndex()) {
     if (Status st = txn->ApplyMetaPut(
             KeyCodec::EncodeMetaTableKey(old_table_ptr->table_id),
             std::move(tbl_pb).value());
@@ -653,6 +657,7 @@ Result<BackfillIndexReservation> CatalogStore::AllocateIndexIdForBackfill(
   };
   new_index.predicate_sql = req.predicate_sql;
   new_index.predicate_ref_col_ids = req.predicate_ref_col_ids;
+  new_index.parent_index_id = req.parent_index_id;
   new_index.pending_commit_ts_stamp = true;
 
   return BackfillIndexReservation{
@@ -789,7 +794,7 @@ Status CatalogStore::DropIndexInTxn(std::string_view schema,
 
   std::vector<std::pair<std::string, std::string>> deferred_ranges;
   std::vector<RetiredSidecarArtifact> retired_sidecars;
-  if (existed_committed) {
+  if (existed_committed && !owner->IsPartitionedParent()) {
     if (committed_sidecar_kind.has_value()) {
       if (committed_artifact_id != 0) {
         retired_sidecars.push_back(RetiredSidecarArtifact{

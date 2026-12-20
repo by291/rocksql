@@ -676,6 +676,23 @@ Status Binder::ValidateAlterPartitionedTableAction(
         return Status::Ok();
       }
 
+      case ast::AlterTableActionKind::DROP_COLUMN:
+      case ast::AlterTableActionKind::ALTER_COLUMN_TYPE: {
+        if (table.partition_spec.has_value()) {
+          for (uint32_t key_col_id : table.partition_spec->key_col_ids) {
+            const auto idx = table.FindColumnIndexById(key_col_id);
+            if (idx.has_value() && table.columns[*idx].name == action.col_name) {
+              return Status::Errorf(
+                  SqlState::FEATURE_NOT_SUPPORTED,
+                  "cannot drop or alter type of column \"{}\" used in "
+                  "partition key of \"{}\"",
+                  action.col_name, table.table_name);
+            }
+          }
+        }
+        return Status::Ok();
+      }
+
       default:
         return Status::Ok();
     }

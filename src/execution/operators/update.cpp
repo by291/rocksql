@@ -995,9 +995,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
     const bool can_use_unboxed_fast_path =
         !has_from_clause_ && !modifies_pk_ && !modifies_unique_index_ &&
         !table_->HasToastEligibleColumn() && check_constraints_.empty() &&
-        affected_generated_cols_.empty() && !any_affected_non_plain_index_ &&
-        !modifies_outgoing_fk_ && !has_incoming_fks_ &&
-        returning_state_ == nullptr;
+        !table_->IsPartitionChild() && affected_generated_cols_.empty() &&
+        !any_affected_non_plain_index_ && !modifies_outgoing_fk_ &&
+        !has_incoming_fks_ && returning_state_ == nullptr;
 
     if (can_use_unboxed_fast_path) {
       std::vector<UnifiedVectorFormat> chunk_fmts(total_cols);
@@ -1115,6 +1115,11 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
           !chk_st.ok()) {
         return chk_st;
       }
+      if (Status part_st = detail::EvaluatePartitionBoundConstraint(
+              *table_, new_row_buf, catalog_, txn_);
+          !part_st.ok()) {
+        return part_st;
+      }
 
       extract_extra_returning(r);
       if (Status st = EmitOrBufferRow(
@@ -1219,6 +1224,11 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
             exec_ctx_);
         !chk_st.ok()) {
       return chk_st;
+    }
+    if (Status part_st = detail::EvaluatePartitionBoundConstraint(
+            *table_, new_row_buf, catalog_, txn_);
+        !part_st.ok()) {
+      return part_st;
     }
 
     extract_extra_returning(r);

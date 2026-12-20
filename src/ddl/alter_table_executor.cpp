@@ -34,6 +34,7 @@
 #include "columnar/columnar_manager.hpp"
 #include "common/obs/logging.hpp"
 #include "ddl/alter_table_internal.hpp"
+#include "ddl/ddl_partition_executor.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
@@ -972,6 +973,7 @@ Status HandleSetOrResetRelOptions(
   const BoundTableStorageOptions& opts = opts_res.value();
 
   const bool touches_columnar = opts.columnar_replica.has_value() ||
+                                opts.columnar_mode.has_value() ||
                                 opts.columnar_compression.has_value() ||
                                 opts.columnar_row_group_rows.has_value();
 
@@ -1015,7 +1017,12 @@ Status HandleSetOrResetRelOptions(
   }
 
   const bool currently_enabled = cur.columnar_replica.has_value();
-  const bool target_enabled = opts.columnar_replica.value_or(currently_enabled);
+  bool target_enabled = currently_enabled;
+  if (opts.columnar_mode.has_value()) {
+    target_enabled = (*opts.columnar_mode == ColumnarStorageMode::REPLICA);
+  } else if (opts.columnar_replica.has_value()) {
+    target_enabled = *opts.columnar_replica;
+  }
 
   // Reject conflicting `SET (columnar_replica = off, columnar_compression = ...)`
   // or configuring columnar parameters on a disabled table without enabling it.
@@ -1062,6 +1069,7 @@ Status HandleSetOrResetRelOptions(
 
     const uint64_t old_rid = cur.columnar_replica->replica_id;
     TableCatalogEntry updated = cur;
+    updated.columnar_mode = ColumnarStorageMode::NONE;
     updated.columnar_replica.reset();
     updated.toast_options = target_toast;
 
@@ -1132,6 +1140,7 @@ Status HandleSetOrResetRelOptions(
   new_spec.auto_managed = false;
 
   TableCatalogEntry updated = cur;
+  updated.columnar_mode = ColumnarStorageMode::REPLICA;
   updated.columnar_replica = new_spec;
   updated.toast_options = target_toast;
 
@@ -1352,6 +1361,84 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     }
   }
   std::optional<PrebuiltSidecarBackfill> prebuilt_backfill;
+  std::vector<PrebuiltSidecarBackfill> extra_prebuilt_backfills;
+
+  auto dispatch_single_action =
+      [&](const TableCatalogEntry& target_cur, const ast::AlterTableAction& act,
+          std::string* out_name) -> Status {
+    switch (act.kind) {
+      case ast::AlterTableActionKind::RENAME_TABLE:
+        return HandleRenameTable(target_cur, act, catalog, txn, &effective_ctx,
+                                 out_name);
+
+      case ast::AlterTableActionKind::RENAME_COLUMN:
+        return HandleRenameColumn(target_cur, act, catalog, txn,
+                                  &effective_ctx);
+
+      case ast::AlterTableActionKind::SET_DEFAULT:
+      case ast::AlterTableActionKind::DROP_DEFAULT:
+        return HandleSetOrDropDefault(target_cur, act, catalog, txn,
+                                      &effective_ctx);
+
+      case ast::AlterTableActionKind::DROP_EXPRESSION:
+        return HandleDropExpression(target_cur, act, catalog, txn);
+
+      case ast::AlterTableActionKind::SET_NOT_NULL:
+      case ast::AlterTableActionKind::DROP_NOT_NULL:
+        return HandleSetOrDropNotNull(target_cur, act, catalog, txn,
+                                      &effective_ctx);
+
+      case ast::AlterTableActionKind::ADD_CHECK:
+        return HandleAddCheck(target_cur, act, catalog, txn, &effective_ctx);
+
+      case ast::AlterTableActionKind::ADD_UNIQUE:
+        return HandleAddUnique(target_cur, act, catalog, txn, &effective_ctx);
+
+      case ast::AlterTableActionKind::ADD_FOREIGN_KEY:
+        return HandleAddForeignKey(target_cur, act, catalog, txn,
+                                   &effective_ctx);
+
+      case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
+        return HandleAddPrimaryKey(target_cur, act, catalog, txn,
+                                   &effective_ctx, &stats);
+
+      case ast::AlterTableActionKind::DROP_CONSTRAINT:
+        return HandleDropConstraint(target_cur, act, catalog, txn,
+                                    &effective_ctx, &stats);
+
+      case ast::AlterTableActionKind::ADD_COLUMN:
+        return HandleAddColumn(target_cur, act, catalog, txn, &effective_ctx,
+                               &stats);
+
+      case ast::AlterTableActionKind::DROP_COLUMN:
+        return HandleDropColumn(target_cur, act, catalog, txn, &effective_ctx,
+                                &stats);
+
+      case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
+        return HandleAlterColumnType(target_cur, act, catalog, txn,
+                                     &effective_ctx, &stats);
+
+      case ast::AlterTableActionKind::SET_RELOPTIONS:
+      case ast::AlterTableActionKind::RESET_RELOPTIONS:
+        if (target_cur.IsPartitionedParent()) {
+          return ExecuteAlterParentRelOptionsInTxn(
+              target_cur, act, ctx, pure_reloptions_stmt,
+              &extra_prebuilt_backfills);
+        }
+        return HandleSetOrResetRelOptions(target_cur, act, ctx,
+                                          pure_reloptions_stmt, catalog, txn,
+                                          &effective_ctx, &prebuilt_backfill);
+
+      case ast::AlterTableActionKind::ATTACH_PARTITION:
+        return ExecuteAttachPartitionInTxn(target_cur, act, ctx,
+                                           &extra_prebuilt_backfills);
+
+      case ast::AlterTableActionKind::DETACH_PARTITION:
+        return ExecuteDetachPartitionInTxn(target_cur, act, ctx);
+    }
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "unknown AlterTableActionKind");
+  };
 
   for (const ast::AlterTableAction& act : stmt.actions) {
     if (Status st = effective_ctx.CheckCancelled(); !st.ok()) {
@@ -1367,85 +1454,142 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     }
     const TableCatalogEntry& cur = *cur_res.value();
 
-    Status act_st = Status::Ok();
-    switch (act.kind) {
-      case ast::AlterTableActionKind::RENAME_TABLE:
-        act_st = HandleRenameTable(cur, act, catalog, txn, &effective_ctx,
-                                   &current_table_name);
-        break;
-
-      case ast::AlterTableActionKind::RENAME_COLUMN:
-        act_st = HandleRenameColumn(cur, act, catalog, txn, &effective_ctx);
-        break;
-
-      case ast::AlterTableActionKind::SET_DEFAULT:
-      case ast::AlterTableActionKind::DROP_DEFAULT:
-        act_st = HandleSetOrDropDefault(cur, act, catalog, txn, &effective_ctx);
-        break;
-
-      case ast::AlterTableActionKind::DROP_EXPRESSION:
-        act_st = HandleDropExpression(cur, act, catalog, txn);
-        break;
-
-      case ast::AlterTableActionKind::SET_NOT_NULL:
-      case ast::AlterTableActionKind::DROP_NOT_NULL:
-        act_st = HandleSetOrDropNotNull(cur, act, catalog, txn, &effective_ctx);
-        break;
-
-      case ast::AlterTableActionKind::ADD_CHECK:
-        act_st = HandleAddCheck(cur, act, catalog, txn, &effective_ctx);
-        break;
-
-      case ast::AlterTableActionKind::ADD_UNIQUE:
-        act_st = HandleAddUnique(cur, act, catalog, txn, &effective_ctx);
-        break;
-
-      case ast::AlterTableActionKind::ADD_FOREIGN_KEY:
-        act_st = HandleAddForeignKey(cur, act, catalog, txn, &effective_ctx);
-        break;
-
-      case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
-        act_st =
-            HandleAddPrimaryKey(cur, act, catalog, txn, &effective_ctx, &stats);
-        break;
-
-      case ast::AlterTableActionKind::DROP_CONSTRAINT:
-        act_st = HandleDropConstraint(cur, act, catalog, txn, &effective_ctx,
-                                      &stats);
-        break;
-
-      case ast::AlterTableActionKind::ADD_COLUMN:
-        act_st =
-            HandleAddColumn(cur, act, catalog, txn, &effective_ctx, &stats);
-        break;
-
-      case ast::AlterTableActionKind::DROP_COLUMN:
-        act_st =
-            HandleDropColumn(cur, act, catalog, txn, &effective_ctx, &stats);
-        break;
-
-      case ast::AlterTableActionKind::ALTER_COLUMN_TYPE:
-        act_st = HandleAlterColumnType(cur, act, catalog, txn, &effective_ctx,
-                                       &stats);
-        break;
-
-      case ast::AlterTableActionKind::SET_RELOPTIONS:
-      case ast::AlterTableActionKind::RESET_RELOPTIONS:
-        act_st = HandleSetOrResetRelOptions(cur, act, ctx, pure_reloptions_stmt,
-                                            catalog, txn, &effective_ctx,
-                                            &prebuilt_backfill);
-        break;
-
-      case ast::AlterTableActionKind::ATTACH_PARTITION:
-      case ast::AlterTableActionKind::DETACH_PARTITION:
-        act_st = Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "ALTER TABLE ATTACH/DETACH PARTITION is not implemented yet");
-        break;
+    if (Status guard_st =
+            Binder::ValidateAlterPartitionedTableAction(cur, act, cat_view);
+        !guard_st.ok()) {
+      return guard_st;
     }
 
+    // Snapshot pre-action parent indexes/checks/FKs when cascading schema DDL
+    // to child partitions so newly added constraints can be marked
+    // `is_inherited = true` and linked unique indexes (`parent_index_id`) can
+    // be matched cleanly on both `ADD UNIQUE` and `DROP CONSTRAINT`.
+    const bool cascade_to_children =
+        cur.IsPartitionedParent() &&
+        act.kind != ast::AlterTableActionKind::RENAME_TABLE &&
+        act.kind != ast::AlterTableActionKind::SET_RELOPTIONS &&
+        act.kind != ast::AlterTableActionKind::RESET_RELOPTIONS &&
+        act.kind != ast::AlterTableActionKind::ATTACH_PARTITION &&
+        act.kind != ast::AlterTableActionKind::DETACH_PARTITION;
+
+    uint32_t dropped_parent_unique_idx_id = 0;
+    size_t pre_parent_indexes = cur.indexes.size();
+    size_t pre_parent_checks = cur.check_constraints.size();
+    size_t pre_parent_fks = cur.foreign_keys.size();
+    if (cascade_to_children &&
+        act.kind == ast::AlterTableActionKind::DROP_CONSTRAINT) {
+      for (const IndexCatalogEntry& pidx : cur.indexes) {
+        if (pidx.is_constraint && pidx.index_name == act.constraint_name) {
+          dropped_parent_unique_idx_id = pidx.index_id;
+          break;
+        }
+      }
+    }
+
+    Status act_st = dispatch_single_action(cur, act, &current_table_name);
     if (!act_st.ok()) {
       return act_st;
+    }
+
+    if (cascade_to_children) {
+      auto after_parent_res = cat_view.GetTableById(target_tid);
+      if (!after_parent_res.ok()) {
+        return after_parent_res.status();
+      }
+      const TableCatalogEntry& after_parent = *after_parent_res.value();
+
+      uint32_t new_parent_unique_idx_id = 0;
+      if (act.kind == ast::AlterTableActionKind::ADD_UNIQUE &&
+          after_parent.indexes.size() > pre_parent_indexes) {
+        new_parent_unique_idx_id = after_parent.indexes.back().index_id;
+      }
+
+      for (uint32_t cid : cat_view.GetChildPartitionIds(target_tid)) {
+        auto child_res = cat_view.GetTableById(cid);
+        if (!child_res.ok()) {
+          return child_res.status();
+        }
+        const TableCatalogEntry& child_cur = *child_res.value();
+        const size_t pre_c_checks = child_cur.check_constraints.size();
+        const size_t pre_c_fks = child_cur.foreign_keys.size();
+        const size_t pre_c_idxs = child_cur.indexes.size();
+
+        // Build child-adapted action when `DROP CONSTRAINT` targets a linked
+        // unique index whose auto-generated child name differs from parent's,
+        // or when `ADD UNIQUE` has an explicit parent name that collides in
+        // the schema index namespace.
+        ast::AlterTableAction child_act_copy;
+        const ast::AlterTableAction* child_act_ptr = &act;
+        if (act.kind == ast::AlterTableActionKind::DROP_CONSTRAINT &&
+            dropped_parent_unique_idx_id != 0) {
+          child_act_copy.kind = act.kind;
+          child_act_copy.if_exists = act.if_exists;
+          child_act_copy.cascade = act.cascade;
+          child_act_copy.constraint_name = act.constraint_name;
+          for (const IndexCatalogEntry& cidx : child_cur.indexes) {
+            if (cidx.parent_index_id == dropped_parent_unique_idx_id) {
+              child_act_copy.constraint_name = cidx.index_name;
+              break;
+            }
+          }
+          child_act_ptr = &child_act_copy;
+        } else if (act.kind == ast::AlterTableActionKind::ADD_UNIQUE) {
+          child_act_copy.kind = act.kind;
+          child_act_copy.unique_spec = act.unique_spec;
+          if (!child_act_copy.unique_spec.name.empty()) {
+            child_act_copy.unique_spec.name =
+                child_cur.table_name + "_" + child_act_copy.unique_spec.name;
+          }
+          child_act_ptr = &child_act_copy;
+        }
+
+        std::string unused_child_name = child_cur.table_name;
+        Status child_st =
+            dispatch_single_action(child_cur, *child_act_ptr, &unused_child_name);
+        if (!child_st.ok()) {
+          return child_st;
+        }
+
+        // Mark cascaded `CHECK`/`FK` as `is_inherited = true` and link newly
+        // created child `UNIQUE` constraint index to `new_parent_unique_idx_id`.
+        const bool mark_check =
+            (act.kind == ast::AlterTableActionKind::ADD_CHECK &&
+             after_parent.check_constraints.size() > pre_parent_checks);
+        const bool mark_fk =
+            (act.kind == ast::AlterTableActionKind::ADD_FOREIGN_KEY &&
+             after_parent.foreign_keys.size() > pre_parent_fks);
+        const bool link_uq = (new_parent_unique_idx_id != 0);
+        if (mark_check || mark_fk || link_uq) {
+          auto post_c = cat_view.GetTableById(cid);
+          if (!post_c.ok()) {
+            return post_c.status();
+          }
+          TableCatalogEntry patched = *post_c.value();
+          bool dirty = false;
+          if (mark_check && patched.check_constraints.size() > pre_c_checks) {
+            patched.check_constraints.back().is_inherited = true;
+            dirty = true;
+          }
+          if (mark_fk && patched.foreign_keys.size() > pre_c_fks) {
+            patched.foreign_keys.back().is_inherited = true;
+            dirty = true;
+          }
+          if (link_uq && patched.indexes.size() > pre_c_idxs) {
+            patched.indexes.back().parent_index_id = new_parent_unique_idx_id;
+            dirty = true;
+          }
+          if (dirty) {
+            if (Status st = catalog->StageTableMutationInTxn(
+                    txn,
+                    std::make_shared<const TableCatalogEntry>(
+                        std::move(patched)),
+                    TableOverlayMutationFlags{});
+                !st.ok()) {
+              return st;
+            }
+          }
+        }
+      }
     }
   }
 
@@ -1465,6 +1609,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
   DdlResult res;
   res.command_tag = "ALTER TABLE";
   res.prebuilt_sidecar_backfill = std::move(prebuilt_backfill);
+  res.extra_prebuilt_sidecar_backfills = std::move(extra_prebuilt_backfills);
   return res;
 }
 

@@ -218,10 +218,17 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
   // Activate any prebuilt online sidecar backfill (PAX columnar replica, HNSW
   // vector index, or BM25/trigram text index) strictly AFTER the DDL
   // transaction committed and released the commit leader lock.
-  if (ddl_res.prebuilt_sidecar_backfill.has_value() && db_ != nullptr &&
-      db_->sidecar_coordinator() != nullptr) {
-    db_->sidecar_coordinator()->ActivatePrebuiltBackfill(
-        *ddl_res.prebuilt_sidecar_backfill, db_->catalog(), db_->txn_manager());
+  if (db_ != nullptr && db_->sidecar_coordinator() != nullptr) {
+    if (ddl_res.prebuilt_sidecar_backfill.has_value()) {
+      db_->sidecar_coordinator()->ActivatePrebuiltBackfill(
+          *ddl_res.prebuilt_sidecar_backfill, db_->catalog(),
+          db_->txn_manager());
+    }
+    for (ddl::PrebuiltSidecarBackfill& extra :
+         ddl_res.extra_prebuilt_sidecar_backfills) {
+      db_->sidecar_coordinator()->ActivatePrebuiltBackfill(
+          extra, db_->catalog(), db_->txn_manager());
+    }
   }
 
   return WrapDdlResult(std::move(ddl_res));

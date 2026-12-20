@@ -34,6 +34,7 @@
 #include "common/base/status.hpp"
 #include "common/types/value.hpp"
 #include "ddl/alter_table_executor.hpp"
+#include "ddl/ddl_partition_executor.hpp"
 #include "ddl/index_backfill.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
@@ -340,6 +341,20 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     }
     const auto& create =
         static_cast<const BoundCreateTable&>(*bound_res.value());
+    if (create.request.parent_table_id != 0) {
+      auto part_res = ExecuteCreatePartitionChildInTxn(create.request, ctx);
+      if (!part_res.ok()) {
+        return part_res.status();
+      }
+      RSQL_LOG(AUDIT, INFO, "ddl_create_partition", KV("conn_id", ctx.conn_id),
+               KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+               KV("schema", create.request.schema_name),
+               KV("table", create.request.table_name),
+               KV("parent_id", create.request.parent_table_id),
+               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      return part_res;
+    }
+
     auto tbl_res = catalog->CreateTableInTxn(create.request, txn);
     if (!tbl_res.ok()) {
       return tbl_res.status();
@@ -363,6 +378,29 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return bound_res.status();
     }
     auto& create_idx = static_cast<BoundCreateIndex&>(*bound_res.value());
+
+    // Cascading `CREATE INDEX ON partitioned_parent`: stage a zero-storage
+    // logical template on the parent and create+backfill linked child indexes
+    // across all existing partitions atomically.
+    if (auto target_tbl_res = cat_view.ResolveTable(
+            create_idx.request.schema_name, create_idx.request.table_name);
+        target_tbl_res.ok() && target_tbl_res.value() != nullptr &&
+        target_tbl_res.value()->IsPartitionedParent()) {
+      auto part_idx_res = ExecuteCreateIndexOnPartitionedParentInTxn(
+          create_idx.request, *target_tbl_res.value(), ctx);
+      if (!part_idx_res.ok()) {
+        return part_idx_res.status();
+      }
+      RSQL_LOG(AUDIT, INFO, "ddl_create_partitioned_index",
+               KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
+               KV("in_txn", ctx.in_explicit_txn),
+               KV("schema", create_idx.request.schema_name),
+               KV("index", create_idx.request.index_name),
+               KV("table", create_idx.request.table_name),
+               KV("unique", create_idx.request.is_unique),
+               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      return part_idx_res;
+    }
 
     // Online non-blocking `CREATE INDEX ... USING hnsw | bm25 | trigram`
     // lifecycle (autocommit only under `SHARE_UPDATE_EXCLUSIVE`).
@@ -1354,6 +1392,19 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return t_res.status();
       }
       if (drop_tids.insert(t_res.value()->table_id).second) {
+        // When dropping a partitioned parent, expand and drop every attached
+        // child partition BEFORE dropping the parent itself so child deferred
+        // drops, sidecar detachments, and view/FK audits all execute cleanly.
+        if (t_res.value()->IsPartitionedParent()) {
+          for (uint32_t cid :
+               cat_view.GetChildPartitionIds(t_res.value()->table_id)) {
+            auto c_res = cat_view.GetTableById(cid);
+            if (c_res.ok() && c_res.value() != nullptr &&
+                drop_tids.insert(cid).second) {
+              drop_tables.push_back(c_res.value());
+            }
+          }
+        }
         drop_tables.push_back(t_res.value());
       }
     }
@@ -1536,6 +1587,30 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
     }
 
+    // Cascading `DROP INDEX` on a partitioned parent: drop all linked child
+    // indexes (`parent_index_id == parent_idx.index_id`) before removing the
+    // logical parent index.
+    if (auto idx_res =
+            cat_view.GetIndex(drop_idx.schema_name, drop_idx.index_name);
+        idx_res.ok()) {
+      if (auto owner_res = cat_view.GetTableById(idx_res.value().table_id);
+          owner_res.ok() && owner_res.value() != nullptr &&
+          owner_res.value()->IsPartitionedParent()) {
+        if (Status st = ExecuteDropIndexOnPartitionedParentInTxn(
+                idx_res.value(), *owner_res.value(), ctx);
+            !st.ok()) {
+          return st;
+        }
+        RSQL_LOG(AUDIT, INFO, "ddl_drop_partitioned_index",
+                 KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
+                 KV("in_txn", ctx.in_explicit_txn),
+                 KV("schema", drop_idx.schema_name),
+                 KV("index", drop_idx.index_name),
+                 KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+        return DdlResult{.command_tag = "DROP INDEX"};
+      }
+    }
+
     if (Status st = catalog->DropIndexInTxn(
             drop_idx.schema_name, drop_idx.index_name, drop_idx.if_exists, txn);
         !st.ok()) {
@@ -1571,6 +1646,20 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
       if (target_set.insert(t_res.value()->table_id).second) {
         target_order.push_back(t_res.value()->table_id);
+      }
+    }
+
+    // Expand partitioned parents to all their concrete child partitions.
+    for (size_t qi = 0; qi < target_order.size(); ++qi) {
+      auto t_res = cat_view.GetTableById(target_order[qi]);
+      if (t_res.ok() && t_res.value() != nullptr &&
+          t_res.value()->IsPartitionedParent()) {
+        for (uint32_t cid :
+             cat_view.GetChildPartitionIds(t_res.value()->table_id)) {
+          if (target_set.insert(cid).second) {
+            target_order.push_back(cid);
+          }
+        }
       }
     }
 
@@ -1639,8 +1728,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
 
       truncated_names.push_back(tbl.schema_name + "." + tbl.table_name);
-      if (Status st = catalog->TruncateTableInTxn(tid, txn); !st.ok()) {
-        return st;
+      // Logical partitioned parents hold zero physical data (their concrete
+      // children were expanded into `target_order` above), so skip swapping a
+      // physical `storage_id` on the parent while still restarting any parent-
+      // owned `IDENTITY`/`SERIAL` sequences below.
+      if (!tbl.IsPartitionedParent()) {
+        if (Status st = catalog->TruncateTableInTxn(tid, txn); !st.ok()) {
+          return st;
+        }
       }
 
       if (trunc.restart_identity) {

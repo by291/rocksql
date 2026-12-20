@@ -516,6 +516,12 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
                                     "cannot copy to non-table relation \"{}\"",
                                     stmt.table_name));
   }
+  if (rel.table->IsPartitionedParent()) {
+    return fail_open(Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "querying or modifying partitioned parent table directly is not yet "
+        "implemented (Stage 1B)"));
+  }
   impl->table = rel.table;
 
   // Acquire post-bind `SHARE` MDL on any `DEFAULT`/`IDENTITY` sequences.
@@ -1406,6 +1412,14 @@ Result<std::unique_ptr<CopyOutSession>> CopyOutSession::Open(
         return fail_early(Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
                                          "cannot copy from sequence \"{}\"",
                                          stmt.table_name));
+      }
+      if (rel.value().kind == ResolvedRelationKind::TABLE &&
+          rel.value().table != nullptr &&
+          rel.value().table->IsPartitionedParent()) {
+        return fail_early(Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "querying or modifying partitioned parent table directly is not "
+            "yet implemented (Stage 1B)"));
       }
     }
     synthesized = BuildSelectForTableCopy(stmt);

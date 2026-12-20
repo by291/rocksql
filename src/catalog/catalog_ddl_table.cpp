@@ -79,11 +79,19 @@ namespace {
   entry.table_name = req.table_name;
   entry.schema_version = 1;
   entry.toast_options = req.toast_options;
+  entry.is_partitioned = req.is_partitioned;
+  entry.parent_table_id = req.parent_table_id;
+  entry.partition_spec = req.partition_spec;
+  entry.partition_bound = req.partition_bound;
+  entry.partition_policy = req.partition_policy;
+  entry.columnar_mode = req.columnar_mode;
+  entry.storage_tier = req.storage_tier;
   entry.columns.reserve(req.columns.size() +
                         (req.pk_column_names.empty() ? 1u : 0u));
 
   ankerl::unordered_dense::map<std::string_view, uint32_t> col_index_by_name;
   col_index_by_name.reserve(req.columns.size());
+  uint32_t max_col_id_plus_1 = 0;
 
   for (size_t i = 0; i < req.columns.size(); ++i) {
     const ColumnDef& src = req.columns[i];
@@ -103,8 +111,13 @@ namespace {
     }
 
     const uint32_t col_idx = static_cast<uint32_t>(i);
+    const uint32_t assigned_col_id =
+        req.preserve_column_ids ? src.col_id : col_idx;
+    if (assigned_col_id + 1u > max_col_id_plus_1) {
+      max_col_id_plus_1 = assigned_col_id + 1u;
+    }
     ColumnDef col_def{
-        col_idx,
+        assigned_col_id,
         src.name,
         src.type,
         src.nullable,
@@ -129,7 +142,15 @@ namespace {
 
   if (req.pk_column_names.empty()) {
     const uint32_t rowid_idx = static_cast<uint32_t>(entry.columns.size());
-    entry.columns.emplace_back(rowid_idx, CatalogStore::kHiddenRowIdColumnName,
+    const uint32_t rowid_col_id =
+        req.preserve_column_ids
+            ? std::max(req.initial_next_col_id, max_col_id_plus_1)
+            : rowid_idx;
+    if (rowid_col_id + 1u > max_col_id_plus_1) {
+      max_col_id_plus_1 = rowid_col_id + 1u;
+    }
+    entry.columns.emplace_back(rowid_col_id,
+                               CatalogStore::kHiddenRowIdColumnName,
                                LogicalType{TypeId::INT8},
                                /*nullable=*/false);
     entry.has_hidden_rowid = true;
@@ -160,7 +181,10 @@ namespace {
     }
   }
 
-  entry.next_col_id = static_cast<uint32_t>(entry.columns.size());
+  entry.next_col_id =
+      req.preserve_column_ids
+          ? std::max(req.initial_next_col_id, max_col_id_plus_1)
+          : static_cast<uint32_t>(entry.columns.size());
   entry.next_fk_id = 1;
 
   if (!req.check_constraints.empty()) {
@@ -263,18 +287,32 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
   }
   new_entry.table_id = tid_res.value();
 
+  // Logical partitioned parents (`is_partitioned == true`) never own physical
+  // row-store or columnar-replica storage: retain `columnar_replica` as a pure
+  // template (`replica_id = 0`) without allocating a replica ID or emitting a
+  // `SidecarDdlOp`.
   uint64_t allocated_columnar_rid = 0;
   if (req.columnar_replica.has_value()) {
-    auto rid_res = AllocateColumnarReplicaId();
-    if (!rid_res.ok()) {
-      return rid_res.status();
-    }
-    allocated_columnar_rid = rid_res.value();
     ColumnarReplicaSpec spec = *req.columnar_replica;
-    spec.replica_id = allocated_columnar_rid;
-    spec.state = ColumnarReplicaState::READY;
-    spec.auto_managed = false;
-    new_entry.columnar_replica = spec;
+    if (req.is_partitioned) {
+      spec.replica_id = 0;
+      spec.state = ColumnarReplicaState::READY;
+      spec.auto_managed = false;
+      new_entry.columnar_replica = spec;
+    } else {
+      auto rid_res = AllocateColumnarReplicaId();
+      if (!rid_res.ok()) {
+        return rid_res.status();
+      }
+      allocated_columnar_rid = rid_res.value();
+      spec.replica_id = allocated_columnar_rid;
+      spec.state = ColumnarReplicaState::READY;
+      spec.auto_managed = false;
+      new_entry.columnar_replica = spec;
+    }
+    if (new_entry.columnar_mode == ColumnarStorageMode::NONE) {
+      new_entry.columnar_mode = ColumnarStorageMode::REPLICA;
+    }
   }
 
   // 1. Materialize inline/table `UNIQUE` constraint indexes.
@@ -486,6 +524,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
     fk_def.ref_col_ids = std::move(ref_col_ids);
     fk_def.on_delete = fk_spec.on_delete;
     fk_def.on_update = fk_spec.on_update;
+    fk_def.is_inherited = fk_spec.is_inherited;
     new_entry.foreign_keys.push_back(std::move(fk_def));
   }
 
@@ -533,6 +572,13 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
     txn->ddl_journal().RecordSeqRuntime(
         owned_sequences[i].seq_id, owned_sequences[i].start_value,
         /*is_called=*/false, /*is_reset=*/false);
+  }
+
+  if (new_entry.IsPartitionChild()) {
+    txn->ddl_journal().RecordTableEpochMutation(
+        new_entry.parent_table_id, /*schema_mutated=*/false,
+        /*replica_mutated=*/false, /*topology_mutated=*/true,
+        /*storage_gen_mutated=*/false);
   }
 
   return std::make_shared<const TableCatalogEntry>(std::move(new_entry));
@@ -621,7 +667,8 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   std::vector<RetiredSidecarArtifact> retired_sidecars;
   std::array<bool, kSidecarKindCount> had_deferred_sidecar_ids{};
   if (const auto cit = committed->tables_by_id.find(tid);
-      cit != committed->tables_by_id.end() && cit->second != nullptr) {
+      cit != committed->tables_by_id.end() && cit->second != nullptr &&
+      !cit->second->IsPartitionedParent()) {
     dropped_committed_tid = tid;
     committed_sid = cit->second->effective_storage_id();
     if (Status st = AppendTableAndIndexDeleteRanges(
@@ -661,18 +708,28 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
     }
   }
 
-  // Record data-prefix filter (for ALL dropped tables, both same-txn created
-  // and pre-existing committed, across both active and committed physical
-  // storage generations) and deferred physical drop (for committed).
-  const uint32_t target_sid = target->effective_storage_id();
-  txn->ddl_journal().RecordDroppedTableDataPrefix(target_sid);
-  if (committed_sid != 0 && committed_sid != target_sid) {
-    txn->ddl_journal().RecordDroppedTableDataPrefix(committed_sid);
+  // Record data-prefix filter (for concrete tables only — logical partitioned
+  // parents hold zero physical row/index data).
+  if (!target->IsPartitionedParent()) {
+    const uint32_t target_sid = target->effective_storage_id();
+    txn->ddl_journal().RecordDroppedTableDataPrefix(target_sid);
+    if (committed_sid != 0 && committed_sid != target_sid) {
+      txn->ddl_journal().RecordDroppedTableDataPrefix(committed_sid);
+    }
+    if (dropped_committed_tid != 0) {
+      txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
+                                            dropped_committed_tid,
+                                            std::move(retired_sidecars));
+    }
   }
-  if (dropped_committed_tid != 0) {
-    txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
-                                          dropped_committed_tid,
-                                          std::move(retired_sidecars));
+
+  // Dropping a concrete child partition directly bumps ONLY the parent's
+  // `topology_epoch` (never `schema_epoch`).
+  if (target->IsPartitionChild()) {
+    txn->ddl_journal().RecordTableEpochMutation(
+        target->parent_table_id, /*schema_mutated=*/false,
+        /*replica_mutated=*/false, /*topology_mutated=*/true,
+        /*storage_gen_mutated=*/false);
   }
 
   // Record post-commit replica detachment when either the active staged entry

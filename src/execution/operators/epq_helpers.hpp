@@ -98,6 +98,15 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
     std::span<const LogicalType> user_schema_types,
     std::span<const Value> row_vals, const ExecContext* exec_ctx);
 
+// Enforces the declarative partition bound on direct writes to a child
+// partition (`table.IsPartitionChild()`), returning SQLSTATE `23514`
+// (`CHECK_VIOLATION`) if the row does not match `table.partition_bound` (or
+// for a `DEFAULT` partition, if any non-default sibling partition matches it).
+// Returns `Status::Ok()` immediately for non-partitioned tables.
+[[nodiscard]] Status EvaluatePartitionBoundConstraint(
+    const TableCatalogEntry& table, std::span<const Value> row_vals,
+    Catalog* catalog, Transaction* txn);
+
 // Evaluates all `GENERATED ALWAYS AS (<expr>) STORED` columns in `gen_cols`
 // against `row_vals[0 .. user_cols - 1]`, writing each computed value into
 // `(*row_vals)[gc.col_idx]` strictly before `NOT NULL`, `CHECK`, PK/index

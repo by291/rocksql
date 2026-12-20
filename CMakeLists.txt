@@ -587,6 +587,7 @@ add_library(rocksql_server STATIC
   # ddl
   src/ddl/alter_table_columns.cpp
   src/ddl/alter_table_executor.cpp
+  src/ddl/ddl_partition_executor.cpp
   src/ddl/alter_table_helpers.cpp
   src/ddl/alter_table_rewrite.cpp
   src/ddl/index_backfill.cpp
@@ -905,6 +906,7 @@ if(BUILD_TESTING)
   # Tier 1b: Consolidated Embedded Integration Tests (`rocksql_integration_tests`)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_integration_tests
+    tests/integration/partition_ddl_test.cpp
     tests/unit/test_env_init.cpp
     tests/integration/embedded_core_test.cpp
     tests/integration/dml_index_test.cpp

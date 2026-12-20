@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "catalog/partition_directory.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/inline_index_eval.hpp"
@@ -491,6 +492,79 @@ Status EvaluateCheckConstraints(
     }
   }
 
+  return Status::Ok();
+}
+
+Status EvaluatePartitionBoundConstraint(const TableCatalogEntry& table,
+                                        std::span<const Value> row_vals,
+                                        Catalog* catalog, Transaction* txn) {
+  if (!table.IsPartitionChild() || !table.partition_bound.has_value()) {
+    return Status::Ok();
+  }
+
+  const size_t arity = table.self_partition_key_col_indices.size();
+  if (arity == 0 || table.self_partition_strategy == PartitionStrategy::NONE) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "partition child \"{}\" is missing derived partition key metadata",
+        table.table_name);
+  }
+
+  std::vector<std::string> encoded_storage;
+  encoded_storage.reserve(arity);
+  std::vector<std::optional<std::string_view>> key_views;
+  key_views.reserve(arity);
+
+  for (uint32_t col_idx : table.self_partition_key_col_indices) {
+    if (col_idx >= row_vals.size()) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "partition key column index {} out of bounds for \"{}\"", col_idx,
+          table.table_name);
+    }
+    const Value& val = row_vals[col_idx];
+    if (val.IsNull()) {
+      key_views.push_back(std::nullopt);
+      continue;
+    }
+
+    Value canonical = val;
+    if (canonical.Type().id == TypeId::FLOAT8 &&
+        canonical.GetFloat8() == 0.0) {
+      canonical = Value::MakeFloat8(0.0);
+    }
+    std::string enc;
+    KeyCodec::EncodeValueAsc(canonical, &enc);
+    encoded_storage.push_back(std::move(enc));
+    key_views.emplace_back(encoded_storage.back());
+  }
+
+  bool matches = false;
+  if (table.partition_bound->is_default) {
+    if (catalog == nullptr) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "EvaluatePartitionBoundConstraint: null Catalog for DEFAULT child");
+    }
+    auto dir = catalog->GetPartitionDirectory(table.parent_table_id, txn);
+    if (dir == nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "missing PartitionDirectory for parent of DEFAULT partition \"{}\"",
+          table.table_name);
+    }
+    matches = dir->RowMatchesChild(table.table_id, key_views);
+  } else {
+    matches = RowMatchesPartitionBound(table.self_partition_strategy,
+                                       *table.partition_bound, key_views);
+  }
+
+  if (!matches) {
+    return Status::Errorf(
+        SqlState::CHECK_VIOLATION,
+        "new row for relation \"{}\" violates partition constraint",
+        table.table_name);
+  }
   return Status::Ok();
 }
 

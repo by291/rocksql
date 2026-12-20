@@ -1061,6 +1061,11 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           !chk_st.ok()) {
         return chk_st;
       }
+      if (Status part_st = detail::EvaluatePartitionBoundConstraint(
+              *table_, updated_full_row, catalog_, txn_);
+          !part_st.ok()) {
+        return part_st;
+      }
 
       std::vector<Value> new_pk_vals;
       const std::string new_pk_key = detail::EncodePkFromRowValues(
@@ -1706,6 +1711,11 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
             exec_ctx_);
         !chk_st.ok()) {
       return chk_st;
+    }
+    if (Status part_st = detail::EvaluatePartitionBoundConstraint(
+            *table_, full_row_values, catalog_, txn_);
+        !part_st.ok()) {
+      return part_st;
     }
 
     // Route `INSERT ... ON CONFLICT` rows through lock-serialized arbiter

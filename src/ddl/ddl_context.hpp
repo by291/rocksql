@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "catalog/catalog.hpp"
 #include "common/obs/session_activity.hpp"
@@ -77,6 +78,7 @@ struct DdlResult {
   std::string command_tag;
   uint64_t rows_affected = 0;
   std::optional<PrebuiltSidecarBackfill> prebuilt_sidecar_backfill;
+  std::vector<PrebuiltSidecarBackfill> extra_prebuilt_sidecar_backfills;
 };
 
 // Narrow execution context supplied by `Session` to `src/ddl/` entry points.

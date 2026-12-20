@@ -1,0 +1,1470 @@
+// =============================================================================
+// ddl/ddl_partition_executor.cpp — Transactional Declarative Partitioning DDL
+// =============================================================================
+//
+// Implements transactional execution for declarative partitioning DDL:
+//   1. `ExecuteCreatePartitionChildInTxn`
+//   2. `ExecuteAttachPartitionInTxn`
+//   3. `ExecuteDetachPartitionInTxn`
+//   4. `ExecuteCreateIndexOnPartitionedParentInTxn`
+//   5. `ExecuteDropIndexOnPartitionedParentInTxn`
+//   6. `ExecuteAlterParentRelOptionsInTxn`
+//
+// All column lookups between parent and attached children resolve strictly by
+// column name (never assuming identical physical `col_id`s), preserving full
+// compatibility with `ATTACH PARTITION` on standalone tables that previously
+// ran `DROP COLUMN` + `ADD COLUMN`.
+// =============================================================================
+
+#include "ddl/ddl_partition_executor.hpp"
+
+#include <fmt/format.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+#include "binder/binder.hpp"
+#include "binder/bound_stmt.hpp"
+#include "catalog/catalog.hpp"
+#include "catalog/index_am.hpp"
+#include "catalog/partition_directory.hpp"
+#include "catalog/table_row_codec.hpp"
+#include "common/obs/logging.hpp"
+#include "ddl/alter_table_executor.hpp"
+#include "ddl/index_backfill.hpp"
+#include "execution/expression_executor.hpp"
+#include "graph_index/graph_index_manager.hpp"
+#include "optimizer/physical/physical_expr_lowering.hpp"
+#include "parser/parser.hpp"
+#include "plan/physical_expr.hpp"
+#include "spatial_index/spatial_index_manager.hpp"
+#include "storage/key_codec.hpp"
+#include "text_index/text_index_manager.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_iterator.hpp"
+#include "txn/txn_manager.hpp"
+#include "vector_index/vector_index_manager.hpp"
+
+namespace rocksql::ddl {
+namespace {
+
+// Returns the number of user-visible columns (excluding trailing `_rowid`).
+[[nodiscard]] uint32_t PartitionUserColCount(
+    const TableCatalogEntry& tbl) noexcept {
+  if (tbl.has_hidden_rowid && !tbl.columns.empty()) {
+    return static_cast<uint32_t>(tbl.columns.size() - 1u);
+  }
+  return static_cast<uint32_t>(tbl.columns.size());
+}
+
+// Resolves `parent.partition_spec->key_col_ids` onto `target`'s 0-based column
+// indices by matching column name so attached tables with shifted `col_id`s
+// always encode the right key columns.
+[[nodiscard]] Result<std::vector<uint32_t>> ResolvePartitionKeyIndicesByName(
+    const TableCatalogEntry& parent, const TableCatalogEntry& target) {
+  if (!parent.partition_spec.has_value()) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "partitioned parent missing PartitionSpec");
+  }
+
+  std::vector<uint32_t> indices;
+  indices.reserve(parent.partition_spec->key_col_ids.size());
+  for (uint32_t key_cid : parent.partition_spec->key_col_ids) {
+    const auto p_idx = parent.FindColumnIndexById(key_cid);
+    if (!p_idx.has_value()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "partitioned parent missing key column id");
+    }
+    const std::string& col_name = parent.columns[*p_idx].name;
+    const auto t_idx = target.FindColumnIndex(col_name);
+    if (!t_idx.has_value()) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_COLUMN,
+          "partition child \"{}\" missing partition key column \"{}\"",
+          target.table_name, col_name);
+    }
+    indices.push_back(*t_idx);
+  }
+  return indices;
+}
+
+// Encodes one row's partition key columns via `KeyCodec::EncodeValueAsc`
+// (canonicalizing `-0.0` -> `+0.0`).
+void EncodeRowPartitionKeys(
+    std::span<const Value> row_vals,
+    std::span<const uint32_t> key_col_indices,
+    std::vector<std::string>* storage_buf,
+    std::vector<std::optional<std::string_view>>* out_views) {
+  storage_buf->clear();
+  storage_buf->reserve(key_col_indices.size());
+  out_views->clear();
+  out_views->reserve(key_col_indices.size());
+
+  for (uint32_t idx : key_col_indices) {
+    const Value& v = row_vals[idx];
+    if (v.IsNull()) {
+      out_views->push_back(std::nullopt);
+      continue;
+    }
+    Value canonical = v;
+    if (canonical.Type().id == TypeId::FLOAT8 &&
+        canonical.GetFloat8() == 0.0) {
+      canonical = Value::MakeFloat8(0.0);
+    }
+    std::string enc;
+    KeyCodec::EncodeValueAsc(canonical, &enc);
+    storage_buf->push_back(std::move(enc));
+    out_views->emplace_back(storage_buf->back());
+  }
+}
+
+// Streams every live row of concrete table `tbl` visible to `txn` and invokes
+// `visitor(full_row_values)`.
+[[nodiscard]] Status ScanConcreteTableRows(
+    const TableCatalogEntry& tbl, Transaction* txn, const ExecContext& exec_ctx,
+    const std::function<Status(std::span<const Value>)>& visitor) {
+  std::vector<LogicalType> full_schema;
+  std::vector<uint32_t> all_cols;
+  full_schema.reserve(tbl.columns.size());
+  all_cols.reserve(tbl.columns.size());
+  for (uint32_t i = 0; i < static_cast<uint32_t>(tbl.columns.size()); ++i) {
+    full_schema.push_back(tbl.columns[i].type);
+    all_cols.push_back(i);
+  }
+
+  const uint32_t read_sid = tbl.effective_storage_id_for_read_ts(txn->read_ts());
+  txn->RecordStorageTableMapping(read_sid, tbl.table_id);
+  const std::string prefix = KeyCodec::EncodeTablePrefix(read_sid);
+
+  auto iter = txn->ScanPrefix(prefix, kOlapScanReadOptions);
+  if (iter == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "partition scan failed to open TxnIterator");
+  }
+
+  TxnToastResolver toast_resolver(txn, /*include_statement=*/false,
+                                  kOlapScanReadOptions);
+  uint64_t scanned = 0;
+  for (; iter->Valid(); iter->Next()) {
+    if ((++scanned % kDdlCancelCheckStride) == 0) {
+      if (Status st = exec_ctx.CheckCancelled(); !st.ok()) {
+        return st;
+      }
+    }
+
+    auto dec_res =
+        DecodeTableRow(tbl, iter->Value(), full_schema, all_cols,
+                       &toast_resolver);
+    if (!dec_res.ok()) {
+      return dec_res.status();
+    }
+    if (Status st = visitor(dec_res.value()); !st.ok()) {
+      return st;
+    }
+  }
+  return iter->status();
+}
+
+// Verifies that an existing `DEFAULT` partition contains ZERO live rows
+// matching a newly created or attached non-default sibling bound `new_bound`.
+[[nodiscard]] Status VerifyDefaultPartitionHasNoMatchingRows(
+    const TableCatalogEntry& default_child, const TableCatalogEntry& parent,
+    const PartitionBoundSpec& new_bound, const DdlContext& ctx) {
+  if (new_bound.is_default || !parent.partition_spec.has_value()) {
+    return Status::Ok();
+  }
+
+  auto key_indices_res = ResolvePartitionKeyIndicesByName(parent, default_child);
+  if (!key_indices_res.ok()) {
+    return key_indices_res.status();
+  }
+  const std::vector<uint32_t>& key_indices = key_indices_res.value();
+  const PartitionStrategy strategy = parent.partition_spec->strategy;
+
+  ExecContext exec_ctx =
+      BuildDdlExecContext(ctx, /*allow_parallel=*/false,
+                          ctx.txn->start_pg_usecs());
+  exec_ctx.config.txn = ctx.txn;
+
+  std::vector<std::string> enc_buf;
+  std::vector<std::optional<std::string_view>> key_views;
+
+  return ScanConcreteTableRows(
+      default_child, ctx.txn, exec_ctx,
+      [&](std::span<const Value> row) -> Status {
+        EncodeRowPartitionKeys(row, key_indices, &enc_buf, &key_views);
+        if (RowMatchesPartitionBound(strategy, new_bound, key_views)) {
+          return Status::Errorf(
+              SqlState::CHECK_VIOLATION,
+              "updated partition constraint for default partition \"{}\" would "
+              "be violated by some row",
+              default_child.table_name);
+        }
+        return Status::Ok();
+      });
+}
+
+// Allocates a collision-free child index name `<child_name>_<parent_idx_name>`
+// (appending `_1`, `_2`, ... if already taken in `schema`).
+[[nodiscard]] std::string PickUniqueChildIndexName(
+    const CatalogView& cat_view, std::string_view schema,
+    std::string_view child_table_name, std::string_view parent_index_name) {
+  const std::string base =
+      std::string(child_table_name) + "_" + std::string(parent_index_name);
+  auto name_taken = [&](const std::string& cand) {
+    if (cat_view.GetIndex(schema, cand).ok()) {
+      return true;
+    }
+    auto rel = cat_view.ResolveRelation(schema, cand);
+    return rel.ok() && rel.value().kind != ResolvedRelationKind::NONE;
+  };
+
+  if (!name_taken(base)) {
+    return base;
+  }
+  for (uint32_t suffix = 1; suffix < 1000000u; ++suffix) {
+    std::string cand = base + "_" + std::to_string(suffix);
+    if (!name_taken(cand)) {
+      return cand;
+    }
+  }
+  return base + "_dup";
+}
+
+// Translates a parent `IndexCatalogEntry` (or `CreateIndexRequest`) onto
+// concrete child `child`, resolving every plain key column and referenced
+// expression/predicate `col_id` by column name so attached children with
+// shifted `col_id`s work cleanly.
+[[nodiscard]] Result<CreateIndexRequest> BuildChildIndexRequestFromParent(
+    const TableCatalogEntry& parent, const TableCatalogEntry& child,
+    const IndexCatalogEntry& parent_idx, const CatalogView& cat_view) {
+  CreateIndexRequest req;
+  req.schema_name = child.schema_name;
+  req.table_name = child.table_name;
+  req.index_name = PickUniqueChildIndexName(
+      cat_view, child.schema_name, child.table_name, parent_idx.index_name);
+  req.is_unique = parent_idx.is_unique;
+  req.if_not_exists = false;
+  req.access_method = parent_idx.access_method;
+  req.am_spec = parent_idx.am_spec;
+  req.parent_index_id = parent_idx.index_id;
+  req.key_columns.reserve(parent_idx.key_columns.size());
+
+  auto remap_col_ids = [&](const std::vector<uint32_t>& parent_cids)
+      -> Result<std::vector<uint32_t>> {
+    std::vector<uint32_t> child_cids;
+    child_cids.reserve(parent_cids.size());
+    for (uint32_t pcid : parent_cids) {
+      auto pidx = parent.FindColumnIndexById(pcid);
+      if (!pidx.has_value()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "parent index references missing column id");
+      }
+      const std::string& col_name = parent.columns[*pidx].name;
+      auto cidx = child.FindColumnIndex(col_name);
+      if (!cidx.has_value()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_COLUMN,
+            "partition child \"{}\" missing index column \"{}\"",
+            child.table_name, col_name);
+      }
+      child_cids.push_back(child.columns[*cidx].col_id);
+    }
+    return child_cids;
+  };
+
+  for (const IndexColumnDef& pkc : parent_idx.key_columns) {
+    IndexColumnDef ckc = pkc;
+    if (pkc.is_expression) {
+      auto remapped = remap_col_ids(pkc.referenced_col_ids);
+      if (!remapped.ok()) {
+        return remapped.status();
+      }
+      ckc.referenced_col_ids = std::move(remapped).value();
+    } else {
+      if (pkc.col_idx >= parent.columns.size()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "parent index col_idx out of bounds");
+      }
+      const std::string& col_name = parent.columns[pkc.col_idx].name;
+      auto cidx = child.FindColumnIndex(col_name);
+      if (!cidx.has_value()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_COLUMN,
+            "partition child \"{}\" missing index column \"{}\"",
+            child.table_name, col_name);
+      }
+      ckc.col_idx = *cidx;
+    }
+    req.key_columns.push_back(std::move(ckc));
+  }
+
+  if (parent_idx.predicate_sql.has_value()) {
+    req.predicate_sql = parent_idx.predicate_sql;
+    auto remapped = remap_col_ids(parent_idx.predicate_ref_col_ids);
+    if (!remapped.ok()) {
+      return remapped.status();
+    }
+    req.predicate_ref_col_ids = std::move(remapped).value();
+  }
+
+  // Remap any `col_id`s embedded inside `GraphIndexSpec` (`weight_col_id` /
+  // `label_col_id`) when cloning onto an attached child with shifted `col_id`s.
+  if (req.access_method == IndexAccessMethod::GRAPH &&
+      parent_idx.am_spec != nullptr) {
+    const auto* gspec = parent_idx.SpecAs<GraphIndexSpec>();
+    if (gspec != nullptr) {
+      GraphIndexSpec mapped = *gspec;
+      if (gspec->weight_col_id.has_value()) {
+        auto pidx = parent.FindColumnIndexById(*gspec->weight_col_id);
+        if (pidx.has_value()) {
+          if (auto cidx = child.FindColumnIndex(parent.columns[*pidx].name);
+              cidx.has_value()) {
+            mapped.weight_col_id = child.columns[*cidx].col_id;
+          }
+        }
+      }
+      if (gspec->label_col_id.has_value()) {
+        auto pidx = parent.FindColumnIndexById(*gspec->label_col_id);
+        if (pidx.has_value()) {
+          if (auto cidx = child.FindColumnIndex(parent.columns[*pidx].name);
+              cidx.has_value()) {
+            mapped.label_col_id = child.columns[*cidx].col_id;
+          }
+        }
+      }
+      req.am_spec = std::make_shared<GraphIndexSpec>(std::move(mapped));
+    }
+  }
+
+  return req;
+}
+
+// Creates and backfills a concrete child index (supporting plain B-Tree,
+// expression/partial B-Tree, GIN, and all 4 online sidecar AMs). When
+// `child_is_guaranteed_empty` is true (fresh `CREATE TABLE ... PARTITION OF`),
+// sidecar AMs register directly with zero snapshot backfill (valid even inside
+// explicit `BEGIN ... COMMIT` blocks!).
+[[nodiscard]] Result<IndexCatalogEntry> CreateAndBackfillChildIndexInTxn(
+    CreateIndexRequest req, const TableCatalogEntry& child,
+    bool child_is_guaranteed_empty, bool mark_as_constraint,
+    const DdlContext& ctx,
+    std::vector<PrebuiltSidecarBackfill>* out_prebuilts) {
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+  const IndexAmDescriptor& am = GetIndexAmDescriptor(req.access_method);
+
+  if (am.sidecar_kind.has_value()) {
+    const SidecarKind kind = *am.sidecar_kind;
+    if (!child_is_guaranteed_empty && ctx.in_explicit_txn) {
+      return Status::Errorf(
+          SqlState::ACTIVE_SQL_TRANSACTION,
+          "creating {} index on non-empty partition \"{}\" cannot run inside "
+          "a transaction block",
+          am.sql_name, child.table_name);
+    }
+
+    auto aid_res = catalog->AllocateSidecarArtifactId();
+    if (!aid_res.ok()) {
+      return aid_res.status();
+    }
+    const uint64_t artifact_id = aid_res.value();
+    req.sidecar_artifact_id = artifact_id;
+
+    if (child_is_guaranteed_empty) {
+      auto idx_res =
+          catalog->CreateIndexInTxn(req, txn, ctx.services.activity);
+      if (!idx_res.ok()) {
+        return idx_res.status();
+      }
+      txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+          .kind = kind,
+          .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+          .table_id = child.table_id,
+          .index_id = idx_res.value().index_id,
+          .new_artifact_id = artifact_id,
+          .old_artifact_id = 0,
+          .prebuilt_already_activated = false,
+      });
+      return idx_res.value();
+    }
+
+    // Non-empty child partition in autocommit mode: run Dekker-fenced online
+    // snapshot prebuild and append to `*out_prebuilts` for post-commit
+    // activation.
+    const bool has_mgr =
+        (kind == SidecarKind::VECTOR_INDEX &&
+         ctx.services.vector_index_manager != nullptr) ||
+        (kind == SidecarKind::TEXT_INDEX &&
+         ctx.services.text_index_manager != nullptr) ||
+        (kind == SidecarKind::GRAPH_INDEX &&
+         ctx.services.graph_index_manager != nullptr) ||
+        (kind == SidecarKind::SPATIAL_INDEX &&
+         ctx.services.spatial_index_manager != nullptr);
+
+    std::optional<PrebuiltSidecarBackfill> prebuilt;
+    if (has_mgr && ctx.txn_mgr != nullptr) {
+      ChangeStream* cs = ctx.txn_mgr->change_stream();
+      ChangeStream::Subscription pre_sub =
+          (cs != nullptr) ? cs->Subscribe({child.table_id})
+                          : ChangeStream::Subscription{};
+
+      auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+                                             AccessMode::READ_ONLY);
+      if (backfill_txn == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "partition sidecar backfill failed to open snapshot transaction");
+      }
+      struct BackfillTxnGuard {
+        TxnManager* mgr;
+        std::unique_ptr<Transaction> t;
+        ~BackfillTxnGuard() {
+          if (t != nullptr && mgr != nullptr) {
+            (void)mgr->Abort(t.get());
+          }
+        }
+      } guard{ctx.txn_mgr, std::move(backfill_txn)};
+
+      const uint64_t backfill_read_ts = guard.t->read_ts();
+      IndexCatalogEntry pre_entry{
+          /*index_id=*/0,    child.table_id,    child.schema_name,
+          req.index_name,    req.is_unique,     req.key_columns,
+          /*created_ts=*/0,  false,             req.access_method,
+          artifact_id,       req.am_spec,
+      };
+      auto child_ptr = std::make_shared<TableCatalogEntry>(child);
+      auto cancel_check = [&]() -> Status {
+        return (ctx.services.activity != nullptr)
+                   ? ctx.services.activity->CheckCancelled()
+                   : Status::Ok();
+      };
+
+      std::string staging_dir;
+      Status pre_st = Status::Ok();
+      if (kind == SidecarKind::VECTOR_INDEX) {
+        pre_st = ctx.services.vector_index_manager->PrebuildIndexSnapshotToDir(
+            child_ptr, pre_entry, backfill_read_ts, cancel_check);
+        staging_dir =
+            ctx.services.vector_index_manager->ArtifactDirPath(artifact_id)
+                .string();
+      } else if (kind == SidecarKind::TEXT_INDEX) {
+        pre_st = ctx.services.text_index_manager->PrebuildIndexSnapshotToDir(
+            child_ptr, pre_entry, backfill_read_ts, cancel_check);
+        staging_dir =
+            ctx.services.text_index_manager->ArtifactDirPath(artifact_id)
+                .string();
+      } else if (kind == SidecarKind::GRAPH_INDEX) {
+        pre_st = ctx.services.graph_index_manager->PrebuildIndexSnapshotToDir(
+            child_ptr, pre_entry, backfill_read_ts, cancel_check);
+        staging_dir =
+            ctx.services.graph_index_manager->ArtifactDirPath(artifact_id)
+                .string();
+      } else if (kind == SidecarKind::SPATIAL_INDEX) {
+        pre_st = ctx.services.spatial_index_manager->PrebuildIndexSnapshotToDir(
+            child_ptr, pre_entry, backfill_read_ts, cancel_check);
+        staging_dir =
+            ctx.services.spatial_index_manager->ArtifactDirPath(artifact_id)
+                .string();
+      }
+
+      if (!pre_st.ok()) {
+        PrebuiltSidecarBackfill cleanup;
+        cleanup.staging_dir = staging_dir;
+        cleanup.CleanupStagingDirNow();
+        return pre_st;
+      }
+
+      PrebuiltSidecarBackfill pb;
+      pb.kind = kind;
+      pb.table_id = child.table_id;
+      pb.new_replica_id = artifact_id;
+      pb.backfill_read_ts = backfill_read_ts;
+      pb.staging_dir = std::move(staging_dir);
+      pb.pre_backfill_sub = std::move(pre_sub);
+      pb.cleanup_on_destroy = true;
+      prebuilt = std::move(pb);
+    }
+
+    auto idx_res = catalog->CreateIndexInTxn(req, txn, ctx.services.activity);
+    if (!idx_res.ok()) {
+      return idx_res.status();
+    }
+
+    if (prebuilt.has_value()) {
+      prebuilt->index_id = idx_res.value().index_id;
+      txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+          .kind = kind,
+          .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+          .table_id = child.table_id,
+          .index_id = idx_res.value().index_id,
+          .new_artifact_id = artifact_id,
+          .old_artifact_id = 0,
+          .prebuilt_already_activated = true,
+      });
+      if (out_prebuilts != nullptr) {
+        out_prebuilts->push_back(std::move(*prebuilt));
+      }
+    } else {
+      txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
+          .kind = kind,
+          .action = SidecarDdlAction::ACTIVATE_OR_REFRESH,
+          .table_id = child.table_id,
+          .index_id = idx_res.value().index_id,
+          .new_artifact_id = artifact_id,
+          .old_artifact_id = 0,
+          .prebuilt_already_activated = false,
+      });
+    }
+    return idx_res.value();
+  }
+
+  // Inline index (B-Tree or GIN, plain or expression/partial).
+  const bool needs_inline_backfill =
+      (req.access_method == IndexAccessMethod::GIN) || req.HasExpressions() ||
+      req.HasPredicate();
+
+  Result<IndexCatalogEntry> created =
+      needs_inline_backfill
+          ? ddl::BackfillInlineIndexInTxn(req, txn, ctx)
+          : catalog->CreateIndexInTxn(req, txn, ctx.services.activity);
+  if (!created.ok()) {
+    return created.status();
+  }
+
+  if (mark_as_constraint) {
+    auto cur_res = ctx.catalog_view().GetTableById(child.table_id);
+    if (!cur_res.ok()) {
+      return cur_res.status();
+    }
+    TableCatalogEntry updated = *cur_res.value();
+    for (IndexCatalogEntry& idx : updated.indexes) {
+      if (idx.index_id == created.value().index_id) {
+        idx.is_constraint = true;
+        break;
+      }
+    }
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            TableOverlayMutationFlags{});
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  return created.value();
+}
+
+// Returns true iff an unlinked child index `cidx` structurally matches parent
+// index `pidx` (comparing key columns by name so shifted `col_id`s match!).
+[[nodiscard]] bool ChildIndexMatchesParentIndex(
+    const TableCatalogEntry& parent, const TableCatalogEntry& child,
+    const IndexCatalogEntry& pidx, const IndexCatalogEntry& cidx) noexcept {
+  if (cidx.parent_index_id != 0) {
+    return false;
+  }
+  if (cidx.access_method != pidx.access_method ||
+      cidx.is_unique != pidx.is_unique ||
+      cidx.predicate_sql != pidx.predicate_sql ||
+      cidx.key_columns.size() != pidx.key_columns.size()) {
+    return false;
+  }
+
+  if ((pidx.am_spec == nullptr) != (cidx.am_spec == nullptr)) {
+    return false;
+  }
+  if (pidx.am_spec != nullptr && !pidx.am_spec->Equals(*cidx.am_spec)) {
+    return false;
+  }
+
+  for (size_t i = 0; i < pidx.key_columns.size(); ++i) {
+    const IndexColumnDef& pkc = pidx.key_columns[i];
+    const IndexColumnDef& ckc = cidx.key_columns[i];
+    if (pkc.is_expression != ckc.is_expression || pkc.is_desc != ckc.is_desc) {
+      return false;
+    }
+    if (pkc.is_expression) {
+      if (pkc.expr_sql != ckc.expr_sql) {
+        return false;
+      }
+    } else {
+      if (pkc.col_idx >= parent.columns.size() ||
+          ckc.col_idx >= child.columns.size()) {
+        return false;
+      }
+      if (parent.columns[pkc.col_idx].name != child.columns[ckc.col_idx].name) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+// Checks whether a single child row satisfies an outgoing parent FK against
+// `ref_tbl` (probing PK or covering unique index directly via `txn`).
+[[nodiscard]] Status VerifyRowSatisfiesOutgoingFk(
+    const TableCatalogEntry& child, const std::string& fk_name,
+    std::span<const uint32_t> child_col_indices,
+    const TableCatalogEntry& ref_tbl, std::span<const uint32_t> ref_col_ids,
+    std::span<const Value> child_row, Transaction* txn) {
+  std::vector<Value> key_vals;
+  key_vals.reserve(child_col_indices.size());
+  for (size_t i = 0; i < child_col_indices.size(); ++i) {
+    const Value& v = child_row[child_col_indices[i]];
+    // PostgreSQL MATCH SIMPLE: if any referencing column is NULL, FK passes.
+    if (v.IsNull()) {
+      return Status::Ok();
+    }
+    const auto ridx = ref_tbl.FindColumnIndexById(ref_col_ids[i]);
+    if (!ridx.has_value()) {
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "FK referenced column missing on parent");
+    }
+    const LogicalType& target_type = ref_tbl.columns[*ridx].type;
+    if (v.Type() != target_type) {
+      auto cast_res = v.CastTo(target_type);
+      if (!cast_res.ok()) {
+        return cast_res.status();
+      }
+      key_vals.push_back(std::move(cast_res).value());
+    } else {
+      key_vals.push_back(v);
+    }
+  }
+
+  const uint32_t ref_sid = ref_tbl.effective_storage_id_for_read_ts(txn->read_ts());
+  txn->RecordStorageTableMapping(ref_sid, ref_tbl.table_id);
+
+  // Fast path 1: referenced columns match `ref_tbl`'s PRIMARY KEY (possibly
+  // permuted).
+  if (!ref_tbl.has_hidden_rowid &&
+      ref_tbl.pk_col_indices.size() == ref_col_ids.size()) {
+    std::vector<Value> pk_ordered;
+    pk_ordered.reserve(ref_tbl.pk_col_indices.size());
+    bool pk_match = true;
+    for (uint32_t pk_idx : ref_tbl.pk_col_indices) {
+      const uint32_t pk_cid = ref_tbl.columns[pk_idx].col_id;
+      bool found = false;
+      for (size_t i = 0; i < ref_col_ids.size(); ++i) {
+        if (ref_col_ids[i] == pk_cid) {
+          pk_ordered.push_back(key_vals[i]);
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        pk_match = false;
+        break;
+      }
+    }
+    if (pk_match) {
+      const std::string pk_key =
+          KeyCodec::EncodeTableLogicalKey(ref_sid, pk_ordered);
+      auto get_res = txn->Get(pk_key);
+      if (!get_res.ok()) {
+        return get_res.status();
+      }
+      if (!get_res.value().has_value()) {
+        return Status::Errorf(
+            SqlState::FOREIGN_KEY_VIOLATION,
+            "insert or update on table \"{}\" violates foreign key constraint "
+            "\"{}\"",
+            child.table_name, fk_name);
+      }
+      return Status::Ok();
+    }
+  }
+
+  // Fast path 2: covering plain UNIQUE B-Tree index on `ref_tbl`.
+  for (const IndexCatalogEntry& idx : ref_tbl.indexes) {
+    if (!idx.is_unique || idx.access_method != IndexAccessMethod::BTREE ||
+        idx.HasExpressions() || idx.HasPredicate() ||
+        idx.key_columns.size() != ref_col_ids.size()) {
+      continue;
+    }
+    std::vector<Value> idx_ordered;
+    std::vector<bool> is_desc;
+    idx_ordered.reserve(idx.key_columns.size());
+    is_desc.reserve(idx.key_columns.size());
+    bool idx_match = true;
+    for (const IndexColumnDef& kc : idx.key_columns) {
+      const uint32_t k_cid = ref_tbl.columns[kc.col_idx].col_id;
+      bool found = false;
+      for (size_t i = 0; i < ref_col_ids.size(); ++i) {
+        if (ref_col_ids[i] == k_cid) {
+          idx_ordered.push_back(key_vals[i]);
+          is_desc.push_back(kc.is_desc);
+          found = true;
+          break;
+        }
+      }
+      if (!found) {
+        idx_match = false;
+        break;
+      }
+    }
+    if (idx_match) {
+      bool has_null = false;
+      const std::string probe = KeyCodec::EncodeUniqueIndexKey(
+          ref_sid, idx.index_id, idx_ordered, is_desc, /*pk_vals=*/{},
+          &has_null);
+      auto get_res = txn->Get(probe);
+      if (!get_res.ok()) {
+        return get_res.status();
+      }
+      if (!get_res.value().has_value()) {
+        return Status::Errorf(
+            SqlState::FOREIGN_KEY_VIOLATION,
+            "insert or update on table \"{}\" violates foreign key constraint "
+            "\"{}\"",
+            child.table_name, fk_name);
+      }
+      return Status::Ok();
+    }
+  }
+
+  return Status::Errorf(
+      SqlState::INTERNAL_ERROR,
+      "no covering unique index found on referenced table \"{}\" for FK \"{}\"",
+      ref_tbl.table_name, fk_name);
+}
+
+}  // namespace
+
+// =============================================================================
+// Public Transactional Partition DDL Entry Points
+// =============================================================================
+
+Result<DdlResult> ExecuteCreatePartitionChildInTxn(
+    const CreateTableRequest& req, const DdlContext& ctx) {
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
+
+  auto parent_res = cat_view.GetTableById(req.parent_table_id);
+  if (!parent_res.ok()) {
+    return parent_res.status();
+  }
+  const std::shared_ptr<const TableCatalogEntry>& parent = parent_res.value();
+  if (!parent->IsPartitionedParent() || !req.partition_bound.has_value()) {
+    return Status::Error(
+        SqlState::WRONG_OBJECT_TYPE,
+        "CREATE TABLE PARTITION OF requires a partitioned parent and bound");
+  }
+
+  // Re-verify non-overlap against the latest RYOW `PartitionDirectory` (catches
+  // same-transaction overlapping sibling creations).
+  auto dir = cat_view.GetPartitionDirectory(parent->table_id);
+  if (dir != nullptr) {
+    if (Status st = dir->ValidateNewBound(*req.partition_bound); !st.ok()) {
+      return st;
+    }
+
+    // If a `DEFAULT` partition exists and we are creating a non-default
+    // sibling, verify zero rows in `DEFAULT` match the new bound (`23514`).
+    if (!req.partition_bound->is_default && dir->default_partition_id() != 0) {
+      auto def_res = cat_view.GetTableById(dir->default_partition_id());
+      if (!def_res.ok()) {
+        return def_res.status();
+      }
+      if (Status st = VerifyDefaultPartitionHasNoMatchingRows(
+              *def_res.value(), *parent, *req.partition_bound, ctx);
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+
+  // Create the concrete child table (allocates child `table_id`, `storage_id`,
+  // child `replica_id` if `REPLICA`, and bumps `parent.topology_epoch`).
+  auto child_res = catalog->CreateTableInTxn(req, txn);
+  if (!child_res.ok()) {
+    return child_res.status();
+  }
+  std::shared_ptr<const TableCatalogEntry> child = std::move(child_res).value();
+
+  // Clone every logical parent index onto the brand-new empty child partition.
+  std::vector<PrebuiltSidecarBackfill> prebuilts;
+  for (const IndexCatalogEntry& pidx : parent->indexes) {
+    // Re-read child from RYOW catalog before each index creation.
+    auto fresh_child = cat_view.GetTableById(child->table_id);
+    if (!fresh_child.ok()) {
+      return fresh_child.status();
+    }
+    auto child_idx_req = BuildChildIndexRequestFromParent(
+        *parent, *fresh_child.value(), pidx, cat_view);
+    if (!child_idx_req.ok()) {
+      return child_idx_req.status();
+    }
+    auto created_idx = CreateAndBackfillChildIndexInTxn(
+        std::move(child_idx_req).value(), *fresh_child.value(),
+        /*child_is_guaranteed_empty=*/true, pidx.is_constraint, ctx,
+        &prebuilts);
+    if (!created_idx.ok()) {
+      return created_idx.status();
+    }
+  }
+
+  DdlResult res;
+  res.command_tag = "CREATE TABLE";
+  res.extra_prebuilt_sidecar_backfills = std::move(prebuilts);
+  return res;
+}
+
+Status ExecuteAttachPartitionInTxn(
+    const TableCatalogEntry& parent, const ast::AlterTableAction& act,
+    const DdlContext& ctx, std::vector<PrebuiltSidecarBackfill>* out_prebuilts) {
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
+
+  if (!act.partition_bound.has_value()) {
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "ATTACH PARTITION requires FOR VALUES or DEFAULT");
+  }
+
+  auto child_res = cat_view.ResolveTable(act.partition_target.schema_name,
+                                         act.partition_target.table_name);
+  if (!child_res.ok()) {
+    return child_res.status();
+  }
+  const std::shared_ptr<const TableCatalogEntry>& child = child_res.value();
+
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*child, *txn);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st = catalog->CheckTableWriteCompatible(child->table_id, *txn);
+      !st.ok()) {
+    return st;
+  }
+
+  auto bound_res = Binder::ValidateAttachPartition(
+      parent, *child, *act.partition_bound, cat_view);
+  if (!bound_res.ok()) {
+    return bound_res.status();
+  }
+  const PartitionBoundSpec bound = std::move(bound_res).value();
+
+  auto dir = cat_view.GetPartitionDirectory(parent.table_id);
+
+  // 1. If attaching a non-default partition and a `DEFAULT` sibling already
+  //    exists, verify zero rows in `DEFAULT` match `bound` (`23514`).
+  if (!bound.is_default && dir != nullptr && dir->default_partition_id() != 0) {
+    auto def_res = cat_view.GetTableById(dir->default_partition_id());
+    if (!def_res.ok()) {
+      return def_res.status();
+    }
+    if (Status st = VerifyDefaultPartitionHasNoMatchingRows(
+            *def_res.value(), parent, bound, ctx);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  // 2. Prepare parent `CHECK` constraints and outgoing `FOREIGN KEY`s that
+  //    must be verified over existing live rows of `child` in a single scan.
+  auto key_indices_res = ResolvePartitionKeyIndicesByName(parent, *child);
+  if (!key_indices_res.ok()) {
+    return key_indices_res.status();
+  }
+  const std::vector<uint32_t>& key_indices = key_indices_res.value();
+  const PartitionStrategy strategy = parent.partition_spec->strategy;
+
+  const uint32_t child_user_cols = PartitionUserColCount(*child);
+  std::vector<LogicalType> user_types;
+  user_types.reserve(child_user_cols);
+  for (uint32_t i = 0; i < child_user_cols; ++i) {
+    user_types.push_back(child->columns[i].type);
+  }
+
+  struct CompiledCheckToVerify {
+    std::string name;
+    std::unique_ptr<PhysicalExpr> expr;
+  };
+  std::vector<CompiledCheckToVerify> checks_to_verify;
+  std::vector<CheckConstraintDef> missing_parent_checks;
+
+  for (const CheckConstraintDef& pchk : parent.check_constraints) {
+    bool already_on_child = false;
+    for (const CheckConstraintDef& cchk : child->check_constraints) {
+      if (cchk.expr_sql == pchk.expr_sql) {
+        already_on_child = true;
+        break;
+      }
+    }
+    if (!already_on_child) {
+      auto ast_res = Parser::ParseExpr(pchk.expr_sql);
+      if (!ast_res.ok()) {
+        return ast_res.status();
+      }
+      auto bound_chk =
+          Binder::BindTableCheckExpr(*child, *ast_res.value(), cat_view);
+      if (!bound_chk.ok()) {
+        return bound_chk.status();
+      }
+      auto phys_chk = LowerSimpleBoundExprToPhysical(*bound_chk.value());
+      if (!phys_chk.ok()) {
+        return phys_chk.status();
+      }
+      checks_to_verify.push_back(
+          CompiledCheckToVerify{pchk.name, std::move(phys_chk).value()});
+      CheckConstraintDef inherited = pchk;
+      inherited.is_inherited = true;
+      missing_parent_checks.push_back(std::move(inherited));
+    }
+  }
+
+  struct FkToVerify {
+    ForeignKeyConstraintDef def;
+    std::vector<uint32_t> child_col_indices;
+    std::shared_ptr<const TableCatalogEntry> ref_tbl;
+  };
+  std::vector<FkToVerify> fks_to_verify;
+  std::vector<ForeignKeyConstraintDef> missing_parent_fks;
+
+  for (const ForeignKeyConstraintDef& pfk : parent.foreign_keys) {
+    std::vector<uint32_t> child_col_indices;
+    std::vector<uint32_t> child_col_ids;
+    child_col_indices.reserve(pfk.col_ids.size());
+    child_col_ids.reserve(pfk.col_ids.size());
+    for (uint32_t pcid : pfk.col_ids) {
+      auto pidx = parent.FindColumnIndexById(pcid);
+      if (!pidx.has_value()) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "parent FK references missing column id");
+      }
+      auto cidx = child->FindColumnIndex(parent.columns[*pidx].name);
+      if (!cidx.has_value()) {
+        return Status::Errorf(
+            SqlState::UNDEFINED_COLUMN,
+            "partition child \"{}\" missing FK column \"{}\"",
+            child->table_name, parent.columns[*pidx].name);
+      }
+      child_col_indices.push_back(*cidx);
+      child_col_ids.push_back(child->columns[*cidx].col_id);
+    }
+
+    bool already_on_child = false;
+    for (const ForeignKeyConstraintDef& cfk : child->foreign_keys) {
+      if (cfk.ref_table_id == pfk.ref_table_id &&
+          cfk.col_ids == child_col_ids && cfk.ref_col_ids == pfk.ref_col_ids &&
+          cfk.on_delete == pfk.on_delete && cfk.on_update == pfk.on_update) {
+        already_on_child = true;
+        break;
+      }
+    }
+    if (!already_on_child) {
+      auto ref_res = cat_view.GetTableById(pfk.ref_table_id);
+      if (!ref_res.ok()) {
+        return ref_res.status();
+      }
+      ForeignKeyConstraintDef inherited = pfk;
+      inherited.col_ids = child_col_ids;
+      inherited.is_inherited = true;
+      fks_to_verify.push_back(
+          FkToVerify{inherited, std::move(child_col_indices), ref_res.value()});
+      missing_parent_fks.push_back(std::move(inherited));
+    }
+  }
+
+  // 3. Single-pass validation scan over `child`'s live rows: partition bound +
+  //    missing parent `CHECK` constraints + missing parent outgoing `FK`s.
+  ExecContext exec_ctx =
+      BuildDdlExecContext(ctx, /*allow_parallel=*/false, txn->start_pg_usecs());
+  exec_ctx.config.txn = txn;
+
+  std::vector<std::string> enc_buf;
+  std::vector<std::optional<std::string_view>> key_views;
+  DataChunk one_row_chunk;
+  if (!checks_to_verify.empty()) {
+    one_row_chunk.Initialize(user_types, /*capacity=*/1);
+  }
+
+  Status scan_st = ScanConcreteTableRows(
+      *child, txn, exec_ctx, [&](std::span<const Value> row) -> Status {
+        EncodeRowPartitionKeys(row, key_indices, &enc_buf, &key_views);
+
+        bool bound_ok = false;
+        if (bound.is_default) {
+          // For `ATTACH ... DEFAULT`, row must NOT match any existing
+          // non-default sibling partition!
+          bound_ok = (dir == nullptr) || (dir->RouteRow(key_views) == 0);
+        } else {
+          bound_ok = RowMatchesPartitionBound(strategy, bound, key_views);
+        }
+        if (!bound_ok) {
+          return Status::Errorf(
+              SqlState::CHECK_VIOLATION,
+              "partition constraint for table \"{}\" is violated by some row",
+              child->table_name);
+        }
+
+        if (!checks_to_verify.empty()) {
+          one_row_chunk.Reset();
+          for (uint32_t c = 0; c < child_user_cols; ++c) {
+            one_row_chunk.data(c).SetValue(0, row[c]);
+          }
+          one_row_chunk.SetCardinality(1);
+
+          for (const CompiledCheckToVerify& chk : checks_to_verify) {
+            Vector res_vec(LogicalType{TypeId::BOOLEAN}, 1);
+            if (Status st = ExpressionExecutor::Evaluate(
+                    *chk.expr, one_row_chunk, &res_vec, &exec_ctx);
+                !st.ok()) {
+              return st;
+            }
+            if (!res_vec.IsNull(0) && !res_vec.GetBool(0)) {
+              return Status::Errorf(
+                  SqlState::CHECK_VIOLATION,
+                  "check constraint \"{}\" of relation \"{}\" is violated by "
+                  "some row",
+                  chk.name, child->table_name);
+            }
+          }
+        }
+
+        for (const FkToVerify& fkv : fks_to_verify) {
+          if (Status st = VerifyRowSatisfiesOutgoingFk(
+                  *child, fkv.def.name, fkv.child_col_indices, *fkv.ref_tbl,
+                  fkv.def.ref_col_ids, row, txn);
+              !st.ok()) {
+            return st;
+          }
+        }
+        return Status::Ok();
+      });
+  if (!scan_st.ok()) {
+    return scan_st;
+  }
+
+  // 4. Match existing unlinked child indexes or create+backfill missing parent
+  //    indexes onto `child`.
+  std::vector<std::pair<uint32_t, uint32_t>> linked_index_pairs;
+  std::unordered_set<uint32_t> claimed_child_idx_ids;
+
+  for (const IndexCatalogEntry& pidx : parent.indexes) {
+    auto cur_child_res = cat_view.GetTableById(child->table_id);
+    if (!cur_child_res.ok()) {
+      return cur_child_res.status();
+    }
+    const TableCatalogEntry& cur_child = *cur_child_res.value();
+
+    uint32_t matched_cidx_id = 0;
+    for (const IndexCatalogEntry& cidx : cur_child.indexes) {
+      if (claimed_child_idx_ids.contains(cidx.index_id)) {
+        continue;
+      }
+      if (ChildIndexMatchesParentIndex(parent, cur_child, pidx, cidx)) {
+        matched_cidx_id = cidx.index_id;
+        claimed_child_idx_ids.insert(cidx.index_id);
+        break;
+      }
+    }
+
+    if (matched_cidx_id != 0) {
+      linked_index_pairs.emplace_back(matched_cidx_id, pidx.index_id);
+      continue;
+    }
+
+    auto child_idx_req =
+        BuildChildIndexRequestFromParent(parent, cur_child, pidx, cat_view);
+    if (!child_idx_req.ok()) {
+      return child_idx_req.status();
+    }
+    auto created = CreateAndBackfillChildIndexInTxn(
+        std::move(child_idx_req).value(), cur_child,
+        /*child_is_guaranteed_empty=*/false, pidx.is_constraint, ctx,
+        out_prebuilts);
+    if (!created.ok()) {
+      return created.status();
+    }
+    claimed_child_idx_ids.insert(created.value().index_id);
+  }
+
+  // 5. Stage final attached metadata on `child` and bump `parent.topology_epoch`.
+  auto final_child_res = cat_view.GetTableById(child->table_id);
+  if (!final_child_res.ok()) {
+    return final_child_res.status();
+  }
+  TableCatalogEntry updated_child = *final_child_res.value();
+  updated_child.parent_table_id = parent.table_id;
+  updated_child.partition_bound = bound;
+
+  for (const auto& [cidx_id, pidx_id] : linked_index_pairs) {
+    for (IndexCatalogEntry& cidx : updated_child.indexes) {
+      if (cidx.index_id == cidx_id) {
+        cidx.parent_index_id = pidx_id;
+        break;
+      }
+    }
+  }
+
+  // Mark existing matching child CHECKs as inherited and append missing ones.
+  for (const CheckConstraintDef& pchk : parent.check_constraints) {
+    for (CheckConstraintDef& cchk : updated_child.check_constraints) {
+      if (cchk.expr_sql == pchk.expr_sql) {
+        cchk.is_inherited = true;
+      }
+    }
+  }
+  std::unordered_set<std::string> used_check_names;
+  for (const CheckConstraintDef& cchk : updated_child.check_constraints) {
+    used_check_names.insert(cchk.name);
+  }
+  for (CheckConstraintDef chk : missing_parent_checks) {
+    if (!used_check_names.insert(chk.name).second) {
+      std::string base = chk.name;
+      for (uint32_t s = 1;; ++s) {
+        std::string cand = base + "_" + std::to_string(s);
+        if (used_check_names.insert(cand).second) {
+          chk.name = std::move(cand);
+          break;
+        }
+      }
+    }
+    updated_child.check_constraints.push_back(std::move(chk));
+  }
+
+  // Mark existing matching child FKs as inherited and append missing ones.
+  for (const ForeignKeyConstraintDef& pfk : parent.foreign_keys) {
+    std::vector<uint32_t> child_col_ids;
+    for (uint32_t pcid : pfk.col_ids) {
+      auto pidx = parent.FindColumnIndexById(pcid);
+      if (pidx.has_value()) {
+        if (auto cidx = updated_child.FindColumnIndex(parent.columns[*pidx].name);
+            cidx.has_value()) {
+          child_col_ids.push_back(updated_child.columns[*cidx].col_id);
+        }
+      }
+    }
+    for (ForeignKeyConstraintDef& cfk : updated_child.foreign_keys) {
+      if (cfk.ref_table_id == pfk.ref_table_id &&
+          cfk.col_ids == child_col_ids && cfk.ref_col_ids == pfk.ref_col_ids &&
+          cfk.on_delete == pfk.on_delete && cfk.on_update == pfk.on_update) {
+        cfk.is_inherited = true;
+      }
+    }
+  }
+  std::unordered_set<std::string> used_fk_names;
+  for (const ForeignKeyConstraintDef& cfk : updated_child.foreign_keys) {
+    used_fk_names.insert(cfk.name);
+  }
+  for (ForeignKeyConstraintDef fk : missing_parent_fks) {
+    fk.fk_id = updated_child.next_fk_id++;
+    if (!used_fk_names.insert(fk.name).second) {
+      std::string base = fk.name;
+      for (uint32_t s = 1;; ++s) {
+        std::string cand = base + "_" + std::to_string(s);
+        if (used_fk_names.insert(cand).second) {
+          fk.name = std::move(cand);
+          break;
+        }
+      }
+    }
+    updated_child.foreign_keys.push_back(std::move(fk));
+  }
+
+  if (Status st = catalog->StageTableMutationInTxn(
+          txn,
+          std::make_shared<const TableCatalogEntry>(std::move(updated_child)),
+          TableOverlayMutationFlags{});
+      !st.ok()) {
+    return st;
+  }
+
+  txn->ddl_journal().RecordTableEpochMutation(
+      parent.table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
+      /*topology_mutated=*/true, /*storage_gen_mutated=*/false);
+  return Status::Ok();
+}
+
+Status ExecuteDetachPartitionInTxn(const TableCatalogEntry& parent,
+                                   const ast::AlterTableAction& act,
+                                   const DdlContext& ctx) {
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
+
+  auto child_res = cat_view.ResolveTable(act.partition_target.schema_name,
+                                         act.partition_target.table_name);
+  if (!child_res.ok()) {
+    return child_res.status();
+  }
+  const std::shared_ptr<const TableCatalogEntry>& child = child_res.value();
+
+  if (Status st = Binder::ValidateDetachPartition(parent, *child); !st.ok()) {
+    return st;
+  }
+  if (Status st = catalog->CheckTableWriteCompatible(child->table_id, *txn);
+      !st.ok()) {
+    return st;
+  }
+
+  TableCatalogEntry detached = *child;
+  detached.parent_table_id = 0;
+  detached.partition_bound.reset();
+  for (IndexCatalogEntry& idx : detached.indexes) {
+    idx.parent_index_id = 0;
+  }
+  for (CheckConstraintDef& chk : detached.check_constraints) {
+    chk.is_inherited = false;
+  }
+  for (ForeignKeyConstraintDef& fk : detached.foreign_keys) {
+    fk.is_inherited = false;
+  }
+
+  if (Status st = catalog->StageTableMutationInTxn(
+          txn, std::make_shared<const TableCatalogEntry>(std::move(detached)),
+          TableOverlayMutationFlags{});
+      !st.ok()) {
+    return st;
+  }
+
+  txn->ddl_journal().RecordTableEpochMutation(
+      parent.table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
+      /*topology_mutated=*/true, /*storage_gen_mutated=*/false);
+  return Status::Ok();
+}
+
+Result<DdlResult> ExecuteCreateIndexOnPartitionedParentInTxn(
+    const CreateIndexRequest& req, const TableCatalogEntry& parent,
+    const DdlContext& ctx) {
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
+
+  const IndexAmDescriptor& am = GetIndexAmDescriptor(req.access_method);
+  if (am.sidecar_kind.has_value() && ctx.in_explicit_txn) {
+    return Status::Errorf(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "CREATE INDEX USING {} cannot run inside a transaction block",
+        am.sql_name);
+  }
+
+  // Short-circuit `IF NOT EXISTS` before allocating parent index ID.
+  if (auto existing =
+          cat_view.GetIndex(req.schema_name, req.index_name);
+      existing.ok()) {
+    if (req.if_not_exists) {
+      return DdlResult{.command_tag = "CREATE INDEX"};
+    }
+    return Status::Errorf(SqlState::DUPLICATE_OBJECT,
+                          "relation \"{}\" already exists", req.index_name);
+  }
+
+  // 1. Stage logical template index on `parent` (zero physical storage / zero
+  //    sidecar artifact allocation on parent).
+  CreateIndexRequest parent_req = req;
+  parent_req.sidecar_artifact_id = 0;
+  auto parent_idx_res =
+      catalog->CreateIndexInTxn(parent_req, txn, ctx.services.activity);
+  if (!parent_idx_res.ok()) {
+    return parent_idx_res.status();
+  }
+  const IndexCatalogEntry parent_idx = std::move(parent_idx_res).value();
+
+  // 2. Cascade index creation and backfill to every existing child partition.
+  std::vector<PrebuiltSidecarBackfill> prebuilts;
+  const std::vector<uint32_t> child_ids =
+      cat_view.GetChildPartitionIds(parent.table_id);
+
+  for (uint32_t cid : child_ids) {
+    auto child_res = cat_view.GetTableById(cid);
+    if (!child_res.ok()) {
+      return child_res.status();
+    }
+    const TableCatalogEntry& child = *child_res.value();
+
+    auto child_req_res =
+        BuildChildIndexRequestFromParent(parent, child, parent_idx, cat_view);
+    if (!child_req_res.ok()) {
+      return child_req_res.status();
+    }
+    auto cidx_res = CreateAndBackfillChildIndexInTxn(
+        std::move(child_req_res).value(), child,
+        /*child_is_guaranteed_empty=*/false, /*mark_as_constraint=*/false, ctx,
+        &prebuilts);
+    if (!cidx_res.ok()) {
+      return cidx_res.status();
+    }
+  }
+
+  DdlResult res;
+  res.command_tag = "CREATE INDEX";
+  res.extra_prebuilt_sidecar_backfills = std::move(prebuilts);
+  return res;
+}
+
+Status ExecuteDropIndexOnPartitionedParentInTxn(
+    const IndexCatalogEntry& parent_idx, const TableCatalogEntry& parent,
+    const DdlContext& ctx) {
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
+
+  if (parent_idx.is_constraint) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot drop index \"{}\" because constraint \"{}\" on table \"{}\" "
+        "requires it",
+        parent_idx.index_name, parent_idx.index_name, parent.table_name);
+  }
+
+  for (uint32_t cid : cat_view.GetChildPartitionIds(parent.table_id)) {
+    auto child_res = cat_view.GetTableById(cid);
+    if (!child_res.ok()) {
+      return child_res.status();
+    }
+    for (const IndexCatalogEntry& cidx : child_res.value()->indexes) {
+      if (cidx.parent_index_id == parent_idx.index_id) {
+        if (Status st = catalog->DropIndexInTxn(
+                cidx.schema_name, cidx.index_name, /*if_exists=*/false, txn);
+            !st.ok()) {
+          return st;
+        }
+      }
+    }
+  }
+
+  return catalog->DropIndexInTxn(parent_idx.schema_name, parent_idx.index_name,
+                                 /*if_exists=*/false, txn);
+}
+
+Status ExecuteAlterParentRelOptionsInTxn(
+    const TableCatalogEntry& parent, const ast::AlterTableAction& act,
+    const DdlContext& ctx, bool pure_reloptions_stmt,
+    std::vector<PrebuiltSidecarBackfill>* out_prebuilts) {
+  Catalog* catalog = ctx.services.catalog;
+  Transaction* txn = ctx.txn;
+  const CatalogView cat_view = ctx.catalog_view();
+
+  const bool is_reset =
+      (act.kind == ast::AlterTableActionKind::RESET_RELOPTIONS);
+  auto opts_res =
+      Binder::BindTableStorageOptions(act.storage_options, is_reset);
+  if (!opts_res.ok()) {
+    return opts_res.status();
+  }
+  const BoundTableStorageOptions& opts = opts_res.value();
+
+  const bool touches_columnar = opts.columnar_replica.has_value() ||
+                                opts.columnar_mode.has_value() ||
+                                opts.columnar_compression.has_value() ||
+                                opts.columnar_row_group_rows.has_value();
+
+  if (touches_columnar && ctx.in_explicit_txn) {
+    return Status::Error(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
+        "transaction block");
+  }
+
+  // 1. Update logical parent template options ONLY (keeping `replica_id = 0`
+  //    and emitting ZERO `SidecarDdlOp` for the parent!).
+  TableCatalogEntry updated = parent;
+  if (opts.toast_threshold.has_value()) {
+    updated.toast_options.toast_threshold = *opts.toast_threshold;
+  }
+  if (opts.toast_compression.has_value()) {
+    updated.toast_options.compression = *opts.toast_compression;
+  }
+
+  if (touches_columnar) {
+    const bool currently_enabled = parent.columnar_replica.has_value();
+    bool target_enabled = currently_enabled;
+    if (opts.columnar_mode.has_value()) {
+      target_enabled = (*opts.columnar_mode == ColumnarStorageMode::REPLICA);
+    } else if (opts.columnar_replica.has_value()) {
+      target_enabled = *opts.columnar_replica;
+    }
+
+    if (!is_reset && !target_enabled &&
+        (opts.columnar_compression.has_value() ||
+         opts.columnar_row_group_rows.has_value())) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "cannot configure columnar_compression or columnar_row_group_rows "
+          "when columnar_replica is disabled; specify columnar_replica = on");
+    }
+
+    if (!target_enabled) {
+      updated.columnar_mode = ColumnarStorageMode::NONE;
+      updated.columnar_replica.reset();
+    } else {
+      updated.columnar_mode = ColumnarStorageMode::REPLICA;
+      ColumnarReplicaSpec spec =
+          updated.columnar_replica.value_or(ColumnarReplicaSpec{});
+      spec.replica_id = 0;  // Parent template NEVER allocates a replica_id.
+      spec.state = ColumnarReplicaState::READY;
+      if (opts.columnar_compression.has_value()) {
+        spec.compression = *opts.columnar_compression;
+      } else if (!currently_enabled) {
+        spec.compression = ColumnarCompression::ZSTD;
+      }
+      if (opts.columnar_row_group_rows.has_value()) {
+        spec.row_group_target_rows = *opts.columnar_row_group_rows;
+      } else if (!currently_enabled) {
+        spec.row_group_target_rows = 65536u;
+      }
+      spec.auto_managed = false;
+      updated.columnar_replica = std::move(spec);
+    }
+  }
+
+  TableOverlayMutationFlags flags;
+  flags.replica_only = pure_reloptions_stmt;
+  if (Status st = catalog->StageTableMutationInTxn(
+          txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+          flags);
+      !st.ok()) {
+    return st;
+  }
+
+  // 2. Propagate the exact same `SET/RESET (...)` action to every existing
+  //    child partition so concrete children allocate/backfill/drop their own
+  //    columnar replicas atomically.
+  for (uint32_t cid : cat_view.GetChildPartitionIds(parent.table_id)) {
+    auto child_res = cat_view.GetTableById(cid);
+    if (!child_res.ok()) {
+      return child_res.status();
+    }
+    const TableCatalogEntry& child = *child_res.value();
+
+    ast::AlterTableStmt child_stmt;
+    child_stmt.schema_name = child.schema_name;
+    child_stmt.table_name = child.table_name;
+    ast::AlterTableAction child_act;
+    child_act.kind = act.kind;
+    child_act.storage_options = act.storage_options;
+    child_stmt.actions.push_back(std::move(child_act));
+
+    auto child_exec = ExecuteAlterTableStatement(child_stmt, ctx);
+    if (!child_exec.ok()) {
+      return child_exec.status();
+    }
+    if (out_prebuilts != nullptr) {
+      if (child_exec.value().prebuilt_sidecar_backfill.has_value()) {
+        out_prebuilts->push_back(
+            std::move(*child_exec.value().prebuilt_sidecar_backfill));
+      }
+      for (PrebuiltSidecarBackfill& pb :
+           child_exec.value().extra_prebuilt_sidecar_backfills) {
+        out_prebuilts->push_back(std::move(pb));
+      }
+    }
+  }
+
+  return Status::Ok();
+}
+
+}  // namespace rocksql::ddl
