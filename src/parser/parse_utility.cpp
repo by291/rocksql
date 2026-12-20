@@ -736,11 +736,37 @@ Result<std::unique_ptr<ast::Statement>> ParseVacuumStmt(
   if (!options.empty()) {
     return Unsupported("VACUUM options (FULL, FREEZE, ANALYZE, etc.)");
   }
-  if (!rels.empty()) {
-    return Unsupported("table-specific VACUUM");
+
+  auto out = std::make_unique<ast::VacuumStmt>();
+  if (rels.empty()) {
+    return out;
+  }
+  if (rels.size() > 1) {
+    return Unsupported("VACUUM multiple tables");
   }
 
-  return std::make_unique<ast::VacuumStmt>();
+  const PgQuery__Node* r_node = rels[0];
+  if (r_node == nullptr ||
+      r_node->node_case != PG_QUERY__NODE__NODE_VACUUM_RELATION ||
+      r_node->vacuum_relation == nullptr) {
+    return Unsupported("unexpected node in VACUUM relation list");
+  }
+  const PgQuery__VacuumRelation& vrel = *r_node->vacuum_relation;
+  if (!PbNodes(vrel.va_cols, vrel.n_va_cols).empty()) {
+    return Unsupported("VACUUM column list");
+  }
+  if (vrel.relation == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: VacuumRelation missing relation");
+  }
+
+  auto rel = ParseRangeVar(*vrel.relation, /*allow_alias=*/false);
+  if (!rel.ok()) {
+    return rel.status();
+  }
+  out->target_schema = std::move(rel.value().schema_name);
+  out->target_table = std::move(rel.value().table_name);
+  return out;
 }
 
 Result<std::unique_ptr<ast::Statement>> ParseCopyStmt(

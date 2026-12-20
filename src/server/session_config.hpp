@@ -104,6 +104,14 @@ struct SessionGucs {
   uint64_t tiered_patch_compact_rows = kDefaultTieredPatchCompactRows;
   uint64_t tiered_patch_compact_bytes = kDefaultTieredPatchCompactBytes;
 
+  // Stage 2C `APPEND_ONLY` (`USING pax`) dual-path write, background `S_stage`
+  // flush, and `L2_OLAP` compaction GUCs (`rocksql.pax_*`).
+  uint64_t pax_direct_write_min_rows = kDefaultPaxDirectWriteMinRows;
+  uint64_t pax_staging_flush_rows = kDefaultPaxStagingFlushRows;
+  uint64_t pax_staging_flush_bytes = kDefaultPaxStagingFlushBytes;
+  uint64_t pax_staging_flush_interval_ms = kDefaultPaxStagingFlushIntervalMs;
+  uint64_t pax_compaction_min_segments = kDefaultPaxCompactionMinSegments;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -127,7 +135,12 @@ struct SessionGucs {
            spatial_catchup_timeout_ms == o.spatial_catchup_timeout_ms &&
            spatial_knn_batch_size == o.spatial_knn_batch_size &&
            tiered_patch_compact_rows == o.tiered_patch_compact_rows &&
-           tiered_patch_compact_bytes == o.tiered_patch_compact_bytes;
+           tiered_patch_compact_bytes == o.tiered_patch_compact_bytes &&
+           pax_direct_write_min_rows == o.pax_direct_write_min_rows &&
+           pax_staging_flush_rows == o.pax_staging_flush_rows &&
+           pax_staging_flush_bytes == o.pax_staging_flush_bytes &&
+           pax_staging_flush_interval_ms == o.pax_staging_flush_interval_ms &&
+           pax_compaction_min_segments == o.pax_compaction_min_segments;
   }
 };
 
@@ -167,6 +180,12 @@ class SessionConfig {
       base.spill_compression = db_cfg->default_spill_compression;
       base.tiered_patch_compact_rows = db_cfg->tiered_patch_compact_rows;
       base.tiered_patch_compact_bytes = db_cfg->tiered_patch_compact_bytes;
+      base.pax_direct_write_min_rows = db_cfg->pax_direct_write_min_rows;
+      base.pax_staging_flush_rows = db_cfg->pax_staging_flush_rows;
+      base.pax_staging_flush_bytes = db_cfg->pax_staging_flush_bytes;
+      base.pax_staging_flush_interval_ms =
+          db_cfg->pax_staging_flush_interval_ms;
+      base.pax_compaction_min_segments = db_cfg->pax_compaction_min_segments;
     }
 
     if (!startup_timezone.empty()) {

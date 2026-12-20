@@ -584,13 +584,30 @@ Result<PartitionBoundSpec> Binder::ValidateAttachPartition(
   }
 
   // Storage-mode compatibility and index guards:
+  //   - `APPEND_ONLY` parent accepts ONLY `APPEND_ONLY` children with zero
+  //     indexes, zero explicit PK/UNIQUE, and zero outgoing FKs (zero-copy).
   //   - `TIERED` parent accepts `NONE` or `REPLICA` children ONLY when the
   //     child has zero secondary/sidecar indexes and zero non-PK UNIQUE
   //     constraints (rejecting `APPEND_ONLY` or indexed children with `0A000`).
   //   - `{NONE, REPLICA}` parent requires a `{NONE, REPLICA}` child.
   const ColumnarStorageMode parent_mode = parent.EffectiveColumnarMode();
   const ColumnarStorageMode child_mode = child.EffectiveColumnarMode();
-  if (parent_mode == ColumnarStorageMode::TIERED) {
+  if (parent_mode == ColumnarStorageMode::APPEND_ONLY) {
+    if (child_mode != ColumnarStorageMode::APPEND_ONLY) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot attach non-append_only table to append_only (USING pax) "
+          "partitioned table");
+    }
+    if (!child.indexes.empty() || !child.has_hidden_rowid ||
+        !child.foreign_keys.empty()) {
+      return Status::Errorf(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot attach table \"{}\" with indexes or key constraints to "
+          "append_only (USING pax) partitioned table \"{}\"",
+          child.table_name, parent.table_name);
+    }
+  } else if (parent_mode == ColumnarStorageMode::TIERED) {
     if (!IsHeapModeFamily(child_mode)) {
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
@@ -724,6 +741,52 @@ Status Binder::ValidateAlterPartitionedTableAction(
           SqlState::FEATURE_NOT_SUPPORTED,
           "secondary indexes and non-PRIMARY KEY UNIQUE constraints are not "
           "supported on columnar_mode = 'tiered' tables");
+    }
+  }
+
+  // `APPEND_ONLY` (`USING pax`) tables disallow PRIMARY KEY, UNIQUE, and
+  // FOREIGN KEY constraints (both outgoing and incoming).
+  if (table.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+    if (action.kind == ast::AlterTableActionKind::ADD_PRIMARY_KEY ||
+        action.kind == ast::AlterTableActionKind::ADD_UNIQUE ||
+        action.kind == ast::AlterTableActionKind::ADD_FOREIGN_KEY ||
+        (action.kind == ast::AlterTableActionKind::ADD_COLUMN &&
+         (action.column_spec.is_primary_key || action.column_spec.is_unique ||
+          !action.column_spec.foreign_keys.empty()))) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "PRIMARY KEY, UNIQUE, and FOREIGN KEY constraints are not supported "
+          "on append_only (USING pax) tables");
+    }
+  }
+
+  // Reject incoming `ALTER TABLE ... ADD FOREIGN KEY ... REFERENCES ao_t`
+  // targeting an `APPEND_ONLY` table (`0A000`).
+  if (action.kind == ast::AlterTableActionKind::ADD_FOREIGN_KEY) {
+    auto ref_res = catalog.ResolveTable(action.fk_spec.ref_schema,
+                                        action.fk_spec.ref_table);
+    if (ref_res.ok() && ref_res.value() != nullptr &&
+        ref_res.value()->EffectiveColumnarMode() ==
+            ColumnarStorageMode::APPEND_ONLY) {
+      return Status::Errorf(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "foreign key referencing append_only (USING pax) table \"{}\" is not "
+          "supported",
+          ref_res.value()->table_name);
+    }
+  }
+  if (action.kind == ast::AlterTableActionKind::ADD_COLUMN) {
+    for (const ast::ForeignKeySpec& fk : action.column_spec.foreign_keys) {
+      auto ref_res = catalog.ResolveTable(fk.ref_schema, fk.ref_table);
+      if (ref_res.ok() && ref_res.value() != nullptr &&
+          ref_res.value()->EffectiveColumnarMode() ==
+              ColumnarStorageMode::APPEND_ONLY) {
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "foreign key referencing append_only (USING pax) table \"{}\" is "
+            "not supported",
+            ref_res.value()->table_name);
+      }
     }
   }
 
@@ -1147,12 +1210,6 @@ Status ValidateCreateTableAccessMethodAndOptions(
     opts = std::move(opts_res).value();
   }
 
-  if (am_lower == "pax") {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "append_only (USING pax) storage requires Stage 2C");
-  }
-
   if (opts.columnar_tier.has_value()) {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -1160,10 +1217,20 @@ Status ValidateCreateTableAccessMethodAndOptions(
         "<partition> SET (columnar_tier = ...)");
   }
 
-  // Resolve effective `columnar_mode` (`NONE` vs `REPLICA` vs `TIERED`) from
-  // explicit `WITH` options or inherited parent defaults.
+  // Resolve effective `columnar_mode` (`NONE` vs `REPLICA` vs `TIERED` vs
+  // `APPEND_ONLY`) from `USING <am>`, explicit `WITH` options, or inherited
+  // parent defaults.
+  if (am_lower == "heap" && opts.columnar_mode.has_value() &&
+      *opts.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "USING heap conflicts with columnar_mode = 'append_only'");
+  }
+
   ColumnarStorageMode target_mode = req->columnar_mode;
-  if (opts.columnar_mode.has_value()) {
+  if (am_lower == "pax") {
+    target_mode = ColumnarStorageMode::APPEND_ONLY;
+  } else if (opts.columnar_mode.has_value()) {
     target_mode = *opts.columnar_mode;
   } else if (opts.columnar_replica.has_value()) {
     if (parent_defaults != nullptr &&
@@ -1173,6 +1240,14 @@ Status ValidateCreateTableAccessMethodAndOptions(
           SqlState::INVALID_PARAMETER_VALUE,
           "columnar_replica cannot be set on a partition of a tiered table; "
           "use columnar_hot_replica instead");
+    }
+    if (parent_defaults != nullptr &&
+        parent_defaults->EffectiveColumnarMode() ==
+            ColumnarStorageMode::APPEND_ONLY) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_replica cannot be set on a partition of an append_only "
+          "(USING pax) table");
     }
     target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
                                          : ColumnarStorageMode::NONE;
@@ -1187,6 +1262,19 @@ Status ValidateCreateTableAccessMethodAndOptions(
   if (parent_defaults != nullptr) {
     const ColumnarStorageMode parent_mode =
         parent_defaults->EffectiveColumnarMode();
+    if (am_lower == "heap" && parent_mode == ColumnarStorageMode::APPEND_ONLY) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "partition child cannot use USING heap under an append_only (USING "
+          "pax) parent");
+    }
+    if ((parent_mode == ColumnarStorageMode::APPEND_ONLY) !=
+        (target_mode == ColumnarStorageMode::APPEND_ONLY)) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "partition child cannot diverge from parent's append_only (USING "
+          "pax) columnar_mode");
+    }
     if ((parent_mode == ColumnarStorageMode::TIERED) !=
         (target_mode == ColumnarStorageMode::TIERED)) {
       return Status::Error(
@@ -1199,6 +1287,15 @@ Status ValidateCreateTableAccessMethodAndOptions(
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
         "columnar_hot_replica is only valid when columnar_mode = 'tiered'");
+  }
+  if (target_mode == ColumnarStorageMode::APPEND_ONLY) {
+    if (!req->pk_column_names.empty() || !req->unique_constraints.empty() ||
+        !req->foreign_keys.empty()) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "PRIMARY KEY, UNIQUE, and FOREIGN KEY constraints are not supported "
+          "on append_only (USING pax) tables");
+    }
   }
 
   if (target_mode == ColumnarStorageMode::NONE) {

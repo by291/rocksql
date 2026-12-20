@@ -160,9 +160,9 @@ void AppendHiddenRowIdMetadata(TableCatalogEntry* updated);
 
 // Rejects row-rewriting `ALTER TABLE` operations (`ALTER COLUMN TYPE`,
 // non-instant `ADD COLUMN`, `ADD/DROP PRIMARY KEY`) with `0A000` whenever
-// `cur` is a `COLD` tiered partition or a `TIERED` parent owning any `COLD`
-// child partition.
-[[nodiscard]] Status CheckNoColdPartitionsForRowRewrite(
+// `cur` is a `COLD` tiered partition, a `TIERED` parent owning any `COLD`
+// child partition, or an `APPEND_ONLY` (`USING pax`) table.
+[[nodiscard]] Status CheckNoAuthoritativePaxForRowRewrite(
     const TableCatalogEntry& cur, const CatalogView& cat_view,
     std::string_view action_desc);
 

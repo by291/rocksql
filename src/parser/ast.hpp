@@ -1659,8 +1659,12 @@ struct ExplainStmt : Statement {
   ExplainStmt() noexcept : Statement(StmtKind::EXPLAIN) {}
 };
 
-// Bare `VACUUM;` triggering on-demand MVCC version and tombstone reclamation.
+// `VACUUM;` (database-wide) or `VACUUM [schema.]table;` (single table or
+// partitioned parent cascading to its child partitions).
 struct VacuumStmt : Statement {
+  std::string target_schema;
+  std::string target_table;
+
   VacuumStmt() noexcept : Statement(StmtKind::VACUUM) {}
 };
 

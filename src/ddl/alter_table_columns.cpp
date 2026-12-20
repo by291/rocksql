@@ -715,7 +715,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   // Streaming Rewrite Fallback (`SERIAL`, `IDENTITY`, Volatile `DEFAULT`,
   // `PRIMARY KEY`, or `schema_version >= RowCodec::kMaxSchemaVersion`)
   // =========================================================================
-  if (Status cold_st = CheckNoColdPartitionsForRowRewrite(
+  if (Status cold_st = CheckNoAuthoritativePaxForRowRewrite(
           cur, cat_view, "row-rewriting ADD COLUMN");
       !cold_st.ok()) {
     return cold_st;
@@ -1361,7 +1361,7 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
 
   // Stage 2B tiered cold guard: row-rewriting `ALTER COLUMN TYPE` cannot run
   // directly on a `COLD` partition or a `TIERED` parent with any `COLD` child.
-  if (Status cold_st = CheckNoColdPartitionsForRowRewrite(
+  if (Status cold_st = CheckNoAuthoritativePaxForRowRewrite(
           cur, cat_view, "ALTER COLUMN TYPE");
       !cold_st.ok()) {
     return cold_st;

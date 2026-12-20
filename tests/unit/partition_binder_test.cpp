@@ -92,6 +92,14 @@ class PartitionBinderTest : public ::testing::Test {
     return catalog_->GetTable(req.schema_name, req.table_name).value();
   }
 
+  std::shared_ptr<const TableCatalogEntry> CreateTableFromSql(
+      std::string_view sql) {
+    auto res = BindSql(sql);
+    EXPECT_TRUE(res.ok()) << sql << " -> " << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    return CreatePersistedTable(ct.request);
+  }
+
   std::shared_ptr<const TableCatalogEntry> CreatePersistedRangeParent(
       const std::string& name, bool with_identity = false,
       bool with_replica = false) {
@@ -169,9 +177,9 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
                 .sql_state(),
             SqlState::UNDEFINED_OBJECT);
 
-  // Stage 2A `columnar_order_by` and Stage 2B `TIERED` are live; Stage 2C
-  // `USING pax` remains gated (`0A000`). Standalone non-partitioned `TIERED`
-  // rejects with `22023`.
+  // Stage 2A `columnar_order_by`, Stage 2B `TIERED`, and Stage 2C `USING pax`
+  // (`APPEND_ONLY`) are live. Standalone non-partitioned `TIERED` rejects with
+  // `22023`.
   {
     auto res = BindSql(
         "CREATE TABLE t_2a (ts INT) "
@@ -189,10 +197,12 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(BindSql("CREATE TABLE t_2c (ts INT) USING pax")
-                .status()
-                .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  {
+    auto res = BindSql("CREATE TABLE t_2c (ts INT) USING pax");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    EXPECT_EQ(ct.request.columnar_mode, ColumnarStorageMode::APPEND_ONLY);
+  }
 }
 
 TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
@@ -853,6 +863,109 @@ TEST_F(PartitionBinderTest, ValidatesTieredStorageModeOptionsAndErrorMatrix) {
     cold_child.storage_tier = PartitionStorageTier::COLD;
     EXPECT_EQ(Binder::ValidateDetachPartition(*parent, cold_child).sql_state(),
               SqlState::FEATURE_NOT_SUPPORTED);
+  }
+}
+
+TEST_F(PartitionBinderTest, AppendOnlyValidationMatrixAndAttachDetach) {
+  // 1. Standalone & partitioned `USING pax` / `columnar_mode = 'append_only'`.
+  auto ao_tbl = CreateTableFromSql(
+      "CREATE TABLE ao_logs (ts TIMESTAMPTZ NOT NULL, dev INT, msg TEXT) "
+      "USING pax WITH (columnar_order_by = 'dev, ts DESC', "
+      "columnar_compression = 'lz4')");
+  EXPECT_TRUE(ao_tbl->IsAppendOnly());
+  EXPECT_TRUE(ao_tbl->has_hidden_rowid);
+  EXPECT_NE(ao_tbl->pax_ledger_artifact_id, 0u);
+  ASSERT_TRUE(ao_tbl->columnar_replica.has_value());
+  EXPECT_EQ(ao_tbl->columnar_replica->replica_id, 0u);
+  EXPECT_EQ(ao_tbl->columnar_replica->compression, ColumnarCompression::LZ4);
+  EXPECT_EQ(ao_tbl->columnar_replica->order_by_col_ids.size(), 2u);
+
+  auto ao_parent = CreateTableFromSql(
+      "CREATE TABLE ao_part (ts TIMESTAMPTZ NOT NULL, val INT) "
+      "PARTITION BY RANGE (ts) USING pax "
+      "WITH (partition_interval = '1 day', retention = '30 days')");
+  EXPECT_EQ(ao_parent->EffectiveColumnarMode(),
+            ColumnarStorageMode::APPEND_ONLY);
+  EXPECT_TRUE(ao_parent->IsPartitionedParent());
+  EXPECT_EQ(ao_parent->pax_ledger_artifact_id, 0u);
+
+  // 2. Option conflicts (`22023`).
+  EXPECT_EQ(BindSql("CREATE TABLE bad_am (a INT) USING heap "
+                    "WITH (columnar_mode = 'append_only')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE bad_ta (ts TIMESTAMPTZ) "
+                    "PARTITION BY RANGE (ts) USING pax "
+                    "WITH (columnar_tier_after = '7 days')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE bad_hr (a INT) USING pax "
+                    "WITH (columnar_hot_replica = on)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE bad_cr (a INT) USING pax "
+                    "WITH (columnar_replica = on)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // 3. Disallowed constraints, indexes, DML mutations, and row locking (`0A000`).
+  auto heap_ref =
+      CreateTableFromSql("CREATE TABLE heap_ref (id INT PRIMARY KEY)");
+  (void)heap_ref;
+  const char* rejected_0a000[] = {
+      "CREATE TABLE bad_pk (id INT PRIMARY KEY) USING pax",
+      "CREATE TABLE bad_uq (id INT UNIQUE) USING pax",
+      "CREATE TABLE bad_fk_out (id INT REFERENCES heap_ref(id)) USING pax",
+      "CREATE TABLE bad_fk_in (id INT REFERENCES ao_logs(dev))",
+      "CREATE INDEX idx_ao ON ao_logs (dev)",
+      "UPDATE ao_logs SET dev = 1",
+      "DELETE FROM ao_logs WHERE dev = 1",
+      ("INSERT INTO ao_logs (ts, dev, msg) VALUES "
+       "('2026-01-01 00:00:00+00', 1, 'a') ON CONFLICT DO NOTHING"),
+      "SELECT * FROM ao_logs FOR UPDATE",
+      "SELECT * FROM ao_logs FOR SHARE",
+  };
+  for (const char* sql : rejected_0a000) {
+    auto res = BindSql(sql);
+    EXPECT_FALSE(res.ok()) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED)
+        << sql << " -> " << res.status().message();
+  }
+
+  // 4. `ValidateAttachPartition` & `ValidateDetachPartition` on `APPEND_ONLY`.
+  auto ao_child = CreateTableFromSql(
+      "CREATE TABLE ao_child (ts TIMESTAMPTZ NOT NULL, val INT) USING pax");
+  auto heap_child = CreateTableFromSql(
+      "CREATE TABLE heap_child (ts TIMESTAMPTZ NOT NULL, val INT)");
+  {
+    auto p = Parser::Parse(
+        "ALTER TABLE ao_part ATTACH PARTITION ao_child "
+        "FOR VALUES FROM ('2026-06-01 00:00:00+00') TO ('2026-06-02 "
+        "00:00:00+00')");
+    ASSERT_TRUE(p.ok()) << p.status().message();
+    const auto& alt = static_cast<const ast::AlterTableStmt&>(*p.value()[0]);
+    EXPECT_TRUE(Binder::ValidateAttachPartition(
+                    *ao_parent, *ao_child, *alt.actions[0].partition_bound,
+                    catalog_->View())
+                    .ok());
+    EXPECT_EQ(Binder::ValidateAttachPartition(
+                  *ao_parent, *heap_child, *alt.actions[0].partition_bound,
+                  catalog_->View())
+                  .status()
+                  .sql_state(),
+              SqlState::FEATURE_NOT_SUPPORTED);
+  }
+  {
+    auto ao_part_child = CreateTableFromSql(
+        "CREATE TABLE ao_part_p1 PARTITION OF ao_part "
+        "FOR VALUES FROM ('2026-06-01 00:00:00+00') TO ('2026-06-02 "
+        "00:00:00+00')");
+    EXPECT_TRUE(ao_part_child->IsAppendOnly());
+    EXPECT_TRUE(Binder::ValidateDetachPartition(*ao_parent, *ao_part_child).ok());
   }
 }
 

@@ -144,12 +144,12 @@ void EncodeRowPartitionKeys(
     all_cols.push_back(i);
   }
 
-  if (tbl.IsTieredCold()) {
+  if (tbl.IsAuthoritativePax()) {
     if (exec_ctx.services.columnar_manager == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "ScanConcreteTableRows: ColumnarManager unavailable for cold tiered "
-          "partition");
+          "ScanConcreteTableRows: ColumnarManager unavailable for "
+          "authoritative PAX table");
     }
     TableScanRequest req;
     req.table = std::make_shared<TableCatalogEntry>(tbl);
@@ -1303,11 +1303,49 @@ Status ExecuteAttachPartitionInTxn(
     updated_child.foreign_keys.push_back(std::move(fk));
   }
 
-  // Adopt `TIERED` storage metadata (fresh `pax_ledger_artifact_id`, HOT tier,
-  // and matching `hot_replica` lifecycle) when attaching into a `TIERED`
-  // parent.
+  // Zero-copy `APPEND_ONLY` attach: keep the child's existing
+  // `pax_ledger_artifact_id` and explicit `columnar_replica` options intact;
+  // when the child has no explicit `order_by_col_ids` and the parent defines
+  // `columnar_order_by`, remap parent's `order_by_col_ids` by column name onto
+  // `updated_child.columns` (handling shifted physical `col_id`s cleanly).
   TableOverlayMutationFlags attach_flags;
-  if (parent_is_tiered) {
+  if (parent.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+    ColumnarReplicaSpec child_spec =
+        updated_child.columnar_replica.value_or(ColumnarReplicaSpec{});
+    child_spec.replica_id = 0;
+    child_spec.hot_replica = false;
+    child_spec.auto_managed = false;
+    child_spec.state = ColumnarReplicaState::READY;
+    if (parent.columnar_replica.has_value() &&
+        child_spec.order_by_col_ids.empty() &&
+        !parent.columnar_replica->order_by_col_ids.empty()) {
+      std::vector<uint32_t> remapped_ids;
+      std::vector<bool> remapped_desc;
+      remapped_ids.reserve(parent.columnar_replica->order_by_col_ids.size());
+      remapped_desc.reserve(parent.columnar_replica->order_by_desc.size());
+      for (size_t i = 0; i < parent.columnar_replica->order_by_col_ids.size();
+           ++i) {
+        const auto pidx = parent.FindColumnIndexById(
+            parent.columnar_replica->order_by_col_ids[i]);
+        if (!pidx.has_value()) {
+          continue;
+        }
+        const auto cidx =
+            updated_child.FindColumnIndex(parent.columns[*pidx].name);
+        if (!cidx.has_value()) {
+          continue;
+        }
+        remapped_ids.push_back(updated_child.columns[*cidx].col_id);
+        remapped_desc.push_back(
+            i < parent.columnar_replica->order_by_desc.size()
+                ? parent.columnar_replica->order_by_desc[i]
+                : false);
+      }
+      child_spec.order_by_col_ids = std::move(remapped_ids);
+      child_spec.order_by_desc = std::move(remapped_desc);
+    }
+    updated_child.columnar_replica = std::move(child_spec);
+  } else if (parent_is_tiered) {
     auto ledger_aid_res = catalog->AllocateColumnarReplicaId();
     if (!ledger_aid_res.ok()) {
       return ledger_aid_res.status();
@@ -1599,6 +1637,13 @@ Status ExecuteAlterParentRelOptionsInTxn(
   const BoundTableStorageOptions& opts = opts_res.value();
 
   const ColumnarStorageMode current_mode = parent.EffectiveColumnarMode();
+  if (current_mode == ColumnarStorageMode::APPEND_ONLY &&
+      opts.columnar_replica.has_value()) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_replica cannot be used on an append_only (USING pax) table");
+  }
+
   ColumnarStorageMode target_mode = current_mode;
   if (opts.columnar_mode.has_value()) {
     target_mode = *opts.columnar_mode;
@@ -1611,6 +1656,14 @@ Status ExecuteAlterParentRelOptionsInTxn(
     }
     target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
                                          : ColumnarStorageMode::NONE;
+  }
+
+  // Reject cross-family `columnar_mode` transitions to/from `APPEND_ONLY`.
+  if ((current_mode == ColumnarStorageMode::APPEND_ONLY) !=
+      (target_mode == ColumnarStorageMode::APPEND_ONLY)) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot convert columnar_mode to or from 'append_only' (USING pax)");
   }
 
   if (opts.columnar_hot_replica.has_value() &&
@@ -1670,7 +1723,11 @@ Status ExecuteAlterParentRelOptionsInTxn(
       opts.columnar_hot_replica.has_value();
   const bool touches_order_by = opts.columnar_order_by.has_value();
 
-  if (touches_heavy_columnar && ctx.in_explicit_txn) {
+  const bool is_append_only_metadata_only =
+      (current_mode == ColumnarStorageMode::APPEND_ONLY &&
+       target_mode == ColumnarStorageMode::APPEND_ONLY);
+  if (touches_heavy_columnar && !is_append_only_metadata_only &&
+      ctx.in_explicit_txn) {
     return Status::Error(
         SqlState::ACTIVE_SQL_TRANSACTION,
         "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "

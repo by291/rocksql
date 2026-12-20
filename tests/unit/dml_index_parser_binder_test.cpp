@@ -224,6 +224,19 @@ TEST(DmlIndexParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
     EXPECT_EQ(b.value()->kind, BoundStmtKind::EXPLAIN);
   }
 
+  // Targeted `VACUUM [schema.]table;` parses cleanly into `ast::VacuumStmt`.
+  {
+    auto vac_res = Parser::Parse("VACUUM t; VACUUM public.t;");
+    ASSERT_TRUE(vac_res.ok()) << vac_res.status().message();
+    ASSERT_EQ(vac_res.value().size(), 2u);
+    const auto& v0 = static_cast<const ast::VacuumStmt&>(*vac_res.value()[0]);
+    EXPECT_TRUE(v0.target_schema.empty());
+    EXPECT_EQ(v0.target_table, "t");
+    const auto& v1 = static_cast<const ast::VacuumStmt&>(*vac_res.value()[1]);
+    EXPECT_EQ(v1.target_schema, "public");
+    EXPECT_EQ(v1.target_table, "t");
+  }
+
   const char* unsupported_sqls[] = {
       "BEGIN ISOLATION LEVEL READ UNCOMMITTED",
       "PREPARE TRANSACTION 'tx1'",
@@ -231,7 +244,7 @@ TEST(DmlIndexParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
       "EXPLAIN (FORMAT JSON) SELECT 1",
       "EXPLAIN CREATE TABLE t2 AS SELECT 1",
       "VACUUM FULL",
-      "VACUUM t",
+      "VACUUM t1, t2",
       "ANALYZE t1, t2",
       "ANALYZE t(id)",
   };

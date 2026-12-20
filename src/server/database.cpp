@@ -54,6 +54,10 @@ Database::Database(
     : config_(std::move(config)),
       tiered_patch_compact_rows_(config_.tiered_patch_compact_rows),
       tiered_patch_compact_bytes_(config_.tiered_patch_compact_bytes),
+      pax_staging_flush_rows_(config_.pax_staging_flush_rows),
+      pax_staging_flush_bytes_(config_.pax_staging_flush_bytes),
+      pax_staging_flush_interval_ms_(config_.pax_staging_flush_interval_ms),
+      pax_compaction_min_segments_(config_.pax_compaction_min_segments),
       spill_dir_(std::move(spill_dir)),
       block_cache_min_bytes_(block_cache_min_bytes),
       block_cache_max_bytes_(block_cache_max_bytes),
@@ -899,7 +903,7 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
         row.parent_table_name = p_res.value()->table_name;
       }
     }
-    if (!tbl->is_partitioned) {
+    if (!tbl->is_partitioned && mode == ColumnarStorageMode::TIERED) {
       row.storage_tier =
           std::string(PartitionStorageTierName(tbl->storage_tier));
     }
@@ -935,7 +939,7 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
       }
     }
 
-    if (tbl->IsTieredCold() && ledger != nullptr &&
+    if (tbl->IsAuthoritativePax() && ledger != nullptr &&
         tbl->pax_ledger_artifact_id != 0) {
       const std::vector<PaxLedgerEntry> segs =
           ledger->GetActiveSegments(tbl->pax_ledger_artifact_id, visible_ts);
@@ -945,8 +949,8 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
         row.pax_disk_bytes += seg.file_size_bytes;
       }
 
-      // Count committed `S_patch` overlay entries (live puts + cold
-      // tombstones) visible at `visible_ts` for accurate cold-patch telemetry.
+      // Count committed `S_patch` (cold tiered) or `S_stage` (`APPEND_ONLY`)
+      // overlay entries visible at `visible_ts`.
       if (engine_ != nullptr) {
         const std::string prefix =
             KeyCodec::EncodeTablePrefix(tbl->effective_storage_id());
@@ -962,6 +966,9 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
             ++row.patch_rows;
           }
         }
+      }
+      if (tbl->IsAppendOnly()) {
+        row.total_rows += row.patch_rows;
       }
     } else if (auto it = replica_by_tid.find(tbl->table_id);
                it != replica_by_tid.end()) {

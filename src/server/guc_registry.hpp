@@ -49,6 +49,10 @@ struct GucShowContext {
   uint32_t resolved_olap_max_cores = 0;
   uint64_t live_tiered_patch_compact_rows = 0;
   uint64_t live_tiered_patch_compact_bytes = 0;
+  uint64_t live_pax_staging_flush_rows = 0;
+  uint64_t live_pax_staging_flush_bytes = 0;
+  uint64_t live_pax_staging_flush_interval_ms = 0;
+  uint64_t live_pax_compaction_min_segments = 0;
 };
 
 // Runtime context passed to `GucRegistry::ExecuteSet` (`SET` / `SET LOCAL` /
@@ -66,6 +70,13 @@ struct GucSetContext {
   // change via `SET`/`RESET` so `Database` updates live background thresholds.
   std::function<void(uint64_t)> on_tiered_patch_compact_rows_changed;
   std::function<void(uint64_t)> on_tiered_patch_compact_bytes_changed;
+
+  // Invoked whenever `GLOBAL_ADMIN` Stage 2C `APPEND_ONLY` (`USING pax`)
+  // staging-flush / compaction threshold GUCs change via `SET`/`RESET`.
+  std::function<void(uint64_t)> on_pax_staging_flush_rows_changed;
+  std::function<void(uint64_t)> on_pax_staging_flush_bytes_changed;
+  std::function<void(uint64_t)> on_pax_staging_flush_interval_ms_changed;
+  std::function<void(uint64_t)> on_pax_compaction_min_segments_changed;
 };
 
 // Stateless singleton descriptor registry for all RockSQL GUCs.

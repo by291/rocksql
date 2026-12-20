@@ -1494,16 +1494,6 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
     }
   }
 
-  // Explicit runtime activation gate (`SQLSTATE 0A000`) for Stage 2C
-  // (`APPEND_ONLY` / `USING pax`); `columnar_order_by` (Stage 2A) and `TIERED`
-  // hot/cold storage (Stage 2B) are active.
-  if (out.columnar_mode.has_value() &&
-      *out.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "append_only (USING pax) storage requires Stage 2C");
-  }
-
   return out;
 }
 

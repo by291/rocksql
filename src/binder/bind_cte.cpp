@@ -935,6 +935,14 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
               "FOR UPDATE/SHARE cannot be applied to the nullable side of an "
               "outer join");
         }
+        if (leaf.base_ref != nullptr && leaf.base_ref->table != nullptr &&
+            leaf.base_ref->table->EffectiveColumnarMode() ==
+                ColumnarStorageMode::APPEND_ONLY) {
+          return Status::Error(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "FOR UPDATE/SHARE is not supported on append_only (USING pax) "
+              "tables");
+        }
       }
       for (const FromLockLeaf& leaf : leaves) {
         add_or_merge_target(*leaf.base_ref, clause.mode, clause.wait_policy);
@@ -974,6 +982,14 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
             SqlState::FEATURE_NOT_SUPPORTED,
             "FOR UPDATE/SHARE cannot be applied to the nullable side of an "
             "outer join");
+      }
+      if (leaf.base_ref != nullptr && leaf.base_ref->table != nullptr &&
+          leaf.base_ref->table->EffectiveColumnarMode() ==
+              ColumnarStorageMode::APPEND_ONLY) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "FOR UPDATE/SHARE is not supported on append_only (USING pax) "
+            "tables");
       }
 
       add_or_merge_target(*leaf.base_ref, clause.mode, clause.wait_policy);

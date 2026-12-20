@@ -254,6 +254,34 @@ class Database final : public EngineTelemetryProvider {
     tiered_patch_compact_rows_.store(rows, std::memory_order_relaxed);
     tiered_patch_compact_bytes_.store(bytes, std::memory_order_relaxed);
   }
+
+  // Live runtime Stage 2C `APPEND_ONLY` (`USING pax`) staging-flush and
+  // compaction thresholds (initialized from `DbConfig`, updated dynamically via
+  // `SET rocksql.pax_*`).
+  [[nodiscard]] uint64_t pax_staging_flush_rows() const noexcept {
+    return pax_staging_flush_rows_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t pax_staging_flush_bytes() const noexcept {
+    return pax_staging_flush_bytes_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t pax_staging_flush_interval_ms() const noexcept {
+    return pax_staging_flush_interval_ms_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t pax_compaction_min_segments() const noexcept {
+    return pax_compaction_min_segments_.load(std::memory_order_relaxed);
+  }
+  void SetPaxStagingFlushRows(uint64_t rows) noexcept {
+    pax_staging_flush_rows_.store(rows, std::memory_order_relaxed);
+  }
+  void SetPaxStagingFlushBytes(uint64_t bytes) noexcept {
+    pax_staging_flush_bytes_.store(bytes, std::memory_order_relaxed);
+  }
+  void SetPaxStagingFlushIntervalMs(uint64_t ms) noexcept {
+    pax_staging_flush_interval_ms_.store(ms, std::memory_order_relaxed);
+  }
+  void SetPaxCompactionMinSegments(uint64_t min_segs) noexcept {
+    pax_compaction_min_segments_.store(min_segs, std::memory_order_relaxed);
+  }
   [[nodiscard]] std::vector<VectorIndexTelemetryRow> GetVectorIndexStats()
       const override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
@@ -296,6 +324,12 @@ class Database final : public EngineTelemetryProvider {
       kDefaultTieredPatchCompactRows};
   std::atomic<uint64_t> tiered_patch_compact_bytes_{
       kDefaultTieredPatchCompactBytes};
+  std::atomic<uint64_t> pax_staging_flush_rows_{kDefaultPaxStagingFlushRows};
+  std::atomic<uint64_t> pax_staging_flush_bytes_{kDefaultPaxStagingFlushBytes};
+  std::atomic<uint64_t> pax_staging_flush_interval_ms_{
+      kDefaultPaxStagingFlushIntervalMs};
+  std::atomic<uint64_t> pax_compaction_min_segments_{
+      kDefaultPaxCompactionMinSegments};
   std::string spill_dir_;
   uint64_t block_cache_min_bytes_ = 0;
   uint64_t block_cache_max_bytes_ = 0;

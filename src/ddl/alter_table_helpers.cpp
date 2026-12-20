@@ -848,9 +848,16 @@ Status AuditOrCascadeIncomingFks(
   return Status::Ok();
 }
 
-Status CheckNoColdPartitionsForRowRewrite(const TableCatalogEntry& cur,
-                                          const CatalogView& cat_view,
-                                          std::string_view action_desc) {
+Status CheckNoAuthoritativePaxForRowRewrite(const TableCatalogEntry& cur,
+                                            const CatalogView& cat_view,
+                                            std::string_view action_desc) {
+  if (cur.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot execute {} on append_only (USING pax) table \"{}\"; "
+        "row-rewriting ALTER TABLE is not supported on append_only tables",
+        action_desc, cur.table_name);
+  }
   if (cur.IsTieredCold()) {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,

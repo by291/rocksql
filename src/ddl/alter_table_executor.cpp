@@ -786,7 +786,7 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                      /*check_relation_ns=*/true, cat_view, cur.schema_name);
   }
 
-  if (Status cold_st = CheckNoColdPartitionsForRowRewrite(
+  if (Status cold_st = CheckNoAuthoritativePaxForRowRewrite(
           cur, cat_view, "ADD PRIMARY KEY");
       !cold_st.ok()) {
     return cold_st;
@@ -894,7 +894,7 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
   //     columns as `NOT NULL`, matching PostgreSQL).
   const std::string pk_name = cur.EffectivePkName();
   if (!pk_name.empty() && pk_name == target) {
-    if (Status cold_st = CheckNoColdPartitionsForRowRewrite(
+    if (Status cold_st = CheckNoAuthoritativePaxForRowRewrite(
             cur, exec_ctx->CatalogView(), "DROP PRIMARY KEY");
         !cold_st.ok()) {
       return cold_st;
@@ -1006,6 +1006,13 @@ Status HandleSetOrResetRelOptions(
   }
 
   const ColumnarStorageMode current_mode = cur.EffectiveColumnarMode();
+  if (current_mode == ColumnarStorageMode::APPEND_ONLY &&
+      opts.columnar_replica.has_value()) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_replica cannot be used on an append_only (USING pax) table");
+  }
+
   ColumnarStorageMode target_mode = current_mode;
   if (opts.columnar_mode.has_value()) {
     target_mode = *opts.columnar_mode;
@@ -1018,6 +1025,14 @@ Status HandleSetOrResetRelOptions(
     }
     target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
                                          : ColumnarStorageMode::NONE;
+  }
+
+  // Reject cross-family `columnar_mode` transitions to/from `APPEND_ONLY`.
+  if ((current_mode == ColumnarStorageMode::APPEND_ONLY) !=
+      (target_mode == ColumnarStorageMode::APPEND_ONLY)) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot convert columnar_mode to or from 'append_only' (USING pax)");
   }
 
   if (!cur.IsPartitionChild() && target_mode == ColumnarStorageMode::TIERED) {
@@ -1146,7 +1161,53 @@ Status HandleSetOrResetRelOptions(
         "when columnar_replica is disabled; specify columnar_replica = on");
   }
 
-  // Case 0: Target is `TIERED` and partition is currently `COLD` — pure
+  // Case 0a: Target is `APPEND_ONLY` (`USING pax`) — pure O(1) metadata-only
+  // update (`compression`, `row_group_rows`, `order_by`, `toast_*`) preserving
+  // `replica_id = 0` and never resetting `columnar_replica`. Valid both in
+  // autocommit and inside explicit transactions.
+  if (current_mode == ColumnarStorageMode::APPEND_ONLY) {
+    TableCatalogEntry updated = cur;
+    updated.toast_options = target_toast;
+    ColumnarReplicaSpec spec =
+        updated.columnar_replica.value_or(ColumnarReplicaSpec{});
+    spec.replica_id = 0;
+    spec.hot_replica = false;
+    spec.auto_managed = false;
+    spec.state = ColumnarReplicaState::READY;
+    if (opts.columnar_compression.has_value()) {
+      spec.compression = *opts.columnar_compression;
+    }
+    if (opts.columnar_row_group_rows.has_value()) {
+      spec.row_group_target_rows = *opts.columnar_row_group_rows;
+    }
+    if (touches_order_by) {
+      if (is_reset) {
+        spec.order_by_col_ids.clear();
+        spec.order_by_desc.clear();
+      } else {
+        auto ob_res = Binder::ResolveColumnarOrderBySpec(
+            *opts.columnar_order_by, cur.columns);
+        if (!ob_res.ok()) {
+          return ob_res.status();
+        }
+        spec.order_by_col_ids = std::move(ob_res.value().first);
+        spec.order_by_desc = std::move(ob_res.value().second);
+      }
+    }
+    updated.columnar_replica = std::move(spec);
+
+    TableOverlayMutationFlags flags;
+    flags.replica_only = pure_reloptions_stmt;
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            flags);
+        !st.ok()) {
+      return st;
+    }
+    return txn->CommitStatement();
+  }
+
+  // Case 0b: Target is `TIERED` and partition is currently `COLD` — pure
   // metadata-only update (`hot_replica`, `compression`, `row_group_rows`,
   // `order_by`, `toast_*`) valid both in autocommit and in transactions.
   if (target_mode == ColumnarStorageMode::TIERED && cur.IsTieredCold()) {

@@ -51,12 +51,12 @@ namespace rocksql::ddl::alter_detail {
 // `txn` (opens one prefix seek and closes immediately).
 Result<bool> HasAnyLiveRow(const TableCatalogEntry& tbl, const Transaction& txn,
                            const ExecContext* exec_ctx) {
-  if (tbl.IsTieredCold()) {
+  if (tbl.IsAuthoritativePax()) {
     if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "ALTER TABLE HasAnyLiveRow: ColumnarManager unavailable for cold "
-          "tiered partition");
+          "ALTER TABLE HasAnyLiveRow: ColumnarManager unavailable for "
+          "authoritative PAX table");
     }
     TableScanRequest req;
     req.table = std::make_shared<TableCatalogEntry>(tbl);
@@ -112,12 +112,12 @@ Status StreamValidateTableRows(
   std::vector<LogicalType> user_types;
   BuildTableTypes(tbl, &full_types, &full_indices, &user_types);
 
-  if (tbl.IsTieredCold()) {
+  if (tbl.IsAuthoritativePax()) {
     if (exec_ctx == nullptr || exec_ctx->services.columnar_manager == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "ALTER TABLE StreamValidateTableRows: ColumnarManager unavailable "
-          "for cold tiered partition");
+          "for authoritative PAX table");
     }
     TableScanRequest req;
     req.table = std::make_shared<TableCatalogEntry>(tbl);

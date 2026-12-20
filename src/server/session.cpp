@@ -299,6 +299,8 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.config.spatial_catchup_timeout_ms =
       eff.spatial_catchup_timeout_ms;
   effective_ctx.config.spatial_knn_batch_size = eff.spatial_knn_batch_size;
+  effective_ctx.config.pax_direct_write_min_rows =
+      eff.pax_direct_write_min_rows;
   if (base_ctx == nullptr && db_ != nullptr) {
     effective_ctx.config.analyze_sampling_threshold_bytes =
         db_->config().analyze_sampling_threshold_bytes;
@@ -450,6 +452,26 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       db_->SetTieredPatchCompactBytes(bytes);
     }
   };
+  ctx.on_pax_staging_flush_rows_changed = [this](uint64_t rows) {
+    if (db_ != nullptr) {
+      db_->SetPaxStagingFlushRows(rows);
+    }
+  };
+  ctx.on_pax_staging_flush_bytes_changed = [this](uint64_t bytes) {
+    if (db_ != nullptr) {
+      db_->SetPaxStagingFlushBytes(bytes);
+    }
+  };
+  ctx.on_pax_staging_flush_interval_ms_changed = [this](uint64_t ms) {
+    if (db_ != nullptr) {
+      db_->SetPaxStagingFlushIntervalMs(ms);
+    }
+  };
+  ctx.on_pax_compaction_min_segments_changed = [this](uint64_t min_segs) {
+    if (db_ != nullptr) {
+      db_->SetPaxCompactionMinSegments(min_segs);
+    }
+  };
 
   auto tag_res = GucRegistry::Instance().ExecuteSet(stmt, ctx);
   if (!tag_res.ok()) {
@@ -468,6 +490,11 @@ Result<QueryResult> Session::ExecuteShowGuc(
   if (db_ != nullptr) {
     ctx.live_tiered_patch_compact_rows = db_->tiered_patch_compact_rows();
     ctx.live_tiered_patch_compact_bytes = db_->tiered_patch_compact_bytes();
+    ctx.live_pax_staging_flush_rows = db_->pax_staging_flush_rows();
+    ctx.live_pax_staging_flush_bytes = db_->pax_staging_flush_bytes();
+    ctx.live_pax_staging_flush_interval_ms =
+        db_->pax_staging_flush_interval_ms();
+    ctx.live_pax_compaction_min_segments = db_->pax_compaction_min_segments();
     if (db_->scheduler() != nullptr) {
       const CooperativeSchedulerStats sched_stats =
           db_->scheduler()->GetStats();

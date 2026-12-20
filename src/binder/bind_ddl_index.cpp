@@ -70,6 +70,11 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
         "secondary indexes and non-PRIMARY KEY UNIQUE constraints are not "
         "supported on columnar_mode = 'tiered' tables");
   }
+  if (table->EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "indexes are not supported on append_only (USING pax) tables");
+  }
   const uint32_t user_col_count = UserColumnCount(*table);
 
   const std::optional<IndexAccessMethod> parsed_am =
