@@ -943,6 +943,16 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
         act.col_name, cur.table_name, direct_dep_views.front()->view_name);
   }
 
+  const auto direct_dep_mvs =
+      cat_view.ListDependentMatviewsOfTableColumn(cur.table_id, drop_col_id);
+  if (!direct_dep_mvs.empty()) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot drop column \"{}\" of table \"{}\" because materialized view "
+        "\"{}\" depends on it",
+        act.col_name, cur.table_name, direct_dep_mvs.front()->view_name);
+  }
+
   const bool in_explicit_pk =
       !cur.has_hidden_rowid &&
       std::find(cur.pk_col_indices.begin(), cur.pk_col_indices.end(),
@@ -1338,6 +1348,15 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
         "cannot alter type of column \"{}\" of table \"{}\" because view "
         "\"{}\" depends on it",
         act.col_name, cur.table_name, dep_views.front()->view_name);
+  }
+  if (auto dep_mvs =
+          cat_view.ListDependentMatviewsOfTableColumn(cur.table_id, col_id);
+      !dep_mvs.empty()) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot alter type of column \"{}\" of table \"{}\" because "
+        "materialized view \"{}\" depends on it",
+        act.col_name, cur.table_name, dep_mvs.front()->view_name);
   }
 
   auto resolved_new_type_res =

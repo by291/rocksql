@@ -20,6 +20,7 @@
 #include "columnar/columnar_manager.hpp"
 #include "common/base/config.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/operators/cagg_dirty_hook.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/toast_codec.hpp"
@@ -271,6 +272,7 @@ Status AppendOnlyWriteBuffer::AppendValidatedRow(
     if (Status st = AppendRowToDirectStream(user_row); !st.ok()) {
       return st;
     }
+    detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_, user_row);
     ++total_rows_;
     return Status::Ok();
   }
@@ -284,6 +286,7 @@ Status AppendOnlyWriteBuffer::AppendValidatedRow(
     if (Status st = AppendRowToDirectStream(user_row); !st.ok()) {
       return st;
     }
+    detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_, user_row);
     ++total_rows_;
     return Status::Ok();
   }
@@ -308,6 +311,7 @@ Status AppendOnlyWriteBuffer::AppendValidatedRow(
 
   std::vector<Value> copy;
   copy.assign(user_row.begin(), user_row.end());
+  detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_, copy);
   buffered_rows_.push_back(std::move(copy));
   ++total_rows_;
 

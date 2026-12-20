@@ -2,6 +2,7 @@
 // execution/operators/delete.cpp — Pessimistic Row-Locking MVCC Delete Sink
 // =============================================================================
 
+#include "execution/operators/cagg_dirty_hook.hpp"
 #include "execution/operators/dml_operators.hpp"
 #include "execution/operators/dml_target_pk_set.hpp"
 
@@ -194,12 +195,17 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
   const uint64_t lock_timeout_ms =
       (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
 
+  const auto cagg_bindings =
+      detail::ResolveCaggDirtyBindings(catalog_, txn_, *table_);
+
   // Zero-full-row-boxing fast path when `table_` has no
-  // secondary indexes, no incoming FKs, and no `RETURNING` clause — extract
-  // ONLY the primary key values directly from `target_col_slots_` without
-  // allocating or populating a `total_cols`-wide `std::vector<Value>`.
-  const bool pk_only_fast_path =
-      !has_inline_indexes && !has_incoming_fks_ && returning_state_ == nullptr;
+  // secondary indexes, no incoming FKs, no dependent Continuous Aggregates,
+  // and no `RETURNING` clause — extract ONLY the primary key values directly
+  // from `target_col_slots_` without allocating or populating a
+  // `total_cols`-wide `std::vector<Value>`.
+  const bool pk_only_fast_path = !has_inline_indexes && !has_incoming_fks_ &&
+                                 returning_state_ == nullptr &&
+                                 cagg_bindings.empty();
 
   const uint32_t write_sid = table_->effective_storage_id();
   txn_->RecordStorageTableMapping(write_sid, table_->table_id);
@@ -335,6 +341,8 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       ++rows_deleted_;
       continue;
     }
+
+    detail::RecordCaggDirtyRow(txn_, cagg_bindings, row_vals);
 
     // Buffer tombstones for every attached synchronous inline index entry
     // derived from the authoritative (possibly EPQ-refreshed) `row_vals`.

@@ -21,6 +21,7 @@
 #include "execution/expression_executor.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/inline_index_eval.hpp"
+#include "execution/operators/cagg_dirty_hook.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
@@ -586,6 +587,8 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
       !st.ok()) {
     return st;
   }
+  detail::RecordCaggDirtyTableRowPair(txn_, catalog_, *table_, old_row,
+                                      new_row);
 
   for (const std::string& old_blob_key : old_blob_keys_to_delete) {
     if (Status st = txn_->BufferDelete(old_blob_key); !st.ok()) {
@@ -1011,6 +1014,9 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
         assigned_vecs[a].ToUnifiedFormat(row_count, &assign_fmts[a]);
       }
 
+      const auto cagg_bindings =
+          detail::ResolveCaggDirtyBindings(catalog_, txn_, *table_);
+
       for (size_t r = 0; r < row_count; ++r) {
         std::string new_encoded_row;
         if (Status st = EncodeLiveRowFromChunk(
@@ -1025,6 +1031,31 @@ Result<SinkResult> PhysicalUpdate::Consume(const DataChunk& chunk) {
                                         WriteIntent::UPDATE_OR_DELETE);
             !st.ok()) {
           return st;
+        }
+
+        if (!cagg_bindings.empty()) {
+          TxnCaggDirtyTracker& tracker = txn_->cagg_dirty_tracker();
+          for (const detail::CaggDirtyBinding& b : cagg_bindings) {
+            if (b.ts_col_idx < chunk.column_count()) {
+              const Value old_v = chunk.data(b.ts_col_idx).GetValue(r);
+              if (const auto ts =
+                      detail::ExtractCaggTimestampValue(old_v, b.ts_type_id);
+                  ts.has_value()) {
+                tracker.RecordTimestamp(b.cagg_id, *ts);
+              }
+              const int32_t aidx = (b.ts_col_idx < col_to_assign_idx_.size())
+                                       ? col_to_assign_idx_[b.ts_col_idx]
+                                       : -1;
+              if (aidx >= 0) {
+                const Value new_v = assigned_vecs[aidx].GetValue(r);
+                if (const auto ts =
+                        detail::ExtractCaggTimestampValue(new_v, b.ts_type_id);
+                    ts.has_value()) {
+                  tracker.RecordTimestamp(b.cagg_id, *ts);
+                }
+              }
+            }
+          }
         }
 
         if (!affected_index_indices_.empty()) {
@@ -1723,6 +1754,22 @@ Status PhysicalUpdate::FinalizeSlowPath() {
           }
           pk_intent = vac_res.value() ? WriteIntent::UPDATE_OR_DELETE
                                       : WriteIntent::INSERT;
+        }
+        const auto slow_cagg_bindings =
+            detail::ResolveCaggDirtyBindings(catalog_, txn_, *table_);
+        if (!slow_cagg_bindings.empty()) {
+          // `ts_col` is always fixed-width non-TOAST (`TIMESTAMP`/`TIMESTAMPTZ`/
+          // `INT8`), so decoding without a TOAST resolver is O(1) and exact.
+          auto old_r = DecodeTableRow(*table_, plan.old_encoded_row,
+                                      full_schema_types_, all_col_indices_);
+          if (old_r.ok()) {
+            detail::RecordCaggDirtyRow(txn_, slow_cagg_bindings, old_r.value());
+          }
+          auto new_r = DecodeTableRow(*table_, plan.new_encoded_row,
+                                      full_schema_types_, all_col_indices_);
+          if (new_r.ok()) {
+            detail::RecordCaggDirtyRow(txn_, slow_cagg_bindings, new_r.value());
+          }
         }
         if (Status st =
                 txn_->BufferPut(std::move(plan.new_pk_key),

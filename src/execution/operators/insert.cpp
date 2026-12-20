@@ -2,6 +2,7 @@
 // execution/operators/insert.cpp — Constraint & Index-Aware MVCC Insert Sink
 // =============================================================================
 
+#include "execution/operators/cagg_dirty_hook.hpp"
 #include "execution/operators/dml_operators.hpp"
 
 #include <algorithm>
@@ -1141,6 +1142,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             !del_st.ok()) {
           return del_st;
         }
+        detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_,
+                                        existing_full_row);
         if (epq_conflict_ts.has_value()) {
           if (Status c_st = txn_->RecordReadCommittedConflictTs(
                   conflict_pk_key, *epq_conflict_ts);
@@ -1523,6 +1526,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
         stmt_vacated_keys_.erase(conflict_pk_key);
       }
+      detail::RecordCaggDirtyTableRowPair(txn_, catalog_, *table_,
+                                          existing_full_row, updated_full_row);
 
       // Buffer all staged index mutations.
       for (StagedIndexMutation& m : idx_muts) {
@@ -1736,6 +1741,7 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       return st;
     }
     stmt_vacated_keys_.erase(pk_key);
+    detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_, full_row_values);
 
     for (StagedIndexPut& idx_put : staged_index_puts) {
       if (Status st = txn_->BufferPut(idx_put.key, std::move(idx_put.value),
@@ -2100,6 +2106,7 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
         !st.ok()) {
       return st;
     }
+    detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_, full_row_values);
     for (StagedIndexPut& idx_put : staged_index_puts) {
       if (Status st =
               txn_->BufferPut(std::move(idx_put.key), std::move(idx_put.value),
@@ -2434,6 +2441,7 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       !st.ok()) {
     return st;
   }
+  detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_, full_row_values);
   for (StagedIndexPut& idx_put : staged_index_puts) {
     stmt_vacated_keys_.erase(idx_put.key);
     if (Status st = txn_->BufferPut(std::move(idx_put.key),

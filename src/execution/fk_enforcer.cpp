@@ -28,6 +28,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/inline_index_eval.hpp"
+#include "execution/operators/cagg_dirty_hook.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
 #include "plan/physical_expr.hpp"
@@ -1066,6 +1067,7 @@ Status FkEnforcer::ApplyChildWaveDelete(
       }
       return st;
     }
+    detail::RecordCaggDirtyTableRow(txn_, catalog_, *child_table, eff_row);
     const uint32_t csid = child_table->effective_storage_id();
     txn_->RecordStorageTableMapping(csid, child_table->table_id);
     DataChunk reusable_idx_chunk;
@@ -1776,6 +1778,8 @@ Status FkEnforcer::ApplyChildWaveUpdate(
         !st.ok()) {
       return st;
     }
+    detail::RecordCaggDirtyTableRowPair(txn_, catalog_, *child_table,
+                                        pm.old_row, pm.new_row);
     for (std::string& old_blob_key : old_blobs_to_delete) {
       if (Status st = txn_->BufferDelete(std::move(old_blob_key)); !st.ok()) {
         return st;

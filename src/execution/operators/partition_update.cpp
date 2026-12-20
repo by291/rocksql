@@ -48,6 +48,7 @@
 #include "catalog/partition_directory.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/inline_index_eval.hpp"
+#include "execution/operators/cagg_dirty_hook.hpp"
 #include "execution/operators/dml_target_pk_set.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
@@ -781,6 +782,7 @@ Status PhysicalPartitionUpdate::DeleteMovedSourceRow(
       !st.ok()) {
     return st;
   }
+  detail::RecordCaggDirtyTableRow(txn_, catalog_, src_tbl, old_row);
   if (epq_conflict_ts.has_value()) {
     if (Status st = txn_->RecordReadCommittedConflictTs(std::string(old_pk_key),
                                                         *epq_conflict_ts);

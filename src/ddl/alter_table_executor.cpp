@@ -76,6 +76,14 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
         "cannot rename table \"{}\" because view \"{}\" depends on it",
         cur.table_name, dep_views.front()->view_name);
   }
+  if (auto dep_mvs = cat_view.ListDependentMatviewsOfTable(cur.table_id);
+      !dep_mvs.empty()) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot rename table \"{}\" because materialized view \"{}\" depends "
+        "on it",
+        cur.table_name, dep_mvs.front()->view_name);
+  }
   if (RelationNameExists(cat_view, cur.schema_name, act.new_name)) {
     return Status::Errorf(SqlState::DUPLICATE_TABLE,
                           "relation \"{}\" already exists", act.new_name);
@@ -178,6 +186,15 @@ Status HandleRenameColumn(const TableCatalogEntry& cur,
         "cannot rename column \"{}\" of table \"{}\" because view \"{}\" "
         "depends on it",
         act.col_name, cur.table_name, dep_views.front()->view_name);
+  }
+  if (auto dep_mvs = cat_view.ListDependentMatviewsOfTableColumn(
+          cur.table_id, cur.columns[*old_idx].col_id);
+      !dep_mvs.empty()) {
+    return Status::Errorf(
+        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+        "cannot rename column \"{}\" of table \"{}\" because materialized view "
+        "\"{}\" depends on it",
+        act.col_name, cur.table_name, dep_mvs.front()->view_name);
   }
   if (cur.FindColumnIndex(act.new_name).has_value()) {
     return Status::Errorf(SqlState::DUPLICATE_COLUMN,
@@ -403,6 +420,23 @@ Status HandleSetOrDropNotNull(const TableCatalogEntry& cur,
         SqlState::SYNTAX_ERROR,
         "column \"{}\" of relation \"{}\" is an identity column", act.col_name,
         cur.table_name);
+  }
+
+  // Reject `DROP NOT NULL` on any time column required by a Continuous
+  // Aggregate (the bucket column is the backing table's RANGE partition key).
+  if (exec_ctx != nullptr) {
+    const CatalogView cat_view = exec_ctx->CatalogView();
+    for (const auto& mv : cat_view.GetDependentCaggsForTable(
+             cur.table_id, cur.parent_table_id)) {
+      if (mv != nullptr &&
+          mv->bucket_spec.ts_col_name == cur.columns[*col_idx].name) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot drop NOT NULL on column \"{}\" of table \"{}\" because "
+            "materialized view \"{}\" depends on it",
+            act.col_name, cur.table_name, mv->view_name);
+      }
+    }
   }
 
   if (cur.columns[*col_idx].nullable) {
@@ -1628,6 +1662,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
 
   const ResolvedRelation& rel = rel_res.value();
   if (rel.kind == ResolvedRelationKind::VIEW ||
+      rel.kind == ResolvedRelationKind::MATVIEW ||
       rel.kind == ResolvedRelationKind::SEQUENCE ||
       rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
     return Status::Errorf(SqlState::WRONG_OBJECT_TYPE, "\"{}\" is not a table",
@@ -1644,6 +1679,13 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
   }
 
   const std::shared_ptr<const TableCatalogEntry>& initial_tbl = rel.table;
+  if (initial_tbl->is_internal_backing ||
+      initial_tbl->schema_name == Catalog::kInternalSchemaName) {
+    return Status::Errorf(
+        SqlState::INSUFFICIENT_PRIVILEGE,
+        "permission denied to alter internal relation \"{}.{}\"",
+        initial_tbl->schema_name, initial_tbl->table_name);
+  }
 
   if (Status st = Catalog::CheckTableSnapshotCompatible(*initial_tbl, *txn);
       !st.ok()) {

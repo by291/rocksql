@@ -771,6 +771,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     std::vector<std::shared_ptr<const TableCatalogEntry>> in_tables;
     std::unordered_set<uint32_t> in_tids;
     std::vector<std::shared_ptr<const ViewCatalogEntry>> seed_views;
+    std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>> in_mvs;
+    std::unordered_set<uint32_t> in_mvids;
     std::vector<SequenceCatalogEntry> in_seqs;
     std::vector<std::shared_ptr<const CompositeTypeEntry>> in_types;
     std::vector<std::shared_ptr<const TableCatalogEntry>> ext_stat_tables;
@@ -784,6 +786,11 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
       for (const auto& view : cat_view.ListViewsInSchema(sch)) {
         seed_views.push_back(view);
+      }
+      for (const auto& mv : cat_view.ListMaterializedViewsInSchema(sch)) {
+        if (mv != nullptr && in_mvids.insert(mv->matview_id).second) {
+          in_mvs.push_back(mv);
+        }
       }
       for (const SequenceCatalogEntry& seq :
            cat_view.ListSequencesInSchema(sch)) {
@@ -804,8 +811,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     }
 
     if (!drop.cascade) {
-      if (!in_tables.empty() || !seed_views.empty() || !in_seqs.empty() ||
-          !in_types.empty() || !ext_stat_tables.empty()) {
+      if (!in_tables.empty() || !seed_views.empty() || !in_mvs.empty() ||
+          !in_seqs.empty() || !in_types.empty() || !ext_stat_tables.empty()) {
         return Status::Errorf(
             SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
             "cannot drop schema \"{}\" because other objects depend on it",
@@ -865,6 +872,18 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
            cat_view.ListDependentViewsOfTable(tbl->table_id)) {
         seed_views.push_back(dep_view);
       }
+      for (const auto& dep_mv :
+           cat_view.ListDependentMatviewsOfTable(tbl->table_id)) {
+        if (dep_mv != nullptr && in_mvids.insert(dep_mv->matview_id).second) {
+          in_mvs.push_back(dep_mv);
+        }
+      }
+    }
+    for (const auto& mv : in_mvs) {
+      for (const auto& dep_view :
+           cat_view.ListDependentViewsOfMatview(mv->matview_id)) {
+        seed_views.push_back(dep_view);
+      }
     }
 
     const auto views_to_drop =
@@ -872,6 +891,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
     for (const auto& v : views_to_drop) {
       if (Status st = catalog->DropViewInTxn(v->schema_name, v->view_name,
                                              /*if_exists=*/false, txn);
+          !st.ok()) {
+        return st;
+      }
+    }
+    for (const auto& mv : in_mvs) {
+      if (Status st = catalog->DropMaterializedViewInTxn(
+              mv->schema_name, mv->view_name, /*if_exists=*/true,
+              /*cascade=*/true, txn);
           !st.ok()) {
         return st;
       }
@@ -1409,9 +1436,13 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       }
     }
 
-    // Audit dependent views across all target tables (`RESTRICT` rejects
-    // `2BP01`; `CASCADE` collects direct seeds for reverse-topological drop).
+    // Audit dependent views and Continuous Aggregate materialized views across
+    // all target tables (`RESTRICT` rejects `2BP01`; `CASCADE` collects direct
+    // seeds for reverse-topological teardown).
     std::vector<std::shared_ptr<const ViewCatalogEntry>> direct_dep_views;
+    std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+        direct_dep_mvs;
+    std::unordered_set<uint32_t> dep_mv_ids;
     for (const auto& tbl : drop_tables) {
       for (const auto& dep_view :
            cat_view.ListDependentViewsOfTable(tbl->table_id)) {
@@ -1422,6 +1453,23 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
               tbl->table_name, dep_view->view_name);
         }
         direct_dep_views.push_back(dep_view);
+      }
+      for (const auto& dep_mv :
+           cat_view.ListDependentMatviewsOfTable(tbl->table_id)) {
+        if (!drop.cascade) {
+          return Status::Errorf(
+              SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+              "cannot drop table \"{}\" because materialized view \"{}\" "
+              "depends on it",
+              tbl->table_name, dep_mv->view_name);
+        }
+        if (dep_mv != nullptr && dep_mv_ids.insert(dep_mv->matview_id).second) {
+          direct_dep_mvs.push_back(dep_mv);
+          for (const auto& mv_dep_view :
+               cat_view.ListDependentViewsOfMatview(dep_mv->matview_id)) {
+            direct_dep_views.push_back(mv_dep_view);
+          }
+        }
       }
     }
 
@@ -1459,6 +1507,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
             !st.ok()) {
           return st;
         }
+      }
+    }
+    for (const auto& mv : direct_dep_mvs) {
+      if (Status st = catalog->DropMaterializedViewInTxn(
+              mv->schema_name, mv->view_name, /*if_exists=*/true,
+              /*cascade=*/true, txn);
+          !st.ok()) {
+        return st;
       }
     }
 

@@ -38,6 +38,7 @@
 #include "catalog/index_am.hpp"
 #include "catalog/partition_directory.hpp"
 #include "catalog/table_row_codec.hpp"
+#include "execution/operators/cagg_dirty_hook.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/obs/logging.hpp"
@@ -1437,6 +1438,8 @@ Status ExecuteAttachPartitionInTxn(
   txn->ddl_journal().RecordTableEpochMutation(
       parent.table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
       /*topology_mutated=*/true, /*storage_gen_mutated=*/false);
+  detail::RecordCaggDirtyPartitionBound(txn, catalog, parent,
+                                        bound_res.value());
   if (default_sibling_to_fence != 0) {
     txn->ddl_journal().RecordTableEpochMutation(
         default_sibling_to_fence, /*schema_mutated=*/true,
@@ -1511,6 +1514,8 @@ Status ExecuteDetachPartitionInTxn(const TableCatalogEntry& parent,
   txn->ddl_journal().RecordTableEpochMutation(
       parent.table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
       /*topology_mutated=*/true, /*storage_gen_mutated=*/false);
+  detail::RecordCaggDirtyPartitionBound(txn, catalog, parent,
+                                        child->partition_bound);
   return Status::Ok();
 }
 

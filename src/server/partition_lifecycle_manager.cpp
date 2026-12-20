@@ -37,6 +37,7 @@
 #include "server/sidecar_coordinator.hpp"
 #include "server/tiered_storage_manager.hpp"
 #include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -235,6 +236,7 @@ Result<CreateTableRequest> BuildAutoPartitionCreateRequest(
   req.preserve_column_ids = true;
   req.initial_next_col_id = parent.next_col_id;
   req.auto_created_partition = true;
+  req.is_internal_backing = parent.is_internal_backing;
   req.toast_options = parent.toast_options;
   req.columnar_mode = parent.columnar_mode;
   req.storage_tier = PartitionStorageTier::HOT;
@@ -1231,6 +1233,48 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                      KV("parent", parent_ver->table_name),
                      KV("child", child_ver->table_name));
           continue;
+        }
+
+        // Persist monotonic `cf_sys["ttl_dropped_upper:<parent_tid>"]` inside
+        // the same DDL transaction so Stage 3C Continuous Aggregates clamp
+        // historical dirty-bucket refreshes strictly above dropped raw data,
+        // protecting retained cold rollups against late stray writes.
+        if (!parent_ver->is_internal_backing &&
+            !child_ver->partition_bound->range_upper.empty() &&
+            child_ver->partition_bound->range_upper[0].typed_value.has_value()) {
+          const Value& uval =
+              *child_ver->partition_bound->range_upper[0].typed_value;
+          std::optional<int64_t> upper_i64;
+          uint8_t type_tag = 0;
+          if (uval.Type().id == TypeId::TIMESTAMP) {
+            upper_i64 = uval.GetTimestamp();
+            type_tag = 0;
+          } else if (uval.Type().id == TypeId::TIMESTAMPTZ) {
+            upper_i64 = uval.GetTimestampTz();
+            type_tag = 1;
+          } else if (uval.Type().id == TypeId::DATE) {
+            upper_i64 = static_cast<int64_t>(uval.GetDate()) * 86'400'000'000LL;
+            type_tag = 0;
+          }
+          if (upper_i64.has_value() && db_->engine() != nullptr) {
+            const std::string ttl_key =
+                KeyCodec::EncodeTtlDroppedUpperKey(parent_ver->table_id);
+            int64_t next_upper = *upper_i64;
+            if (auto cur_res = db_->engine()->GetSys(ttl_key);
+                cur_res.ok() && cur_res.value().has_value()) {
+              uint8_t prev_tag = 0;
+              int64_t prev_upper = 0;
+              if (KeyCodec::DecodeTtlDroppedUpperValue(*cur_res.value(),
+                                                       &prev_tag,
+                                                       &prev_upper) &&
+                  prev_tag == type_tag && prev_upper > next_upper) {
+                next_upper = prev_upper;
+              }
+            }
+            drop_guard.txn->ddl_journal().RecordSysPut(
+                ttl_key,
+                KeyCodec::EncodeTtlDroppedUpperValue(type_tag, next_upper));
+          }
         }
 
         const Status commit_st = txn_mgr->Commit(drop_guard.txn.get(), catalog);

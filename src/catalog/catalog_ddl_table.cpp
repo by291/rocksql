@@ -1023,6 +1023,90 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
       table_id, /*schema_mutated=*/true,
       /*replica_mutated=*/new_replica_id != 0);
 
+  // Record CAGG dirty markers when truncating a Continuous Aggregate source
+  // table or one of its child partitions (bounded `[lo, hi - 1]` for RANGE
+  // partitions on `ts_col`, otherwise `full_resync`).
+  if (!old_table->is_internal_backing) {
+    auto record_cagg_truncate_for = [&](uint32_t target_tid,
+                                        bool is_child_part) {
+      const auto cit = snap->caggs_by_source_table_id.find(target_tid);
+      if (cit == snap->caggs_by_source_table_id.end()) {
+        return;
+      }
+      const TableCatalogEntry* parent_ptr = nullptr;
+      if (is_child_part) {
+        if (const auto pit = snap->tables_by_id.find(target_tid);
+            pit != snap->tables_by_id.end()) {
+          parent_ptr = pit->second.get();
+        }
+      }
+      for (uint32_t mvid : cit->second) {
+        const auto mvit = snap->matviews_by_id.find(mvid);
+        if (mvit == snap->matviews_by_id.end() || mvit->second == nullptr) {
+          continue;
+        }
+        const MaterializedViewCatalogEntry& mv = *mvit->second;
+        bool bounded = false;
+        if (is_child_part && parent_ptr != nullptr &&
+            parent_ptr->partition_spec.has_value() &&
+            parent_ptr->partition_spec->strategy == PartitionStrategy::RANGE &&
+            parent_ptr->partition_spec->key_col_ids.size() == 1u &&
+            parent_ptr->partition_spec->key_col_ids[0] ==
+                mv.bucket_spec.ts_col_id &&
+            old_table->partition_bound.has_value() &&
+            !old_table->partition_bound->is_default &&
+            old_table->partition_bound->range_lower.size() == 1u &&
+            old_table->partition_bound->range_upper.size() == 1u &&
+            old_table->partition_bound->range_lower[0].kind ==
+                PartitionBoundKind::VALUE &&
+            old_table->partition_bound->range_upper[0].kind ==
+                PartitionBoundKind::VALUE &&
+            old_table->partition_bound->range_lower[0]
+                .typed_value.has_value() &&
+            old_table->partition_bound->range_upper[0]
+                .typed_value.has_value()) {
+          auto extract_i64 = [&](const Value& v) -> std::optional<int64_t> {
+            if (v.IsNull()) {
+              return std::nullopt;
+            }
+            if (mv.bucket_spec.ts_type_id == TypeId::TIMESTAMP &&
+                v.Type().id == TypeId::TIMESTAMP) {
+              return v.GetTimestamp();
+            }
+            if (mv.bucket_spec.ts_type_id == TypeId::TIMESTAMPTZ &&
+                v.Type().id == TypeId::TIMESTAMPTZ) {
+              return v.GetTimestampTz();
+            }
+            if (mv.bucket_spec.ts_type_id == TypeId::INT8 &&
+                v.Type().id == TypeId::INT8) {
+              return v.GetInt8();
+            }
+            return std::nullopt;
+          };
+          const auto lo =
+              extract_i64(*old_table->partition_bound->range_lower[0]
+                               .typed_value);
+          const auto hi =
+              extract_i64(*old_table->partition_bound->range_upper[0]
+                               .typed_value);
+          if (lo.has_value() && hi.has_value() && *lo < *hi) {
+            txn->cagg_dirty_tracker().RecordCommittedRange(mvid, *lo, *hi - 1);
+            bounded = true;
+          }
+        }
+        if (!bounded) {
+          txn->cagg_dirty_tracker().RecordCommittedFullResync(mvid);
+        }
+      }
+    };
+
+    record_cagg_truncate_for(table_id, /*is_child_part=*/false);
+    if (old_table->parent_table_id != 0) {
+      record_cagg_truncate_for(old_table->parent_table_id,
+                               /*is_child_part=*/true);
+    }
+  }
+
   if (!deferred_ranges.empty() || !retired_sidecars.empty()) {
     txn->ddl_journal().RecordDeferredDrop(std::move(deferred_ranges),
                                           /*dropped_committed_table_id=*/0,
