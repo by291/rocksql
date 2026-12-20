@@ -42,6 +42,7 @@ class ChangeStream;
 class ColumnarManager;
 class CooperativeScheduler;
 class GraphIndexManager;
+class PartitionLifecycleManager;
 class ResourceScheduler;
 class RocksEngine;
 class RootMemoryPool;
@@ -164,6 +165,10 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] SidecarCoordinator* sidecar_coordinator() const noexcept {
     return sidecars_.get();
   }
+  [[nodiscard]] PartitionLifecycleManager* partition_lifecycle_manager()
+      const noexcept {
+    return partition_lifecycle_.get();
+  }
   [[nodiscard]] ColumnarManager* columnar_manager() const noexcept;
   [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept;
   [[nodiscard]] TextIndexManager* text_index_manager() const noexcept;
@@ -268,6 +273,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<NotificationBroker> notify_broker_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<SidecarCoordinator> sidecars_;
+  std::unique_ptr<PartitionLifecycleManager> partition_lifecycle_;
 
   // High-water marks observed on the most recent successful GC sweep (guarded
   // by `resource_scheduler_`'s GC serialization mutex). Used by background GC

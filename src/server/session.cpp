@@ -44,6 +44,7 @@
 #include "parser/parser.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
+#include "server/partition_lifecycle_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -300,6 +301,28 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (base_ctx == nullptr && db_ != nullptr) {
     effective_ctx.config.analyze_sampling_threshold_bytes =
         db_->config().analyze_sampling_threshold_bytes;
+  }
+
+  // Inject Stage 1C autonomous on-demand partition creation callback via
+  // `ExecCallbacks` (preserving the strict `execution -> server/ddl` compile
+  // firewall). Capture value handles only (never `Session*`).
+  if (!effective_ctx.callbacks.ensure_auto_partition && db_ != nullptr &&
+      db_->partition_lifecycle_manager() != nullptr) {
+    PartitionLifecycleManager* plm = db_->partition_lifecycle_manager();
+    const uint32_t session_pid =
+        (effective_ctx.services.activity != nullptr)
+            ? effective_ctx.services.activity->pid()
+            : 0u;
+    const uint64_t lock_timeout_ms = effective_ctx.config.lock_timeout_ms;
+    SessionActivity* activity = effective_ctx.services.activity;
+    effective_ctx.callbacks.ensure_auto_partition =
+        [plm, session_pid, lock_timeout_ms, activity](
+            uint32_t parent_table_id, std::span<const Value> key_vals,
+            Transaction* caller_txn) -> Result<uint32_t> {
+      return plm->EnsureAutoPartitionForRow(parent_table_id, key_vals,
+                                            caller_txn, session_pid,
+                                            lock_timeout_ms, activity);
+    };
   }
   return effective_ctx;
 }

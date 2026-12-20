@@ -530,7 +530,8 @@ PhysicalPartitionUpdate::GetOrCacheSourceChild(uint32_t child_tid) {
     return &it->second;
   }
 
-  auto child_res = catalog_->GetTableById(child_tid);
+  auto child_res =
+      catalog_->GetTableById(child_tid, CatalogReadContext{txn_});
   if (!child_res.ok() || child_res.value() == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -689,7 +690,7 @@ Result<uint32_t> PhysicalPartitionUpdate::RouteKeyValues(
     std::span<const Value> key_vals,
     std::shared_ptr<const PartitionDirectory>* cached_dir) {
   if (*cached_dir == nullptr) {
-    *cached_dir = catalog_->GetPartitionDirectory(parent_table_->table_id);
+    *cached_dir = catalog_->GetPartitionDirectory(parent_table_->table_id, txn_);
   }
 
   std::vector<std::string> enc_bufs(key_vals.size());
@@ -709,12 +710,13 @@ Result<uint32_t> PhysicalPartitionUpdate::RouteKeyValues(
   if (dest_tid == 0 && exec_ctx_ != nullptr &&
       exec_ctx_->callbacks.ensure_auto_partition) {
     auto auto_res = exec_ctx_->callbacks.ensure_auto_partition(
-        parent_table_->table_id, key_vals);
+        parent_table_->table_id, key_vals, txn_);
     if (!auto_res.ok()) {
       return auto_res.status();
     }
     if (auto_res.value() != 0) {
-      *cached_dir = catalog_->GetPartitionDirectory(parent_table_->table_id);
+      *cached_dir =
+          catalog_->GetPartitionDirectory(parent_table_->table_id, txn_);
       dest_tid = auto_res.value();
     }
   }
@@ -1094,7 +1096,7 @@ Result<SinkResult> PhysicalPartitionUpdate::Consume(const DataChunk& chunk) {
   }
 
   std::shared_ptr<const PartitionDirectory> dir =
-      catalog_->GetPartitionDirectory(parent_table_->table_id);
+      catalog_->GetPartitionDirectory(parent_table_->table_id, txn_);
 
   DataChunk epq_chunk;
   std::vector<Vector> epq_assigned_vecs;

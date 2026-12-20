@@ -23,6 +23,7 @@
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
 #include "server/concurrency_policy.hpp"
+#include "server/partition_lifecycle_manager.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
@@ -60,6 +61,7 @@ Database::Database(
       notify_broker_(std::move(notify_broker)),
       catalog_(std::move(catalog)),
       sidecars_(std::move(sidecars)),
+      partition_lifecycle_(std::make_unique<PartitionLifecycleManager>(this)),
       resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {

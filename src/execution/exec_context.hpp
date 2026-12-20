@@ -247,8 +247,11 @@ struct QueryState {
 // `execution -> server/ddl` compile firewall.
 struct ExecCallbacks {
   // Optional Stage 1C hook: resolves or creates an auto-interval child
-  // partition for `(parent_table_id, key_values)`. Null in Stage 1B.
-  std::function<Result<uint32_t>(uint32_t, std::span<const Value>)>
+  // partition for `(parent_table_id, key_values, caller_txn)`, adopting the
+  // partition into `caller_txn` (`ROW_EXCLUSIVE` MDL + RYOW overlay) before
+  // returning the destination child `table_id`.
+  std::function<Result<uint32_t>(uint32_t, std::span<const Value>,
+                                 Transaction*)>
       ensure_auto_partition;
 };
 
