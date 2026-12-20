@@ -3372,3 +3372,290 @@ TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
   // 4. Verify post-crash `VACUUM` completes cleanly across all 4 UDT CFs.
   ASSERT_TRUE(db->RunVacuum().ok());
 }
+
+// =============================================================================
+// Stage 3C Scenario A: `SIGKILL` After Source DML Commit Before CAGG Refresh
+// =============================================================================
+//
+// Proves that `cf_sys["cagg_dirty:<cagg_id>:<commit_ts>"]` commits atomically
+// in the exact same WAL WriteBatch as source DML (`sync_wal=true`), survives
+// abrupt `SIGKILL` before any refresh runs, and drives exact incremental
+// reconciliation on restart.
+TEST(SigkillCrashRecoveryTest, SigkillCaggDirtyMarkersSurviveBeforeRefresh) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("CAGG-A Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ChildMustExec(sess.get(),
+                  "CREATE TABLE cagg_src ("
+                  "  id INT PRIMARY KEY,"
+                  "  ts TIMESTAMP NOT NULL,"
+                  "  dev INT NOT NULL,"
+                  "  v INT NOT NULL"
+                  ")");
+    ChildMustExec(sess.get(),
+                  "INSERT INTO cagg_src VALUES "
+                  "  (1, '2025-01-01 00:10:00', 1, 10),"
+                  "  (2, '2025-01-01 01:10:00', 1, 20)");
+    ChildMustExec(sess.get(),
+                  "CREATE MATERIALIZED VIEW mv_cagg_a WITH ("
+                  "  continuous = on, realtime = off, refresh_lag = '0 seconds'"
+                  ") AS SELECT time_bucket('1 hour', ts) AS b, dev, "
+                  "COUNT(*) AS cnt, SUM(v) AS s FROM cagg_src GROUP BY 1, 2");
+
+    // Mutate historical already-materialized buckets (INSERT, UPDATE, DELETE)
+    // WITHOUT running REFRESH, then signal parent to `SIGKILL` immediately!
+    ChildMustExec(sess.get(),
+                  "INSERT INTO cagg_src VALUES "
+                  "(3, '2025-01-01 00:30:00', 1, 100)");
+    ChildMustExec(sess.get(),
+                  "UPDATE cagg_src SET v = 50 WHERE id = 2");
+    ChildMustExec(sess.get(),
+                  "DELETE FROM cagg_src WHERE id = 1");
+
+    const uint8_t ready = 1;
+    (void)WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready));
+    // Park until parent delivers `SIGKILL`.
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_cagg_dirty_before_refresh");
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillCaggDirtyMarkersSurviveBeforeRefresh",
+                          tmp.path, "run"));
+
+  uint8_t ready = 0;
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
+            PipeReadStatus::OK);
+  child.SendSigkill();
+  child.ExpectDiedFromSigkill();
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  // Dirty markers MUST have survived `SIGKILL`!
+  EXPECT_GE(QueryInt8Scalar(
+                sess.get(),
+                "SELECT pending_dirty_ranges "
+                "FROM pg_catalog.rocksql_continuous_aggregates "
+                "WHERE view_name = 'mv_cagg_a'"),
+            1);
+
+  MustExecOne(sess.get(), "REFRESH MATERIALIZED VIEW mv_cagg_a");
+  EXPECT_EQ(QueryInt8Scalar(
+                sess.get(),
+                "SELECT pending_dirty_ranges "
+                "FROM pg_catalog.rocksql_continuous_aggregates "
+                "WHERE view_name = 'mv_cagg_a'"),
+            0);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(s) FROM mv_cagg_a"), 150);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(cnt) FROM mv_cagg_a"), 2);
+}
+
+// =============================================================================
+// Stage 3C Scenario B: `SIGKILL` Mid-Multi-Chunk `REFRESH MATERIALIZED VIEW`
+// =============================================================================
+//
+// Seeds >120 hourly buckets (5+ chunks of 24 buckets), triggers `REFRESH`, and
+// delivers `SIGKILL` mid-refresh. After restart, verifies that:
+//   1. `realtime = on` immediately returns 100% exact parity (no duplicate or
+//      missing buckets despite partial chunk progress).
+//   2. A follow-up `REFRESH MATERIALIZED VIEW` finishes cleanly with 100%
+//      parity under `realtime = off`.
+TEST(SigkillCrashRecoveryTest, SigkillCaggMidMultiChunkRefreshRecoversCleanly) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("CAGG-B Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ChildMustExec(sess.get(),
+                  "CREATE TABLE cagg_chunk_src ("
+                  "  ts TIMESTAMP NOT NULL,"
+                  "  dev INT NOT NULL,"
+                  "  v INT NOT NULL"
+                  ")");
+    // Seed 144 hourly buckets (6 chunks of 24 buckets, 6 days).
+    ChildMustExec(sess.get(),
+                  "INSERT INTO cagg_chunk_src "
+                  "SELECT '2025-01-01 00:15:00'::timestamp + "
+                  "  (g::text || ' hours')::interval, (g % 3) + 1, (g + 1) * 10 "
+                  "FROM generate_series(0, 143) AS g");
+    ChildMustExec(sess.get(),
+                  "CREATE MATERIALIZED VIEW mv_cagg_b WITH ("
+                  "  continuous = on, realtime = on, refresh_lag = '0 seconds',"
+                  "  partition_interval = '1 day'"
+                  ") AS SELECT time_bucket('1 hour', ts) AS b, dev, "
+                  "COUNT(*) AS cnt, SUM(v) AS s FROM cagg_chunk_src "
+                  "GROUP BY 1, 2 WITH NO DATA");
+
+    const uint8_t ready = 1;
+    (void)WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready));
+
+    // Loop refreshes so `SIGKILL` can interrupt an active multi-chunk refresh.
+    for (;;) {
+      (void)sess->Execute("REFRESH MATERIALIZED VIEW mv_cagg_b");
+      (void)sess->Execute("REFRESH MATERIALIZED VIEW mv_cagg_b WITH NO DATA");
+    }
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_cagg_mid_multichunk_refresh");
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillCaggMidMultiChunkRefreshRecoversCleanly",
+                          tmp.path, "run"));
+
+  uint8_t ready = 0;
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
+            PipeReadStatus::OK);
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  child.SendSigkill();
+  child.ExpectDiedFromSigkill();
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  const int64_t expected_sum =
+      QueryInt8Scalar(sess.get(), "SELECT SUM(v) FROM cagg_chunk_src");
+  const int64_t expected_cnt =
+      QueryInt8Scalar(sess.get(), "SELECT COUNT(*) FROM cagg_chunk_src");
+  ASSERT_EQ(expected_cnt, 144);
+
+  // Immediately after `SIGKILL` (even mid-chunk!), `realtime = on` MUST return
+  // 100% exact parity with zero duplicates or gaps!
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(s) FROM mv_cagg_b"),
+            expected_sum);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(cnt) FROM mv_cagg_b"),
+            expected_cnt);
+
+  // Finish refresh and confirm exact parity under `realtime = off`.
+  MustExecOne(sess.get(), "REFRESH MATERIALIZED VIEW mv_cagg_b");
+  MustExecOne(sess.get(),
+              "ALTER MATERIALIZED VIEW mv_cagg_b SET (realtime = off)");
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(s) FROM mv_cagg_b"),
+            expected_sum);
+  EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(cnt) FROM mv_cagg_b"),
+            expected_cnt);
+}
+
+// =============================================================================
+// Stage 3C Scenario C: `SIGKILL` Mid `CREATE MATERIALIZED VIEW ... WITH DATA`
+// =============================================================================
+//
+// Proves crash-safe recovery when `SIGKILL` lands during initial `WITH DATA`
+// population after metadata commit: on reopen, the database opens cleanly and
+// `mv_cagg_c` (if committed) either serves exact `realtime = on` results and
+// finishes cleanly via `REFRESH MATERIALIZED VIEW`, or was not yet committed.
+TEST(SigkillCrashRecoveryTest, SigkillCaggMidCreateWithDataRecoversCleanly) {
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("CAGG-C Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto sess = db->CreateSession();
+
+    ChildMustExec(sess.get(),
+                  "CREATE TABLE cagg_init_src ("
+                  "  ts TIMESTAMP NOT NULL,"
+                  "  v INT NOT NULL"
+                  ")");
+    ChildMustExec(sess.get(),
+                  "INSERT INTO cagg_init_src "
+                  "SELECT '2025-02-01 00:05:00'::timestamp + "
+                  "  (g::text || ' hours')::interval, g + 1 "
+                  "FROM generate_series(0, 119) AS g");
+
+    const uint8_t ready = 1;
+    (void)WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready));
+
+    (void)sess->Execute(
+        "CREATE MATERIALIZED VIEW mv_cagg_c WITH ("
+        "  continuous = on, realtime = on, refresh_lag = '0 seconds'"
+        ") AS SELECT time_bucket('1 hour', ts) AS b, COUNT(*) AS cnt, "
+        "SUM(v) AS s FROM cagg_init_src GROUP BY 1");
+    for (;;) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+  }
+
+  ScopedTempDir tmp("rocksql_sigkill_cagg_mid_create_with_data");
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillCaggMidCreateWithDataRecoversCleanly",
+                          tmp.path, "run"));
+
+  uint8_t ready = 0;
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
+            PipeReadStatus::OK);
+  std::this_thread::sleep_for(std::chrono::milliseconds(15));
+  child.SendSigkill();
+  child.ExpectDiedFromSigkill();
+
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+  auto sess = db->CreateSession();
+
+  const int64_t expected_sum =
+      QueryInt8Scalar(sess.get(), "SELECT SUM(v) FROM cagg_init_src");
+  ASSERT_EQ(expected_sum, 120 * 121 / 2);
+
+  // If `CREATE` committed metadata before `SIGKILL`, `realtime = on` and
+  // follow-up `REFRESH` must recover 100% cleanly; otherwise creating it now
+  // must succeed cleanly with zero orphaned internal state.
+  if (db->catalog()->GetMaterializedView("public", "mv_cagg_c").ok()) {
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(s) FROM mv_cagg_c"),
+              expected_sum);
+    MustExecOne(sess.get(), "REFRESH MATERIALIZED VIEW mv_cagg_c");
+    MustExecOne(sess.get(),
+                "ALTER MATERIALIZED VIEW mv_cagg_c SET (realtime = off)");
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(s) FROM mv_cagg_c"),
+              expected_sum);
+  } else {
+    MustExecOne(sess.get(),
+                "CREATE MATERIALIZED VIEW mv_cagg_c WITH ("
+                "  continuous = on, realtime = off, refresh_lag = '0 seconds'"
+                ") AS SELECT time_bucket('1 hour', ts) AS b, COUNT(*) AS cnt, "
+                "SUM(v) AS s FROM cagg_init_src GROUP BY 1");
+    EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(s) FROM mv_cagg_c"),
+              expected_sum);
+  }
+}
