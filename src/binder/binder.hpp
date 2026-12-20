@@ -218,14 +218,18 @@ class Binder {
       const TableCatalogEntry& table, const ast::AlterTableAction& action,
       const CatalogView& catalog);
 
-  // Validates and applies `partition_interval`, `retention`, and
-  // `partition_precreate` from `opts` onto `*policy` for a table with
-  // `(is_partitioned, partition_spec, columns)`. Rejects non-parents,
-  // non-RANGE, multi-column RANGE, or incompatible key types with `22023`.
+  // Validates and applies `partition_interval`, `retention`,
+  // `partition_precreate`, and `columnar_tier_after` from `opts` onto `*policy`
+  // for a table with `(is_partitioned, partition_spec, columns,
+  // effective_columnar_mode)`. Rejects non-parents, non-RANGE, multi-column
+  // RANGE, incompatible key types, `columnar_tier_after` on non-`TIERED`
+  // tables, or `retention < columnar_tier_after` with `22023`.
   [[nodiscard]] static Status ApplyPartitionPolicyOptions(
       bool is_partitioned, const std::optional<PartitionSpec>& partition_spec,
-      std::span<const ColumnDef> columns, const BoundTableStorageOptions& opts,
-      bool is_reset, std::optional<PartitionLifecyclePolicy>* policy);
+      std::span<const ColumnDef> columns,
+      ColumnarStorageMode effective_columnar_mode,
+      const BoundTableStorageOptions& opts, bool is_reset,
+      std::optional<PartitionLifecyclePolicy>* policy);
 };
 
 }  // namespace rocksql

@@ -439,6 +439,12 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       activity_->SetApplicationName(std::string(app_name));
     }
   };
+  ctx.on_tiered_patch_thresholds_changed = [this](uint64_t rows,
+                                                  uint64_t bytes) {
+    if (db_ != nullptr) {
+      db_->SetTieredPatchCompactThresholds(rows, bytes);
+    }
+  };
 
   auto tag_res = GucRegistry::Instance().ExecuteSet(stmt, ctx);
   if (!tag_res.ok()) {

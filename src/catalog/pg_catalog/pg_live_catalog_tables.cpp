@@ -309,6 +309,19 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
   const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
   std::vector<Value> elems;
 
+  const ColumnarStorageMode eff_mode = tbl.EffectiveColumnarMode();
+  if (eff_mode == ColumnarStorageMode::TIERED) {
+    elems.push_back(Value::MakeText("columnar_mode=tiered"));
+    if (!tbl.is_partitioned) {
+      elems.push_back(Value::MakeText(
+          std::string("columnar_tier=") +
+          std::string(PartitionStorageTierName(tbl.storage_tier))));
+    }
+    if (tbl.columnar_replica.has_value() && tbl.columnar_replica->hot_replica) {
+      elems.push_back(Value::MakeText("columnar_hot_replica=on"));
+    }
+  }
+
   if (tbl.columnar_replica.has_value()) {
     const ColumnarReplicaSpec& spec = *tbl.columnar_replica;
     const char* comp_name = "zstd";
@@ -323,7 +336,9 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
         comp_name = "none";
         break;
     }
-    elems.push_back(Value::MakeText("columnar_replica=on"));
+    if (eff_mode != ColumnarStorageMode::TIERED) {
+      elems.push_back(Value::MakeText("columnar_replica=on"));
+    }
     elems.push_back(
         Value::MakeText(std::string("columnar_compression=") + comp_name));
     elems.push_back(Value::MakeText(
@@ -395,6 +410,11 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
     if (pol.retention.is_set) {
       elems.push_back(Value::MakeText(
           "retention=" + FormatPartitionIntervalValue(pol.retention)));
+    }
+    if (pol.tier_after.is_set) {
+      elems.push_back(Value::MakeText(
+          "columnar_tier_after=" +
+          FormatPartitionIntervalValue(pol.tier_after)));
     }
     if ((pol.partition_interval.is_set &&
          pol.partition_interval.is_time_interval) ||

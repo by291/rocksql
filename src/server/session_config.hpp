@@ -98,6 +98,12 @@ struct SessionGucs {
   uint64_t spatial_catchup_timeout_ms = kDefaultSpatialCatchupTimeoutMs;
   uint32_t spatial_knn_batch_size = kDefaultSpatialKnnBatchSize;
 
+  // Tiered cold-partition `S_patch` automatic re-compaction GUCs
+  // (`rocksql.tiered_patch_compact_rows`,
+  // `rocksql.tiered_patch_compact_bytes`).
+  uint64_t tiered_patch_compact_rows = kDefaultTieredPatchCompactRows;
+  uint64_t tiered_patch_compact_bytes = kDefaultTieredPatchCompactBytes;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -119,7 +125,9 @@ struct SessionGucs {
            graph_max_hops == o.graph_max_hops &&
            graph_max_visited_nodes == o.graph_max_visited_nodes &&
            spatial_catchup_timeout_ms == o.spatial_catchup_timeout_ms &&
-           spatial_knn_batch_size == o.spatial_knn_batch_size;
+           spatial_knn_batch_size == o.spatial_knn_batch_size &&
+           tiered_patch_compact_rows == o.tiered_patch_compact_rows &&
+           tiered_patch_compact_bytes == o.tiered_patch_compact_bytes;
   }
 };
 
@@ -157,6 +165,8 @@ class SessionConfig {
       base.optimizer.toggles.enable_runtime_filter =
           db_cfg->enable_runtime_filter;
       base.spill_compression = db_cfg->default_spill_compression;
+      base.tiered_patch_compact_rows = db_cfg->tiered_patch_compact_rows;
+      base.tiered_patch_compact_bytes = db_cfg->tiered_patch_compact_bytes;
     }
 
     if (!startup_timezone.empty()) {

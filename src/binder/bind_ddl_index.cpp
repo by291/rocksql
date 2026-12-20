@@ -64,6 +64,12 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     return table_res.status();
   }
   const std::shared_ptr<const TableCatalogEntry>& table = table_res.value();
+  if (table->EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "secondary indexes and non-PRIMARY KEY UNIQUE constraints are not "
+        "supported on columnar_mode = 'tiered' tables");
+  }
   const uint32_t user_col_count = UserColumnCount(*table);
 
   const std::optional<IndexAccessMethod> parsed_am =

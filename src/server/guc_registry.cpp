@@ -1593,6 +1593,73 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
+  // --- 6d. Tiered Cold-Partition Patch Compaction GUCs (2) -----------------
+  d.push_back(GucDescriptor{
+      "rocksql.tiered_patch_compact_rows",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val = ctx.config->reset_baseline().tiered_patch_compact_rows;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              "rocksql.tiered_patch_compact_rows", stmt.value_text,
+              kMinTieredPatchCompactRows, kMaxTieredPatchCompactRows);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().tiered_patch_compact_rows = val;
+          if (ctx.on_tiered_patch_thresholds_changed) {
+            ctx.on_tiered_patch_thresholds_changed(
+                val, ctx.config->session().tiered_patch_compact_bytes);
+          }
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().tiered_patch_compact_rows = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(
+            ctx.config->effective().tiered_patch_compact_rows);
+      },
+  });
+
+  d.push_back(GucDescriptor{
+      "rocksql.tiered_patch_compact_bytes",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val = ctx.config->reset_baseline().tiered_patch_compact_bytes;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              "rocksql.tiered_patch_compact_bytes", stmt.value_text,
+              kMinTieredPatchCompactBytes, kMaxTieredPatchCompactBytes);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().tiered_patch_compact_bytes = val;
+          if (ctx.on_tiered_patch_thresholds_changed) {
+            ctx.on_tiered_patch_thresholds_changed(
+                ctx.config->session().tiered_patch_compact_rows, val);
+          }
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().tiered_patch_compact_bytes = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(
+            ctx.config->effective().tiered_patch_compact_bytes);
+      },
+  });
+
   // --- 7. Read-Only Internal GUCs (7) --------------------------------------
   d.push_back(GucDescriptor{
       "server_version",

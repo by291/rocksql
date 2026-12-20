@@ -32,6 +32,7 @@
 #include "catalog/catalog_types.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
+#include "common/base/text_utils.hpp"
 #include "common/obs/logging.hpp"
 #include "ddl/alter_table_internal.hpp"
 #include "ddl/ddl_partition_executor.hpp"
@@ -503,6 +504,12 @@ Status HandleAddCheck(const TableCatalogEntry& cur,
 Status HandleAddUnique(const TableCatalogEntry& cur,
                        const ast::AlterTableAction& act, Catalog* catalog,
                        Transaction* txn, const ExecContext* exec_ctx) {
+  if (cur.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "secondary indexes and non-PRIMARY KEY UNIQUE constraints are not "
+        "supported on columnar_mode = 'tiered' tables");
+  }
   if (act.unique_spec.columns.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR,
                          "UNIQUE constraint must specify columns");
@@ -779,6 +786,12 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                      /*check_relation_ns=*/true, cat_view, cur.schema_name);
   }
 
+  if (Status cold_st = CheckNoColdPartitionsForRowRewrite(
+          cur, cat_view, "ADD PRIMARY KEY");
+      !cold_st.ok()) {
+    return cold_st;
+  }
+
   if (Status st = GuardPostSnapshotWrites(*catalog, cur.table_id, *txn,
                                           "ADD PRIMARY KEY");
       !st.ok()) {
@@ -881,6 +894,11 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
   //     columns as `NOT NULL`, matching PostgreSQL).
   const std::string pk_name = cur.EffectivePkName();
   if (!pk_name.empty() && pk_name == target) {
+    if (Status cold_st = CheckNoColdPartitionsForRowRewrite(
+            cur, exec_ctx->CatalogView(), "DROP PRIMARY KEY");
+        !cold_st.ok()) {
+      return cold_st;
+    }
     if (Status st = GuardPostSnapshotWrites(*catalog, cur.table_id, *txn,
                                             "DROP PRIMARY KEY");
         !st.ok()) {
@@ -973,17 +991,66 @@ Status HandleSetOrResetRelOptions(
   const BoundTableStorageOptions& opts = opts_res.value();
 
   if (opts.partition_interval.has_value() || opts.retention.has_value() ||
-      opts.partition_precreate.has_value()) {
+      opts.partition_precreate.has_value() ||
+      opts.columnar_tier_after.has_value()) {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
-        "partition_interval, retention, and partition_precreate are only "
-        "valid on partitioned parent tables");
+        "partition_interval, retention, partition_precreate, and "
+        "columnar_tier_after are only valid on partitioned parent tables");
+  }
+  if (opts.columnar_tier.has_value()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "ALTER TABLE ... SET (columnar_tier = ...) must run as a standalone "
+        "autocommit statement");
+  }
+
+  const ColumnarStorageMode current_mode = cur.EffectiveColumnarMode();
+  ColumnarStorageMode target_mode = current_mode;
+  if (opts.columnar_mode.has_value()) {
+    target_mode = *opts.columnar_mode;
+  } else if (opts.columnar_replica.has_value()) {
+    if (current_mode == ColumnarStorageMode::TIERED && !is_reset) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_replica cannot be used on a columnar_mode = 'tiered' "
+          "table; use columnar_hot_replica or columnar_mode instead");
+    }
+    target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
+                                         : ColumnarStorageMode::NONE;
+  }
+
+  if (!cur.IsPartitionChild() && target_mode == ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_mode = 'tiered' is only supported on partitioned tables");
+  }
+  if (opts.columnar_hot_replica.has_value() &&
+      target_mode != ColumnarStorageMode::TIERED && !is_reset) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_hot_replica is only valid when columnar_mode = 'tiered'");
+  }
+  if (cur.IsTieredCold() && target_mode != ColumnarStorageMode::TIERED) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot change columnar_mode from 'tiered' while partition \"{}\" is "
+        "in 'cold' tier; thaw cold partitions to 'hot' first",
+        cur.table_name);
+  }
+  if (target_mode == ColumnarStorageMode::TIERED && !cur.indexes.empty()) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot enable columnar_mode = 'tiered' on table \"{}\" while "
+        "secondary indexes or non-PRIMARY KEY UNIQUE constraints exist",
+        cur.table_name);
   }
 
   const bool touches_heavy_columnar =
       opts.columnar_replica.has_value() || opts.columnar_mode.has_value() ||
       opts.columnar_compression.has_value() ||
-      opts.columnar_row_group_rows.has_value();
+      opts.columnar_row_group_rows.has_value() ||
+      opts.columnar_hot_replica.has_value();
   const bool touches_order_by = opts.columnar_order_by.has_value();
 
   ToastStorageOptions target_toast = cur.toast_options;
@@ -1049,24 +1116,16 @@ Status HandleSetOrResetRelOptions(
     return txn->CommitStatement();
   }
 
-  if (ctx.in_explicit_txn) {
-    return Status::Error(
-        SqlState::ACTIVE_SQL_TRANSACTION,
-        "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
-        "transaction block");
-  }
-
-  const bool currently_enabled = cur.columnar_replica.has_value();
-  bool target_enabled = currently_enabled;
-  if (opts.columnar_mode.has_value()) {
-    target_enabled = (*opts.columnar_mode == ColumnarStorageMode::REPLICA);
-  } else if (opts.columnar_replica.has_value()) {
-    target_enabled = *opts.columnar_replica;
-  }
+  // Resolve target clustering / compression / row-group parameters shared by
+  // both `REPLICA` and `TIERED` modes.
+  const bool currently_has_spec = cur.columnar_replica.has_value();
+  const bool currently_has_ready_replica = cur.HasReadyColumnarReplica();
+  const bool target_has_columnar_spec =
+      (target_mode != ColumnarStorageMode::NONE);
 
   // Reject conflicting `SET (columnar_replica = off, columnar_compression = ...)`
   // or configuring columnar parameters on a disabled table without enabling it.
-  if (!is_reset && !target_enabled &&
+  if (!is_reset && !target_has_columnar_spec &&
       (opts.columnar_compression.has_value() ||
        opts.columnar_row_group_rows.has_value() || touches_order_by)) {
     if (touches_order_by) {
@@ -1087,43 +1146,159 @@ Status HandleSetOrResetRelOptions(
         "when columnar_replica is disabled; specify columnar_replica = on");
   }
 
-  // Case 1: Disable (or no-op when already disabled).
-  if (!target_enabled) {
-    if (!currently_enabled) {
-      if (!toast_changed) {
-        return Status::Ok();
+  // Case 0: Target is `TIERED` and partition is currently `COLD` — pure
+  // metadata-only update (`hot_replica`, `compression`, `row_group_rows`,
+  // `order_by`, `toast_*`) valid both in autocommit and in transactions.
+  if (target_mode == ColumnarStorageMode::TIERED && cur.IsTieredCold()) {
+    TableCatalogEntry updated = cur;
+    updated.toast_options = target_toast;
+    ColumnarReplicaSpec spec =
+        updated.columnar_replica.value_or(ColumnarReplicaSpec{});
+    spec.replica_id = 0;
+    spec.state = ColumnarReplicaState::BACKFILLING;
+    if (opts.columnar_hot_replica.has_value()) {
+      spec.hot_replica = *opts.columnar_hot_replica;
+    }
+    if (opts.columnar_compression.has_value()) {
+      spec.compression = *opts.columnar_compression;
+    }
+    if (opts.columnar_row_group_rows.has_value()) {
+      spec.row_group_target_rows = *opts.columnar_row_group_rows;
+    }
+    if (touches_order_by) {
+      if (is_reset) {
+        spec.order_by_col_ids.clear();
+        spec.order_by_desc.clear();
+      } else {
+        auto ob_res = Binder::ResolveColumnarOrderBySpec(
+            *opts.columnar_order_by, cur.columns);
+        if (!ob_res.ok()) {
+          return ob_res.status();
+        }
+        spec.order_by_col_ids = std::move(ob_res.value().first);
+        spec.order_by_desc = std::move(ob_res.value().second);
       }
-      TableCatalogEntry updated = cur;
-      updated.toast_options = target_toast;
-      TableOverlayMutationFlags flags;
-      flags.replica_only = pure_reloptions_stmt;
-      if (Status st = catalog->StageTableMutationInTxn(
-              txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
-              flags);
-          !st.ok()) {
-        return st;
+    }
+    updated.columnar_replica = std::move(spec);
+
+    TableOverlayMutationFlags flags;
+    flags.replica_only = pure_reloptions_stmt;
+    if (Status st = catalog->StageTableMutationInTxn(
+            txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
+            flags);
+        !st.ok()) {
+      return st;
+    }
+    return txn->CommitStatement();
+  }
+
+  // Compute whether the target state wants an active hot `ColumnarReplica`.
+  bool target_hot_replica = false;
+  if (target_mode == ColumnarStorageMode::TIERED) {
+    if (opts.columnar_hot_replica.has_value()) {
+      target_hot_replica = *opts.columnar_hot_replica;
+    } else if (current_mode == ColumnarStorageMode::TIERED &&
+               cur.columnar_replica.has_value()) {
+      target_hot_replica = cur.columnar_replica->hot_replica;
+    } else {
+      // Transitioning `NONE`/`REPLICA` -> `TIERED` with `columnar_hot_replica`
+      // omitted defaults to `off` (retiring any pre-existing child replica).
+      target_hot_replica = false;
+    }
+  }
+  const bool target_wants_active_replica =
+      (target_mode == ColumnarStorageMode::REPLICA) ||
+      (target_mode == ColumnarStorageMode::TIERED && target_hot_replica);
+
+  const ColumnarCompression target_compression =
+      opts.columnar_compression.value_or(currently_has_spec
+                                             ? cur.columnar_replica->compression
+                                             : ColumnarCompression::ZSTD);
+  const uint32_t target_rg_rows = opts.columnar_row_group_rows.value_or(
+      currently_has_spec ? cur.columnar_replica->row_group_target_rows
+                         : 65536u);
+
+  std::vector<uint32_t> target_order_by_col_ids;
+  std::vector<bool> target_order_by_desc;
+  if (touches_order_by) {
+    if (!is_reset) {
+      auto ob_res = Binder::ResolveColumnarOrderBySpec(*opts.columnar_order_by,
+                                                       cur.columns);
+      if (!ob_res.ok()) {
+        return ob_res.status();
       }
-      return txn->CommitStatement();
+      target_order_by_col_ids = std::move(ob_res.value().first);
+      target_order_by_desc = std::move(ob_res.value().second);
+    }
+  } else if (currently_has_spec) {
+    target_order_by_col_ids = cur.columnar_replica->order_by_col_ids;
+    target_order_by_desc = cur.columnar_replica->order_by_desc;
+  }
+
+  // Allocate or retire `pax_ledger_artifact_id` across `TIERED` boundaries.
+  uint64_t target_ledger_aid = cur.pax_ledger_artifact_id;
+  uint64_t retired_ledger_aid = 0;
+  if (target_mode == ColumnarStorageMode::TIERED) {
+    if (target_ledger_aid == 0) {
+      auto aid_res = catalog->AllocateColumnarReplicaId();
+      if (!aid_res.ok()) {
+        return aid_res.status();
+      }
+      target_ledger_aid = aid_res.value();
+    }
+  } else if (current_mode == ColumnarStorageMode::TIERED) {
+    retired_ledger_aid = cur.pax_ledger_artifact_id;
+    target_ledger_aid = 0;
+  }
+
+  // Case 1: Target wants NO active hot replica (`NONE` or `TIERED` with
+  // `hot_replica = off`).
+  if (!target_wants_active_replica) {
+    if (ctx.in_explicit_txn && currently_has_ready_replica) {
+      return Status::Error(
+          SqlState::ACTIVE_SQL_TRANSACTION,
+          "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
+          "transaction block");
     }
 
-    // If an earlier action in the same statement staged a prebuilt directory,
-    // clean it up immediately since the final state disables the replica.
     if (out_prebuilt != nullptr && out_prebuilt->has_value()) {
       (*out_prebuilt)->CleanupStagingDirNow();
       out_prebuilt->reset();
     }
 
-    const uint64_t old_rid = cur.columnar_replica->replica_id;
+    const uint64_t old_rid =
+        currently_has_ready_replica ? cur.columnar_replica->replica_id : 0u;
     TableCatalogEntry updated = cur;
-    updated.columnar_mode = ColumnarStorageMode::NONE;
-    updated.columnar_replica.reset();
+    updated.columnar_mode = target_mode;
+    updated.pax_ledger_artifact_id = target_ledger_aid;
     updated.toast_options = target_toast;
 
+    if (target_mode == ColumnarStorageMode::TIERED) {
+      ColumnarReplicaSpec spec;
+      spec.replica_id = 0;
+      spec.state = ColumnarReplicaState::BACKFILLING;
+      spec.row_group_target_rows = target_rg_rows;
+      spec.compression = target_compression;
+      spec.order_by_col_ids = std::move(target_order_by_col_ids);
+      spec.order_by_desc = std::move(target_order_by_desc);
+      spec.hot_replica = false;
+      spec.auto_managed = false;
+      updated.storage_tier = PartitionStorageTier::HOT;
+      updated.columnar_replica = std::move(spec);
+    } else {
+      updated.storage_tier = PartitionStorageTier::HOT;
+      updated.columnar_replica.reset();
+    }
+
     TableOverlayMutationFlags flags;
-    flags.replica_only = true;
+    flags.replica_only = pure_reloptions_stmt;
     if (old_rid != 0) {
       flags.retired_sidecars.push_back(
           RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_rid});
+    }
+    if (retired_ledger_aid != 0) {
+      flags.retired_sidecars.push_back(RetiredSidecarArtifact{
+          SidecarKind::COLUMNAR_REPLICA, retired_ledger_aid});
     }
 
     if (Status st = catalog->StageTableMutationInTxn(
@@ -1143,49 +1318,36 @@ Status HandleSetOrResetRelOptions(
     return Status::Ok();
   }
 
-  // Case 2: Enable or Re-Configure.
-  const ColumnarCompression target_compression =
-      opts.columnar_compression.value_or(currently_enabled
-                                             ? cur.columnar_replica->compression
-                                             : ColumnarCompression::ZSTD);
-  const uint32_t target_rg_rows = opts.columnar_row_group_rows.value_or(
-      currently_enabled ? cur.columnar_replica->row_group_target_rows : 65536u);
-
-  std::vector<uint32_t> target_order_by_col_ids;
-  std::vector<bool> target_order_by_desc;
-  if (touches_order_by) {
-    if (!is_reset) {
-      auto ob_res = Binder::ResolveColumnarOrderBySpec(*opts.columnar_order_by,
-                                                       cur.columns);
-      if (!ob_res.ok()) {
-        return ob_res.status();
-      }
-      target_order_by_col_ids = std::move(ob_res.value().first);
-      target_order_by_desc = std::move(ob_res.value().second);
-    }
-  } else if (currently_enabled) {
-    target_order_by_col_ids = cur.columnar_replica->order_by_col_ids;
-    target_order_by_desc = cur.columnar_replica->order_by_desc;
-  }
-
-  const bool order_by_changed =
-      currently_enabled &&
-      (cur.columnar_replica->order_by_col_ids != target_order_by_col_ids ||
-       cur.columnar_replica->order_by_desc != target_order_by_desc);
-
-  if (currently_enabled &&
+  // Case 2: Target wants an active hot replica (`REPLICA` or `TIERED` with
+  // `hot_replica = on`).
+  if (currently_has_ready_replica &&
       cur.columnar_replica->compression == target_compression &&
       cur.columnar_replica->row_group_target_rows == target_rg_rows) {
-    if (!toast_changed && !order_by_changed) {
+    const bool order_by_changed =
+        (cur.columnar_replica->order_by_col_ids != target_order_by_col_ids ||
+         cur.columnar_replica->order_by_desc != target_order_by_desc);
+    const bool mode_or_hot_changed =
+        (current_mode != target_mode) ||
+        (cur.columnar_replica->hot_replica != target_hot_replica) ||
+        (cur.pax_ledger_artifact_id != target_ledger_aid);
+    if (!toast_changed && !order_by_changed && !mode_or_hot_changed) {
       return Status::Ok();
     }
     TableCatalogEntry updated = cur;
+    updated.columnar_mode = target_mode;
+    updated.pax_ledger_artifact_id = target_ledger_aid;
     updated.toast_options = target_toast;
+    updated.columnar_replica->hot_replica = target_hot_replica;
     updated.columnar_replica->order_by_col_ids =
         std::move(target_order_by_col_ids);
     updated.columnar_replica->order_by_desc = std::move(target_order_by_desc);
+
     TableOverlayMutationFlags flags;
     flags.replica_only = pure_reloptions_stmt;
+    if (retired_ledger_aid != 0) {
+      flags.retired_sidecars.push_back(RetiredSidecarArtifact{
+          SidecarKind::COLUMNAR_REPLICA, retired_ledger_aid});
+    }
     if (Status st = catalog->StageTableMutationInTxn(
             txn, std::make_shared<const TableCatalogEntry>(std::move(updated)),
             flags);
@@ -1195,8 +1357,15 @@ Status HandleSetOrResetRelOptions(
     return txn->CommitStatement();
   }
 
+  if (ctx.in_explicit_txn) {
+    return Status::Error(
+        SqlState::ACTIVE_SQL_TRANSACTION,
+        "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
+        "transaction block");
+  }
+
   const uint64_t old_rid =
-      currently_enabled ? cur.columnar_replica->replica_id : 0u;
+      currently_has_ready_replica ? cur.columnar_replica->replica_id : 0u;
   auto new_rid_res = catalog->AllocateColumnarReplicaId();
   if (!new_rid_res.ok()) {
     return new_rid_res.status();
@@ -1210,10 +1379,12 @@ Status HandleSetOrResetRelOptions(
   new_spec.compression = target_compression;
   new_spec.order_by_col_ids = std::move(target_order_by_col_ids);
   new_spec.order_by_desc = std::move(target_order_by_desc);
+  new_spec.hot_replica = target_hot_replica;
   new_spec.auto_managed = false;
 
   TableCatalogEntry updated = cur;
-  updated.columnar_mode = ColumnarStorageMode::REPLICA;
+  updated.columnar_mode = target_mode;
+  updated.pax_ledger_artifact_id = target_ledger_aid;
   updated.columnar_replica = new_spec;
   updated.toast_options = target_toast;
 
@@ -1298,6 +1469,10 @@ Status HandleSetOrResetRelOptions(
       flags.retired_sidecars.push_back(
           RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_rid});
     }
+    if (retired_ledger_aid != 0) {
+      flags.retired_sidecars.push_back(RetiredSidecarArtifact{
+          SidecarKind::COLUMNAR_REPLICA, retired_ledger_aid});
+    }
 
     if (Status st =
             catalog->StageTableMutationInTxn(txn, table_for_backfill, flags);
@@ -1332,6 +1507,10 @@ Status HandleSetOrResetRelOptions(
   if (old_rid != 0) {
     flags.retired_sidecars.push_back(
         RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_rid});
+  }
+  if (retired_ledger_aid != 0) {
+    flags.retired_sidecars.push_back(RetiredSidecarArtifact{
+        SidecarKind::COLUMNAR_REPLICA, retired_ledger_aid});
   }
 
   if (Status st = catalog->StageTableMutationInTxn(
@@ -1430,7 +1609,22 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
     if (act.kind != ast::AlterTableActionKind::SET_RELOPTIONS &&
         act.kind != ast::AlterTableActionKind::RESET_RELOPTIONS) {
       pure_reloptions_stmt = false;
-      break;
+      continue;
+    }
+    if (stmt.actions.size() > 1u) {
+      for (const ast::TableStorageOption& opt : act.storage_options) {
+        std::string key;
+        key.reserve(opt.key.size());
+        for (char ch : opt.key) {
+          key.push_back(text_utils::ToLowerAscii(ch));
+        }
+        if (key == "columnar_tier") {
+          return Status::Error(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "cannot combine columnar_tier transition with other ALTER TABLE "
+              "actions or storage options");
+        }
+      }
     }
   }
   std::optional<PrebuiltSidecarBackfill> prebuilt_backfill;

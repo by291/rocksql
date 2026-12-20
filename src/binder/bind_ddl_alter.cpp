@@ -1494,17 +1494,9 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
     }
   }
 
-  // Explicit runtime activation gates (`SQLSTATE 0A000`) for future stages
-  // whose wire schema and syntax are already locked (`columnar_order_by` is
-  // active in Stage 2A; `TIERED` and `APPEND_ONLY` activate in Stages 2B/2C).
-  if ((out.columnar_mode.has_value() &&
-       *out.columnar_mode == ColumnarStorageMode::TIERED) ||
-      out.columnar_tier_after.has_value() ||
-      out.columnar_hot_replica.has_value() || out.columnar_tier.has_value()) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "tiered columnar storage requires Stage 2B");
-  }
+  // Explicit runtime activation gate (`SQLSTATE 0A000`) for Stage 2C
+  // (`APPEND_ONLY` / `USING pax`); `columnar_order_by` (Stage 2A) and `TIERED`
+  // hot/cold storage (Stage 2B) are active.
   if (out.columnar_mode.has_value() &&
       *out.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
     return Status::Error(

@@ -229,6 +229,21 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] SchedulerStatsSnapshot SnapshotSchedulerStats() const override;
   [[nodiscard]] std::vector<ColumnarReplicaTelemetryRow>
   GetColumnarReplicaStats() const override;
+  [[nodiscard]] std::vector<ColumnarTableTelemetryRow> GetColumnarTableStats()
+      const override;
+
+  // Live runtime tiered cold-partition `S_patch` re-compaction thresholds
+  // (initialized from `DbConfig`, updated dynamically on `SET rocksql.tiered_*`).
+  [[nodiscard]] uint64_t tiered_patch_compact_rows() const noexcept {
+    return tiered_patch_compact_rows_.load(std::memory_order_relaxed);
+  }
+  [[nodiscard]] uint64_t tiered_patch_compact_bytes() const noexcept {
+    return tiered_patch_compact_bytes_.load(std::memory_order_relaxed);
+  }
+  void SetTieredPatchCompactThresholds(uint64_t rows, uint64_t bytes) noexcept {
+    tiered_patch_compact_rows_.store(rows, std::memory_order_relaxed);
+    tiered_patch_compact_bytes_.store(bytes, std::memory_order_relaxed);
+  }
   [[nodiscard]] std::vector<VectorIndexTelemetryRow> GetVectorIndexStats()
       const override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
@@ -267,6 +282,10 @@ class Database final : public EngineTelemetryProvider {
       std::string_view trigger);
 
   DbConfig config_;
+  std::atomic<uint64_t> tiered_patch_compact_rows_{
+      kDefaultTieredPatchCompactRows};
+  std::atomic<uint64_t> tiered_patch_compact_bytes_{
+      kDefaultTieredPatchCompactBytes};
   std::string spill_dir_;
   uint64_t block_cache_min_bytes_ = 0;
   uint64_t block_cache_max_bytes_ = 0;

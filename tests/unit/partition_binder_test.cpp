@@ -169,7 +169,9 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
                 .sql_state(),
             SqlState::UNDEFINED_OBJECT);
 
-  // Stage 2A `columnar_order_by` is live; Stages 2B / 2C remain gated (0A000).
+  // Stage 2A `columnar_order_by` and Stage 2B `TIERED` are live; Stage 2C
+  // `USING pax` remains gated (`0A000`). Standalone non-partitioned `TIERED`
+  // rejects with `22023`.
   {
     auto res = BindSql(
         "CREATE TABLE t_2a (ts INT) "
@@ -186,7 +188,7 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
                     "WITH (columnar_mode = 'tiered')")
                 .status()
                 .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+            SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_2c (ts INT) USING pax")
                 .status()
                 .sql_state(),
@@ -652,6 +654,206 @@ TEST_F(PartitionBinderTest, ValidatesStage1CPartitionLifecyclePolicyOptions) {
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
+}
+
+TEST_F(PartitionBinderTest, ValidatesTieredStorageModeOptionsAndErrorMatrix) {
+  // 1. Valid `TIERED` partitioned parent with `hot_replica`, `order_by`,
+  //    `columnar_tier_after`, and `retention >= columnar_tier_after`.
+  auto valid_res = BindSql(
+      "CREATE TABLE tiered_metrics ("
+      "  device_id INT NOT NULL,"
+      "  ts TIMESTAMPTZ NOT NULL,"
+      "  val DOUBLE PRECISION,"
+      "  PRIMARY KEY (ts, device_id)"
+      ") PARTITION BY RANGE (ts) WITH ("
+      "  columnar_mode = 'tiered',"
+      "  columnar_hot_replica = on,"
+      "  columnar_order_by = 'device_id, ts DESC',"
+      "  columnar_compression = 'lz4',"
+      "  columnar_tier_after = '7 days',"
+      "  retention = '30 days'"
+      ")");
+  ASSERT_TRUE(valid_res.ok()) << valid_res.status().message();
+  const auto& parent_ct =
+      static_cast<const BoundCreateTable&>(*valid_res.value());
+  EXPECT_EQ(parent_ct.request.columnar_mode, ColumnarStorageMode::TIERED);
+  ASSERT_TRUE(parent_ct.request.columnar_replica.has_value());
+  EXPECT_TRUE(parent_ct.request.columnar_replica->hot_replica);
+  EXPECT_EQ(parent_ct.request.columnar_replica->compression,
+            ColumnarCompression::LZ4);
+  ASSERT_TRUE(parent_ct.request.partition_policy.has_value());
+  EXPECT_TRUE(parent_ct.request.partition_policy->tier_after.is_set);
+  EXPECT_TRUE(parent_ct.request.partition_policy->retention.is_set);
+
+  auto parent = CreatePersistedTable(parent_ct.request);
+  ASSERT_NE(parent, nullptr);
+
+  // 2. Child inherits `TIERED`, starts `HOT`, allocates dedicated
+  //    `pax_ledger_artifact_id` strictly distinct from `replica_id`.
+  auto child_bind = BindSql(
+      "CREATE TABLE tiered_metrics_p1 PARTITION OF tiered_metrics "
+      "FOR VALUES FROM ('2026-01-01 00:00:00+00') "
+      "TO ('2026-02-01 00:00:00+00')");
+  ASSERT_TRUE(child_bind.ok()) << child_bind.status().message();
+  auto child = CreatePersistedTable(
+      static_cast<const BoundCreateTable&>(*child_bind.value()).request);
+  ASSERT_NE(child, nullptr);
+  EXPECT_EQ(child->EffectiveColumnarMode(), ColumnarStorageMode::TIERED);
+  EXPECT_EQ(child->storage_tier, PartitionStorageTier::HOT);
+  EXPECT_NE(child->pax_ledger_artifact_id, 0u);
+  ASSERT_TRUE(child->columnar_replica.has_value());
+  EXPECT_NE(child->columnar_replica->replica_id, 0u);
+  EXPECT_NE(child->pax_ledger_artifact_id, child->columnar_replica->replica_id);
+
+  // 3. Invalid parameter combinations (`22023`).
+  EXPECT_EQ(BindSql("CREATE TABLE t_conflict (ts TIMESTAMPTZ, id INT, "
+                    "PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts) "
+                    "WITH (columnar_mode = 'tiered', columnar_replica = on)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_hot_only (ts TIMESTAMPTZ, id INT) "
+                    "PARTITION BY RANGE (ts) WITH (columnar_hot_replica = on)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_tier_in_create (ts TIMESTAMPTZ, id INT) "
+                    "PARTITION BY RANGE (ts) "
+                    "WITH (columnar_mode = 'tiered', columnar_tier = 'cold')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_ta_non_tiered (ts TIMESTAMPTZ) "
+                    "PARTITION BY RANGE (ts) "
+                    "WITH (columnar_tier_after = '7 days')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_ta_int (k INT) PARTITION BY RANGE (k) "
+                    "WITH (columnar_mode = 'tiered', "
+                    "columnar_tier_after = '7 days')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_ret_lt_ta (ts TIMESTAMPTZ) "
+                    "PARTITION BY RANGE (ts) "
+                    "WITH (columnar_mode = 'tiered', "
+                    "columnar_tier_after = '14 days', retention = '7 days')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // 4. Non-PK `UNIQUE` and `CREATE INDEX` rejected on `TIERED` (`0A000`).
+  EXPECT_EQ(BindSql("CREATE TABLE t_uq (ts TIMESTAMPTZ, id INT, "
+                    "UNIQUE (ts, id)) PARTITION BY RANGE (ts) "
+                    "WITH (columnar_mode = 'tiered')")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("CREATE INDEX idx_parent ON tiered_metrics (val)")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("CREATE INDEX idx_child ON tiered_metrics_p1 (val)")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // 5. `ValidateAlterPartitionedTableAction` guards (`columnar_tier` target,
+  //    combined options, and `ADD UNIQUE`).
+  {
+    ast::AlterTableAction set_tier;
+    set_tier.kind = ast::AlterTableActionKind::SET_RELOPTIONS;
+    ast::TableStorageOption opt;
+    opt.key = "columnar_tier";
+    opt.value_kind = ast::TableStorageOption::ValueKind::STRING;
+    opt.str_val = "cold";
+    set_tier.storage_options.push_back(opt);
+
+    // Parent cannot set `columnar_tier` (`22023`).
+    EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(*parent, set_tier,
+                                                          catalog_->View())
+                  .sql_state(),
+              SqlState::INVALID_PARAMETER_VALUE);
+    // Child with single `columnar_tier` option passes binder validation.
+    EXPECT_TRUE(Binder::ValidateAlterPartitionedTableAction(*child, set_tier,
+                                                            catalog_->View())
+                    .ok());
+
+    // Combined with another option -> `0A000`.
+    ast::TableStorageOption opt2;
+    opt2.key = "columnar_compression";
+    opt2.value_kind = ast::TableStorageOption::ValueKind::STRING;
+    opt2.str_val = "zstd";
+    set_tier.storage_options.push_back(opt2);
+    EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(*child, set_tier,
+                                                          catalog_->View())
+                  .sql_state(),
+              SqlState::FEATURE_NOT_SUPPORTED);
+
+    // `ADD UNIQUE` on `TIERED` parent or child -> `0A000`.
+    ast::AlterTableAction add_uq;
+    add_uq.kind = ast::AlterTableActionKind::ADD_UNIQUE;
+    add_uq.unique_spec.columns = {"ts", "device_id"};
+    EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(*parent, add_uq,
+                                                          catalog_->View())
+                  .sql_state(),
+              SqlState::FEATURE_NOT_SUPPORTED);
+    EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(*child, add_uq,
+                                                          catalog_->View())
+                  .sql_state(),
+              SqlState::FEATURE_NOT_SUPPORTED);
+  }
+
+  // 6. `ValidateAttachPartition` (rejects indexed child `0A000`) and
+  //    `ValidateDetachPartition` (rejects `COLD` child `0A000`).
+  {
+    CreateTableRequest stage_req;
+    stage_req.table_name = "tiered_attach_stage";
+    stage_req.columns = {
+        ColumnDef(0, "device_id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+        ColumnDef(1, "ts", LogicalType{TypeId::TIMESTAMPTZ}, /*nullable=*/false),
+        ColumnDef(2, "val", LogicalType{TypeId::FLOAT8}, /*nullable=*/true),
+    };
+    stage_req.pk_column_names = {"ts", "device_id"};
+    auto stage = CreatePersistedTable(stage_req);
+    ASSERT_NE(stage, nullptr);
+
+    auto attach_ast = Parser::Parse(
+        "ALTER TABLE tiered_metrics ATTACH PARTITION tiered_attach_stage "
+        "FOR VALUES FROM ('2026-03-01 00:00:00+00') "
+        "TO ('2026-04-01 00:00:00+00')");
+    ASSERT_TRUE(attach_ast.ok()) << attach_ast.status().message();
+    const auto& alter_stmt =
+        static_cast<const ast::AlterTableStmt&>(*attach_ast.value()[0]);
+    ASSERT_TRUE(alter_stmt.actions[0].partition_bound.has_value());
+
+    // Clean standalone child passes `ValidateAttachPartition`.
+    EXPECT_TRUE(Binder::ValidateAttachPartition(
+                    *parent, *stage, *alter_stmt.actions[0].partition_bound,
+                    catalog_->View())
+                    .ok());
+
+    // Child with any secondary index -> `0A000`.
+    TableCatalogEntry indexed_stage = *stage;
+    indexed_stage.indexes.emplace_back(
+        /*iid=*/99, indexed_stage.table_id, indexed_stage.schema_name,
+        "idx_stage_val", /*unique=*/false,
+        std::vector<IndexColumnDef>{{2u, false}}, /*created_ts=*/1);
+    EXPECT_EQ(Binder::ValidateAttachPartition(
+                  *parent, indexed_stage,
+                  *alter_stmt.actions[0].partition_bound, catalog_->View())
+                  .status()
+                  .sql_state(),
+              SqlState::FEATURE_NOT_SUPPORTED);
+
+    // `ValidateDetachPartition` accepts `HOT` child and rejects `COLD` child.
+    EXPECT_TRUE(Binder::ValidateDetachPartition(*parent, *child).ok());
+    TableCatalogEntry cold_child = *child;
+    cold_child.storage_tier = PartitionStorageTier::COLD;
+    EXPECT_EQ(Binder::ValidateDetachPartition(*parent, cold_child).sql_state(),
+              SqlState::FEATURE_NOT_SUPPORTED);
+  }
 }
 
 }  // namespace

@@ -59,6 +59,11 @@ struct GucSetContext {
   // Invoked whenever `application_name` changes on `effective()` (including
   // `RESET ALL`) so `SessionActivity` updates `pg_stat_activity` immediately.
   std::function<void(std::string_view)> on_application_name_changed;
+
+  // Invoked whenever `rocksql.tiered_patch_compact_rows` or
+  // `rocksql.tiered_patch_compact_bytes` is persisted via session `SET`/`RESET`
+  // so `Database` updates live background maintenance thresholds immediately.
+  std::function<void(uint64_t, uint64_t)> on_tiered_patch_thresholds_changed;
 };
 
 // Stateless singleton descriptor registry for all RockSQL GUCs.

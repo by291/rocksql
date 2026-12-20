@@ -867,6 +867,80 @@ std::vector<std::vector<Value>> MaterializeRocksqlColumnarReplicas(
 }
 
 // =============================================================================
+// 15a. rocksql_columnar_tables (unified REPLICA / TIERED / APPEND_ONLY view)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlColumnarTablesCols[] = {
+    {"table_id", LogicalType{TypeId::INT4}},
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"table_name", LogicalType{TypeId::TEXT}},
+    {"parent_table_name", LogicalType{TypeId::TEXT}},
+    {"columnar_mode", LogicalType{TypeId::TEXT}},
+    {"storage_tier", LogicalType{TypeId::TEXT}},
+    {"ledger_segments", LogicalType{TypeId::INT8}},
+    {"total_rows", LogicalType{TypeId::INT8}},
+    {"pax_disk_bytes", LogicalType{TypeId::INT8}},
+    {"patch_rows", LogicalType{TypeId::INT8}},
+    {"order_by", LogicalType{TypeId::TEXT}},
+    {"tier_after", LogicalType{TypeId::TEXT}},
+    {"retention", LogicalType{TypeId::TEXT}},
+};
+
+double EstimateRocksqlColumnarTablesRows(const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  size_t count = 0;
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl != nullptr &&
+        tbl->EffectiveColumnarMode() != ColumnarStorageMode::NONE) {
+      ++count;
+    }
+  }
+  return std::max(1.0, static_cast<double>(count));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlColumnarTables(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<ColumnarTableTelemetryRow> stats =
+      catalog.telemetry_provider()->GetColumnarTableStats();
+  rows.reserve(stats.size());
+  for (const ColumnarTableTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt4(ClampUint32ToInt4(r.table_id)),
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.table_name),
+        r.parent_table_name.has_value()
+            ? Value::MakeText(*r.parent_table_name)
+            : Value::Null(LogicalType{TypeId::TEXT}),
+        Value::MakeText(r.columnar_mode),
+        r.storage_tier.has_value()
+            ? Value::MakeText(*r.storage_tier)
+            : Value::Null(LogicalType{TypeId::TEXT}),
+        Value::MakeInt8(ClampUint64ToInt8(r.ledger_segments)),
+        Value::MakeInt8(ClampUint64ToInt8(r.total_rows)),
+        Value::MakeInt8(ClampUint64ToInt8(r.pax_disk_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(r.patch_rows)),
+        Value::MakeText(r.order_by),
+        r.tier_after.has_value()
+            ? Value::MakeText(*r.tier_after)
+            : Value::Null(LogicalType{TypeId::TEXT}),
+        r.retention.has_value()
+            ? Value::MakeText(*r.retention)
+            : Value::Null(LogicalType{TypeId::TEXT}),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
+// =============================================================================
 // 15b. rocksql_vector_indexes (live per-index HNSW vector index telemetry)
 // =============================================================================
 
@@ -1452,6 +1526,13 @@ void RegisterRocksqlTelemetryViews(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlColumnarReplicasCols,
       .estimate_rows = &EstimateRocksqlColumnarReplicasRows,
       .materialize = &MaterializeRocksqlColumnarReplicas,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_columnar_tables",
+      .columns = kRocksqlColumnarTablesCols,
+      .estimate_rows = &EstimateRocksqlColumnarTablesRows,
+      .materialize = &MaterializeRocksqlColumnarTables,
   });
 
   registry.RegisterTable(VirtualTable{

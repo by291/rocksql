@@ -70,6 +70,17 @@ inline constexpr uint32_t kDefaultSpatialKnnBatchSize = 64;
 inline constexpr uint32_t kMinSpatialKnnBatchSize = 1;
 inline constexpr uint32_t kMaxSpatialKnnBatchSize = 4096;
 
+// Tiered cold-partition `S_patch` automatic re-compaction trigger thresholds
+// (`rocksql.tiered_patch_compact_rows`, `rocksql.tiered_patch_compact_bytes`).
+inline constexpr uint64_t kDefaultTieredPatchCompactRows = 8192;
+inline constexpr uint64_t kMinTieredPatchCompactRows = 1;
+inline constexpr uint64_t kMaxTieredPatchCompactRows = 100000000ULL;
+inline constexpr uint64_t kDefaultTieredPatchCompactBytes =
+    8ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMinTieredPatchCompactBytes = 4096ULL;
+inline constexpr uint64_t kMaxTieredPatchCompactBytes =
+    1024ULL * 1024ULL * 1024ULL;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.
@@ -360,12 +371,16 @@ struct DbConfig {
       kDefaultAnalyzeSamplingThresholdBytes;
 
   // Background `PartitionLifecycleWorker` polling interval in milliseconds
-  // (lookahead pre-creation + TTL `retention` reclamation + future Stage 2B
-  // tiering). Defaults to `0` (disabled) in embedded `DbConfig{}` so unit
-  // tests remain deterministic (`Database::RunPartitionMaintenanceNow()` runs
-  // passes synchronously); standalone `rocksql-server` CLI defaults to `10000`
-  // ms (10 seconds).
+  // (lookahead pre-creation + TTL `retention` reclamation + Stage 2B
+  // auto-tiering & cold `S_patch` re-compaction). Defaults to `0` (disabled)
+  // in embedded `DbConfig{}` so unit tests remain deterministic
+  // (`Database::RunPartitionMaintenanceNow()` runs passes synchronously);
+  // standalone `rocksql-server` CLI defaults to `10000` ms (10 seconds).
   uint64_t partition_maintenance_interval_ms = 0;
+
+  // Automatic cold-partition `S_patch` re-compaction triggers (rows & bytes).
+  uint64_t tiered_patch_compact_rows = kDefaultTieredPatchCompactRows;
+  uint64_t tiered_patch_compact_bytes = kDefaultTieredPatchCompactBytes;
 
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.

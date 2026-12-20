@@ -848,4 +848,34 @@ Status AuditOrCascadeIncomingFks(
   return Status::Ok();
 }
 
+Status CheckNoColdPartitionsForRowRewrite(const TableCatalogEntry& cur,
+                                          const CatalogView& cat_view,
+                                          std::string_view action_desc) {
+  if (cur.IsTieredCold()) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot execute {} on cold tiered partition \"{}\"; thaw cold "
+        "partition(s) to 'hot' before row-rewriting ALTER TABLE",
+        action_desc, cur.table_name);
+  }
+  if (cur.IsPartitionedParent() &&
+      cur.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+    for (uint32_t cid : cat_view.GetChildPartitionIds(cur.table_id)) {
+      auto child_res = cat_view.GetTableById(cid);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      if (child_res.value()->IsTieredCold()) {
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "cannot execute {} on tiered table \"{}\" while partition \"{}\" "
+            "is in 'cold' tier; thaw cold partition(s) to 'hot' before "
+            "row-rewriting ALTER TABLE",
+            action_desc, cur.table_name, child_res.value()->table_name);
+      }
+    }
+  }
+  return Status::Ok();
+}
+
 }  // namespace rocksql::ddl::alter_detail

@@ -293,12 +293,45 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
   // row-store or columnar-replica storage: retain `columnar_replica` as a pure
   // template (`replica_id = 0`) without allocating a replica ID or emitting a
   // `SidecarDdlOp`.
+  //
+  // Concrete `TIERED` child partitions ALWAYS allocate a dedicated
+  // `pax_ledger_artifact_id` once at creation, and allocate a strictly distinct
+  // `columnar_replica->replica_id` ONLY when `hot_replica == true`.
   uint64_t allocated_columnar_rid = 0;
-  if (req.columnar_replica.has_value()) {
+  if (!req.is_partitioned &&
+      new_entry.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+    auto ledger_aid_res = AllocateColumnarReplicaId();
+    if (!ledger_aid_res.ok()) {
+      return ledger_aid_res.status();
+    }
+    new_entry.pax_ledger_artifact_id = ledger_aid_res.value();
+    new_entry.storage_tier = PartitionStorageTier::HOT;
+
+    ColumnarReplicaSpec spec =
+        req.columnar_replica.value_or(ColumnarReplicaSpec{});
+    spec.auto_managed = false;
+    if (spec.hot_replica) {
+      auto rid_res = AllocateColumnarReplicaId();
+      if (!rid_res.ok()) {
+        return rid_res.status();
+      }
+      allocated_columnar_rid = rid_res.value();
+      spec.replica_id = allocated_columnar_rid;
+      spec.state = ColumnarReplicaState::READY;
+    } else {
+      spec.replica_id = 0;
+      spec.state = ColumnarReplicaState::BACKFILLING;
+    }
+    new_entry.columnar_replica = spec;
+  } else if (req.columnar_replica.has_value()) {
     ColumnarReplicaSpec spec = *req.columnar_replica;
     if (req.is_partitioned) {
       spec.replica_id = 0;
-      spec.state = ColumnarReplicaState::READY;
+      spec.state =
+          (new_entry.EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
+           !spec.hot_replica)
+              ? ColumnarReplicaState::BACKFILLING
+              : ColumnarReplicaState::READY;
       spec.auto_managed = false;
       new_entry.columnar_replica = spec;
     } else {

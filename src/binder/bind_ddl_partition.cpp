@@ -323,11 +323,36 @@ using namespace binder_detail;
   return key_types;
 }
 
-// Returns true iff `mode` belongs to the `{NONE, REPLICA}` mode family
-// supported in Stage 1A.
+// Returns true iff `mode` belongs to the `{NONE, REPLICA}` heap mode family.
 [[nodiscard]] bool IsHeapModeFamily(ColumnarStorageMode mode) noexcept {
   return mode == ColumnarStorageMode::NONE ||
          mode == ColumnarStorageMode::REPLICA;
+}
+
+// Converts a positive temporal `PgInterval` into PostgreSQL-equivalent total
+// microseconds (`1 month = 30 days`) for deterministic `retention >=
+// columnar_tier_after` validation.
+[[nodiscard]] Int128 IntervalToComparableUsecs(const PgInterval& iv) noexcept {
+  constexpr int64_t kUsecsPerDay = 86400LL * 1000000LL;
+  return (Int128{iv.months} * Int128{30} + Int128{iv.days}) *
+             Int128{kUsecsPerDay} +
+         Int128{iv.usecs};
+}
+
+// Returns true iff `options` contains a `columnar_tier` storage option.
+[[nodiscard]] bool HasColumnarTierOption(
+    const ast::TableStorageOptions& options) noexcept {
+  for (const ast::TableStorageOption& opt : options) {
+    std::string key;
+    key.reserve(opt.key.size());
+    for (char ch : opt.key) {
+      key.push_back(text_utils::ToLowerAscii(ch));
+    }
+    if (key == "columnar_tier") {
+      return true;
+    }
+  }
+  return false;
 }
 
 }  // namespace
@@ -558,10 +583,28 @@ Result<PartitionBoundSpec> Binder::ValidateAttachPartition(
         parent.schema_name, child.schema_name);
   }
 
-  // Homogeneous storage-mode family guard (both tables must belong to
-  // `{NONE, REPLICA}` in Stage 1A).
-  if (!IsHeapModeFamily(parent.EffectiveColumnarMode()) ||
-      !IsHeapModeFamily(child.EffectiveColumnarMode())) {
+  // Storage-mode compatibility and index guards:
+  //   - `TIERED` parent accepts `NONE` or `REPLICA` children ONLY when the
+  //     child has zero secondary/sidecar indexes and zero non-PK UNIQUE
+  //     constraints (rejecting `APPEND_ONLY` or indexed children with `0A000`).
+  //   - `{NONE, REPLICA}` parent requires a `{NONE, REPLICA}` child.
+  const ColumnarStorageMode parent_mode = parent.EffectiveColumnarMode();
+  const ColumnarStorageMode child_mode = child.EffectiveColumnarMode();
+  if (parent_mode == ColumnarStorageMode::TIERED) {
+    if (!IsHeapModeFamily(child_mode)) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot attach partition across incompatible columnar storage mode "
+          "families");
+    }
+    if (!child.indexes.empty()) {
+      return Status::Errorf(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot attach table \"{}\" with secondary indexes or non-PRIMARY "
+          "KEY UNIQUE constraints to tiered partitioned table \"{}\"",
+          child.table_name, parent.table_name);
+    }
+  } else if (!IsHeapModeFamily(parent_mode) || !IsHeapModeFamily(child_mode)) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot attach partition across incompatible columnar storage mode "
@@ -638,12 +681,52 @@ Status Binder::ValidateDetachPartition(const TableCatalogEntry& parent,
                           "\"{}\" is not a partition of \"{}\"",
                           child.table_name, parent.table_name);
   }
+  if (child.IsTieredCold()) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "cannot detach cold tiered partition \"{}\"; run ALTER TABLE ... SET "
+        "(columnar_tier = 'hot') first",
+        child.table_name);
+  }
   return Status::Ok();
 }
 
 Status Binder::ValidateAlterPartitionedTableAction(
     const TableCatalogEntry& table, const ast::AlterTableAction& action,
     const CatalogView& catalog) {
+  // Enforce `columnar_tier` targeting and single-option isolation rules across
+  // standalone tables, partitioned parents, and partition children alike.
+  if ((action.kind == ast::AlterTableActionKind::SET_RELOPTIONS ||
+       action.kind == ast::AlterTableActionKind::RESET_RELOPTIONS) &&
+      HasColumnarTierOption(action.storage_options)) {
+    if (!table.IsPartitionChild() ||
+        table.EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_tier can only be set on a child partition of a tiered "
+          "partitioned table");
+    }
+    if (action.storage_options.size() > 1u) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "cannot combine columnar_tier transition with other ALTER TABLE "
+          "actions or storage options");
+    }
+  }
+
+  // Secondary indexes and non-PRIMARY KEY UNIQUE constraints are disallowed on
+  // all `TIERED` tables (both parent and child partitions).
+  if (table.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+    if (action.kind == ast::AlterTableActionKind::ADD_UNIQUE ||
+        (action.kind == ast::AlterTableActionKind::ADD_COLUMN &&
+         action.column_spec.is_unique)) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "secondary indexes and non-PRIMARY KEY UNIQUE constraints are not "
+          "supported on columnar_mode = 'tiered' tables");
+    }
+  }
+
   if (table.IsPartitionedParent()) {
     switch (action.kind) {
       case ast::AlterTableActionKind::ADD_COLUMN:
@@ -800,8 +883,10 @@ Status Binder::ValidateAlterPartitionedTableAction(
 
 Status Binder::ApplyPartitionPolicyOptions(
     bool is_partitioned, const std::optional<PartitionSpec>& partition_spec,
-    std::span<const ColumnDef> columns, const BoundTableStorageOptions& opts,
-    bool is_reset, std::optional<PartitionLifecyclePolicy>* policy) {
+    std::span<const ColumnDef> columns,
+    ColumnarStorageMode effective_columnar_mode,
+    const BoundTableStorageOptions& opts, bool is_reset,
+    std::optional<PartitionLifecyclePolicy>* policy) {
   if (policy == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "null policy pointer in ApplyPartitionPolicyOptions");
@@ -809,23 +894,37 @@ Status Binder::ApplyPartitionPolicyOptions(
 
   const bool touches_policy = opts.partition_interval.has_value() ||
                               opts.retention.has_value() ||
-                              opts.partition_precreate.has_value();
+                              opts.partition_precreate.has_value() ||
+                              opts.columnar_tier_after.has_value();
+
+  // If the table is transitioning off `TIERED` mode and no explicit
+  // `columnar_tier_after` option was passed, clear any previously configured
+  // `tier_after` policy cleanly.
   if (!touches_policy) {
+    if (effective_columnar_mode != ColumnarStorageMode::TIERED &&
+        policy->has_value() && (*policy)->tier_after.is_set) {
+      (*policy)->tier_after = PartitionIntervalValue{};
+      if (!(*policy)->partition_interval.is_set &&
+          !(*policy)->retention.is_set &&
+          (*policy)->auto_create_lookahead == 2u) {
+        policy->reset();
+      }
+    }
     return Status::Ok();
   }
 
   if (!is_partitioned || !partition_spec.has_value()) {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
-        "partition_interval, retention, and partition_precreate are only "
-        "valid on partitioned parent tables");
+        "partition_interval, retention, partition_precreate, and "
+        "columnar_tier_after are only valid on partitioned parent tables");
   }
   if (partition_spec->strategy != PartitionStrategy::RANGE ||
       partition_spec->key_col_ids.size() != 1u) {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
-        "partition_interval, retention, and partition_precreate require a "
-        "single-column RANGE partitioned table");
+        "partition_interval, retention, partition_precreate, and "
+        "columnar_tier_after require a single-column RANGE partitioned table");
   }
 
   const uint32_t key_col_id = partition_spec->key_col_ids[0];
@@ -869,6 +968,26 @@ Status Binder::ApplyPartitionPolicyOptions(
     }
   }
 
+  if (opts.columnar_tier_after.has_value()) {
+    if (is_reset) {
+      next.tier_after = PartitionIntervalValue{};
+    } else {
+      if (effective_columnar_mode != ColumnarStorageMode::TIERED) {
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "columnar_tier_after is only valid when columnar_mode = 'tiered'");
+      }
+      auto ta_res = ParseTemporalPolicyIntervalOption(
+          *opts.columnar_tier_after, *key_type, "columnar_tier_after");
+      if (!ta_res.ok()) {
+        return ta_res.status();
+      }
+      next.tier_after = ta_res.value();
+    }
+  } else if (effective_columnar_mode != ColumnarStorageMode::TIERED) {
+    next.tier_after = PartitionIntervalValue{};
+  }
+
   if (opts.partition_precreate.has_value()) {
     if (is_reset) {
       next.auto_create_lookahead = 2u;
@@ -888,6 +1007,17 @@ Status Binder::ApplyPartitionPolicyOptions(
             "partition_precreate must be between 0 and 32");
       }
       next.auto_create_lookahead = *opts.partition_precreate;
+    }
+  }
+
+  // Enforce `retention >= columnar_tier_after` whenever both policies are set
+  // (whether `columnar_tier_after` or `retention` was mutated).
+  if (next.retention.is_set && next.tier_after.is_set) {
+    if (IntervalToComparableUsecs(next.retention.time_interval) <
+        IntervalToComparableUsecs(next.tier_after.time_interval)) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "retention must be greater than or equal to columnar_tier_after");
     }
   }
 
@@ -985,16 +1115,55 @@ Status ValidateCreateTableAccessMethodAndOptions(
         "append_only (USING pax) storage requires Stage 2C");
   }
 
-  // Resolve effective `columnar_mode` (`NONE` vs `REPLICA`) from explicit
-  // `WITH` options or inherited parent defaults.
-  bool enable_replica = (req->columnar_mode == ColumnarStorageMode::REPLICA);
-  if (opts.columnar_mode.has_value()) {
-    enable_replica = (*opts.columnar_mode == ColumnarStorageMode::REPLICA);
-  } else if (opts.columnar_replica.has_value()) {
-    enable_replica = *opts.columnar_replica;
+  if (opts.columnar_tier.has_value()) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_tier cannot be specified in CREATE TABLE; use ALTER TABLE "
+        "<partition> SET (columnar_tier = ...)");
   }
 
-  if (!enable_replica) {
+  // Resolve effective `columnar_mode` (`NONE` vs `REPLICA` vs `TIERED`) from
+  // explicit `WITH` options or inherited parent defaults.
+  ColumnarStorageMode target_mode = req->columnar_mode;
+  if (opts.columnar_mode.has_value()) {
+    target_mode = *opts.columnar_mode;
+  } else if (opts.columnar_replica.has_value()) {
+    if (parent_defaults != nullptr &&
+        parent_defaults->EffectiveColumnarMode() ==
+            ColumnarStorageMode::TIERED) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_replica cannot be set on a partition of a tiered table; "
+          "use columnar_hot_replica instead");
+    }
+    target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
+                                         : ColumnarStorageMode::NONE;
+  }
+
+  if (parent_defaults == nullptr && !req->is_partitioned &&
+      target_mode == ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_mode = 'tiered' is only supported on partitioned tables");
+  }
+  if (parent_defaults != nullptr) {
+    const ColumnarStorageMode parent_mode =
+        parent_defaults->EffectiveColumnarMode();
+    if ((parent_mode == ColumnarStorageMode::TIERED) !=
+        (target_mode == ColumnarStorageMode::TIERED)) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "partition child cannot diverge from parent's tiered columnar_mode");
+    }
+  }
+  if (opts.columnar_hot_replica.has_value() &&
+      target_mode != ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "columnar_hot_replica is only valid when columnar_mode = 'tiered'");
+  }
+
+  if (target_mode == ColumnarStorageMode::NONE) {
     if (opts.columnar_order_by.has_value()) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
@@ -1006,16 +1175,34 @@ Status ValidateCreateTableAccessMethodAndOptions(
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "cannot set columnar_compression or columnar_row_group_rows without "
-          "columnar_replica = on or columnar_mode = 'replica'");
+          "columnar_replica = on or columnar_mode = 'replica'/'tiered'");
     }
     req->columnar_mode = ColumnarStorageMode::NONE;
     req->columnar_replica.reset();
   } else {
-    req->columnar_mode = ColumnarStorageMode::REPLICA;
+    if (target_mode == ColumnarStorageMode::TIERED &&
+        !req->unique_constraints.empty()) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "secondary indexes and non-PRIMARY KEY UNIQUE constraints are not "
+          "supported on columnar_mode = 'tiered' tables");
+    }
+
+    req->columnar_mode = target_mode;
+    req->storage_tier = PartitionStorageTier::HOT;
     ColumnarReplicaSpec spec =
         req->columnar_replica.value_or(ColumnarReplicaSpec{});
     spec.replica_id = 0;  // Allocated in CreateTableInTxn (0 on parent).
-    spec.state = ColumnarReplicaState::READY;
+    if (target_mode == ColumnarStorageMode::TIERED) {
+      spec.hot_replica = opts.columnar_hot_replica.value_or(
+          req->columnar_replica.has_value() ? req->columnar_replica->hot_replica
+                                            : false);
+      spec.state = spec.hot_replica ? ColumnarReplicaState::READY
+                                    : ColumnarReplicaState::BACKFILLING;
+    } else {
+      spec.hot_replica = false;
+      spec.state = ColumnarReplicaState::READY;
+    }
     if (opts.columnar_row_group_rows.has_value()) {
       spec.row_group_target_rows = *opts.columnar_row_group_rows;
     } else if (!req->columnar_replica.has_value()) {
@@ -1046,11 +1233,12 @@ Status ValidateCreateTableAccessMethodAndOptions(
     req->toast_options.compression = *opts.toast_compression;
   }
 
-  // Validate and apply Stage 1C parent-only lifecycle policy options
-  // (`partition_interval`, `retention`, `partition_precreate`).
+  // Validate and apply parent-only lifecycle policy options
+  // (`partition_interval`, `retention`, `partition_precreate`,
+  // `columnar_tier_after`).
   if (Status st = Binder::ApplyPartitionPolicyOptions(
-          req->is_partitioned, req->partition_spec, req->columns, opts,
-          /*is_reset=*/false, &req->partition_policy);
+          req->is_partitioned, req->partition_spec, req->columns,
+          req->columnar_mode, opts, /*is_reset=*/false, &req->partition_policy);
       !st.ok()) {
     return st;
   }

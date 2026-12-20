@@ -13,6 +13,7 @@
 // =============================================================================
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -116,6 +117,25 @@ struct ColumnarReplicaTelemetryRow {
   std::string order_by;
   uint64_t sorted_segments = 0;
   uint64_t ledger_segments = 0;
+};
+
+// Point-in-time row exposed by `pg_catalog.rocksql_columnar_tables` (13
+// columns) covering every table or partition whose effective columnar storage
+// mode is non-`NONE` (`REPLICA`, `TIERED`, or `APPEND_ONLY`).
+struct ColumnarTableTelemetryRow {
+  uint32_t table_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  std::optional<std::string> parent_table_name;
+  std::string columnar_mode;
+  std::optional<std::string> storage_tier;
+  uint64_t ledger_segments = 0;
+  uint64_t total_rows = 0;
+  uint64_t pax_disk_bytes = 0;
+  uint64_t patch_rows = 0;
+  std::string order_by;
+  std::optional<std::string> tier_after;
+  std::optional<std::string> retention;
 };
 
 // Point-in-time row exposed by `pg_catalog.rocksql_vector_indexes` for each
@@ -265,6 +285,11 @@ class EngineTelemetryProvider {
 
   [[nodiscard]] virtual std::vector<ColumnarReplicaTelemetryRow>
   GetColumnarReplicaStats() const = 0;
+
+  [[nodiscard]] virtual std::vector<ColumnarTableTelemetryRow>
+  GetColumnarTableStats() const {
+    return {};
+  }
 
   [[nodiscard]] virtual std::vector<VectorIndexTelemetryRow>
   GetVectorIndexStats() const {

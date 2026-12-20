@@ -14,6 +14,8 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "catalog/partition_interval_math.hpp"
+#include "catalog/pax_segment_ledger.hpp"
 #include "catalog/pax_segment_ledger.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/obs/flight_recorder.hpp"
@@ -51,6 +53,8 @@ Database::Database(
     std::unique_ptr<SidecarCoordinator> sidecars,
     std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept
     : config_(std::move(config)),
+      tiered_patch_compact_rows_(config_.tiered_patch_compact_rows),
+      tiered_patch_compact_bytes_(config_.tiered_patch_compact_bytes),
       spill_dir_(std::move(spill_dir)),
       block_cache_min_bytes_(block_cache_min_bytes),
       block_cache_max_bytes_(block_cache_max_bytes),
@@ -836,6 +840,126 @@ std::vector<ColumnarReplicaTelemetryRow> Database::GetColumnarReplicaStats()
   ColumnarManager* mgr = columnar_manager();
   return (mgr != nullptr) ? mgr->GetTelemetryRows()
                           : std::vector<ColumnarReplicaTelemetryRow>{};
+}
+
+std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
+  std::vector<ColumnarTableTelemetryRow> out;
+  if (catalog_ == nullptr || txn_manager_ == nullptr) {
+    return out;
+  }
+
+  // Index active async replica telemetry by `table_id` for O(1) lookup.
+  std::unordered_map<uint32_t, ColumnarReplicaTelemetryRow> replica_by_tid;
+  for (ColumnarReplicaTelemetryRow& r : GetColumnarReplicaStats()) {
+    replica_by_tid.emplace(r.table_id, std::move(r));
+  }
+
+  const uint64_t visible_ts = txn_manager_->CurrentTimestamp();
+  const PaxSegmentLedger* ledger = catalog_->pax_segment_ledger();
+  const std::vector<std::shared_ptr<const TableCatalogEntry>> tables =
+      catalog_->ListTables();
+
+  for (const auto& tbl : tables) {
+    if (tbl == nullptr) {
+      continue;
+    }
+    const ColumnarStorageMode mode = tbl->EffectiveColumnarMode();
+    if (mode == ColumnarStorageMode::NONE) {
+      continue;
+    }
+
+    ColumnarTableTelemetryRow row;
+    row.table_id = tbl->table_id;
+    row.schema_name = tbl->schema_name;
+    row.table_name = tbl->table_name;
+    row.columnar_mode = std::string(ColumnarStorageModeName(mode));
+
+    if (tbl->IsPartitionChild()) {
+      if (auto p_res = catalog_->GetTableById(tbl->parent_table_id);
+          p_res.ok() && p_res.value() != nullptr) {
+        row.parent_table_name = p_res.value()->table_name;
+      }
+    }
+    if (!tbl->is_partitioned) {
+      row.storage_tier =
+          std::string(PartitionStorageTierName(tbl->storage_tier));
+    }
+
+    if (tbl->columnar_replica.has_value() &&
+        !tbl->columnar_replica->order_by_col_ids.empty() &&
+        tbl->columnar_replica->order_by_col_ids.size() ==
+            tbl->columnar_replica->order_by_desc.size()) {
+      const ColumnarReplicaSpec& spec = *tbl->columnar_replica;
+      for (size_t i = 0; i < spec.order_by_col_ids.size(); ++i) {
+        if (i > 0) {
+          row.order_by += ", ";
+        }
+        if (auto idx = tbl->FindColumnIndexById(spec.order_by_col_ids[i]);
+            idx.has_value()) {
+          row.order_by += tbl->columns[*idx].name;
+        } else {
+          row.order_by += "col#" + std::to_string(spec.order_by_col_ids[i]);
+        }
+        if (spec.order_by_desc[i]) {
+          row.order_by += " DESC";
+        }
+      }
+    }
+
+    if (tbl->partition_policy.has_value()) {
+      const PartitionLifecyclePolicy& pol = *tbl->partition_policy;
+      if (pol.tier_after.is_set) {
+        row.tier_after = FormatPartitionIntervalValue(pol.tier_after);
+      }
+      if (pol.retention.is_set) {
+        row.retention = FormatPartitionIntervalValue(pol.retention);
+      }
+    }
+
+    if (tbl->IsTieredCold() && ledger != nullptr &&
+        tbl->pax_ledger_artifact_id != 0) {
+      const std::vector<PaxLedgerEntry> segs =
+          ledger->GetActiveSegments(tbl->pax_ledger_artifact_id, visible_ts);
+      row.ledger_segments = segs.size();
+      for (const PaxLedgerEntry& seg : segs) {
+        row.total_rows += seg.row_count;
+        row.pax_disk_bytes += seg.file_size_bytes;
+      }
+
+      // Count committed `S_patch` overlay entries (live puts + cold
+      // tombstones) visible at `visible_ts` for accurate cold-patch telemetry.
+      if (engine_ != nullptr) {
+        const std::string prefix =
+            KeyCodec::EncodeTablePrefix(tbl->effective_storage_id());
+        const std::string end_key = KeyCodec::PrefixUpperBound(prefix);
+        auto it = engine_->NewStorageIterator(
+            prefix, visible_ts, prefix, end_key, kOlapScanReadOptions);
+        if (it != nullptr) {
+          for (it->Seek(prefix); it->Valid(); it->Next()) {
+            const std::string_view k = it->Key();
+            if (!k.starts_with(prefix)) {
+              break;
+            }
+            ++row.patch_rows;
+          }
+        }
+      }
+    } else if (auto it = replica_by_tid.find(tbl->table_id);
+               it != replica_by_tid.end()) {
+      row.ledger_segments = it->second.ledger_segments;
+      row.total_rows = it->second.live_rows;
+      row.pax_disk_bytes = it->second.compressed_bytes;
+    }
+
+    out.push_back(std::move(row));
+  }
+
+  std::sort(out.begin(), out.end(),
+            [](const ColumnarTableTelemetryRow& a,
+               const ColumnarTableTelemetryRow& b) {
+              return a.table_id < b.table_id;
+            });
+  return out;
 }
 
 std::vector<VectorIndexTelemetryRow> Database::GetVectorIndexStats() const {
