@@ -340,9 +340,13 @@ TEST(PlannerExplainTest,
   {
     auto p_empty =
         env.PlanSql("SELECT note FROM items WHERE id = 1 AND id = 2");
-    ASSERT_EQ(p_empty->children[0]->kind, PhysicalPlanKind::VALUES);
-    const auto* vals =
-        static_cast<const PhysicalValuesNode*>(p_empty->children[0].get());
+    const PhysicalPlanNode* empty_node =
+        (p_empty->kind == PhysicalPlanKind::PROJECTION &&
+         !p_empty->children.empty())
+            ? p_empty->children[0].get()
+            : p_empty.get();
+    ASSERT_EQ(empty_node->kind, PhysicalPlanKind::VALUES);
+    const auto* vals = static_cast<const PhysicalValuesNode*>(empty_node);
     EXPECT_TRUE(vals->rows.empty());
 
     auto p_extra =
