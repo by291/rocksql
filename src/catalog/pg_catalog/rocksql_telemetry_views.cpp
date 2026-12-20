@@ -941,6 +941,69 @@ std::vector<std::vector<Value>> MaterializeRocksqlColumnarTables(
 }
 
 // =============================================================================
+// 15a2. rocksql_pax_encoding_stats (per-column PAX Mini-Block encoding stats)
+// =============================================================================
+
+const VirtualColumnDef kRocksqlPaxEncodingStatsCols[] = {
+    {"table_id", LogicalType{TypeId::INT4}},
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"table_name", LogicalType{TypeId::TEXT}},
+    {"columnar_mode", LogicalType{TypeId::TEXT}},
+    {"column_name", LogicalType{TypeId::TEXT}},
+    {"encoding", LogicalType{TypeId::TEXT}},
+    {"mini_block_count", LogicalType{TypeId::INT8}},
+    {"row_count", LogicalType{TypeId::INT8}},
+    {"encoded_bytes", LogicalType{TypeId::INT8}},
+    {"compressed_bytes", LogicalType{TypeId::INT8}},
+    {"compression_ratio", LogicalType{TypeId::FLOAT8}},
+};
+
+double EstimateRocksqlPaxEncodingStatsRows(
+    const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  size_t est = 0;
+  for (const auto& tbl : catalog.ListTables()) {
+    if (tbl != nullptr && !tbl->is_partitioned &&
+        tbl->EffectiveColumnarMode() != ColumnarStorageMode::NONE) {
+      est += tbl->columns.size() + 2u;
+    }
+  }
+  return std::max(1.0, static_cast<double>(est));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlPaxEncodingStats(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<PaxEncodingTelemetryRow> stats =
+      catalog.telemetry_provider()->GetPaxEncodingStats();
+  rows.reserve(stats.size());
+  for (const PaxEncodingTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeInt4(ClampUint32ToInt4(r.table_id)),
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.table_name),
+        Value::MakeText(r.columnar_mode),
+        Value::MakeText(r.column_name),
+        Value::MakeText(r.encoding),
+        Value::MakeInt8(ClampUint64ToInt8(r.mini_block_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.row_count)),
+        Value::MakeInt8(ClampUint64ToInt8(r.encoded_bytes)),
+        Value::MakeInt8(ClampUint64ToInt8(r.compressed_bytes)),
+        Value::MakeFloat8(r.compression_ratio),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
+// =============================================================================
 // 15b. rocksql_vector_indexes (live per-index HNSW vector index telemetry)
 // =============================================================================
 
@@ -1533,6 +1596,13 @@ void RegisterRocksqlTelemetryViews(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlColumnarTablesCols,
       .estimate_rows = &EstimateRocksqlColumnarTablesRows,
       .materialize = &MaterializeRocksqlColumnarTables,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_pax_encoding_stats",
+      .columns = kRocksqlPaxEncodingStatsCols,
+      .estimate_rows = &EstimateRocksqlPaxEncodingStatsRows,
+      .materialize = &MaterializeRocksqlPaxEncodingStats,
   });
 
   registry.RegisterTable(VirtualTable{

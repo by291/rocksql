@@ -255,6 +255,8 @@ class Database final : public EngineTelemetryProvider {
   GetColumnarReplicaStats() const override;
   [[nodiscard]] std::vector<ColumnarTableTelemetryRow> GetColumnarTableStats()
       const override;
+  [[nodiscard]] std::vector<PaxEncodingTelemetryRow> GetPaxEncodingStats()
+      const override;
 
   // Live runtime tiered cold-partition `S_patch` re-compaction thresholds
   // (initialized from `DbConfig`, updated dynamically on `SET rocksql.tiered_*`).

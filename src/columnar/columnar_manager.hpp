@@ -438,6 +438,14 @@ class ColumnarManager final : public SidecarEngine {
   [[nodiscard]] std::vector<ColumnarReplicaTelemetryRow> GetTelemetryRows()
       const;
 
+  // Aggregates per-`(table, column, encoding)` Mini-Block telemetry from active
+  // `.pax` segment footers (`REPLICA`, `TIERED` cold, `APPEND_ONLY`) visible at
+  // `visible_ts` for `pg_catalog.rocksql_pax_encoding_stats` (zero data-page
+  // I/O).
+  void CollectPaxEncodingStats(const TableCatalogEntry& table,
+                               uint64_t visible_ts,
+                               std::vector<PaxEncodingTelemetryRow>* out);
+
   // Updates the live process-wide toggle controlling Stage 3B time-series PAX
   // codecs (`rocksql.pax_enable_ts_codecs`, `GLOBAL_ADMIN`).
   void SetEnableTsCodecs(bool enabled) noexcept {

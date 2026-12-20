@@ -1038,6 +1038,53 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
   return out;
 }
 
+std::vector<PaxEncodingTelemetryRow> Database::GetPaxEncodingStats() const {
+  std::vector<PaxEncodingTelemetryRow> out;
+  ColumnarManager* col_mgr = columnar_manager();
+  if (catalog_ == nullptr || txn_manager_ == nullptr || col_mgr == nullptr) {
+    return out;
+  }
+
+  std::unique_ptr<Transaction> pin_txn = txn_manager_->Begin(
+      IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+  struct PinAbortGuard {
+    TxnManager* mgr = nullptr;
+    std::unique_ptr<Transaction> txn;
+    ~PinAbortGuard() noexcept {
+      if (mgr != nullptr && txn != nullptr) {
+        mgr->Abort(txn.get());
+      }
+    }
+  } pin_guard{txn_manager_.get(), std::move(pin_txn)};
+  if (pin_guard.txn == nullptr) {
+    return out;
+  }
+
+  const uint64_t visible_ts = pin_guard.txn->read_ts();
+  const CatalogView cat_view = catalog_->View(pin_guard.txn.get());
+  for (const auto& tbl : cat_view.ListTables()) {
+    if (tbl != nullptr) {
+      col_mgr->CollectPaxEncodingStats(*tbl, visible_ts, &out);
+    }
+  }
+
+  std::sort(out.begin(), out.end(),
+            [](const PaxEncodingTelemetryRow& a,
+               const PaxEncodingTelemetryRow& b) {
+              if (a.schema_name != b.schema_name) {
+                return a.schema_name < b.schema_name;
+              }
+              if (a.table_name != b.table_name) {
+                return a.table_name < b.table_name;
+              }
+              if (a.column_name != b.column_name) {
+                return a.column_name < b.column_name;
+              }
+              return a.encoding < b.encoding;
+            });
+  return out;
+}
+
 std::vector<VectorIndexTelemetryRow> Database::GetVectorIndexStats() const {
   VectorIndexManager* mgr = vector_index_manager();
   return (mgr != nullptr) ? mgr->GetTelemetryRows()

@@ -138,6 +138,24 @@ struct ColumnarTableTelemetryRow {
   std::optional<std::string> retention;
 };
 
+// Point-in-time row exposed by `pg_catalog.rocksql_pax_encoding_stats` (11
+// columns) aggregating Mini-Block encoding distribution and end-to-end
+// compression ratios from active `.pax` segment footers across `REPLICA`,
+// `TIERED`, and `APPEND_ONLY` tables (zero data-page I/O).
+struct PaxEncodingTelemetryRow {
+  uint32_t table_id = 0;
+  std::string schema_name;
+  std::string table_name;
+  std::string columnar_mode;
+  std::string column_name;
+  std::string encoding;
+  uint64_t mini_block_count = 0;
+  uint64_t row_count = 0;
+  uint64_t encoded_bytes = 0;
+  uint64_t compressed_bytes = 0;
+  double compression_ratio = 0.0;
+};
+
 // Point-in-time row exposed by `pg_catalog.rocksql_vector_indexes` for each
 // active persistent HNSW vector index.
 struct VectorIndexTelemetryRow {
@@ -288,6 +306,11 @@ class EngineTelemetryProvider {
 
   [[nodiscard]] virtual std::vector<ColumnarTableTelemetryRow>
   GetColumnarTableStats() const {
+    return {};
+  }
+
+  [[nodiscard]] virtual std::vector<PaxEncodingTelemetryRow>
+  GetPaxEncodingStats() const {
     return {};
   }
 

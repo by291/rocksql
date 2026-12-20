@@ -1503,6 +1503,165 @@ std::vector<ColumnarReplicaTelemetryRow> ColumnarManager::GetTelemetryRows()
   return rows;
 }
 
+namespace {
+
+[[nodiscard]] size_t PaxFixedElementWidth(TypeId id) noexcept {
+  switch (id) {
+    case TypeId::BOOLEAN:
+      return 1;
+    case TypeId::INT4:
+    case TypeId::DATE:
+      return 4;
+    case TypeId::INT8:
+    case TypeId::TIMESTAMP:
+    case TypeId::TIMESTAMPTZ:
+    case TypeId::FLOAT8:
+      return 8;
+    case TypeId::NUMERIC:
+    case TypeId::INTERVAL:
+    case TypeId::UUID:
+      return 16;
+    default:
+      return 0;
+  }
+}
+
+}  // namespace
+
+void ColumnarManager::CollectPaxEncodingStats(
+    const TableCatalogEntry& table, uint64_t visible_ts,
+    std::vector<PaxEncodingTelemetryRow>* out) {
+  if (out == nullptr || table.is_partitioned) {
+    return;
+  }
+
+  const ColumnarStorageMode mode = table.EffectiveColumnarMode();
+  if (mode == ColumnarStorageMode::NONE) {
+    return;
+  }
+
+  // Gather active `PaxSegmentReader` handles (strictly footer metadata; zero
+  // data-page reads).
+  std::vector<std::shared_ptr<PaxSegmentReader>> readers;
+  if (mode == ColumnarStorageMode::REPLICA) {
+    if (auto rep = GetReplica(table.table_id); rep != nullptr) {
+      if (auto snap = rep->PinSnapshot(); snap != nullptr) {
+        readers.reserve(snap->segments.size());
+        for (const auto& seg : snap->segments) {
+          if (seg != nullptr && seg->reader != nullptr) {
+            readers.push_back(seg->reader);
+          }
+        }
+      }
+    }
+  } else if (catalog_ != nullptr && catalog_->pax_segment_ledger() != nullptr &&
+             table.pax_ledger_artifact_id != 0) {
+    const std::vector<PaxLedgerEntry> active =
+        catalog_->pax_segment_ledger()->GetActiveSegments(
+            table.pax_ledger_artifact_id, visible_ts);
+    readers.reserve(active.size());
+    for (const PaxLedgerEntry& e : active) {
+      auto r_res = OpenOrGetLedgerReader(table.pax_ledger_artifact_id,
+                                         e.segment_id, e.pax_filename);
+      if (r_res.ok() && r_res.value() != nullptr) {
+        readers.push_back(std::move(r_res).value());
+      }
+    }
+  }
+
+  if (readers.empty()) {
+    return;
+  }
+
+  struct EncKey {
+    uint32_t col_id = 0;
+    uint8_t encoding = 0;
+
+    bool operator==(const EncKey&) const = default;
+  };
+  struct EncKeyHash {
+    using is_avalanching = void;
+    [[nodiscard]] size_t operator()(const EncKey& k) const noexcept {
+      return ankerl::unordered_dense::hash<uint64_t>{}(
+          (static_cast<uint64_t>(k.col_id) << 8u) | k.encoding);
+    }
+  };
+  struct EncAcc {
+    TypeId type_id = TypeId::INVALID;
+    uint64_t mini_block_count = 0;
+    uint64_t row_count = 0;
+    uint64_t non_null_rows = 0;
+    uint64_t encoded_bytes = 0;
+    uint64_t compressed_bytes = 0;
+  };
+
+  ankerl::unordered_dense::map<EncKey, EncAcc, EncKeyHash> agg;
+  for (const auto& reader : readers) {
+    const PaxSegmentFooter& footer = reader->Footer();
+    for (const RowGroupMeta& rg : footer.row_groups) {
+      for (const ColumnChunkMeta& col : rg.columns) {
+        for (const MiniBlockMeta& mb : col.mini_blocks) {
+          EncAcc& acc =
+              agg[EncKey{col.col_id, static_cast<uint8_t>(mb.encoding)}];
+          acc.type_id = col.type_id;
+          ++acc.mini_block_count;
+          acc.row_count += mb.row_count;
+          acc.non_null_rows += (mb.row_count >= mb.null_count)
+                                   ? (mb.row_count - mb.null_count)
+                                   : 0u;
+          acc.encoded_bytes += mb.uncompressed_size;
+          acc.compressed_bytes += mb.compressed_size;
+        }
+      }
+    }
+  }
+
+  const std::string mode_str(ColumnarStorageModeName(mode));
+  for (const auto& [key, acc] : agg) {
+    PaxEncodingTelemetryRow row;
+    row.table_id = table.table_id;
+    row.schema_name = table.schema_name;
+    row.table_name = table.table_name;
+    row.columnar_mode = mode_str;
+    if (key.col_id == kSystemPkColId) {
+      row.column_name = "_pk";
+    } else if (key.col_id == kSystemCommitTsColId) {
+      row.column_name = "_commit_ts";
+    } else if (auto idx = table.FindColumnIndexById(key.col_id);
+               idx.has_value()) {
+      row.column_name = table.columns[*idx].name;
+    } else {
+      row.column_name = "col#" + std::to_string(key.col_id);
+    }
+    row.encoding =
+        std::string(PaxEncodingName(static_cast<PaxEncoding>(key.encoding)));
+    row.mini_block_count = acc.mini_block_count;
+    row.row_count = acc.row_count;
+    row.encoded_bytes = acc.encoded_bytes;
+    row.compressed_bytes = acc.compressed_bytes;
+
+    const size_t elem_bytes = (key.col_id == kSystemCommitTsColId)
+                                  ? size_t{8}
+                                  : PaxFixedElementWidth(acc.type_id);
+    const uint64_t denom = std::max<uint64_t>(1u, acc.compressed_bytes);
+    if (elem_bytes > 0) {
+      const uint64_t raw_logical =
+          acc.non_null_rows * static_cast<uint64_t>(elem_bytes);
+      row.compression_ratio =
+          (raw_logical == 0)
+              ? 0.0
+              : static_cast<double>(raw_logical) / static_cast<double>(denom);
+    } else {
+      row.compression_ratio =
+          (acc.encoded_bytes == 0)
+              ? 0.0
+              : static_cast<double>(acc.encoded_bytes) /
+                    static_cast<double>(denom);
+    }
+    out->push_back(std::move(row));
+  }
+}
+
 // =============================================================================
 // Private Helpers
 // =============================================================================
