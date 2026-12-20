@@ -76,6 +76,12 @@ bool AreColumnsCoveredBySecondaryIndex(
   }
 
   for (uint32_t col_idx : table_col_indices) {
+    // Virtual `__part_table_id` column is synthesized directly from
+    // `table.table_id` without touching row storage, so it never disqualifies
+    // a covering index scan.
+    if (col_idx == kPartitionTableIdColIdx) {
+      continue;
+    }
     if (!covered_cols.contains(col_idx)) {
       return false;
     }

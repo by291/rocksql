@@ -32,6 +32,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/planner_internal.hpp"
+#include "plan/plan_types.hpp"
 
 namespace rocksql {
 namespace {
@@ -449,17 +450,28 @@ std::vector<BoundCheckConstraint> CloneTableCheckConstraints(
 
 std::unique_ptr<LogicalGet> MakeFullTableGet(
     const std::shared_ptr<const TableCatalogEntry>& table, uint64_t table_index,
-    const std::vector<BoundCheckConstraint>* checks = nullptr) {
+    const std::vector<BoundCheckConstraint>* checks = nullptr,
+    bool include_partition_id = false) {
   const uint32_t total_cols = static_cast<uint32_t>(table->columns.size());
+  const bool emit_part_id =
+      include_partition_id && table->IsPartitionedParent();
   std::vector<uint32_t> col_indices;
   std::vector<ColumnSchema> scan_schema;
-  col_indices.reserve(total_cols);
-  scan_schema.reserve(total_cols);
+  col_indices.reserve(total_cols + (emit_part_id ? 1u : 0u));
+  scan_schema.reserve(total_cols + (emit_part_id ? 1u : 0u));
 
   for (uint32_t i = 0; i < total_cols; ++i) {
     const ColumnDef& col = table->columns[i];
     col_indices.push_back(i);
     scan_schema.push_back(ColumnSchema{col.name, col.type});
+  }
+
+  if (emit_part_id) {
+    // Virtual column carrying each concrete child partition's `table_id`
+    // (`INT4`) for partitioned `UPDATE` / `DELETE` / `SELECT ... FOR UPDATE`.
+    col_indices.push_back(kPartitionTableIdColIdx);
+    scan_schema.push_back(
+        ColumnSchema{"__part_table_id", LogicalType{TypeId::INT4}});
   }
 
   return std::make_unique<LogicalGet>(
@@ -472,17 +484,26 @@ std::unique_ptr<LogicalGet> MakeFullTableGet(
 // UserColumnCount - 1]` bound under `table_index`.
 std::unique_ptr<LogicalGet> MakeUserTableGet(
     const std::shared_ptr<const TableCatalogEntry>& table, uint64_t table_index,
-    const std::vector<BoundCheckConstraint>* checks = nullptr) {
+    const std::vector<BoundCheckConstraint>* checks = nullptr,
+    bool include_partition_id = false) {
   const uint32_t user_col_count = UserColumnCount(*table);
+  const bool emit_part_id =
+      include_partition_id && table->IsPartitionedParent();
   std::vector<uint32_t> col_indices;
   std::vector<ColumnSchema> scan_schema;
-  col_indices.reserve(user_col_count);
-  scan_schema.reserve(user_col_count);
+  col_indices.reserve(user_col_count + (emit_part_id ? 1u : 0u));
+  scan_schema.reserve(user_col_count + (emit_part_id ? 1u : 0u));
 
   for (uint32_t i = 0; i < user_col_count; ++i) {
     const ColumnDef& col = table->columns[i];
     col_indices.push_back(i);
     scan_schema.push_back(ColumnSchema{col.name, col.type});
+  }
+
+  if (emit_part_id) {
+    col_indices.push_back(kPartitionTableIdColIdx);
+    scan_schema.push_back(
+        ColumnSchema{"__part_table_id", LogicalType{TypeId::INT4}});
   }
 
   return std::make_unique<LogicalGet>(
@@ -534,11 +555,17 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
         (bref.table_index != ColumnBinding::kInvalidTableIndex)
             ? bref.table_index
             : AllocateTableIndex();
-    if (locked_table_indices != nullptr && bref.table->has_hidden_rowid &&
-        locked_table_indices->contains(tbl_idx)) {
-      return MakeFullTableGet(bref.table, tbl_idx, &bref.check_constraints);
+    const bool is_locked =
+        locked_table_indices != nullptr &&
+        locked_table_indices->contains(tbl_idx);
+    const bool need_part_id =
+        is_locked && bref.table != nullptr && bref.table->IsPartitionedParent();
+    if (is_locked && bref.table->has_hidden_rowid) {
+      return MakeFullTableGet(bref.table, tbl_idx, &bref.check_constraints,
+                              need_part_id);
     }
-    return MakeUserTableGet(bref.table, tbl_idx, &bref.check_constraints);
+    return MakeUserTableGet(bref.table, tbl_idx, &bref.check_constraints,
+                            need_part_id);
   }
 
   if (ref.kind == BoundTableRefKind::VIRTUAL_TABLE) {
@@ -1779,12 +1806,16 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
     for (uint32_t pk_col_idx : rt.table->pk_col_indices) {
       pk_bindings.push_back(ColumnBinding{rt.table_index, pk_col_idx});
     }
+    std::optional<ColumnBinding> part_id_binding;
+    if (rt.table != nullptr && rt.table->IsPartitionedParent()) {
+      part_id_binding = ColumnBinding{rt.table_index, kPartitionTableIdColIdx};
+    }
     logical_lock_targets.push_back(LogicalRowLockTarget{
         rt.table,
         std::move(pk_bindings),
         rt.mode,
         rt.wait_policy,
-        std::nullopt,
+        part_id_binding,
     });
   }
 
@@ -2191,8 +2222,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
           ? upd.table_index
           : AllocateTableIndex();
 
-  std::unique_ptr<LogicalPlanNode> cur =
-      MakeFullTableGet(upd.table, tbl_idx, &upd.check_constraints);
+  const bool is_part_parent =
+      upd.table != nullptr && upd.table->IsPartitionedParent();
+  std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(
+      upd.table, tbl_idx, &upd.check_constraints, is_part_parent);
   std::vector<ColumnSchema> extra_returning_schema;
   std::vector<ColumnBinding> extra_returning_bindings;
 
@@ -2228,6 +2261,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildUpdatePlan(
       CloneCheckConstraints(upd.check_constraints), upd.fk_cascade_exprs,
       CloneGeneratedCols(upd.generated_cols),
       CloneInlineIndexes(upd.inline_indexes));
+  if (is_part_parent) {
+    dml_node->partition_id_binding =
+        ColumnBinding{tbl_idx, kPartitionTableIdColIdx};
+  }
   std::unique_ptr<LogicalPlanNode> root =
       WrapDmlReturning(std::move(dml_node), upd.returning_list);
   if (!upd.ctes.empty()) {
@@ -2261,8 +2298,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
           ? del.table_index
           : AllocateTableIndex();
 
-  std::unique_ptr<LogicalPlanNode> cur =
-      MakeFullTableGet(del.table, tbl_idx, &del.check_constraints);
+  const bool is_part_parent =
+      del.table != nullptr && del.table->IsPartitionedParent();
+  std::unique_ptr<LogicalPlanNode> cur = MakeFullTableGet(
+      del.table, tbl_idx, &del.check_constraints, is_part_parent);
   std::vector<ColumnSchema> extra_returning_schema;
   std::vector<ColumnBinding> extra_returning_bindings;
 
@@ -2294,6 +2333,10 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildDeletePlan(
       has_using, std::move(extra_returning_schema),
       std::move(extra_returning_bindings), del.fk_cascade_exprs,
       CloneInlineIndexes(del.inline_indexes));
+  if (is_part_parent) {
+    dml_node->partition_id_binding =
+        ColumnBinding{tbl_idx, kPartitionTableIdColIdx};
+  }
   std::unique_ptr<LogicalPlanNode> root =
       WrapDmlReturning(std::move(dml_node), del.returning_list);
   if (!del.ctes.empty()) {

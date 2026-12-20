@@ -476,7 +476,7 @@ std::optional<InljInnerSnapshot> TrySnapshotInljInner(
   }
 
   const auto& get = static_cast<const LogicalGet&>(*cur);
-  if (get.table == nullptr) {
+  if (get.table == nullptr || get.table->IsPartitionedParent()) {
     return std::nullopt;
   }
 

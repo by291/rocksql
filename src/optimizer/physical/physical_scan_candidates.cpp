@@ -25,6 +25,7 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/expr_canonicalizer.hpp"
 #include "binder/predicate_implication.hpp"
+#include "catalog/partition_directory.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -93,10 +94,434 @@ void PropagateSmallLimitBatchCap(PhysicalPlanNode* node, size_t cap) noexcept {
         return;
       }
 
+      case PhysicalPlanKind::PARTITION_APPEND: {
+        auto* app = static_cast<PhysicalPartitionAppendNode*>(cur);
+        if (app->rf_probes.empty()) {
+          for (auto& ch : app->children) {
+            PropagateSmallLimitBatchCap(ch.get(), cap);
+          }
+        }
+        return;
+      }
+
       default:
         return;
     }
   }
+}
+
+// Walks strictly through pass-through `{PROJECTION, LIMIT}` nodes below a
+// bounded `PhysicalLimitNode` and stamps `row_limit_hint` onto an unfiltered
+// `PhysicalPartitionAppendNode` so streaming `LIMIT` stops opening trailing
+// child partitions as soon as the limit is satisfied.
+void PropagatePartitionAppendLimitHint(PhysicalPlanNode* node,
+                                       uint64_t limit_plus_offset) noexcept {
+  if (limit_plus_offset == 0) {
+    return;
+  }
+
+  PhysicalPlanNode* cur = node;
+  while (cur != nullptr) {
+    switch (cur->kind) {
+      case PhysicalPlanKind::PROJECTION:
+      case PhysicalPlanKind::LIMIT:
+        if (cur->children.size() != 1) {
+          return;
+        }
+        cur = cur->children[0].get();
+        break;
+
+      case PhysicalPlanKind::PARTITION_APPEND: {
+        auto* app = static_cast<PhysicalPartitionAppendNode*>(cur);
+        app->row_limit_hint = (app->row_limit_hint == 0)
+                                  ? limit_plus_offset
+                                  : std::min(app->row_limit_hint,
+                                             limit_plus_offset);
+        return;
+      }
+
+      default:
+        return;
+    }
+  }
+}
+
+// Reverses a scalar binary comparison operator when the partition key column
+// appears on the right-hand side (`$1 < k` -> `k > $1`).
+[[nodiscard]] std::optional<BinaryOp> FlipDynamicPruneOp(BinaryOp op) noexcept {
+  switch (op) {
+    case BinaryOp::EQ:
+      return BinaryOp::EQ;
+    case BinaryOp::LT:
+      return BinaryOp::GT;
+    case BinaryOp::LTE:
+      return BinaryOp::GTE;
+    case BinaryOp::GT:
+      return BinaryOp::LT;
+    case BinaryOp::GTE:
+      return BinaryOp::LTE;
+    default:
+      return std::nullopt;
+  }
+}
+
+[[nodiscard]] std::optional<uint32_t> MatchPartitionKeyOrdinal(
+    const BoundExpr* expr, uint64_t table_index,
+    const std::vector<uint32_t>& key_col_indices) noexcept {
+  if (expr == nullptr || expr->kind != BoundExprKind::COLUMN_REF) {
+    return std::nullopt;
+  }
+  const auto& cref = static_cast<const BoundColumnRefExpr&>(*expr);
+  if (cref.binding.table_index != table_index) {
+    return std::nullopt;
+  }
+  for (uint32_t ord = 0; ord < static_cast<uint32_t>(key_col_indices.size());
+       ++ord) {
+    if (key_col_indices[ord] == cref.binding.column_index) {
+      return ord;
+    }
+  }
+  return std::nullopt;
+}
+
+void CollectOrDisjunctsFlat(const BoundExpr* expr,
+                            std::vector<const BoundExpr*>* out) {
+  if (expr == nullptr) {
+    return;
+  }
+  if (expr->kind == BoundExprKind::BOOL &&
+      static_cast<const BoundBoolExpr&>(*expr).op == BoolOp::OR) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    for (const auto& arg : b.args) {
+      CollectOrDisjunctsFlat(arg.get(), out);
+    }
+    return;
+  }
+  out->push_back(expr);
+}
+
+// Lowers extracted `$1..$n` dynamic pruning bound predicates from
+// `LogicalPartitionPruningInfo` into compact binder-free `DynamicPruneClause`s.
+Result<std::vector<DynamicPruneClause>> LowerDynamicPruneClauses(
+    const std::vector<std::unique_ptr<BoundExpr>>& bound_preds,
+    uint64_t table_index, const std::vector<uint32_t>& key_col_indices,
+    const LowerContext& lctx) {
+  std::vector<DynamicPruneClause> clauses;
+  clauses.reserve(bound_preds.size());
+
+  for (const std::unique_ptr<BoundExpr>& pred : bound_preds) {
+    if (pred == nullptr) {
+      continue;
+    }
+
+    if (pred->kind == BoundExprKind::BINARY) {
+      const auto& bin = static_cast<const BoundBinaryExpr&>(*pred);
+      BinaryOp op = bin.op;
+      auto ord = MatchPartitionKeyOrdinal(bin.left.get(), table_index,
+                                          key_col_indices);
+      const BoundExpr* rhs = bin.right.get();
+      if (!ord.has_value()) {
+        auto flipped = FlipDynamicPruneOp(op);
+        if (!flipped.has_value()) {
+          continue;
+        }
+        ord = MatchPartitionKeyOrdinal(bin.right.get(), table_index,
+                                       key_col_indices);
+        if (!ord.has_value()) {
+          continue;
+        }
+        op = *flipped;
+        rhs = bin.left.get();
+      }
+
+      auto rhs_res = LowerBoundExprToPhysical(rhs, SlotMap{}, lctx);
+      if (!rhs_res.ok()) {
+        return rhs_res.status();
+      }
+      DynamicPruneClause clause;
+      clause.part_key_ordinal = *ord;
+      clause.op = op;
+      clause.rhs_exprs.push_back(std::move(rhs_res).value());
+      clauses.push_back(std::move(clause));
+      continue;
+    }
+
+    if (pred->kind == BoundExprKind::BOOL &&
+        static_cast<const BoundBoolExpr&>(*pred).op == BoolOp::OR) {
+      std::vector<const BoundExpr*> disjuncts;
+      CollectOrDisjunctsFlat(pred.get(), &disjuncts);
+      if (disjuncts.size() < 2) {
+        continue;
+      }
+
+      std::optional<uint32_t> ord;
+      std::vector<std::unique_ptr<PhysicalExpr>> rhs_list;
+      rhs_list.reserve(disjuncts.size());
+      bool ok = true;
+      for (const BoundExpr* d : disjuncts) {
+        if (d == nullptr || d->kind != BoundExprKind::BINARY) {
+          ok = false;
+          break;
+        }
+        const auto& bin = static_cast<const BoundBinaryExpr&>(*d);
+        if (bin.op != BinaryOp::EQ) {
+          ok = false;
+          break;
+        }
+        auto d_ord = MatchPartitionKeyOrdinal(bin.left.get(), table_index,
+                                              key_col_indices);
+        const BoundExpr* rhs = bin.right.get();
+        if (!d_ord.has_value()) {
+          d_ord = MatchPartitionKeyOrdinal(bin.right.get(), table_index,
+                                           key_col_indices);
+          rhs = bin.left.get();
+        }
+        if (!d_ord.has_value() || (ord.has_value() && *ord != *d_ord)) {
+          ok = false;
+          break;
+        }
+        ord = *d_ord;
+        auto rhs_res = LowerBoundExprToPhysical(rhs, SlotMap{}, lctx);
+        if (!rhs_res.ok()) {
+          return rhs_res.status();
+        }
+        rhs_list.push_back(std::move(rhs_res).value());
+      }
+
+      if (ok && ord.has_value() && !rhs_list.empty()) {
+        DynamicPruneClause clause;
+        clause.part_key_ordinal = *ord;
+        clause.op = BinaryOp::EQ;
+        clause.is_in_list = true;
+        clause.rhs_exprs = std::move(rhs_list);
+        clauses.push_back(std::move(clause));
+      }
+    }
+  }
+
+  return clauses;
+}
+
+// Determines whether a `RANGE`-partitioned `PhysicalPartitionAppendNode` with
+// no surviving `DEFAULT` partition can natively deliver `required_order` via
+// monotonic branch concatenation (eliminating an enclosing `PhysicalSort`).
+// Returns `+1` for ascending range-entry order, `-1` for descending order, or
+// `0` when ordered concatenation cannot satisfy `required_order`.
+[[nodiscard]] int CheckOrderedRangeConcatDirection(
+    const PartitionDirectory& dir, uint64_t table_index,
+    const std::vector<uint32_t>& key_col_indices,
+    const std::vector<uint32_t>& surviving_ids,
+    const OrderSpec& required_order) noexcept {
+  if (required_order.Empty() || dir.strategy() != PartitionStrategy::RANGE ||
+      key_col_indices.empty()) {
+    return 0;
+  }
+
+  // `DEFAULT` may hold rows from arbitrary gaps or SQL NULLs, breaking
+  // monotonic inter-partition ordering.
+  const uint32_t def_id = dir.default_partition_id();
+  if (def_id != 0) {
+    for (uint32_t cid : surviving_ids) {
+      if (cid == def_id) {
+        return 0;
+      }
+    }
+  }
+
+  // Check leading `OrderKey` against partition key 0.
+  const OrderKey& k0 = required_order.keys[0];
+  if (k0.binding != ColumnBinding{table_index, key_col_indices[0]}) {
+    return 0;
+  }
+
+  // Pure grouping-order requirements (`strict_prefix_count == 0`, e.g. from
+  // `StreamAgg` / `SortedDistinct`) accept either direction; choose ascending.
+  const bool want_desc =
+      (required_order.strict_prefix_count > 0) ? k0.is_desc : false;
+
+  const size_t arity = key_col_indices.size();
+  const size_t strict_n =
+      std::min(required_order.Size(), required_order.strict_prefix_count);
+
+  if (arity == 1) {
+    // Single-column `RANGE` partitions are strictly disjoint in `key_col_indices[0]`,
+    // so ANY trailing `ORDER BY` tie-breaker columns after `key_0` are satisfied
+    // automatically whenever every child delivers `required_order`!
+    return want_desc ? -1 : 1;
+  }
+
+  // Multi-column `RANGE (k_0, k_1, ...)`: adjacent partitions may share the
+  // same `k_0` boundary, so every strict `OrderKey` up to `arity` must match
+  // `key_col_indices[j]` with the SAME `want_desc` direction.
+  const size_t check_prefix = std::min(strict_n, arity);
+  for (size_t j = 1; j < check_prefix; ++j) {
+    const OrderKey& kj = required_order.keys[j];
+    if (kj.binding != ColumnBinding{table_index, key_col_indices[j]} ||
+        kj.is_desc != want_desc) {
+      return 0;
+    }
+  }
+  // If more strict keys follow beyond `arity`, every `key_col_indices[0..arity-1]`
+  // matched with identical direction, so full-key tuples are strictly disjoint
+  // across partitions and trailing tie-breakers are satisfied per child.
+  return want_desc ? -1 : 1;
+}
+
+// Lowers a partitioned parent `LogicalGet` using 0/1/K degeneration:
+//   - 0 surviving children -> empty `PhysicalValuesNode`
+//   - 1 surviving child    -> direct concrete child `LowerGetLeaf` (no append)
+//   - K >= 2 children      -> heterogeneous `PhysicalPartitionAppendNode`
+Result<LoweredPlan> LowerPartitionedGetLeaf(
+    const LogicalGet& get, const LogicalFilter* enclosing_filter,
+    const OrderSpec& required_order, std::optional<double> enclosing_limit_rows,
+    const LowerContext& lctx, bool zero_output_cols) {
+  const TableCatalogEntry& parent = *get.table;
+  std::shared_ptr<const PartitionDirectory> dir =
+      lctx.opt_ctx.catalog
+          ? lctx.opt_ctx.catalog.GetPartitionDirectory(parent.table_id)
+          : nullptr;
+
+  std::vector<uint32_t> surviving_ids;
+  uint32_t total_partitions = 0;
+  uint32_t pruned_static = 0;
+  const std::vector<std::unique_ptr<BoundExpr>>* dynamic_preds = nullptr;
+
+  if (get.partition_pruning.has_value() &&
+      get.partition_pruning->static_pruning_applied) {
+    surviving_ids = get.partition_pruning->surviving_child_ids;
+    total_partitions = get.partition_pruning->total_partition_count;
+    pruned_static = (total_partitions >= surviving_ids.size())
+                        ? static_cast<uint32_t>(total_partitions -
+                                                surviving_ids.size())
+                        : 0u;
+    dynamic_preds = &get.partition_pruning->dynamic_prune_predicates;
+  } else if (dir != nullptr) {
+    if (dir->strategy() == PartitionStrategy::RANGE) {
+      for (const PartitionDirectory::RangeEntry& re : dir->range_entries()) {
+        surviving_ids.push_back(re.table_id);
+      }
+      if (dir->default_partition_id() != 0) {
+        surviving_ids.push_back(dir->default_partition_id());
+      }
+    } else {
+      surviving_ids = dir->all_child_ids();
+    }
+    total_partitions = static_cast<uint32_t>(surviving_ids.size());
+  }
+
+  // Resolve surviving concrete child `TableCatalogEntry` objects.
+  std::vector<std::shared_ptr<const TableCatalogEntry>> children_entries;
+  children_entries.reserve(surviving_ids.size());
+  if (lctx.opt_ctx.catalog) {
+    for (uint32_t cid : surviving_ids) {
+      auto c_res = lctx.opt_ctx.catalog.GetTableById(cid);
+      if (c_res.ok() && c_res.value() != nullptr) {
+        children_entries.push_back(std::move(c_res).value());
+      }
+    }
+  }
+
+  // Case 0: All partitions pruned (or parent has 0 attached partitions) ->
+  // zero-cost empty `PhysicalValuesNode`.
+  if (children_entries.empty()) {
+    auto empty_vals = std::make_unique<PhysicalValuesNode>(
+        get.schema,
+        std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
+    AnnotateNodeCost(empty_vals.get(), lctx, LookupLogicalProps(get, lctx));
+    return LoweredPlan{std::move(empty_vals), PhysicalProperties{}};
+  }
+
+  // Case 1: Exactly 1 surviving child -> degenerate directly to that concrete
+  // child scan with zero `PhysicalPartitionAppendNode` wrapper overhead.
+  if (children_entries.size() == 1) {
+    LogicalGet child_get(children_entries[0], get.projected_col_indices,
+                         get.schema, get.table_index);
+    return LowerGetLeaf(child_get, enclosing_filter, required_order,
+                        enclosing_limit_rows, lctx, zero_output_cols);
+  }
+
+  // Case K >= 2: Build heterogeneous `PhysicalPartitionAppendNode`.
+  std::vector<uint32_t> key_col_indices;
+  if (parent.partition_spec.has_value()) {
+    key_col_indices.reserve(parent.partition_spec->key_col_ids.size());
+    for (uint32_t cid : parent.partition_spec->key_col_ids) {
+      if (auto idx = parent.FindColumnIndexById(cid); idx.has_value()) {
+        key_col_indices.push_back(*idx);
+      }
+    }
+  }
+
+  // Check whether ordered `RANGE` concatenation can natively satisfy
+  // `required_order` and eliminate an enclosing `PhysicalSort`.
+  int range_order_dir = 0;
+  if (dir != nullptr && !key_col_indices.empty()) {
+    range_order_dir = CheckOrderedRangeConcatDirection(
+        *dir, get.table_index, key_col_indices, surviving_ids, required_order);
+  }
+
+  if (range_order_dir < 0) {
+    std::reverse(children_entries.begin(), children_entries.end());
+  }
+
+  const OrderSpec child_req_order =
+      (range_order_dir != 0) ? required_order : OrderSpec{};
+
+  auto append = std::make_unique<PhysicalPartitionAppendNode>(
+      get.table, get.projected_col_indices, get.schema);
+  append->total_partition_count = total_partitions;
+  append->statically_pruned_count = pruned_static;
+  append->children.reserve(children_entries.size());
+  append->child_table_ids.reserve(children_entries.size());
+
+  // Lower each surviving child independently so each partition selects its own
+  // optimal access path (`COLUMNAR_PAX`, child B-Tree/GIN/sidecar index, or
+  // `ROW_ROCKSDB` `SeqScan`). Pass `zero_output_cols = false` so every child
+  // branch emits an identical output schema matching `get.schema`.
+  bool all_children_satisfy_order = (range_order_dir != 0);
+  for (const auto& child_tbl : children_entries) {
+    LogicalGet child_get(child_tbl, get.projected_col_indices, get.schema,
+                         get.table_index);
+    auto child_plan_res = LowerGetLeaf(child_get, enclosing_filter,
+                                       child_req_order, enclosing_limit_rows,
+                                       lctx, /*zero_output_cols=*/false);
+    if (!child_plan_res.ok()) {
+      return child_plan_res.status();
+    }
+    if (all_children_satisfy_order &&
+        !OrderSatisfies(child_plan_res.value().props, required_order)) {
+      all_children_satisfy_order = false;
+    }
+    append->child_table_ids.push_back(child_tbl->table_id);
+    append->children.push_back(std::move(child_plan_res.value().node));
+  }
+
+  if (dynamic_preds != nullptr && !dynamic_preds->empty() &&
+      !key_col_indices.empty()) {
+    auto clauses_res = LowerDynamicPruneClauses(
+        *dynamic_preds, get.table_index, key_col_indices, lctx);
+    if (!clauses_res.ok()) {
+      return clauses_res.status();
+    }
+    append->dynamic_prune_clauses = std::move(clauses_res).value();
+  }
+
+  PhysicalProperties out_props;
+  if (all_children_satisfy_order) {
+    append->preserve_order = true;
+    out_props.order = required_order;
+    for (uint32_t kcol : key_col_indices) {
+      out_props.non_null_bindings.insert(ColumnBinding{get.table_index, kcol});
+    }
+    if (enclosing_filter != nullptr && enclosing_filter->predicate != nullptr) {
+      out_props =
+          PropagateFilterProperties(out_props, enclosing_filter->predicate.get());
+    }
+  }
+
+  // Rule 2y: Delegate `estimated_rows`, `estimated_cost`, `estimated_startup_cost`,
+  // and `estimated_row_width_bytes` exclusively to `CostModel` via `AnnotateNodeCost`.
+  AnnotateNodeCost(append.get(), lctx, LookupLogicalProps(get, lctx));
+  return LoweredPlan{std::move(append), std::move(out_props)};
 }
 
 }  // namespace
@@ -175,6 +600,12 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
                                  std::optional<double> enclosing_limit_rows,
                                  const LowerContext& lctx,
                                  bool zero_output_cols) {
+  if (get.table != nullptr && get.table->IsPartitionedParent()) {
+    return LowerPartitionedGetLeaf(get, enclosing_filter, required_order,
+                                   enclosing_limit_rows, lctx,
+                                   zero_output_cols);
+  }
+
   const OptimizerToggles& toggles = lctx.opt_ctx.config.toggles;
   const CostParameters& cost_params = lctx.opt_ctx.config.cost;
   const BoundExpr* raw_filter_pred = (enclosing_filter != nullptr)
@@ -1423,6 +1854,12 @@ Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
           PropagateSmallLimitBatchCap(lim_node->children[0].get(),
                                       small_batch_cap);
         }
+        if (child_limit_rows.has_value() && *child_limit_rows > 0.0 &&
+            !lim_node->children.empty()) {
+          PropagatePartitionAppendLimitHint(
+              lim_node->children[0].get(),
+              static_cast<uint64_t>(*child_limit_rows));
+        }
         AnnotateNodeCost(lim_node.get(), lctx, LookupLogicalProps(lim, lctx));
         return LoweredPlan{std::move(lim_node), std::move(lim_props)};
       }
@@ -1637,6 +2074,11 @@ Result<LoweredPlan> LowerLimitNode(const LogicalLimit& lim,
                                              std::move(child.value().node));
   if (small_batch_cap > 0 && !phys->children.empty()) {
     PropagateSmallLimitBatchCap(phys->children[0].get(), small_batch_cap);
+  }
+  if (child_limit_rows.has_value() && *child_limit_rows > 0.0 &&
+      !phys->children.empty()) {
+    PropagatePartitionAppendLimitHint(phys->children[0].get(),
+                                      static_cast<uint64_t>(*child_limit_rows));
   }
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(lim, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};

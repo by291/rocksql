@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,10 @@ struct RfTargetScanT {
   uint32_t table_col_idx = 0;
   double loop_scale = 1.0;
   bool is_inlj_inner = false;
+  // Minimum aggregate probe cardinality floor (e.g. from an enclosing
+  // `PhysicalPartitionAppendNode`) so individual child scans under a large
+  // partitioned parent are not skipped below `kMinRfProbeRows`.
+  double min_probe_rows_floor = 0.0;
 
   bool operator==(const RfTargetScanT& o) const noexcept {
     return scan_node == o.scan_node && probe_col_idx == o.probe_col_idx &&
@@ -98,10 +103,30 @@ void AppendUniqueTarget(std::vector<RfTargetScanT<NodeT>>* out,
     if (existing == target) {
       existing.loop_scale = std::max(existing.loop_scale, target.loop_scale);
       existing.is_inlj_inner = existing.is_inlj_inner || target.is_inlj_inner;
+      existing.min_probe_rows_floor = std::max(existing.min_probe_rows_floor,
+                                               target.min_probe_rows_floor);
       return;
     }
   }
   out->push_back(target);
+}
+
+// Returns the 0-based partition key ordinal of `table_col_idx` on `parent`, or
+// `UINT32_MAX` when `table_col_idx` is not a partition key column.
+[[nodiscard]] uint32_t FindPartitionKeyOrdinalForTableCol(
+    const TableCatalogEntry* parent, uint32_t table_col_idx) noexcept {
+  if (parent == nullptr || !parent->partition_spec.has_value() ||
+      table_col_idx >= parent->columns.size()) {
+    return UINT32_MAX;
+  }
+  const uint32_t target_col_id = parent->columns[table_col_idx].col_id;
+  const auto& key_ids = parent->partition_spec->key_col_ids;
+  for (uint32_t ord = 0; ord < static_cast<uint32_t>(key_ids.size()); ++ord) {
+    if (key_ids[ord] == target_col_id) {
+      return ord;
+    }
+  }
+  return UINT32_MAX;
 }
 
 void AttachProbeSpecToScan(PhysicalPlanNode* scan_node,
@@ -118,6 +143,19 @@ void AttachProbeSpecToScan(PhysicalPlanNode* scan_node,
   } else if (scan_node->kind == PhysicalPlanKind::MULTI_INDEX_SCAN) {
     static_cast<PhysicalMultiIndexScanNode*>(scan_node)->rf_probes.push_back(
         probe_spec);
+  } else if (scan_node->kind == PhysicalPlanKind::PARTITION_APPEND) {
+    // Only attach single-column probes targeting an actual partition key onto
+    // `PhysicalPartitionAppendNode` for init-time dynamic partition pruning.
+    if (probe_spec.IsComposite()) {
+      return;
+    }
+    auto* append = static_cast<PhysicalPartitionAppendNode*>(scan_node);
+    const uint32_t key_ord = FindPartitionKeyOrdinalForTableCol(
+        append->parent_table.get(), probe_spec.table_col_idx);
+    if (key_ord != UINT32_MAX) {
+      append->rf_probes.push_back(probe_spec);
+      append->rf_probe_part_key_ordinals.push_back(key_ord);
+    }
   }
 }
 
@@ -130,7 +168,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
                              const LogicalType& expected_type,
                              std::vector<RfTargetScanT<NodeT>>* out,
                              double loop_scale = 1.0,
-                             bool inside_inlj_inner = false) {
+                             bool inside_inlj_inner = false,
+                             double min_probe_rows_floor = 0.0) {
   if (node == nullptr) {
     return;
   }
@@ -144,7 +183,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         AppendUniqueTarget(
             out, RfTargetScanT<NodeT>{node, col_idx,
                                       scan.projected_col_indices[col_idx],
-                                      loop_scale, inside_inlj_inner});
+                                      loop_scale, inside_inlj_inner,
+                                      min_probe_rows_floor});
       }
       return;
     }
@@ -157,7 +197,8 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         AppendUniqueTarget(
             out, RfTargetScanT<NodeT>{node, col_idx,
                                       scan.projected_col_indices[col_idx],
-                                      loop_scale, inside_inlj_inner});
+                                      loop_scale, inside_inlj_inner,
+                                      min_probe_rows_floor});
       }
       return;
     }
@@ -170,7 +211,45 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
         AppendUniqueTarget(
             out, RfTargetScanT<NodeT>{node, col_idx,
                                       scan.projected_col_indices[col_idx],
-                                      loop_scale, inside_inlj_inner});
+                                      loop_scale, inside_inlj_inner,
+                                      min_probe_rows_floor});
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& append =
+          static_cast<const PhysicalPartitionAppendNode&>(*node);
+      if (col_idx >= append.schema.size() ||
+          append.schema[col_idx].type != expected_type) {
+        return;
+      }
+      const uint32_t table_col_idx =
+          (col_idx < append.projected_col_indices.size())
+              ? append.projected_col_indices[col_idx]
+              : UINT32_MAX;
+      const double child_floor =
+          std::max(min_probe_rows_floor, append.estimated_rows);
+
+      // Record `PARTITION_APPEND` itself so:
+      //   - Cost estimation (`const PhysicalPlanNode`) prices the append ONCE
+      //     without double-counting `append->estimated_cost` + child costs.
+      //   - Mutation attachment (`PhysicalPlanNode`) attaches partition-key RFs
+      //     directly onto `append->rf_probes` for init-time dynamic pruning.
+      AppendUniqueTarget(
+          out, RfTargetScanT<NodeT>{node, col_idx, table_col_idx, loop_scale,
+                                    inside_inlj_inner, child_floor});
+
+      // Stop here during read-only cost estimation (`const NodeT`) to prevent
+      // 2x double-counting of `append` + its children; during mutation-time RF
+      // attachment, descend into every child branch so eligible child scans
+      // share the SAME `filter_id` and inherit `append->estimated_rows`.
+      if constexpr (!std::is_const_v<NodeT>) {
+        for (const auto& child : append.children) {
+          TraceProbeColumnToScans<NodeT>(child.get(), col_idx, expected_type,
+                                         out, loop_scale, inside_inlj_inner,
+                                         child_floor);
+        }
       }
       return;
     }
@@ -183,7 +262,7 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
       }
       TraceProbeColumnToScans<NodeT>(filt.children[0].get(), col_idx,
                                      expected_type, out, loop_scale,
-                                     inside_inlj_inner);
+                                     inside_inlj_inner, min_probe_rows_floor);
       return;
     }
 
@@ -204,7 +283,7 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
               .col_idx;
       TraceProbeColumnToScans<NodeT>(proj.children[0].get(), child_col,
                                      expected_type, out, loop_scale,
-                                     inside_inlj_inner);
+                                     inside_inlj_inner, min_probe_rows_floor);
       return;
     }
 
@@ -770,9 +849,11 @@ template <typename NodeT>
 
   // Preserve empty-build `IsAlwaysFalse()` short-circuiting even on small
   // analyzed probe tables; otherwise skip RF below `kMinRfProbeRows`.
-  const double effective_probe_rows =
+  const double base_probe_rows =
       target.is_inlj_inner ? (scan_node->estimated_rows * target.loop_scale)
                            : scan_node->estimated_rows;
+  const double effective_probe_rows =
+      std::max(base_probe_rows, target.min_probe_rows_floor);
   return build_est_rows >= 1.0 && effective_probe_rows < kMinRfProbeRows;
 }
 
@@ -843,15 +924,42 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
           continue;
         }
 
+        // Filter out `PARTITION_APPEND` targets whose join column is NOT a
+        // partition key so we never emit an unused `hj.rf_builds` entry when
+        // all child scans under the append were ineligible.
+        bool any_real_consumer = false;
+        for (const RfTargetScan& target : targets) {
+          if (target.scan_node->kind != PhysicalPlanKind::PARTITION_APPEND) {
+            any_real_consumer = true;
+            break;
+          }
+          const auto& app =
+              static_cast<const PhysicalPartitionAppendNode&>(*target.scan_node);
+          if (FindPartitionKeyOrdinalForTableCol(
+                  app.parent_table.get(), target.table_col_idx) != UINT32_MAX) {
+            any_real_consumer = true;
+            break;
+          }
+        }
+        if (!any_real_consumer) {
+          continue;
+        }
+
         // Attach ONE single-column RF producer on `hj` shared across all
-        // traced target scans (enabling PK prefix range narrowing and
-        // IndexScan exact IN-list / Min-Max tightening on every leaf).
+        // traced target scans (and enclosing `PARTITION_APPEND` for init-time
+        // dynamic pruning).
         const uint32_t fid = (*next_filter_id)++;
         hj.rf_builds.emplace_back(fid, k);
         for (const RfTargetScan& target : targets) {
           AttachProbeSpecToScan(target.scan_node, RuntimeFilterProbeSpec{
                                                       fid, target.probe_col_idx,
                                                       target.table_col_idx});
+
+          // Composite Bloom filters apply to concrete leaf scans only, not
+          // `PARTITION_APPEND` (which prunes via single-column min/max/IN-list).
+          if (target.scan_node->kind == PhysicalPlanKind::PARTITION_APPEND) {
+            continue;
+          }
 
           auto [it, inserted] = scan_keys.try_emplace(target.scan_node);
           if (inserted) {
@@ -873,10 +981,13 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
         }
       }
 
-      // Multi-column composite RF emission: whenever `>= 2`
-      // distinct non-null-safe equi keys trace to the SAME probe scan leaf,
-      // attach one additional composite RF eliminating cross-pair false
-      // positives right inside the scan!
+      // Multi-column composite RF emission: whenever `>= 2` distinct
+      // non-null-safe equi keys trace to the SAME probe scan leaf, attach one
+      // composite RF eliminating cross-pair false positives right inside the
+      // scan. Deduplicate `hj.rf_builds` by `b_indices` so N child partition
+      // scans under a `PhysicalPartitionAppendNode` share ONE composite Bloom!
+      std::vector<std::pair<std::vector<size_t>, uint32_t>>
+          emitted_composite_fids;
       for (PhysicalPlanNode* scan_node : scan_order) {
         const auto& entries = scan_keys[scan_node];
         if (entries.size() < 2) {
@@ -893,8 +1004,21 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
           p_cols.push_back(e.probe_col_idx);
           t_cols.push_back(e.table_col_idx);
         }
-        const uint32_t comp_fid = (*next_filter_id)++;
-        hj.rf_builds.emplace_back(comp_fid, b_indices[0], std::move(b_indices));
+
+        uint32_t comp_fid = UINT32_MAX;
+        for (const auto& [existing_keys, existing_fid] :
+             emitted_composite_fids) {
+          if (existing_keys == b_indices) {
+            comp_fid = existing_fid;
+            break;
+          }
+        }
+        if (comp_fid == UINT32_MAX) {
+          comp_fid = (*next_filter_id)++;
+          emitted_composite_fids.emplace_back(b_indices, comp_fid);
+          hj.rf_builds.emplace_back(comp_fid, b_indices[0],
+                                    std::move(b_indices));
+        }
         AttachProbeSpecToScan(
             scan_node,
             RuntimeFilterProbeSpec{comp_fid, p_cols[0], t_cols[0],

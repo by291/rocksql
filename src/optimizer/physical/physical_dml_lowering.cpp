@@ -76,6 +76,16 @@ Result<LoweredPlan> LowerLockRowsNode(
       }
       pt.pk_col_positions.push_back(it->second);
     }
+    if (lt.partition_id_binding.has_value()) {
+      const auto pid_it = child_slots.find(*lt.partition_id_binding);
+      if (pid_it == child_slots.end()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Planner::CreatePhysicalPlan: unresolved LockRows partition ID "
+            "ColumnBinding");
+      }
+      pt.partition_id_col_slot = pid_it->second;
+    }
     phys_targets.push_back(std::move(pt));
   }
 
@@ -87,7 +97,8 @@ Result<LoweredPlan> LowerLockRowsNode(
       lr.epq_base_table_index != ColumnBinding::kInvalidTableIndex) {
     for (uint32_t i = 0; i < static_cast<uint32_t>(child_bindings.size());
          ++i) {
-      if (child_bindings[i].table_index == lr.epq_base_table_index) {
+      if (child_bindings[i].table_index == lr.epq_base_table_index &&
+          child_bindings[i].column_index != kPartitionTableIdColIdx) {
         epq_base_col_map.emplace_back(i, child_bindings[i].column_index);
       }
     }
@@ -329,13 +340,23 @@ Result<LoweredPlan> LowerUpdateNode(const LogicalUpdate& upd,
         std::move(fk_res).value());
   }
 
-  phys = std::make_unique<PhysicalUpdateNode>(
+  auto phys_upd = std::make_unique<PhysicalUpdateNode>(
       upd.table, std::move(assigns_res).value(), std::move(child.value().node),
       std::move(where_pred_res).value(), upd.has_returning, upd.schema,
       upd.has_from_clause, std::move(target_col_slots),
       std::move(extra_returning_col_slots), std::move(phys_checks),
       std::move(phys_fk_exprs), std::move(phys_gen_cols),
       std::move(phys_inline_idxs));
+  if (upd.partition_id_binding.has_value()) {
+    const auto pid_it = slots.find(*upd.partition_id_binding);
+    if (pid_it == slots.end()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Planner: LogicalUpdate missing partition ID binding in child");
+    }
+    phys_upd->partition_id_col_slot = pid_it->second;
+  }
+  phys = std::move(phys_upd);
   planner_detail::StampUpdateSkipDetoastColumns(
       static_cast<PhysicalUpdateNode*>(phys.get()));
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(upd, lctx));
@@ -459,11 +480,21 @@ Result<LoweredPlan> LowerDeleteNode(const LogicalDelete& del,
         std::move(fk_res).value());
   }
 
-  phys = std::make_unique<PhysicalDeleteNode>(
+  auto phys_del = std::make_unique<PhysicalDeleteNode>(
       del.table, std::move(child.value().node), std::move(where_pred),
       del.has_returning, del.schema, del.has_from_clause,
       std::move(target_col_slots), std::move(extra_returning_col_slots),
       std::move(phys_fk_exprs), std::move(phys_inline_idxs));
+  if (del.partition_id_binding.has_value()) {
+    const auto pid_it = slots.find(*del.partition_id_binding);
+    if (pid_it == slots.end()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Planner: LogicalDelete missing partition ID binding in child");
+    }
+    phys_del->partition_id_col_slot = pid_it->second;
+  }
+  phys = std::move(phys_del);
   AnnotateNodeCost(phys.get(), lctx, LookupLogicalProps(del, lctx));
   return LoweredPlan{std::move(phys), std::move(out_props)};
 }
@@ -474,6 +505,7 @@ namespace rocksql::planner_detail {
 
 void StampUpdateSkipDetoastColumns(PhysicalUpdateNode* update_node) {
   if (update_node == nullptr || update_node->table == nullptr ||
+      update_node->table->IsPartitionedParent() ||
       !update_node->table->HasToastEligibleColumn() ||
       update_node->has_returning || update_node->has_from_clause ||
       update_node->children.size() != 1 || update_node->children[0] == nullptr) {

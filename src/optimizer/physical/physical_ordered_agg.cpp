@@ -372,7 +372,7 @@ Result<std::optional<LoweredPlan>> TryOptimizeIndexMinMax(
   const uint64_t base_table_index = leaf_get.table_index;
   const std::vector<uint32_t>& leaf_proj_cols = leaf_get.projected_col_indices;
 
-  if (table == nullptr ||
+  if (table == nullptr || table->IsPartitionedParent() ||
       base_table_index == ColumnBinding::kInvalidTableIndex) {
     return std::optional<LoweredPlan>{std::nullopt};
   }
