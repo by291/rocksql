@@ -147,6 +147,12 @@ void CollectCteConsumerNeededPositions(
         child_needed.insert(pk);
       }
     }
+  } else if (node->kind == LogicalPlanKind::GAPFILL) {
+    const auto& gf = static_cast<const LogicalGapfill&>(*node);
+    child_needed.insert(gf.bucket_binding);
+    for (const ColumnBinding& kb : gf.group_key_bindings) {
+      child_needed.insert(kb);
+    }
   } else if (node->kind == LogicalPlanKind::SUBQUERY) {
     const auto& sub = static_cast<const LogicalSubquery&>(*node);
     if (!sub.children.empty() && sub.children[0] != nullptr) {

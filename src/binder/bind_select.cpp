@@ -25,6 +25,7 @@
 #include <vector>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "common/types/timezone.hpp"
 
 namespace rocksql::binder_detail {
 namespace {
@@ -1063,10 +1064,98 @@ bool GapfillParamExprHasColumnRef(const BoundExpr* expr) {
 // `time_bucket_gapfill(width, ts)` when explicit start/finish arguments were
 // omitted. Boundary modifiers (`start_exclusive`, `finish_inclusive`) are
 // deferred to runtime so `$1`/`$2` prepared-statement parameters work cleanly.
-void InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
-                                 BoundGapfillSpec* spec) {
+// Unwraps an implicit lossless widening cast (`DATE -> TIMESTAMP` or
+// `INT4 -> INT8`) inserted by `BindTimeBucketGapfill` on `spec->ts_expr` so
+// `WHERE d >= DATE '...' AND d < DATE '...'` or `WHERE i >= 0 AND i < 100`
+// matches cleanly during bound inference.
+const BoundExpr* UnwrapGapfillTsWideningCast(const BoundExpr* expr) noexcept {
+  if (expr == nullptr || expr->kind != BoundExprKind::CAST) {
+    return nullptr;
+  }
+  const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+  if (cast.arg == nullptr) {
+    return nullptr;
+  }
+  const TypeId dst = cast.return_type.id;
+  const TypeId src = cast.arg->return_type.id;
+  if ((dst == TypeId::TIMESTAMP && src == TypeId::DATE) ||
+      (dst == TypeId::INT8 && src == TypeId::INT4)) {
+    return cast.arg.get();
+  }
+  return nullptr;
+}
+
+// Evaluates a compile-time constant expression through session-independent
+// deterministic casts (e.g. `TEXT -> DATE -> TIMESTAMP`, `INT4 -> INT8`) and
+// returns its raw signed 64-bit value (`TIMESTAMP`, `TIMESTAMPTZ`, or `INT8`).
+// Returns `nullopt` for non-constant or session-TZ-dependent expressions.
+std::optional<Value> TryFoldDeterministicGapfillConst(const BoundExpr* expr) {
+  if (expr == nullptr) {
+    return std::nullopt;
+  }
+  if (expr->kind == BoundExprKind::CONSTANT) {
+    const Value& v = static_cast<const BoundConstantExpr&>(*expr).value;
+    return v.IsNull() ? std::nullopt : std::optional<Value>(v);
+  }
+  if (expr->kind == BoundExprKind::CAST) {
+    const auto& cast = static_cast<const BoundCastExpr&>(*expr);
+    auto inner = TryFoldDeterministicGapfillConst(cast.arg.get());
+    if (!inner.has_value()) {
+      return std::nullopt;
+    }
+    const TypeId src = inner->Type().id;
+    const TypeId dst = cast.return_type.id;
+    // Never fold session-timezone-dependent casts (`TEXT`/`DATE`/`TIMESTAMP`
+    // <-> `TIMESTAMPTZ`) at bind time unless both offsets agree.
+    if (dst == TypeId::TIMESTAMPTZ && src != TypeId::TIMESTAMPTZ) {
+      if (src != TypeId::TEXT) {
+        return std::nullopt;
+      }
+      static const std::shared_ptr<const TimeZoneSpec> kPlusOne =
+          TimeZoneSpec::MakeFixed("+01:00", 3600, "+01");
+      auto v_utc = inner->CastTo(cast.return_type, UtcTimeZone().get());
+      auto v_p1 = inner->CastTo(cast.return_type, kPlusOne.get());
+      if (!v_utc.ok() || !v_p1.ok() || v_utc.value().IsNull() ||
+          v_p1.value().IsNull() ||
+          v_utc.value().GetTimestampTz() != v_p1.value().GetTimestampTz()) {
+        return std::nullopt;
+      }
+      return v_utc.value();
+    }
+    if (src == TypeId::TIMESTAMPTZ && dst != TypeId::TIMESTAMPTZ) {
+      return std::nullopt;
+    }
+    auto casted = inner->CastTo(cast.return_type);
+    if (!casted.ok() || casted.value().IsNull()) {
+      return std::nullopt;
+    }
+    return casted.value();
+  }
+  return std::nullopt;
+}
+
+std::optional<int64_t> TryExtractGapfillConstBound(const BoundExpr* expr,
+                                                   TypeId target_tid) {
+  auto folded = TryFoldDeterministicGapfillConst(expr);
+  if (!folded.has_value() || folded->Type().id != target_tid) {
+    return std::nullopt;
+  }
+  if (target_tid == TypeId::TIMESTAMP) {
+    return folded->GetTimestamp();
+  }
+  if (target_tid == TypeId::TIMESTAMPTZ) {
+    return folded->GetTimestampTz();
+  }
+  if (target_tid == TypeId::INT8) {
+    return folded->GetInt8();
+  }
+  return std::nullopt;
+}
+
+Status InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
+                                   BoundGapfillSpec* spec) {
   if (where_expr == nullptr || spec == nullptr || spec->ts_expr == nullptr) {
-    return;
+    return Status::Ok();
   }
 
   std::vector<const BoundExpr*> conjuncts;
@@ -1088,6 +1177,34 @@ void InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
   split_and(split_and, where_expr);
 
   const LogicalType& ts_type = spec->ts_expr->return_type;
+  const BoundExpr* unwrapped_ts =
+      UnwrapGapfillTsWideningCast(spec->ts_expr.get());
+  const bool explicit_start = (spec->start_expr != nullptr);
+  const bool explicit_finish = (spec->finish_expr != nullptr);
+
+  auto matches_ts = [&](const BoundExpr* side) -> bool {
+    if (side == nullptr) {
+      return false;
+    }
+    if (BoundExprEquals(*side, *spec->ts_expr)) {
+      return true;
+    }
+    if (unwrapped_ts != nullptr && BoundExprEquals(*side, *unwrapped_ts)) {
+      return true;
+    }
+    const BoundExpr* unwrapped_side = UnwrapGapfillTsWideningCast(side);
+    if (unwrapped_side != nullptr) {
+      if (BoundExprEquals(*unwrapped_side, *spec->ts_expr)) {
+        return true;
+      }
+      if (unwrapped_ts != nullptr &&
+          BoundExprEquals(*unwrapped_side, *unwrapped_ts)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   auto flip_op = [](BinaryOp op) noexcept -> BinaryOp {
     switch (op) {
       case BinaryOp::LT:
@@ -1114,9 +1231,9 @@ void InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
 
     const BoundExpr* bound_rhs = nullptr;
     BinaryOp op = bin.op;
-    if (BoundExprEquals(*bin.left, *spec->ts_expr)) {
+    if (matches_ts(bin.left.get())) {
       bound_rhs = bin.right.get();
-    } else if (BoundExprEquals(*bin.right, *spec->ts_expr)) {
+    } else if (matches_ts(bin.right.get())) {
       bound_rhs = bin.left.get();
       op = flip_op(bin.op);
     } else {
@@ -1127,16 +1244,58 @@ void InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
       continue;
     }
 
-    if ((op == BinaryOp::GTE || op == BinaryOp::GT) &&
-        spec->start_expr == nullptr) {
-      spec->start_expr = EnsureCast(bound_rhs->Clone(), ts_type);
-      spec->start_exclusive = (op == BinaryOp::GT);
+    if ((op == BinaryOp::GTE || op == BinaryOp::GT) && !explicit_start) {
+      auto cand_expr = EnsureCast(bound_rhs->Clone(), ts_type);
+      const bool cand_excl = (op == BinaryOp::GT);
+      if (spec->start_expr == nullptr) {
+        spec->start_expr = std::move(cand_expr);
+        spec->start_exclusive = cand_excl;
+      } else {
+        auto cur_c = TryExtractGapfillConstBound(spec->start_expr.get(),
+                                                 ts_type.id);
+        auto new_c = TryExtractGapfillConstBound(cand_expr.get(), ts_type.id);
+        if (!cur_c.has_value() || !new_c.has_value()) {
+          return Status::Error(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "time_bucket_gapfill() found multiple ambiguous lower WHERE "
+              "bounds; specify explicit start and finish arguments");
+        }
+        // Keep the tighter lower bound (`new > cur`, or equal with `>` over
+        // `>=`).
+        if (*new_c > *cur_c ||
+            (*new_c == *cur_c && cand_excl && !spec->start_exclusive)) {
+          spec->start_expr = std::move(cand_expr);
+          spec->start_exclusive = cand_excl;
+        }
+      }
     } else if ((op == BinaryOp::LT || op == BinaryOp::LTE) &&
-               spec->finish_expr == nullptr) {
-      spec->finish_expr = EnsureCast(bound_rhs->Clone(), ts_type);
-      spec->finish_inclusive = (op == BinaryOp::LTE);
+               !explicit_finish) {
+      auto cand_expr = EnsureCast(bound_rhs->Clone(), ts_type);
+      const bool cand_incl = (op == BinaryOp::LTE);
+      if (spec->finish_expr == nullptr) {
+        spec->finish_expr = std::move(cand_expr);
+        spec->finish_inclusive = cand_incl;
+      } else {
+        auto cur_c = TryExtractGapfillConstBound(spec->finish_expr.get(),
+                                                 ts_type.id);
+        auto new_c = TryExtractGapfillConstBound(cand_expr.get(), ts_type.id);
+        if (!cur_c.has_value() || !new_c.has_value()) {
+          return Status::Error(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "time_bucket_gapfill() found multiple ambiguous upper WHERE "
+              "bounds; specify explicit start and finish arguments");
+        }
+        // Keep the tighter upper bound (`new < cur`, or equal with `<` over
+        // `<=`).
+        if (*new_c < *cur_c ||
+            (*new_c == *cur_c && !cand_incl && spec->finish_inclusive)) {
+          spec->finish_expr = std::move(cand_expr);
+          spec->finish_inclusive = cand_incl;
+        }
+      }
     }
   }
+  return Status::Ok();
 }
 
 // Deferred post-clause validation for `time_bucket_gapfill`, `locf`, and
@@ -1240,7 +1399,11 @@ Status ResolveAndValidateGapfill(BoundSelect* bound) {
   spec.bucket_group_by_idx = match_idx;
 
   if (spec.start_expr == nullptr || spec.finish_expr == nullptr) {
-    InferGapfillBoundsFromWhere(bound->where_expr.get(), &spec);
+    if (Status infer_st =
+            InferGapfillBoundsFromWhere(bound->where_expr.get(), &spec);
+        !infer_st.ok()) {
+      return infer_st;
+    }
   }
   if (spec.start_expr == nullptr || spec.finish_expr == nullptr) {
     return Status::Error(

@@ -158,24 +158,51 @@ Result<Value> DoubleToNumericValue(double d, const LogicalType& target) {
   }
 }
 
+size_t EstimateValueBytes(const Value& v) noexcept {
+  if (v.IsNull()) {
+    return 0u;
+  }
+  switch (v.Type().id) {
+    case TypeId::TEXT:
+      return v.GetText().size();
+    case TypeId::BYTEA:
+      return v.GetBytea().size();
+    case TypeId::JSONB:
+      return v.GetJsonb().size();
+    case TypeId::JSONPATH:
+      return v.GetJsonpath().size();
+    case TypeId::VECTOR:
+      return v.GetVectorBytes().size();
+    case TypeId::GEOMETRY:
+      return v.GetGeometryBytes().size();
+    case TypeId::ARRAY: {
+      size_t total = 0u;
+      for (const Value& elem : v.GetArray()) {
+        total += sizeof(Value) + EstimateValueBytes(elem);
+      }
+      return total;
+    }
+    case TypeId::STRUCT: {
+      size_t total = 0u;
+      for (const Value& field : v.GetStruct()) {
+        total += sizeof(Value) + EstimateValueBytes(field);
+      }
+      return total;
+    }
+    default:
+      return 0u;
+  }
+}
+
 size_t EstimateRowBytes(const std::vector<Value>& passthrough,
                         const std::vector<Value>& fills) noexcept {
   size_t bytes =
       sizeof(Value) * (passthrough.size() + fills.size()) + 128u;
-  auto add_val = [&](const Value& v) noexcept {
-    if (v.IsNull()) {
-      return;
-    }
-    if (v.Type().id == TypeId::TEXT || v.Type().id == TypeId::BYTEA ||
-        v.Type().id == TypeId::JSONB) {
-      bytes += v.GetText().size();
-    }
-  };
   for (const Value& v : passthrough) {
-    add_val(v);
+    bytes += EstimateValueBytes(v);
   }
   for (const Value& v : fills) {
-    add_val(v);
+    bytes += EstimateValueBytes(v);
   }
   return bytes;
 }
@@ -789,6 +816,23 @@ Result<OperatorResult> PhysicalGapfillOperator::Execute(const DataChunk& input,
         continue;
       }
 
+      // Check the `[start, finish)` grid window BEFORE opening/closing any
+      // group so groups whose observed rows all fall outside `[start, finish)`
+      // never emit phantom all-NULL grids.
+      const int64_t raw_bucket =
+          ReadRawBucketKey(input.data(bucket_col_idx_), in_cursor_);
+      auto pos_res = LocateGridBucket(raw_bucket);
+      if (!pos_res.ok()) {
+        return pos_res.status();
+      }
+      const int64_t in_bucket_idx = pos_res.value().bucket_index;
+
+      if (in_bucket_idx < start_bucket_idx_ ||
+          in_bucket_idx >= end_bucket_idx_) {
+        ++in_cursor_;
+        continue;
+      }
+
       for (size_t g = 0; g < group_key_col_indices_.size(); ++g) {
         row_group_keys[g] = ReadVectorValueSafe(
             input.data(group_key_col_indices_[g]), in_cursor_);
@@ -807,17 +851,7 @@ Result<OperatorResult> PhysicalGapfillOperator::Execute(const DataChunk& input,
         ResetGroupState();
       }
 
-      const int64_t raw_bucket =
-          ReadRawBucketKey(input.data(bucket_col_idx_), in_cursor_);
-      auto pos_res = LocateGridBucket(raw_bucket);
-      if (!pos_res.ok()) {
-        return pos_res.status();
-      }
-      const int64_t in_bucket_idx = pos_res.value().bucket_index;
-
-      if (in_bucket_idx < start_bucket_idx_ ||
-          in_bucket_idx >= end_bucket_idx_ ||
-          in_bucket_idx < next_bucket_idx_) {
+      if (in_bucket_idx < next_bucket_idx_) {
         ++in_cursor_;
         continue;
       }
@@ -907,6 +941,23 @@ Result<OperatorResult> PhysicalGapfillOperator::Execute(const DataChunk& input,
       continue;
     }
 
+    // Check the `[start, finish)` grid window BEFORE opening/closing any group
+    // so groups whose observed rows all fall outside `[start, finish)` never
+    // emit phantom all-NULL grids.
+    const int64_t raw_bucket =
+        ReadRawBucketKey(input.data(bucket_col_idx_), in_cursor_);
+    auto pos_res = LocateGridBucket(raw_bucket);
+    if (!pos_res.ok()) {
+      return pos_res.status();
+    }
+    const int64_t in_bucket_idx = pos_res.value().bucket_index;
+    const int64_t in_bucket_val = pos_res.value().bucket_start;
+
+    if (in_bucket_idx < start_bucket_idx_ || in_bucket_idx >= end_bucket_idx_) {
+      ++in_cursor_;
+      continue;
+    }
+
     for (size_t g = 0; g < group_key_col_indices_.size(); ++g) {
       row_group_keys[g] = ReadVectorValueSafe(
           input.data(group_key_col_indices_[g]), in_cursor_);
@@ -925,17 +976,7 @@ Result<OperatorResult> PhysicalGapfillOperator::Execute(const DataChunk& input,
       ResetGroupState();
     }
 
-    const int64_t raw_bucket =
-        ReadRawBucketKey(input.data(bucket_col_idx_), in_cursor_);
-    auto pos_res = LocateGridBucket(raw_bucket);
-    if (!pos_res.ok()) {
-      return pos_res.status();
-    }
-    const int64_t in_bucket_idx = pos_res.value().bucket_index;
-    const int64_t in_bucket_val = pos_res.value().bucket_start;
-
-    if (in_bucket_idx < start_bucket_idx_ ||
-        in_bucket_idx >= end_bucket_idx_ || in_bucket_idx < next_bucket_idx_) {
+    if (in_bucket_idx < next_bucket_idx_) {
       ++in_cursor_;
       continue;
     }

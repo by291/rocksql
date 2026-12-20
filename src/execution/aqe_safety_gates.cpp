@@ -463,21 +463,10 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
     }
 
     case PhysicalPlanKind::GAPFILL: {
-      const auto& gf = static_cast<const PhysicalGapfillNode&>(node);
-      if (!PhysicalExprIsPureAndFaultFree(gf.width_expr.get()) ||
-          !PhysicalExprIsPureAndFaultFree(gf.start_expr.get()) ||
-          !PhysicalExprIsPureAndFaultFree(gf.finish_expr.get()) ||
-          !PhysicalExprIsPureAndFaultFree(gf.origin_expr.get()) ||
-          !PhysicalExprIsPureAndFaultFree(gf.offset_expr.get()) ||
-          !PhysicalExprIsPureAndFaultFree(gf.timezone_expr.get())) {
-        return false;
-      }
-      for (const PhysicalGapfillFillSpec& fs : gf.fill_specs) {
-        if (!PhysicalExprIsPureAndFaultFree(fs.input_expr.get())) {
-          return false;
-        }
-      }
-      break;
+      // `PhysicalGapfillOperator::EnsureInitialized()` validates grid bounds
+      // and enforces `rocksql.max_gapfill_buckets` (`22023`/`22003`/`54000`),
+      // so an empty hash-build side must never skip probing and swallow errors.
+      return false;
     }
 
     case PhysicalPlanKind::WINDOW: {

@@ -408,5 +408,123 @@ TEST(TimeSeriesStage3AIntegrationTest,
   EXPECT_EQ(int_res.value()[0].rows[3][1].GetInt4(), 40);
 }
 
+TEST(TimeSeriesStage3AIntegrationTest, AdversarialReviewRegressions) {
+  Stage3AEnv env("review_regressions");
+
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE adv ("
+              "  ts TIMESTAMP NOT NULL,"
+              "  d DATE NOT NULL,"
+              "  i INT NOT NULL,"
+              "  k INT NOT NULL,"
+              "  dev TEXT NOT NULL,"
+              "  val DOUBLE PRECISION,"
+              "  blob BYTEA"
+              ")")
+          .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "INSERT INTO adv VALUES "
+              "('2025-01-01 00:00:00', '2025-01-01', 0, 0, 'dev_old', 10.0, "
+              "'\\x0102'::bytea), "
+              "('2026-06-01 00:00:00', '2026-06-01', 10, 1, 'dev_cur', 10.0, "
+              "'\\xdead'::bytea), "
+              "('2026-06-01 02:00:00', '2026-06-03', 30, 1, 'dev_cur', 30.0, "
+              "'\\xbeef'::bytea)")
+          .ok());
+
+  // C1: `interpolate(...)` alongside `JSONB` (`lttb(...)`) and `BYTEA` must
+  // NOT crash in `EstimateRowBytes()`!
+  auto c1_res = env.session->Execute(
+      "SELECT time_bucket_gapfill('1 hour', ts, "
+      "       TIMESTAMP '2026-06-01 00:00:00', "
+      "       TIMESTAMP '2026-06-01 03:00:00') AS b, "
+      "       lttb(ts, val, 4) AS ds, "
+      "       locf(min(blob)) AS b_locf, "
+      "       interpolate(avg(val)) AS v_interp "
+      "FROM adv "
+      "WHERE dev = 'dev_cur' "
+      "GROUP BY b ORDER BY b");
+  ASSERT_TRUE(c1_res.ok()) << c1_res.status().message();
+  ASSERT_EQ(c1_res.value()[0].rows.size(), 3u);
+  EXPECT_DOUBLE_EQ(c1_res.value()[0].rows[1][3].GetFloat8(), 20.0);
+
+  // C2: `time_bucket` filter above `LogicalAggregate` must converge cleanly
+  // (no `OPT_NON_CONVERGE` loop!).
+  auto c2_res = env.session->Execute(
+      "SELECT ts, cnt FROM ("
+      "  SELECT ts, count(*) AS cnt FROM adv GROUP BY ts"
+      ") sub "
+      "WHERE time_bucket('1 hour', ts) >= TIMESTAMP '2026-06-01 00:00:00' "
+      "ORDER BY ts");
+  ASSERT_TRUE(c2_res.ok()) << c2_res.status().message();
+  ASSERT_EQ(c2_res.value()[0].rows.size(), 2u);
+
+  // C3: Out-of-range device (`dev_old` in 2025) must NOT emit a phantom
+  // all-NULL `[2026-06-01 00:00, 03:00)` grid!
+  auto c3_res = env.session->Execute(
+      "SELECT time_bucket_gapfill('1 hour', ts, "
+      "       TIMESTAMP '2026-06-01 00:00:00', "
+      "       TIMESTAMP '2026-06-01 03:00:00') AS b, "
+      "       dev, avg(val) "
+      "FROM adv GROUP BY b, dev ORDER BY dev, b");
+  ASSERT_TRUE(c3_res.ok()) << c3_res.status().message();
+  ASSERT_EQ(c3_res.value()[0].rows.size(), 3u);
+  for (const auto& r : c3_res.value()[0].rows) {
+    EXPECT_EQ(r[1].GetText(), "dev_cur");
+  }
+
+  // C4: Duplicate positional + named `timezone` arg must raise `42601`
+  // (`SYNTAX_ERROR`), NOT `INTERNAL_ERROR`.
+  auto c4_err = env.session->Execute(
+      "SELECT time_bucket('1 day', '2026-01-01 00:00+00'::timestamptz, 'UTC', "
+      "       timezone => 'America/New_York')");
+  ASSERT_FALSE(c4_err.ok());
+  EXPECT_EQ(c4_err.status().sql_state(), SqlState::SYNTAX_ERROR);
+
+  // I1: `HAVING locf(avg(val)) > 100 AND 1 / k > 0` must NOT push `1 / k > 0`
+  // below `LogicalGapfill` and trigger spurious division-by-zero on `k = 0`!
+  auto i1_res = env.session->Execute(
+      "SELECT time_bucket_gapfill('1 hour', ts, "
+      "       TIMESTAMP '2026-06-01 00:00:00', "
+      "       TIMESTAMP '2026-06-01 03:00:00') AS b, "
+      "       k, locf(avg(val)) AS v "
+      "FROM adv "
+      "GROUP BY b, k "
+      "HAVING locf(avg(val)) > 100.0 AND 1 / k > 0");
+  ASSERT_TRUE(i1_res.ok()) << i1_res.status().message();
+  EXPECT_EQ(i1_res.value()[0].rows.size(), 0u);
+
+  // I4a: `WHERE` bound inference on `DATE` and `INT4` columns + tightening
+  // duplicate constant `WHERE` bounds.
+  auto i4_date = env.session->Execute(
+      "SELECT time_bucket_gapfill('1 day', d) AS b, count(*) "
+      "FROM adv "
+      "WHERE d >= DATE '2026-05-01' AND d >= DATE '2026-06-01' "
+      "  AND d < DATE '2026-06-04' "
+      "GROUP BY b ORDER BY b");
+  ASSERT_TRUE(i4_date.ok()) << i4_date.status().message();
+  ASSERT_EQ(i4_date.value()[0].rows.size(), 3u);
+  EXPECT_EQ(i4_date.value()[0].rows[0][0].ToPgText(), "2026-06-01 00:00:00");
+
+  auto i4_int4 = env.session->Execute(
+      "SELECT time_bucket_gapfill(10, i) AS b, count(*) "
+      "FROM adv WHERE i >= 10 AND i < 40 GROUP BY b ORDER BY b");
+  ASSERT_TRUE(i4_int4.ok()) << i4_int4.status().message();
+  ASSERT_EQ(i4_int4.value()[0].rows.size(), 3u);
+
+  // I5: Leading faulting guard `(1 / k > 0)` must NOT be bypassed by
+  // prepending derived `ts >= ...` bounds ahead of it!
+  auto i5_err = env.session->Execute(
+      "SELECT * FROM adv "
+      "WHERE (1 / k > 0) "
+      "  AND time_bucket('1 hour', ts) >= TIMESTAMP '2026-06-01 00:00:00'");
+  ASSERT_FALSE(i5_err.ok());
+  EXPECT_EQ(i5_err.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+}
+
 }  // namespace
 }  // namespace rocksql

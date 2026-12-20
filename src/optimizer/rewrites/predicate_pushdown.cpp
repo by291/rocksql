@@ -1130,29 +1130,37 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoDistinctOrWindow(
       // Push a conjunct below `LogicalGapfill` ONLY when:
       //   1. `group_key_bindings` is non-empty (filtering whole device/entity
       //      groups never alters synthetic gap rows of surviving groups),
-      //   2. the conjunct is non-volatile and contains no subqueries, AND
+      //   2. no earlier unsafe/kept guard precedes it (`!saw_unsafe`) and the
+      //      conjunct itself is fault-free, non-volatile, and subquery-free,
       //   3. its referenced columns are non-empty and strictly a subset of
       //      `group_key_bindings` (blocks pushing bucket predicates, gapfilled
       //      predicates, aggregate predicates, and constant `HAVING FALSE`
-      //      when ungrouped!).
+      //      when ungrouped!), AND
+      //   4. it is SQL-equality congruent over any non-exact group key types
+      //      (`FLOAT8`, `INTERVAL`, `JSONB`).
       ankerl::unordered_dense::set<ColumnBinding> key_bindings(
           gf.group_key_bindings.begin(), gf.group_key_bindings.end());
+      ankerl::unordered_dense::set<ColumnBinding> non_exact_keys;
+      for (size_t i = 0; i < gf.bindings.size() && i < gf.schema.size(); ++i) {
+        if (key_bindings.contains(gf.bindings[i]) &&
+            !IsExactFdType(gf.schema[i].type)) {
+          non_exact_keys.insert(gf.bindings[i]);
+        }
+      }
 
       std::vector<std::unique_ptr<BoundExpr>> push_down;
       std::vector<std::unique_ptr<BoundExpr>> keep_above;
+      bool saw_unsafe = has_above_guard;
 
       for (auto& pred : incoming_preds) {
-        bool can_push = !key_bindings.empty() && pred != nullptr &&
-                        !optimizer_detail::ExprHasVolatile(pred.get()) &&
-                        !optimizer_detail::ExprHasSubquery(pred.get());
+        if (pred == nullptr) {
+          continue;
+        }
+        const bool p_unsafe = IsUnsafePushdownExpr(pred.get());
+        bool can_push = !saw_unsafe && !p_unsafe && !key_bindings.empty();
         if (can_push) {
           ankerl::unordered_dense::set<ColumnBinding> refs;
-          VisitBoundExpr(*pred, [&](const BoundExpr& n) {
-            if (n.kind == BoundExprKind::COLUMN_REF) {
-              refs.insert(static_cast<const BoundColumnRefExpr&>(n).binding);
-            }
-            return true;
-          });
+          CollectReferencedBindings(pred.get(), &refs);
           if (refs.empty()) {
             can_push = false;
           } else {
@@ -1163,11 +1171,18 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoDistinctOrWindow(
               }
             }
           }
+          if (can_push &&
+              !IsCongruentForSqlEquality(pred.get(), non_exact_keys)) {
+            can_push = false;
+          }
         }
         if (can_push) {
           push_down.push_back(std::move(pred));
         } else {
           keep_above.push_back(std::move(pred));
+          if (p_unsafe) {
+            saw_unsafe = true;
+          }
         }
       }
 

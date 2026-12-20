@@ -1375,17 +1375,25 @@ Result<FunctionBindResult> ResolveTimeBucketFunc(
         return st;
       }
     } else if (opt.type.id == TypeId::INTERVAL) {
-      idx_offset = pos_i;
+      if (Status st = assign_slot(idx_offset, pos_i, "offset"); !st.ok()) {
+        return st;
+      }
     } else if (opt.type.id == TypeId::TIMESTAMP ||
                opt.type.id == TypeId::TIMESTAMPTZ ||
                opt.type.id == TypeId::DATE) {
-      idx_origin = pos_i;
+      if (Status st = assign_slot(idx_origin, pos_i, "origin"); !st.ok()) {
+        return st;
+      }
     } else if (opt.type.id == TypeId::TEXT) {
       // Unnamed TEXT / untyped string literal in 3rd position resolves to
       // `timezone` (matching TimescaleDB `time_bucket('1 day', ts, 'UTC')`).
-      idx_tz = pos_i;
+      if (Status st = assign_slot(idx_tz, pos_i, "timezone"); !st.ok()) {
+        return st;
+      }
     } else if (opt.type.id == TypeId::SQL_NULL) {
-      idx_offset = pos_i;
+      if (Status st = assign_slot(idx_offset, pos_i, "offset"); !st.ok()) {
+        return st;
+      }
     } else {
       return Status::Errorf(
           SqlState::UNDEFINED_FUNCTION,

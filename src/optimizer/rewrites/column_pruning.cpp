@@ -812,12 +812,14 @@ struct ColumnPruner {
           return;
         }
 
-        // Prune unused fill specs unless `preserve_all` is set.
+        // Prune unused fill specs unless `preserve_all` is set or the fill
+        // input expression may fault / have side effects.
         if (!preserve_all) {
           std::vector<LogicalGapfillFillSpec> kept_fills;
           kept_fills.reserve(gf.fill_specs.size());
           for (LogicalGapfillFillSpec& fs : gf.fill_specs) {
-            if (needed_bindings.contains(fs.output_binding)) {
+            if (needed_bindings.contains(fs.output_binding) ||
+                !IsSafeToPruneUnusedExpr(fs.input_expr.get())) {
               kept_fills.push_back(std::move(fs));
             }
           }

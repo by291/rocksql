@@ -18,6 +18,7 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "function/scalar_function.hpp"
+#include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/logical_plan_visitor.hpp"
 #include "optimizer/optimizer_internal.hpp"
 
@@ -290,12 +291,65 @@ bool SubtreeAlreadyEnforcesBound(const LogicalPlanNode* node,
       return true;
     }
 
+    case LogicalPlanKind::AGGREGATE: {
+      // Only non-grouping-set aggregates preserve a 1:1 mapping from output
+      // `bindings[i]` back to `group_by[i]` (`GROUPING SETS` can synthesize
+      // NULLs in grouping columns).
+      const auto& agg = static_cast<const LogicalAggregate&>(*node);
+      if (!agg.grouping_sets.empty() || agg.children.empty()) {
+        return false;
+      }
+      for (size_t i = 0; i < agg.group_by.size() && i < agg.bindings.size();
+           ++i) {
+        if (agg.bindings[i] == target_binding && agg.group_by[i] != nullptr &&
+            agg.group_by[i]->kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref =
+              static_cast<const BoundColumnRefExpr&>(*agg.group_by[i]);
+          return SubtreeAlreadyEnforcesBound(agg.children[0].get(), ref.binding,
+                                             cand_op, cand_val, col_type_id);
+        }
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::GAPFILL: {
+      // Only group-key bindings pass through `LogicalGapfill` unmodified;
+      // the bucket column and fill outputs can be synthesized by gapfill.
+      const auto& gf = static_cast<const LogicalGapfill&>(*node);
+      if (gf.children.empty()) {
+        return false;
+      }
+      for (const ColumnBinding& kb : gf.group_key_bindings) {
+        if (kb == target_binding) {
+          return SubtreeAlreadyEnforcesBound(gf.children[0].get(),
+                                             target_binding, cand_op, cand_val,
+                                             col_type_id);
+        }
+      }
+      return false;
+    }
+
+    case LogicalPlanKind::SUBQUERY: {
+      const auto& sub = static_cast<const LogicalSubquery&>(*node);
+      if (sub.children.empty() || sub.children[0] == nullptr) {
+        return false;
+      }
+      const auto& inner_b = sub.children[0]->bindings;
+      for (size_t i = 0; i < sub.bindings.size() && i < inner_b.size(); ++i) {
+        if (sub.bindings[i] == target_binding) {
+          return SubtreeAlreadyEnforcesBound(sub.children[0].get(), inner_b[i],
+                                             cand_op, cand_val, col_type_id);
+        }
+      }
+      return SubtreeAlreadyEnforcesBound(sub.children[0].get(), target_binding,
+                                         cand_op, cand_val, col_type_id);
+    }
+
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
-    case LogicalPlanKind::PARTITIONED_TOP_N:
-    case LogicalPlanKind::SUBQUERY: {
+    case LogicalPlanKind::PARTITIONED_TOP_N: {
       return !node->children.empty() &&
              SubtreeAlreadyEnforcesBound(node->children[0].get(),
                                          target_binding, cand_op, cand_val,
@@ -404,6 +458,9 @@ void TryDeriveFromComparison(const BoundBinaryExpr& bin,
   }
 
   const auto& col_ref = static_cast<const BoundColumnRefExpr&>(*fn->args[1]);
+  if (ExprHasOuterRef(&col_ref)) {
+    return;
+  }
   const TypeId col_tid = col_ref.return_type.id;
   if (rhs_val->Type().id != col_tid) {
     return;
@@ -686,18 +743,31 @@ void RewriteFilterNode(LogicalFilter& filter, bool* changed) {
 
   std::vector<std::unique_ptr<BoundExpr>> to_add_here;
   std::vector<std::unique_ptr<BoundExpr>> to_add_below_agg;
+  bool saw_unsafe = false;
 
   for (const BoundExpr* conj : existing) {
-    if (conj == nullptr || conj->kind != BoundExprKind::BINARY) {
+    if (conj == nullptr) {
       continue;
     }
 
     const BoundColumnRefExpr* col_ref = nullptr;
     bool from_agg = false;
     std::vector<DerivedBound> derived;
-    TryDeriveFromComparison(static_cast<const BoundBinaryExpr&>(*conj),
-                            agg_below, &col_ref, &from_agg, &derived);
+    if (!saw_unsafe && conj->kind == BoundExprKind::BINARY) {
+      TryDeriveFromComparison(static_cast<const BoundBinaryExpr&>(*conj),
+                              agg_below, &col_ref, &from_agg, &derived);
+    }
+
     if (col_ref == nullptr || derived.empty()) {
+      // Unrelated potentially-faulting / volatile / subquery conjuncts act as a
+      // left-to-right short-circuit barrier (e.g. `(1 / x > 0) AND
+      // time_bucket(...) >= C`) so prepending/pushing later derived bounds
+      // never suppresses an earlier runtime error.
+      if (HasAnyExprProp(ComputeExprProperties(conj),
+                         kExprPropMayFaultCore | kExprPropVolatile |
+                             kExprPropSubquery)) {
+        saw_unsafe = true;
+      }
       continue;
     }
 
