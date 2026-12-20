@@ -39,6 +39,7 @@
 
 namespace rocksql {
 
+class AppendOnlyWriteBuffer;
 class Catalog;
 class FkEnforcer;
 class DmlTargetPkSet;
@@ -206,6 +207,12 @@ class PhysicalInsert final : public PhysicalSink {
   [[nodiscard]] Status InsertMovedRowNoConflict(
       std::span<const Value> moved_user_row);
 
+  // Exposes the adaptive `APPEND_ONLY` dual-path write buffer when targeting a
+  // `USING pax` table (`nullptr` for heap / `REPLICA` / `TIERED` tables).
+  [[nodiscard]] AppendOnlyWriteBuffer* append_only_buffer() noexcept {
+    return append_only_buf_.get();
+  }
+
  private:
   [[nodiscard]] Result<bool> KeyExistsForInsertCheck(
       const std::string& logical_key);
@@ -237,6 +244,7 @@ class PhysicalInsert final : public PhysicalSink {
 
   bool has_incoming_fks_ = false;
   std::unique_ptr<FkEnforcer> fk_enforcer_;
+  std::unique_ptr<AppendOnlyWriteBuffer> append_only_buf_;
   bool defer_returning_finalize_ = false;
   CrossPartitionMoveCallback cross_partition_move_cb_;
 

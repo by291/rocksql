@@ -195,6 +195,12 @@ struct QueryConfig {
   // switches from exact full scan to bounded multi-bucket range sampling.
   uint64_t analyze_sampling_threshold_bytes =
       DbConfig::kDefaultAnalyzeSamplingThresholdBytes;
+
+  // Minimum rows buffered in one `INSERT` / `COPY FROM` statement on an
+  // `APPEND_ONLY` (`USING pax`) table before `AppendOnlyWriteBuffer` promotes
+  // from RocksDB `S_stage` to streaming Direct-to-PAX (`0` forces immediate
+  // Direct-to-PAX even for 1-row statements).
+  uint64_t pax_direct_write_min_rows = kDefaultPaxDirectWriteMinRows;
 };
 
 // Mutable per-scope / per-plan execution state shared across operators and

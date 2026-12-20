@@ -30,6 +30,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/partition_directory.hpp"
+#include "execution/operators/append_only_write_buffer.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/tuple_utils.hpp"
 #include "storage/key_codec.hpp"
@@ -126,6 +127,54 @@ using partition_dml_detail::RemapInlineIndexesForChild;
     child_oc.arbiter_index_id = mapped_id;
   }
   return std::optional<PhysicalOnConflict>{std::move(child_oc)};
+}
+
+// Bounds aggregate in-memory buffered bytes across all active `APPEND_ONLY`
+// child `PhysicalInsert` buffers so wide multi-partition inserts never
+// accumulate unbounded memory: whenever the sum exceeds `min(work_mem, 8 MiB)`,
+// flushes the largest buffering child to its active `S_stage` prefix.
+constexpr uint64_t kMaxAggregateAppendOnlyBufferBytes =
+    8ULL * 1024ULL * 1024ULL;
+
+[[nodiscard]] Status EnforceAppendOnlyChildMemoryCap(
+    const ankerl::unordered_dense::map<uint32_t,
+                                       std::unique_ptr<PhysicalInsert>>&
+        child_inserts,
+    const ExecContext* exec_ctx) {
+  const uint64_t work_mem =
+      (exec_ctx != nullptr && exec_ctx->config.work_mem_bytes > 0)
+          ? exec_ctx->config.work_mem_bytes
+          : kDefaultWorkMemBytes;
+  const uint64_t cap = std::min(work_mem, kMaxAggregateAppendOnlyBufferBytes);
+
+  for (;;) {
+    uint64_t total_bytes = 0;
+    AppendOnlyWriteBuffer* largest_buf = nullptr;
+    uint64_t largest_bytes = 0;
+
+    for (const auto& [tid, child_ptr] : child_inserts) {
+      if (child_ptr == nullptr) {
+        continue;
+      }
+      AppendOnlyWriteBuffer* buf = child_ptr->append_only_buffer();
+      if (buf == nullptr) {
+        continue;
+      }
+      const uint64_t bytes = buf->buffered_bytes();
+      total_bytes += bytes;
+      if (bytes > largest_bytes) {
+        largest_bytes = bytes;
+        largest_buf = buf;
+      }
+    }
+
+    if (total_bytes <= cap || largest_buf == nullptr || largest_bytes == 0) {
+      return Status::Ok();
+    }
+    if (Status st = largest_buf->FlushToStageIfBuffering(); !st.ok()) {
+      return st;
+    }
+  }
 }
 
 }  // namespace
@@ -406,7 +455,19 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
     if (!child_res.ok()) {
       return child_res.status();
     }
-    return child_res.value()->Consume(*active_chunk);
+    auto consume_res = child_res.value()->Consume(*active_chunk);
+    if (!consume_res.ok()) {
+      return consume_res.status();
+    }
+    if (parent_table_->EffectiveColumnarMode() ==
+        ColumnarStorageMode::APPEND_ONLY) {
+      if (Status cap_st =
+              EnforceAppendOnlyChildMemoryCap(child_inserts_, exec_ctx_);
+          !cap_st.ok()) {
+        return cap_st;
+      }
+    }
+    return consume_res;
   }
 
   // Mixed-partition chunk:
@@ -449,6 +510,14 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
       }
       run_start = run_end;
     }
+    if (parent_table_->EffectiveColumnarMode() ==
+        ColumnarStorageMode::APPEND_ONLY) {
+      if (Status cap_st =
+              EnforceAppendOnlyChildMemoryCap(child_inserts_, exec_ctx_);
+          !cap_st.ok()) {
+        return cap_st;
+      }
+    }
     return SinkResult::NEED_MORE_INPUT;
   }
 
@@ -484,6 +553,15 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
     auto consume_res = child_res.value()->Consume(sub_chunk);
     if (!consume_res.ok()) {
       return consume_res.status();
+    }
+  }
+
+  if (parent_table_->EffectiveColumnarMode() ==
+      ColumnarStorageMode::APPEND_ONLY) {
+    if (Status cap_st =
+            EnforceAppendOnlyChildMemoryCap(child_inserts_, exec_ctx_);
+        !cap_st.ok()) {
+      return cap_st;
     }
   }
 

@@ -81,6 +81,30 @@ inline constexpr uint64_t kMinTieredPatchCompactBytes = 4096ULL;
 inline constexpr uint64_t kMaxTieredPatchCompactBytes =
     1024ULL * 1024ULL * 1024ULL;
 
+// Stage 2C `APPEND_ONLY` (`USING pax`) dual-path write, background `S_stage`
+// flush, and `L2_OLAP` compaction threshold defaults and bounds.
+inline constexpr uint64_t kMinPaxDirectWriteMinRows = 0;
+inline constexpr uint64_t kDefaultPaxDirectWriteMinRows = 4096;
+inline constexpr uint64_t kMaxPaxDirectWriteMinRows = 10000000ULL;
+
+inline constexpr uint64_t kMinPaxStagingFlushRows = 1;
+inline constexpr uint64_t kDefaultPaxStagingFlushRows = 16384;
+inline constexpr uint64_t kMaxPaxStagingFlushRows = 100000000ULL;
+
+inline constexpr uint64_t kMinPaxStagingFlushBytes = 4096ULL;
+inline constexpr uint64_t kDefaultPaxStagingFlushBytes =
+    8ULL * 1024ULL * 1024ULL;
+inline constexpr uint64_t kMaxPaxStagingFlushBytes =
+    4ULL * 1024ULL * 1024ULL * 1024ULL;
+
+inline constexpr uint64_t kMinPaxStagingFlushIntervalMs = 100;
+inline constexpr uint64_t kDefaultPaxStagingFlushIntervalMs = 5000;
+inline constexpr uint64_t kMaxPaxStagingFlushIntervalMs = 3600000ULL;
+
+inline constexpr uint64_t kMinPaxCompactionMinSegments = 2;
+inline constexpr uint64_t kDefaultPaxCompactionMinSegments = 8;
+inline constexpr uint64_t kMaxPaxCompactionMinSegments = 1024;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.
@@ -381,6 +405,17 @@ struct DbConfig {
   // Automatic cold-partition `S_patch` re-compaction triggers (rows & bytes).
   uint64_t tiered_patch_compact_rows = kDefaultTieredPatchCompactRows;
   uint64_t tiered_patch_compact_bytes = kDefaultTieredPatchCompactBytes;
+
+  // Stage 2C `APPEND_ONLY` (`USING pax`) background maintenance worker polling
+  // interval (`0` = disabled in embedded `DbConfig{}` so unit tests remain
+  // deterministic; standalone server defaults to `1000` ms) and default
+  // staging-flush / direct-write / compaction thresholds.
+  uint64_t append_only_maintenance_interval_ms = 0;
+  uint64_t pax_direct_write_min_rows = kDefaultPaxDirectWriteMinRows;
+  uint64_t pax_staging_flush_rows = kDefaultPaxStagingFlushRows;
+  uint64_t pax_staging_flush_bytes = kDefaultPaxStagingFlushBytes;
+  uint64_t pax_staging_flush_interval_ms = kDefaultPaxStagingFlushIntervalMs;
+  uint64_t pax_compaction_min_segments = kDefaultPaxCompactionMinSegments;
 
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.

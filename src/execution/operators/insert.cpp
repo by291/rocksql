@@ -17,6 +17,7 @@
 #include "execution/expression_executor.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/inline_index_eval.hpp"
+#include "execution/operators/append_only_write_buffer.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/spill_telemetry.hpp"
@@ -487,6 +488,10 @@ PhysicalInsert::PhysicalInsert(
     if (!table_->foreign_keys.empty() || has_incoming_fks_) {
       fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
                                                   fk_cascade_exprs_);
+    }
+    if (table_->IsAppendOnly()) {
+      append_only_buf_ = std::make_unique<AppendOnlyWriteBuffer>(
+          table_, txn_, catalog_, exec_ctx_);
     }
   }
 }
@@ -1554,7 +1559,12 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       stmt_touched_pks_.insert(conflict_pk_key);
       stmt_touched_pks_.insert(new_pk_key);
 
-      if (fk_enforcer_ != nullptr) {
+      if (append_only_buf_ != nullptr) {
+    if (Status ao_st = append_only_buf_->Finalize(); !ao_st.ok()) {
+      return ao_st;
+    }
+  }
+  if (fk_enforcer_ != nullptr) {
         if (!table_->foreign_keys.empty()) {
           if (Status st =
                   fk_enforcer_->RecordChildRow(table_, updated_full_row);
@@ -1791,7 +1801,8 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
   // Reject writes under `REPEATABLE READ` / `SERIALIZABLE` if a concurrent
   // `TRUNCATE TABLE` committed strictly after `txn_->read_ts()` (swapping the
   // physical `storage_id`), preserving snapshot isolation semantics.
-  if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
+  if (!table_->IsAppendOnly() &&
+      txn_->isolation_level() != IsolationLevel::READ_COMMITTED &&
       table_->effective_storage_id_for_read_ts(txn_->read_ts()) !=
           table_->effective_storage_id()) {
     return Status::Error(SqlState::SERIALIZATION_FAILURE,
@@ -1867,6 +1878,21 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
             *table_, full_row_values, catalog_, txn_);
         !part_st.ok()) {
       return part_st;
+    }
+
+    if (append_only_buf_ != nullptr) {
+      if (Status ao_st = append_only_buf_->AppendValidatedRow(full_row_values);
+          !ao_st.ok()) {
+        return ao_st;
+      }
+      if (returning_state_ != nullptr) {
+        if (Status ret_st = returning_state_->AppendRow(full_row_values);
+            !ret_st.ok()) {
+          return ret_st;
+        }
+      }
+      ++rows_inserted_;
+      continue;
     }
 
     // Route `INSERT ... ON CONFLICT` rows through lock-serialized arbiter
@@ -2448,6 +2474,11 @@ Status PhysicalInsert::Finalize() {
             catalog_->CheckTableWriteCompatible(table_->table_id, *txn_);
         !st.ok()) {
       return st;
+    }
+  }
+  if (append_only_buf_ != nullptr) {
+    if (Status ao_st = append_only_buf_->Finalize(); !ao_st.ok()) {
+      return ao_st;
     }
   }
   if (fk_enforcer_ != nullptr) {

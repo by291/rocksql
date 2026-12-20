@@ -426,6 +426,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/filter.cpp
   src/execution/operators/projection.cpp
   src/execution/operators/values.cpp
+  src/execution/operators/append_only_write_buffer.cpp
   src/execution/operators/insert.cpp
   src/execution/operators/index_scan.cpp
   src/execution/operators/index_scan_bounds.cpp
