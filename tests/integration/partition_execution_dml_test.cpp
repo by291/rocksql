@@ -482,5 +482,170 @@ TEST(PartitionExecutionDmlTest,
   }
 }
 
+TEST(PartitionExecutionDmlTest,
+     ParentInsertCopyFromOnConflictCrossPartitionMoveDeleteAndLockRows) {
+  PartExecTestDb t("insert_delete_lock");
+
+  t.MustExec(
+      "CREATE TABLE orders ("
+      "  ts INT NOT NULL,"
+      "  id INT GENERATED ALWAYS AS IDENTITY,"
+      "  code TEXT NOT NULL,"
+      "  note TEXT,"
+      "  PRIMARY KEY (ts, id)"
+      ") PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE orders_p1 PARTITION OF orders FOR VALUES FROM (0) TO (100)");
+  t.MustExec(
+      "CREATE TABLE orders_p2 PARTITION OF orders FOR VALUES FROM (100) TO (200)");
+  t.MustExec("CREATE UNIQUE INDEX uq_orders_ts_code ON orders (ts, code)");
+  // Child-local plain B-Tree index on `orders_p1` to verify DML maintenance.
+  t.MustExec("CREATE INDEX idx_orders_p1_note ON orders_p1 (note)");
+
+  // 1. Multi-row mixed-partition `INSERT ... RETURNING` preserves exact SQL
+  //    input row order and populates parent `IDENTITY` sequence!
+  {
+    auto qr = t.MustExec(
+        "INSERT INTO orders (ts, code, note) VALUES "
+        "(150, 'c1', 'n1'), (20, 'c2', 'n2'), (180, 'c3', 'n3'), (40, 'c4', 'n4') "
+        "RETURNING ts, id, code");
+    ASSERT_EQ(qr.rows.size(), 4u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 150);
+    EXPECT_EQ(qr.rows[0][2].GetText(), "c1");
+    EXPECT_EQ(qr.rows[1][0].GetInt4(), 20);
+    EXPECT_EQ(qr.rows[1][2].GetText(), "c2");
+    EXPECT_EQ(qr.rows[2][0].GetInt4(), 180);
+    EXPECT_EQ(qr.rows[2][2].GetText(), "c3");
+    EXPECT_EQ(qr.rows[3][0].GetInt4(), 40);
+    EXPECT_EQ(qr.rows[3][2].GetText(), "c4");
+  }
+
+  // Verify rows actually landed in their concrete child partitions!
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(), 2);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p2").rows[0][0].GetInt8(), 2);
+
+  // Out-of-bounds parent `INSERT` -> `23514` (`CHECK_VIOLATION`).
+  EXPECT_EQ(
+      t.ExecStatus("INSERT INTO orders (ts, code, note) VALUES (500, 'oob', 'x')")
+          .sql_state(),
+      SqlState::CHECK_VIOLATION);
+
+  // 2. `COPY orders FROM '<file>'` routes rows across both partitions!
+  {
+    const std::filesystem::path in_file = t.copy_dir / "orders_in.csv";
+    {
+      std::ofstream ofs(in_file);
+      ofs << "30,c5,copy1\n130,c6,copy2\n60,c7,copy3\n";
+    }
+    auto qr = t.MustExec("COPY orders (ts, code, note) FROM '" +
+                         in_file.string() + "' (FORMAT csv)");
+    EXPECT_EQ(qr.rows_affected, 3u);
+    EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(),
+              4);
+    EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p2").rows[0][0].GetInt8(),
+              3);
+  }
+
+  // 3. `ON CONFLICT DO NOTHING` + `ON CONFLICT (ts, code) DO UPDATE`:
+  //    (a) Same-partition `DO UPDATE` on cascaded parent `UNIQUE INDEX`.
+  {
+    auto qr = t.MustExec(
+        "INSERT INTO orders (ts, code, note) VALUES (20, 'c2', 'updated_same') "
+        "ON CONFLICT (ts, code) DO UPDATE SET note = EXCLUDED.note "
+        "RETURNING ts, code, note");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][2].GetText(), "updated_same");
+  }
+
+  //    (b) Cross-partition `DO UPDATE` row move (`ts` moves from 20 in `p1`
+  //        to 125 in `p2`, updating `note` and removing old row from `p1`)!
+  {
+    auto qr = t.MustExec(
+        "INSERT INTO orders (ts, code, note) VALUES (20, 'c2', 'moved_to_p2') "
+        "ON CONFLICT (ts, code) DO UPDATE SET ts = 125, note = EXCLUDED.note "
+        "RETURNING ts, code, note");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 125);
+    EXPECT_EQ(qr.rows[0][1].GetText(), "c2");
+    EXPECT_EQ(qr.rows[0][2].GetText(), "moved_to_p2");
+    EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(),
+              3);
+    EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p2").rows[0][0].GetInt8(),
+              4);
+    // Child-local index on `p1` must not return stale deleted row!
+    EXPECT_EQ(
+        t.MustExec("SELECT COUNT(*) FROM orders_p1 WHERE note = 'updated_same'")
+            .rows[0][0]
+            .GetInt8(),
+        0);
+  }
+
+  //    (c) Cross-partition `DO UPDATE` colliding with an existing row in dest
+  //        partition MUST raise `23505` (never re-triggering `DO UPDATE`)!
+  EXPECT_EQ(
+      t.ExecStatus(
+           "INSERT INTO orders (ts, code, note) VALUES (40, 'c4', 'boom') "
+           "ON CONFLICT (ts, code) DO UPDATE SET ts = 150, code = 'c1'")
+          .sql_state(),
+      SqlState::UNIQUE_VIOLATION);
+
+  //    (d) `ON CONFLICT DO NOTHING` silently skips conflicting rows.
+  {
+    auto qr = t.MustExec(
+        "INSERT INTO orders (ts, code, note) VALUES "
+        "(150, 'c1', 'ignored'), (190, 'c8', 'fresh') "
+        "ON CONFLICT (ts, code) DO NOTHING RETURNING code");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetText(), "c8");
+  }
+
+  // 4. `SELECT ... FROM orders ... FOR UPDATE SKIP LOCKED` across 2 sessions!
+  {
+    auto s2 = t.db->CreateSession();
+    t.MustExec("BEGIN");
+    auto locked_s1 = t.MustExec(
+        "SELECT ts, code FROM orders WHERE ts = 150 FOR UPDATE");
+    ASSERT_EQ(locked_s1.rows.size(), 1u);
+    EXPECT_EQ(locked_s1.rows[0][1].GetText(), "c1");
+
+    // Session 2 with `NOWAIT` on same row -> `55P03` (`LOCK_NOT_AVAILABLE`)!
+    auto nowait_res =
+        s2->Execute("SELECT ts, code FROM orders WHERE ts = 150 FOR UPDATE NOWAIT");
+    ASSERT_FALSE(nowait_res.ok());
+    EXPECT_EQ(nowait_res.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
+
+    // Session 2 with `SKIP LOCKED` skips `(150, 'c1')` and locks unlocked rows!
+    auto skip_res = s2->Execute(
+        "SELECT code FROM orders WHERE ts >= 100 ORDER BY ts ASC "
+        "FOR UPDATE SKIP LOCKED");
+    ASSERT_TRUE(skip_res.ok()) << skip_res.status().message();
+    const auto& s2_rows = skip_res.value().back().rows;
+    // `orders_p2` has 5 rows: `c2`(125), `c6`(130), `c1`(150, locked), `c3`(180), `c8`(190)
+    ASSERT_EQ(s2_rows.size(), 4u);
+    for (const auto& r : s2_rows) {
+      EXPECT_NE(r[0].GetText(), "c1");
+    }
+
+    t.MustExec("COMMIT");
+  }
+
+  // 5. Partitioned `DELETE` (single-partition + multi-partition + `DELETE ...
+  //    USING ... RETURNING`)!
+  t.MustExec("CREATE TABLE kill_codes (code TEXT PRIMARY KEY)");
+  t.MustExec("INSERT INTO kill_codes VALUES ('c5'), ('c6')");
+  {
+    auto qr = t.MustExec(
+        "DELETE FROM orders USING kill_codes k "
+        "WHERE orders.code = k.code RETURNING orders.ts, orders.code");
+    ASSERT_EQ(qr.rows.size(), 2u);
+  }
+  {
+    auto qr = t.MustExec("DELETE FROM orders WHERE ts < 100 RETURNING code");
+    ASSERT_EQ(qr.rows.size(), 2u);  // `c4`(40) and `c7`(60)
+  }
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(), 0);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders").rows[0][0].GetInt8(), 4);
+}
+
 }  // namespace
 }  // namespace rocksql

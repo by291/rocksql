@@ -459,7 +459,7 @@ Status PhysicalDelete::Finalize() {
       return st;
     }
   }
-  if (returning_state_ != nullptr) {
+  if (returning_state_ != nullptr && !defer_returning_finalize_) {
     if (Status st = returning_state_->MarkFinalized(rows_deleted_); !st.ok()) {
       return st;
     }

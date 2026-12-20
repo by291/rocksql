@@ -1070,7 +1070,104 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       if (Status part_st = detail::EvaluatePartitionBoundConstraint(
               *table_, updated_full_row, catalog_, txn_);
           !part_st.ok()) {
-        return part_st;
+        // When invoked via `PhysicalPartitionInsert`, a `DO UPDATE` that moves
+        // the row outside this child partition's bound deletes the old row
+        // (and its old indexes / TOAST blobs / incoming FKs) from this source
+        // child and routes the detoasted `updated_full_row` to its destination
+        // partition as a plain no-conflict insert (`23505` on dest collision).
+        if (cross_partition_move_cb_ == nullptr ||
+            part_st.sql_state() != SqlState::CHECK_VIOLATION) {
+          return part_st;
+        }
+
+        // Delete old base row, old TOAST blobs, and all old inline index keys
+        // in source child `table_`.
+        if (Status blob_st = detail::BufferDeleteRowExternalBlobs(
+                *table_, existing_raw_row, txn_);
+            !blob_st.ok()) {
+          return blob_st;
+        }
+        if (Status del_st = txn_->BufferDelete(conflict_pk_key); !del_st.ok()) {
+          return del_st;
+        }
+        if (epq_conflict_ts.has_value()) {
+          if (Status c_st = txn_->RecordReadCommittedConflictTs(
+                  conflict_pk_key, *epq_conflict_ts);
+              !c_st.ok()) {
+            return c_st;
+          }
+        }
+        stmt_vacated_keys_.insert(conflict_pk_key);
+        stmt_touched_pks_.insert(conflict_pk_key);
+
+        for (const IndexCatalogEntry& idx : table_->indexes) {
+          if (!idx.IsInlineIndex()) {
+            continue;
+          }
+          if (idx.IsGin()) {
+            const CompiledInlineIndex* compiled =
+                FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+            if (compiled == nullptr) {
+              return Status::Error(
+                  SqlState::INTERNAL_ERROR,
+                  "PhysicalInsert DO UPDATE cross-partition move: missing "
+                  "CompiledInlineIndex for GIN index");
+            }
+            auto old_keys_res = EvalGinIndexKeys(*compiled, user_schema_types_,
+                                                 existing_full_row, exec_ctx_,
+                                                 &reusable_idx_chunk);
+            if (!old_keys_res.ok()) {
+              return old_keys_res.status();
+            }
+            for (const std::string& gk : old_keys_res.value()) {
+              std::string old_gk = KeyCodec::EncodeGinIndexKey(
+                  write_sid, idx.index_id, gk, old_pk_vals);
+              if (Status d_st = txn_->BufferDelete(old_gk); !d_st.ok()) {
+                return d_st;
+              }
+              if (epq_conflict_ts.has_value()) {
+                if (Status c_st = txn_->RecordReadCommittedConflictTs(
+                        old_gk, *epq_conflict_ts);
+                    !c_st.ok()) {
+                  return c_st;
+                }
+              }
+              stmt_vacated_keys_.insert(std::move(old_gk));
+            }
+            continue;
+          }
+          auto old_res = eval_inline_idx(idx, existing_full_row, old_pk_vals);
+          if (!old_res.ok()) {
+            return old_res.status();
+          }
+          if (old_res.value().has_value()) {
+            std::string old_k = std::move(old_res.value()->key);
+            if (Status d_st = txn_->BufferDelete(old_k); !d_st.ok()) {
+              return d_st;
+            }
+            if (epq_conflict_ts.has_value()) {
+              if (Status c_st = txn_->RecordReadCommittedConflictTs(
+                      old_k, *epq_conflict_ts);
+                  !c_st.ok()) {
+                return c_st;
+              }
+            }
+            stmt_vacated_keys_.insert(std::move(old_k));
+          }
+        }
+
+        if (fk_enforcer_ != nullptr && has_incoming_fks_) {
+          if (Status fk_st =
+                  fk_enforcer_->RecordParentDelete(table_, existing_full_row);
+              !fk_st.ok()) {
+            return fk_st;
+          }
+        }
+
+        // Route the moved row to its destination child partition (which
+        // increments its own `rows_inserted_` and appends `RETURNING`).
+        return cross_partition_move_cb_(
+            std::span<const Value>(updated_full_row.data(), user_col_count));
       }
 
       std::vector<Value> new_pk_vals;
@@ -1945,6 +2042,253 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
   return SinkResult::NEED_MORE_INPUT;
 }
 
+Status PhysicalInsert::InsertMovedRowNoConflict(
+    std::span<const Value> moved_user_row) {
+  if (table_ == nullptr || txn_ == nullptr || catalog_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalInsert::InsertMovedRowNoConflict called with null context");
+  }
+
+  if (Status st = Catalog::CheckTableSnapshotCompatible(*table_, *txn_);
+      !st.ok()) {
+    return st;
+  }
+  if (Status st = catalog_->CheckTableWriteCompatible(table_->table_id, *txn_);
+      !st.ok()) {
+    return st;
+  }
+
+  const size_t total_cols = table_->columns.size();
+  const size_t user_col_count =
+      table_->has_hidden_rowid ? (total_cols - 1) : total_cols;
+  if (moved_user_row.size() != user_col_count) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "PhysicalInsert::InsertMovedRowNoConflict: user column count mismatch");
+  }
+
+  std::vector<Value> full_row_values(moved_user_row.begin(),
+                                     moved_user_row.end());
+  full_row_values.reserve(total_cols);
+
+  for (size_t c = 0; c < user_col_count; ++c) {
+    const ColumnDef& col_def = table_->columns[c];
+    if (!col_def.nullable && full_row_values[c].IsNull()) {
+      return Status::Error(SqlState::NOT_NULL_VIOLATION,
+                           "null value in column \"" + col_def.name +
+                               "\" of relation \"" + table_->table_name +
+                               "\" violates not-null constraint");
+    }
+  }
+
+  if (Status chk_st = detail::EvaluateCheckConstraints(
+          *table_, check_constraints_, user_schema_types_, full_row_values,
+          exec_ctx_);
+      !chk_st.ok()) {
+    return chk_st;
+  }
+  if (Status part_st = detail::EvaluatePartitionBoundConstraint(
+          *table_, full_row_values, catalog_, txn_);
+      !part_st.ok()) {
+    return part_st;
+  }
+
+  if (table_->has_hidden_rowid) {
+    auto rowid_res = catalog_->AllocateRowId(table_->table_id, txn_);
+    if (!rowid_res.ok()) {
+      return rowid_res.status();
+    }
+    full_row_values.push_back(Value::MakeInt8(rowid_res.value()));
+  }
+
+  std::vector<Value> pk_values;
+  pk_values.reserve(table_->pk_col_indices.size());
+  for (uint32_t pk_idx : table_->pk_col_indices) {
+    pk_values.push_back(full_row_values[pk_idx]);
+  }
+
+  const uint32_t write_sid = table_->effective_storage_id();
+  txn_->RecordStorageTableMapping(write_sid, table_->table_id);
+
+  std::string pk_key = KeyCodec::EncodeTableLogicalKey(write_sid, pk_values);
+
+  auto pending_pk = txn_->GetPendingStatementWriteState(pk_key);
+  if (!pending_pk.ok()) {
+    return pending_pk.status();
+  }
+  if (pending_pk.value() == PendingWriteKind::PUT) {
+    return Status::Error(SqlState::UNIQUE_VIOLATION,
+                         "duplicate key value violates unique constraint \"" +
+                             table_->table_name + "_pkey\"");
+  }
+  if (pending_pk.value() == PendingWriteKind::NONE) {
+    auto existing = txn_->Get(pk_key);
+    if (!existing.ok()) {
+      return existing.status();
+    }
+    if (existing.value().has_value()) {
+      return Status::Error(
+          SqlState::UNIQUE_VIOLATION,
+          "duplicate key value violates unique constraint \"" +
+              table_->table_name + "_pkey\"");
+    }
+  }
+
+  struct StagedIndexPut {
+    std::string key;
+    std::string value;
+  };
+  std::vector<StagedIndexPut> staged_index_puts;
+  staged_index_puts.reserve(table_->indexes.size());
+  std::vector<Value> idx_values;
+  std::vector<bool> idx_is_desc;
+  DataChunk reusable_idx_chunk;
+
+  for (const IndexCatalogEntry& idx : table_->indexes) {
+    if (!idx.IsInlineIndex()) {
+      continue;
+    }
+    if (idx.IsGin()) {
+      const CompiledInlineIndex* compiled =
+          FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+      if (compiled == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "PhysicalInsert::InsertMovedRowNoConflict: missing "
+            "CompiledInlineIndex for GIN index");
+      }
+      auto keys_res = EvalGinIndexKeys(*compiled, user_schema_types_,
+                                       full_row_values, exec_ctx_,
+                                       &reusable_idx_chunk);
+      if (!keys_res.ok()) {
+        return keys_res.status();
+      }
+      for (const std::string& gk : keys_res.value()) {
+        staged_index_puts.push_back(StagedIndexPut{
+            KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk, pk_values),
+            std::string{}});
+      }
+      continue;
+    }
+
+    std::optional<detail::EncodedIndexRecord> rec_opt;
+    if (const CompiledInlineIndex* compiled =
+            FindCompiledInlineIndex(inline_indexes_, idx.index_id);
+        compiled != nullptr && !compiled->IsPlainBtree()) {
+      auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                           user_schema_types_, full_row_values,
+                                           pk_values, exec_ctx_,
+                                           &reusable_idx_chunk);
+      if (!eval_res.ok()) {
+        return eval_res.status();
+      }
+      rec_opt = std::move(eval_res).value();
+    } else {
+      idx_values.clear();
+      idx_is_desc.clear();
+      for (const IndexColumnDef& kc : idx.key_columns) {
+        idx_values.push_back(full_row_values[kc.col_idx]);
+        idx_is_desc.push_back(kc.is_desc);
+      }
+      detail::EncodedIndexRecord plain_rec;
+      if (idx.is_unique) {
+        bool has_null = false;
+        plain_rec.key = KeyCodec::EncodeUniqueIndexKey(
+            write_sid, idx.index_id, idx_values, idx_is_desc, pk_values,
+            &has_null);
+        plain_rec.is_unique_non_null = !has_null;
+        plain_rec.val = KeyCodec::EncodeIndexValue(!has_null, pk_values);
+      } else {
+        plain_rec.key = KeyCodec::EncodeNonUniqueIndexKey(
+            write_sid, idx.index_id, idx_values, idx_is_desc, pk_values);
+        plain_rec.is_unique_non_null = false;
+        plain_rec.val =
+            KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_values);
+      }
+      rec_opt = std::move(plain_rec);
+    }
+
+    if (!rec_opt.has_value()) {
+      continue;
+    }
+
+    if (rec_opt->is_unique_non_null) {
+      auto pending_idx = txn_->GetPendingStatementWriteState(rec_opt->key);
+      if (!pending_idx.ok()) {
+        return pending_idx.status();
+      }
+      if (pending_idx.value() == PendingWriteKind::PUT) {
+        return Status::Error(
+            SqlState::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"" +
+                idx.index_name + "\"");
+      }
+      if (pending_idx.value() == PendingWriteKind::NONE) {
+        auto existing_idx = txn_->Get(rec_opt->key);
+        if (!existing_idx.ok()) {
+          return existing_idx.status();
+        }
+        if (existing_idx.value().has_value()) {
+          return Status::Error(
+              SqlState::UNIQUE_VIOLATION,
+              "duplicate key value violates unique constraint \"" +
+                  idx.index_name + "\"");
+        }
+      }
+    }
+
+    staged_index_puts.push_back(
+        StagedIndexPut{std::move(rec_opt->key), std::move(rec_opt->val)});
+  }
+
+  auto encoded_res = detail::EncodeTableRowWithToastAndStageBlobs(
+      *table_, full_row_values, txn_);
+  if (!encoded_res.ok()) {
+    return encoded_res.status();
+  }
+  std::string encoded_row = std::move(encoded_res).value();
+
+  // Track `pk_key` in `stmt_touched_pks_` so a subsequent row in the same
+  // `INSERT ... ON CONFLICT DO UPDATE` statement colliding with this moved row
+  // raises PostgreSQL's `21000` cardinality violation cleanly.
+  stmt_touched_pks_.insert(pk_key);
+  stmt_vacated_keys_.erase(pk_key);
+
+  if (Status st = txn_->BufferPut(std::move(pk_key), std::move(encoded_row),
+                                  WriteIntent::INSERT);
+      !st.ok()) {
+    return st;
+  }
+  for (StagedIndexPut& idx_put : staged_index_puts) {
+    stmt_vacated_keys_.erase(idx_put.key);
+    if (Status st = txn_->BufferPut(std::move(idx_put.key),
+                                    std::move(idx_put.value),
+                                    WriteIntent::INSERT);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  if (fk_enforcer_ != nullptr && !table_->foreign_keys.empty()) {
+    if (Status st = fk_enforcer_->RecordChildRow(table_, full_row_values);
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  if (returning_state_ != nullptr) {
+    if (Status st = returning_state_->AppendRow(
+            std::span<const Value>(full_row_values.data(), user_col_count));
+        !st.ok()) {
+      return st;
+    }
+  }
+
+  ++rows_inserted_;
+  return Status::Ok();
+}
+
 Status PhysicalInsert::Finalize() {
   if (table_ != nullptr && txn_ != nullptr && catalog_ != nullptr) {
     if (Status st =
@@ -1958,7 +2302,7 @@ Status PhysicalInsert::Finalize() {
       return st;
     }
   }
-  if (returning_state_ != nullptr) {
+  if (returning_state_ != nullptr && !defer_returning_finalize_) {
     if (Status st = returning_state_->MarkFinalized(rows_inserted_); !st.ok()) {
       return st;
     }

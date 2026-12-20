@@ -468,7 +468,8 @@ Result<SourceResult> PhysicalIndexScan::GetData(DataChunk* chunk) {
   }
 
   for (uint32_t col_idx : projected_col_indices_) {
-    if (col_idx >= table_->columns.size()) {
+    if (col_idx != kPartitionTableIdColIdx &&
+        col_idx >= table_->columns.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "PhysicalIndexScan: projected column index out of bounds");

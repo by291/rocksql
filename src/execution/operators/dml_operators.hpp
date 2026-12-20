@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -182,6 +183,29 @@ class PhysicalInsert final : public PhysicalSink {
     return rows_inserted_;
   }
 
+  // When owned by `PhysicalPartitionInsert` or `PhysicalPartitionUpdate`, the
+  // parent sink calls `returning_state_->MarkFinalized(total_rows)` once across
+  // all children rather than each child finalizing early.
+  void SetDeferReturningFinalize(bool defer) noexcept {
+    defer_returning_finalize_ = defer;
+  }
+
+  // Callback invoked when `ON CONFLICT DO UPDATE` modifies a partition key
+  // column so the updated row leaves this child partition's bound.
+  using CrossPartitionMoveCallback =
+      std::function<Status(std::span<const Value> updated_user_row)>;
+  void SetCrossPartitionMoveCallback(CrossPartitionMoveCallback cb) noexcept {
+    cross_partition_move_cb_ = std::move(cb);
+  }
+
+  // Plain insert of an already-evaluated user-width row arriving from a
+  // cross-partition `ON CONFLICT DO UPDATE` or `UPDATE` row movement:
+  // raises `23505` on destination PK/unique collision (never re-triggering
+  // `ON CONFLICT`), re-toasts fresh under this child's `storage_id` and
+  // `col_id`s, and records `new_pk_key` in `stmt_touched_pks_` for `21000`.
+  [[nodiscard]] Status InsertMovedRowNoConflict(
+      std::span<const Value> moved_user_row);
+
  private:
   [[nodiscard]] Result<bool> KeyExistsForInsertCheck(
       const std::string& logical_key);
@@ -213,6 +237,8 @@ class PhysicalInsert final : public PhysicalSink {
 
   bool has_incoming_fks_ = false;
   std::unique_ptr<FkEnforcer> fk_enforcer_;
+  bool defer_returning_finalize_ = false;
+  CrossPartitionMoveCallback cross_partition_move_cb_;
 
   uint64_t rows_inserted_ = 0;
 };
@@ -261,6 +287,10 @@ class PhysicalUpdate final : public PhysicalSink {
   [[nodiscard]] uint64_t rows_updated() const noexcept { return rows_updated_; }
   [[nodiscard]] uint64_t RowsAffected() const noexcept override {
     return rows_updated_;
+  }
+
+  void SetDeferReturningFinalize(bool defer) noexcept {
+    defer_returning_finalize_ = defer;
   }
 
  private:
@@ -342,6 +372,7 @@ class PhysicalUpdate final : public PhysicalSink {
   bool modifies_outgoing_fk_ = false;
   bool has_incoming_fks_ = false;
   std::unique_ptr<FkEnforcer> fk_enforcer_;
+  bool defer_returning_finalize_ = false;
   uint64_t rows_updated_ = 0;
 };
 
@@ -374,6 +405,10 @@ class PhysicalDelete final : public PhysicalSink {
     return rows_deleted_;
   }
 
+  void SetDeferReturningFinalize(bool defer) noexcept {
+    defer_returning_finalize_ = defer;
+  }
+
  private:
   std::shared_ptr<const TableCatalogEntry> table_;
   Transaction* txn_ = nullptr;
@@ -402,6 +437,7 @@ class PhysicalDelete final : public PhysicalSink {
   std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
   bool has_incoming_fks_ = false;
   std::unique_ptr<FkEnforcer> fk_enforcer_;
+  bool defer_returning_finalize_ = false;
   uint64_t rows_deleted_ = 0;
 };
 

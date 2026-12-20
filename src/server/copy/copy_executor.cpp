@@ -38,6 +38,7 @@
 #include "execution/exec_context.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/operators/dml_operators.hpp"
+#include "execution/operators/partition_dml.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "parser/ast.hpp"
@@ -198,7 +199,7 @@ struct CopyInSession::Impl {
   // Compiled `COPY ... WHERE` filter expression (optional).
   std::unique_ptr<PhysicalExpr> where_expr;
 
-  std::unique_ptr<PhysicalInsert> insert_sink;
+  std::unique_ptr<PhysicalSink> insert_sink;
   std::unique_ptr<CopyRowReader> reader;
 
   DataChunk batch_chunk;
@@ -348,7 +349,7 @@ struct CopyInSession::Impl {
       return st;
     }
 
-    const uint64_t rows_inserted = insert_sink->rows_inserted();
+    const uint64_t rows_inserted = insert_sink->RowsAffected();
     const uint64_t rows_skipped = reader->rows_skipped();
 
     // Release `insert_sink` and `reader` before committing `txn_scope`.
@@ -515,12 +516,6 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
     return fail_open(Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
                                     "cannot copy to non-table relation \"{}\"",
                                     stmt.table_name));
-  }
-  if (rel.table->IsPartitionedParent()) {
-    return fail_open(Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "querying or modifying partitioned parent table directly is not yet "
-        "implemented (Stage 1B)"));
   }
   impl->table = rel.table;
 
@@ -720,12 +715,21 @@ Result<std::unique_ptr<CopyInSession>> CopyInSession::Open(
           : now_usecs;
   impl->exec_ctx.config.stmt_start_pg_usecs = now_usecs;
 
-  impl->insert_sink = std::make_unique<PhysicalInsert>(
-      impl->table, impl->txn_scope.txn(), impl->db->catalog(),
-      /*returning_state=*/nullptr, /*on_conflict=*/std::nullopt,
-      &impl->exec_ctx, std::move(check_constraints),
-      /*fk_cascade_exprs=*/nullptr, /*generated_cols=*/
-      std::vector<CompiledGeneratedCol>{}, std::move(inline_indexes));
+  if (impl->table->IsPartitionedParent()) {
+    impl->insert_sink = std::make_unique<PhysicalPartitionInsert>(
+        impl->table, impl->txn_scope.txn(), impl->db->catalog(),
+        /*returning_state=*/nullptr, /*on_conflict=*/std::nullopt,
+        &impl->exec_ctx, std::move(check_constraints),
+        /*fk_cascade_exprs=*/nullptr, /*generated_cols=*/
+        std::vector<CompiledGeneratedCol>{}, std::move(inline_indexes));
+  } else {
+    impl->insert_sink = std::make_unique<PhysicalInsert>(
+        impl->table, impl->txn_scope.txn(), impl->db->catalog(),
+        /*returning_state=*/nullptr, /*on_conflict=*/std::nullopt,
+        &impl->exec_ctx, std::move(check_constraints),
+        /*fk_cascade_exprs=*/nullptr, /*generated_cols=*/
+        std::vector<CompiledGeneratedCol>{}, std::move(inline_indexes));
+  }
 
   impl->batch_chunk.Initialize(impl->user_col_types, kCopyInsertBatchRows);
   if (impl->where_expr != nullptr) {

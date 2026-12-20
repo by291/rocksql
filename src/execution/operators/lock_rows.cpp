@@ -14,6 +14,8 @@
 #include <utility>
 #include <vector>
 
+#include <ankerl/unordered_dense.h>
+
 #include "catalog/catalog.hpp"
 #include "catalog/partition_directory.hpp"
 #include "catalog/table_row_codec.hpp"
@@ -660,7 +662,7 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
           ? catalog_
           : ((exec_ctx_ != nullptr) ? exec_ctx_->services.catalog : nullptr);
   for (const RowLockPlanTarget& target : targets_) {
-    if (target.table != nullptr) {
+    if (target.table != nullptr && !target.table->IsPartitionedParent()) {
       if (Status st =
               Catalog::CheckTableSnapshotCompatible(*target.table, *txn_);
           !st.ok()) {
@@ -675,6 +677,12 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
       }
     }
   }
+
+  // Per-call cache of validated concrete child partition tables when locking
+  // rows through a partitioned parent (`target.table->IsPartitionedParent()`).
+  ankerl::unordered_dense::map<uint32_t,
+                               std::shared_ptr<const TableCatalogEntry>>
+      validated_children;
 
   output->Reset();
 
@@ -736,6 +744,53 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
             "PhysicalLockRows::Execute encountered null target table");
       }
 
+      const TableCatalogEntry* lock_table = target.table.get();
+      if (target.table->IsPartitionedParent()) {
+        if (target.partition_id_col_slot == UINT32_MAX ||
+            target.partition_id_col_slot >= input.column_count()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalLockRows::Execute: missing partition_id_col_slot for "
+              "partitioned parent");
+        }
+        const Value tid_val =
+            input.data(target.partition_id_col_slot).GetValue(r);
+        if (tid_val.IsNull()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "PhysicalLockRows::Execute: null partition table_id");
+        }
+        const uint32_t child_tid = static_cast<uint32_t>(tid_val.GetInt4());
+        auto vit = validated_children.find(child_tid);
+        if (vit == validated_children.end()) {
+          if (eff_catalog == nullptr) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "PhysicalLockRows::Execute: null catalog resolving partition");
+          }
+          auto c_res = eff_catalog->GetTableById(child_tid);
+          if (!c_res.ok() || c_res.value() == nullptr) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "PhysicalLockRows::Execute: unknown child partition table_id");
+          }
+          const std::shared_ptr<const TableCatalogEntry>& child_tbl =
+              c_res.value();
+          if (Status st =
+                  Catalog::CheckTableSnapshotCompatible(*child_tbl, *txn_);
+              !st.ok()) {
+            return st;
+          }
+          if (Status st =
+                  eff_catalog->CheckTableWriteCompatible(child_tid, *txn_);
+              !st.ok()) {
+            return st;
+          }
+          vit = validated_children.emplace(child_tid, child_tbl).first;
+        }
+        lock_table = vit->second.get();
+      }
+
       pk_vals.clear();
       pk_vals.reserve(target.pk_col_positions.size());
       for (uint32_t pk_pos : target.pk_col_positions) {
@@ -747,8 +802,8 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
         pk_vals.push_back(input.data(pk_pos).GetValue(r));
       }
 
-      const uint32_t sid = target.table->effective_storage_id();
-      txn_->RecordStorageTableMapping(sid, target.table->table_id);
+      const uint32_t sid = lock_table->effective_storage_id();
+      txn_->RecordStorageTableMapping(sid, lock_table->table_id);
       const std::string logical_key =
           KeyCodec::EncodeTableLogicalKey(sid, pk_vals);
 
@@ -756,7 +811,7 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
                                ? std::chrono::steady_clock::now()
                                : std::chrono::steady_clock::time_point{};
       auto lock_res =
-          txn_->AcquireRowLock(logical_key, target.table->table_id, target.mode,
+          txn_->AcquireRowLock(logical_key, lock_table->table_id, target.mode,
                                target.wait_policy, activity, lock_timeout_ms);
       if (record_lock_wait) {
         call_lock_wait_ms += std::chrono::duration<double, std::milli>(
@@ -774,7 +829,7 @@ Result<OperatorResult> PhysicalLockRows::Execute(const DataChunk& input,
       }
 
       auto epq_res = detail::CheckPostLockRow(
-          *target.table, epq_full_schema_types_, epq_all_col_indices_,
+          *lock_table, epq_full_schema_types_, epq_all_col_indices_,
           logical_key, single_base_table_epq_, epq_filter_predicate_.get(),
           txn_, exec_ctx_);
       if (!epq_res.ok()) {

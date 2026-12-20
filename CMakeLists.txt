@@ -464,6 +464,7 @@ add_library(rocksql_execution STATIC
   src/execution/operators/window.cpp
   src/execution/operators/cte.cpp
   src/execution/operators/partition_append.cpp
+  src/execution/operators/partition_dml.cpp
   src/execution/operators/union_table_func.cpp
   src/execution/stats/spatial_stats_collector.cpp
   src/execution/stats/stats_analyzer.cpp

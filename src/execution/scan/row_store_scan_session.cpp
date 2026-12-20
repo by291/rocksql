@@ -303,7 +303,8 @@ Status RowStoreScanSession::Open(const TableScanRequest& req) {
   }
 
   for (uint32_t col_idx : req.projected_col_indices) {
-    if (col_idx >= req.table->columns.size()) {
+    if (col_idx != kPartitionTableIdColIdx &&
+        col_idx >= req.table->columns.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "RowStoreScanSession: projected column index out of bounds");

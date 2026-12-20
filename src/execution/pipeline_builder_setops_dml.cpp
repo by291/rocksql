@@ -21,6 +21,7 @@
 
 #include "execution/operators/cte_subquery_operators.hpp"
 #include "execution/operators/dml_operators.hpp"
+#include "execution/operators/partition_dml.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/window_setop_operators.hpp"
 #include "execution/tuple_utils.hpp"
@@ -68,10 +69,18 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
       inline_idxs.push_back(idx.Clone());
     }
 
-    auto s = std::make_unique<PhysicalInsert>(
-        ins.table, ctx.txn, effective_catalog, ret_state, std::move(oc),
-        ctx.exec_ctx, std::move(checks), ins.fk_cascade_exprs,
-        std::move(gen_cols), std::move(inline_idxs));
+    std::unique_ptr<PhysicalSink> s;
+    if (ins.table != nullptr && ins.table->IsPartitionedParent()) {
+      s = std::make_unique<PhysicalPartitionInsert>(
+          ins.table, ctx.txn, effective_catalog, ret_state, std::move(oc),
+          ctx.exec_ctx, std::move(checks), ins.fk_cascade_exprs,
+          std::move(gen_cols), std::move(inline_idxs));
+    } else {
+      s = std::make_unique<PhysicalInsert>(
+          ins.table, ctx.txn, effective_catalog, ret_state, std::move(oc),
+          ctx.exec_ctx, std::move(checks), ins.fk_cascade_exprs,
+          std::move(gen_cols), std::move(inline_idxs));
+    }
     if (!with_returning) {
       res.insert_sink = s.get();
     }
@@ -124,12 +133,22 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
     for (const CompiledInlineIndex& idx : del.inline_indexes) {
       inline_idxs.push_back(idx.Clone());
     }
-    auto s = std::make_unique<PhysicalDelete>(
-        del.table, ctx.txn,
-        del.where_predicate ? del.where_predicate->Clone() : nullptr,
-        ctx.exec_ctx, ret_state, del.has_from_clause, del.target_col_slots,
-        del.extra_returning_col_slots, effective_catalog, del.fk_cascade_exprs,
-        std::move(inline_idxs));
+    std::unique_ptr<PhysicalSink> s;
+    if (del.table != nullptr && del.table->IsPartitionedParent()) {
+      s = std::make_unique<PhysicalPartitionDelete>(
+          del.table, del.partition_id_col_slot, ctx.txn,
+          del.where_predicate ? del.where_predicate->Clone() : nullptr,
+          ctx.exec_ctx, ret_state, del.has_from_clause, del.target_col_slots,
+          del.extra_returning_col_slots, effective_catalog,
+          del.fk_cascade_exprs, std::move(inline_idxs));
+    } else {
+      s = std::make_unique<PhysicalDelete>(
+          del.table, ctx.txn,
+          del.where_predicate ? del.where_predicate->Clone() : nullptr,
+          ctx.exec_ctx, ret_state, del.has_from_clause, del.target_col_slots,
+          del.extra_returning_col_slots, effective_catalog,
+          del.fk_cascade_exprs, std::move(inline_idxs));
+    }
     if (!with_returning) {
       res.delete_sink = s.get();
     }
