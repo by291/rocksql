@@ -543,6 +543,7 @@ add_library(rocksql_frontend STATIC
   src/optimizer/rewrites/in_list_rewrite.cpp
   src/optimizer/rewrites/outer_join_simplify.cpp
   src/optimizer/rewrites/param_substitution.cpp
+  src/optimizer/rewrites/partition_pruning.cpp
   src/optimizer/rewrites/partitioned_topn.cpp
   src/optimizer/rewrites/predicate_pushdown.cpp
   src/optimizer/rewrites/runtime_filter_pushdown.cpp
@@ -790,6 +791,7 @@ if(BUILD_TESTING)
     tests/unit/json_table_plan_test.cpp
     tests/unit/partition_parser_test.cpp
     tests/unit/partition_binder_test.cpp
+    tests/unit/partition_pruning_test.cpp
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE

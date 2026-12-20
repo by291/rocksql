@@ -918,6 +918,9 @@ struct ColumnPruner {
           for (const ColumnBinding& pk_b : lt.pk_col_bindings) {
             child_needed.insert(pk_b);
           }
+          if (lt.partition_id_binding.has_value()) {
+            child_needed.insert(*lt.partition_id_binding);
+          }
         }
 
         PruneSubtree(lr.children[0].get(), child_needed,
@@ -976,7 +979,11 @@ struct ColumnPruner {
           // the full row fresh from RocksDB in `CheckPostLockRow`).
           const auto& del = static_cast<const LogicalDelete&>(*node);
           if (!catalog || del.table == nullptr ||
-              del.table_index == ColumnBinding::kInvalidTableIndex) {
+              del.table_index == ColumnBinding::kInvalidTableIndex ||
+              del.table->IsPartitionedParent()) {
+            // For a partitioned parent, concrete children may carry child-local
+            // inline indexes or child-local incoming FKs (from `ATTACH`), so
+            // preserve all target columns alongside `partition_id_binding`.
             PruneSubtree(del.children[0].get(), {}, /*preserve_all=*/true);
             return;
           }
@@ -1046,6 +1053,14 @@ struct ColumnPruner {
           const auto& upd = static_cast<const LogicalUpdate&>(*node);
           for (const BoundUpdateAssignment& assign : upd.assignments) {
             CollectReferencedBindings(assign.value.get(), &child_needed);
+          }
+          if (upd.partition_id_binding.has_value()) {
+            child_needed.insert(*upd.partition_id_binding);
+          }
+        } else if (node->kind == LogicalPlanKind::DELETE) {
+          const auto& del = static_cast<const LogicalDelete&>(*node);
+          if (del.partition_id_binding.has_value()) {
+            child_needed.insert(*del.partition_id_binding);
           }
         }
 

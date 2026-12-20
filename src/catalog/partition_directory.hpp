@@ -163,6 +163,18 @@ class PartitionDirectory {
     return all_child_ids_;
   }
 
+  // O(1) lookup for a non-NULL canonical `KeyCodec::EncodeValueAsc`-encoded
+  // `LIST` key; returns the matching non-default child `table_id` or `0` if
+  // absent.
+  [[nodiscard]] uint32_t LookupListKey(
+      std::string_view encoded_asc_key) const noexcept {
+    if (const auto it = list_value_map_.find(encoded_asc_key);
+        it != list_value_map_.end()) {
+      return it->second;
+    }
+    return 0;
+  }
+
  private:
   struct TransparentStringHash {
     using is_transparent = void;

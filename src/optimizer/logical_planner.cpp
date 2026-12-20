@@ -1784,6 +1784,7 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildLockRowsSelectPlan(
         std::move(pk_bindings),
         rt.mode,
         rt.wait_policy,
+        std::nullopt,
     });
   }
 

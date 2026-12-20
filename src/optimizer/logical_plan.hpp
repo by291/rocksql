@@ -130,6 +130,25 @@ struct LogicalPlanNode {
   }
 };
 
+// Compile-time static partition pruning summary attached to a `LogicalGet`
+// targeting a partitioned parent (`table->IsPartitionedParent()`).
+struct LogicalPartitionPruningInfo {
+  bool static_pruning_applied = false;
+  // Ordered surviving child `table_id`s after static compile-time pruning
+  // (ascending bound order for `RANGE`, directory order for `LIST`/`HASH`,
+  // with `DEFAULT` placed last if surviving).
+  std::vector<uint32_t> surviving_child_ids;
+  // Total attached child partition count before static pruning (for EXPLAIN).
+  uint32_t total_partition_count = 0;
+  // Parameterized (`$1..$n`) conjuncts on partition key columns extracted for
+  // init-time dynamic pruning in `PhysicalPartitionAppendNode`.
+  std::vector<std::unique_ptr<BoundExpr>> dynamic_prune_predicates;
+
+  [[nodiscard]] bool all_children_pruned() const noexcept {
+    return static_pruning_applied && surviving_child_ids.empty();
+  }
+};
+
 // Sequential table scan source. `projected_col_indices` holds sorted 0-based
 // column indices into `table->columns`; `schema` and `bindings` match those
 // columns in order (`bindings[i] = {table_index, projected_col_indices[i]}`).
@@ -141,6 +160,9 @@ struct LogicalGet : LogicalPlanNode {
   // `table_index`. Intentionally NOT visited by `ForEachLogicalNodeExpr` or
   // `PruneColumnsInPlan` (not evaluated at scan runtime).
   std::vector<BoundCheckConstraint> check_constraints;
+  // Optimizer-only metadata populated by `PrunePartitionsInPlan` when
+  // `table->IsPartitionedParent()` is true.
+  std::optional<LogicalPartitionPruningInfo> partition_pruning;
 
   LogicalGet(std::shared_ptr<const TableCatalogEntry> tbl,
              std::vector<uint32_t> col_indices,
@@ -748,6 +770,9 @@ struct LogicalRowLockTarget {
   std::vector<ColumnBinding> pk_col_bindings;
   RowLockMode mode = RowLockMode::EXCLUSIVE;
   LockWaitPolicy wait_policy = LockWaitPolicy::BLOCK;
+  // Synthetic `{table_index, kPartitionTableIdColIdx}` binding when
+  // `table->IsPartitionedParent()`.
+  std::optional<ColumnBinding> partition_id_binding;
 };
 
 // Row-level locking operator (`SELECT ... FOR UPDATE / FOR SHARE`) placed
@@ -863,6 +888,9 @@ struct LogicalUpdate : LogicalPlanNode {
   std::vector<BoundGeneratedCol> generated_cols;
   std::vector<BoundInlineIndex> inline_indexes;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
+  // Synthetic `{table_index, kPartitionTableIdColIdx}` binding when
+  // `table->IsPartitionedParent()`.
+  std::optional<ColumnBinding> partition_id_binding;
 
   LogicalUpdate(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::vector<BoundUpdateAssignment> assigns,
@@ -922,6 +950,9 @@ struct LogicalDelete : LogicalPlanNode {
   bool has_from_clause = false;
   std::vector<BoundInlineIndex> inline_indexes;
   std::shared_ptr<const FkCascadeExprMap> fk_cascade_exprs;
+  // Synthetic `{table_index, kPartitionTableIdColIdx}` binding when
+  // `table->IsPartitionedParent()`.
+  std::optional<ColumnBinding> partition_id_binding;
 
   LogicalDelete(std::shared_ptr<const TableCatalogEntry> tbl,
                 std::unique_ptr<LogicalPlanNode> child,

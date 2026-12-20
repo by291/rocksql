@@ -25,11 +25,13 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/index_am.hpp"
+#include "catalog/partition_directory.hpp"
 #include "function/graph_query_provider.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "optimizer/physical/physical_lowering_helpers.hpp"
+#include "storage/key_codec.hpp"
 
 namespace rocksql {
 namespace {
@@ -448,12 +450,236 @@ WrapPhysicalDmlReturning(std::unique_ptr<PhysicalPlanNode> dml_node,
   return proj;
 }
 
+// Resolves a partitioned parent table to its unique matching concrete child
+// partition when every partition key column is equality-bound to a non-param
+// `BoundConstantExpr` (or `IS NULL`) in `where_expr`. Returns `nullptr` if any
+// partition key depends on an unbound `BoundParamExpr`, is unconstrained, or
+// routes to no partition (so generic cached plans are never poisoned with one
+// child and unroutable queries fall back cleanly to empty `PhysicalValues`).
+[[nodiscard]] std::shared_ptr<const TableCatalogEntry>
+ResolveSinglePointPartitionChildFromWhere(const TableCatalogEntry& parent,
+                                          uint64_t table_index,
+                                          const BoundExpr* where_expr,
+                                          const CatalogView& catalog) {
+  if (!parent.IsPartitionedParent() || !parent.partition_spec.has_value() ||
+      !catalog || where_expr == nullptr) {
+    return nullptr;
+  }
+  auto dir = catalog.GetPartitionDirectory(parent.table_id);
+  if (dir == nullptr || dir->PartitionCount() == 0) {
+    return nullptr;
+  }
+
+  const PartitionSpec& spec = *parent.partition_spec;
+  const size_t arity = spec.key_col_ids.size();
+  std::vector<uint32_t> key_col_indices;
+  key_col_indices.reserve(arity);
+  for (uint32_t cid : spec.key_col_ids) {
+    auto idx = parent.FindColumnIndexById(cid);
+    if (!idx.has_value()) {
+      return nullptr;
+    }
+    key_col_indices.push_back(*idx);
+  }
+
+  std::vector<const BoundExpr*> conjuncts;
+  std::function<void(const BoundExpr*)> flatten = [&](const BoundExpr* e) {
+    if (e == nullptr) {
+      return;
+    }
+    if (e->kind == BoundExprKind::BOOL) {
+      const auto& b = static_cast<const BoundBoolExpr&>(*e);
+      if (b.op == BoolOp::AND) {
+        for (const auto& a : b.args) {
+          flatten(a.get());
+        }
+        return;
+      }
+    }
+    conjuncts.push_back(e);
+  };
+  flatten(where_expr);
+
+  std::vector<bool> bound_key(arity, false);
+  std::vector<std::optional<Value>> key_vals(arity);
+
+  for (const BoundExpr* c : conjuncts) {
+    if (c == nullptr) {
+      continue;
+    }
+    if (c->kind == BoundExprKind::NULL_TEST) {
+      const auto& nt = static_cast<const BoundNullTestExpr&>(*c);
+      if (nt.op == NullTestOp::IS_NULL && nt.arg != nullptr &&
+          nt.arg->kind == BoundExprKind::COLUMN_REF) {
+        const auto& ref = static_cast<const BoundColumnRefExpr&>(*nt.arg);
+        if (ref.binding.table_index == table_index) {
+          for (size_t k = 0; k < arity; ++k) {
+            if (ref.binding.column_index == key_col_indices[k]) {
+              bound_key[k] = true;
+              key_vals[k] = std::nullopt;
+              break;
+            }
+          }
+        }
+      }
+      continue;
+    }
+    if (c->kind != BoundExprKind::BINARY) {
+      continue;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*c);
+    if (bin.op != BinaryOp::EQ && bin.op != BinaryOp::IS_NOT_DISTINCT_FROM) {
+      continue;
+    }
+    const BoundColumnRefExpr* ref = nullptr;
+    const BoundExpr* rhs = nullptr;
+    if (bin.left != nullptr && bin.left->kind == BoundExprKind::COLUMN_REF) {
+      ref = static_cast<const BoundColumnRefExpr*>(bin.left.get());
+      rhs = bin.right.get();
+    } else if (bin.right != nullptr &&
+               bin.right->kind == BoundExprKind::COLUMN_REF) {
+      ref = static_cast<const BoundColumnRefExpr*>(bin.right.get());
+      rhs = bin.left.get();
+    }
+    if (ref == nullptr || ref->binding.table_index != table_index ||
+        rhs == nullptr || rhs->kind != BoundExprKind::CONSTANT) {
+      continue;
+    }
+    for (size_t k = 0; k < arity; ++k) {
+      if (ref->binding.column_index == key_col_indices[k]) {
+        const Value& raw = static_cast<const BoundConstantExpr&>(*rhs).value;
+        if (raw.IsNull()) {
+          if (bin.op == BinaryOp::IS_NOT_DISTINCT_FROM) {
+            bound_key[k] = true;
+            key_vals[k] = std::nullopt;
+          }
+          break;
+        }
+        const LogicalType& target_t = parent.columns[key_col_indices[k]].type;
+        if (raw.Type() == target_t) {
+          bound_key[k] = true;
+          key_vals[k] = raw;
+        } else if (auto cast_r = raw.CastTo(target_t); cast_r.ok()) {
+          bound_key[k] = true;
+          key_vals[k] = std::move(cast_r).value();
+        }
+        break;
+      }
+    }
+  }
+
+  for (size_t k = 0; k < arity; ++k) {
+    if (!bound_key[k]) {
+      return nullptr;
+    }
+  }
+
+  std::vector<std::string> enc_bufs(arity);
+  std::vector<std::optional<std::string_view>> enc_views(arity);
+  for (size_t k = 0; k < arity; ++k) {
+    if (key_vals[k].has_value() && !key_vals[k]->IsNull()) {
+      KeyCodec::EncodeValueAsc(*key_vals[k], &enc_bufs[k]);
+      enc_views[k] = enc_bufs[k];
+    }
+  }
+
+  const uint32_t child_tid = dir->RouteRow(enc_views);
+  if (child_tid == 0) {
+    return nullptr;
+  }
+  auto child_res = catalog.GetTableById(child_tid);
+  if (!child_res.ok() || child_res.value() == nullptr) {
+    return nullptr;
+  }
+  return child_res.value();
+}
+
+// Returns true iff `child` carries extra child-local constraints, FKs, or
+// expression/partial/GIN inline indexes not represented in `parent`'s bound
+// DML lists — in which case DML `PointPlanner` falls back cleanly to the
+// partition-aware DML sink that compiles child-local artifacts explicitly.
+[[nodiscard]] bool ChildHasExtraUncompiledDmlArtifacts(
+    const TableCatalogEntry& parent, const TableCatalogEntry& child) noexcept {
+  if (child.check_constraints.size() != parent.check_constraints.size() ||
+      child.foreign_keys.size() != parent.foreign_keys.size()) {
+    return true;
+  }
+  for (const IndexCatalogEntry& idx : child.indexes) {
+    if (!idx.IsInlineIndex()) {
+      continue;
+    }
+    if (idx.IsGin() || idx.HasPredicate()) {
+      return true;
+    }
+    for (const IndexColumnDef& kc : idx.key_columns) {
+      if (kc.is_expression) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 [[nodiscard]] Result<std::unique_ptr<PhysicalPlanNode>>
 BuildPointInsertPhysicalPlan(const BoundInsert& ins,
                              const OptimizerContext& opt_ctx) {
   if (!ins.ctes.empty() || ins.source_query != nullptr ||
       ins.on_conflict.has_value() || ins.table == nullptr) {
     return std::unique_ptr<PhysicalPlanNode>{nullptr};
+  }
+
+  // For a partitioned parent, route a single-row literal `INSERT` directly to
+  // its concrete child partition iff every partition key expression is a
+  // constant `BoundConstantExpr`, no `GENERATED STORED` column is part of the
+  // partition key, and the child has no extra uncompiled child-local
+  // constraints or expression/partial/GIN indexes.
+  std::shared_ptr<const TableCatalogEntry> target_table = ins.table;
+  if (ins.table->IsPartitionedParent()) {
+    if (ins.rows.size() != 1 || !ins.table->partition_spec.has_value() ||
+        !opt_ctx.catalog) {
+      return std::unique_ptr<PhysicalPlanNode>{nullptr};
+    }
+    auto dir = opt_ctx.catalog.GetPartitionDirectory(ins.table->table_id);
+    if (dir == nullptr || dir->PartitionCount() == 0) {
+      return std::unique_ptr<PhysicalPlanNode>{nullptr};
+    }
+    const PartitionSpec& spec = *ins.table->partition_spec;
+    const size_t arity = spec.key_col_ids.size();
+    std::vector<std::string> enc_bufs(arity);
+    std::vector<std::optional<std::string_view>> enc_views(arity);
+    for (size_t k = 0; k < arity; ++k) {
+      auto col_idx = ins.table->FindColumnIndexById(spec.key_col_ids[k]);
+      if (!col_idx.has_value() || *col_idx >= ins.rows[0].size() ||
+          ins.table->columns[*col_idx].IsGenerated()) {
+        return std::unique_ptr<PhysicalPlanNode>{nullptr};
+      }
+      const BoundExpr* cell = ins.rows[0][*col_idx].get();
+      if (cell == nullptr || cell->kind != BoundExprKind::CONSTANT) {
+        return std::unique_ptr<PhysicalPlanNode>{nullptr};
+      }
+      const Value& raw = static_cast<const BoundConstantExpr&>(*cell).value;
+      if (!raw.IsNull()) {
+        const LogicalType& target_t = ins.table->columns[*col_idx].type;
+        if (raw.Type() == target_t) {
+          KeyCodec::EncodeValueAsc(raw, &enc_bufs[k]);
+        } else if (auto cast_r = raw.CastTo(target_t); cast_r.ok()) {
+          KeyCodec::EncodeValueAsc(cast_r.value(), &enc_bufs[k]);
+        } else {
+          return std::unique_ptr<PhysicalPlanNode>{nullptr};
+        }
+        enc_views[k] = enc_bufs[k];
+      }
+    }
+    const uint32_t child_tid = dir->RouteRow(enc_views);
+    if (child_tid == 0) {
+      return std::unique_ptr<PhysicalPlanNode>{nullptr};
+    }
+    auto child_res = opt_ctx.catalog.GetTableById(child_tid);
+    if (!child_res.ok() || child_res.value() == nullptr ||
+        ChildHasExtraUncompiledDmlArtifacts(*ins.table, *child_res.value())) {
+      return std::unique_ptr<PhysicalPlanNode>{nullptr};
+    }
+    target_table = child_res.value();
   }
 
   const uint32_t user_cols = UserColumnCount(*ins.table);
@@ -558,14 +784,14 @@ BuildPointInsertPhysicalPlan(const BoundInsert& ins,
 
   const bool has_returning = !ins.returning_list.empty();
   auto insert_node = std::make_unique<PhysicalInsertNode>(
-      ins.table, ins.column_indices, std::move(values_node), has_returning,
-      BuildDmlReturningSchema(*ins.table, has_returning), std::nullopt,
+      target_table, ins.column_indices, std::move(values_node), has_returning,
+      BuildDmlReturningSchema(*target_table, has_returning), std::nullopt,
       std::move(phys_checks), std::move(phys_fk_exprs),
       std::move(phys_gen_cols), std::move(phys_inline_idxs));
   insert_node->estimated_rows = est_rows;
   insert_node->estimated_cost = est_cost;
 
-  return WrapPhysicalDmlReturning(std::move(insert_node), *ins.table,
+  return WrapPhysicalDmlReturning(std::move(insert_node), *target_table,
                                   ins.table_index, ins.returning_list, lctx);
 }
 
@@ -664,8 +890,38 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
     }
   }
 
+  // For a partitioned parent, route directly to the single matching child iff
+  // `SET` does NOT modify any partition key column (nor a generated partition
+  // key), `where_expr` binds all partition keys to constants, and the child
+  // has no extra uncompiled child-local constraints/indexes.
+  std::shared_ptr<const TableCatalogEntry> target_table = upd.table;
+  if (upd.table->IsPartitionedParent()) {
+    if (!upd.table->partition_spec.has_value()) {
+      return std::unique_ptr<PhysicalPlanNode>{nullptr};
+    }
+    const PartitionSpec& spec = *upd.table->partition_spec;
+    for (uint32_t kcid : spec.key_col_ids) {
+      auto kidx = upd.table->FindColumnIndexById(kcid);
+      if (!kidx.has_value() || upd.table->columns[*kidx].IsGenerated()) {
+        return std::unique_ptr<PhysicalPlanNode>{nullptr};
+      }
+      for (const BoundUpdateAssignment& a : upd.assignments) {
+        if (a.col_idx == *kidx) {
+          return std::unique_ptr<PhysicalPlanNode>{nullptr};
+        }
+      }
+    }
+    auto child = ResolveSinglePointPartitionChildFromWhere(
+        *upd.table, upd.table_index, upd.where_expr.get(), opt_ctx.catalog);
+    if (child == nullptr ||
+        ChildHasExtraUncompiledDmlArtifacts(*upd.table, *child)) {
+      return std::unique_ptr<PhysicalPlanNode>{nullptr};
+    }
+    target_table = std::move(child);
+  }
+
   auto match_opt =
-      MatchUniquePointKey(*upd.table, upd.table_index, upd.where_expr.get(),
+      MatchUniquePointKey(*target_table, upd.table_index, upd.where_expr.get(),
                           opt_ctx.snapshot_read_ts);
   if (!match_opt.has_value()) {
     return std::unique_ptr<PhysicalPlanNode>{nullptr};
@@ -674,7 +930,7 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
   LowerContext lctx;
   lctx.opt_ctx = opt_ctx;
 
-  const size_t total_cols = upd.table->columns.size();
+  const size_t total_cols = target_table->columns.size();
   SlotMap full_slots;
   full_slots.reserve(total_cols);
   for (uint32_t c = 0; c < static_cast<uint32_t>(total_cols); ++c) {
@@ -682,7 +938,7 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
   }
 
   auto scan_res =
-      BuildPointDmlScanChild(upd.table, *match_opt, full_slots, lctx);
+      BuildPointDmlScanChild(target_table, *match_opt, full_slots, lctx);
   if (!scan_res.ok()) {
     return scan_res.status();
   }
@@ -749,9 +1005,9 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
   const double child_cost = child->estimated_cost;
   const bool has_returning = !upd.returning_list.empty();
   auto update_node = std::make_unique<PhysicalUpdateNode>(
-      upd.table, std::move(assigns_res).value(), std::move(child),
+      target_table, std::move(assigns_res).value(), std::move(child),
       std::move(epq_where_res).value(), has_returning,
-      BuildDmlReturningSchema(*upd.table, has_returning),
+      BuildDmlReturningSchema(*target_table, has_returning),
       /*from_clause_flag=*/false, /*target_slots=*/std::vector<uint32_t>{},
       /*extra_ret_slots=*/std::vector<uint32_t>{}, std::move(phys_checks),
       std::move(phys_fk_exprs), std::move(phys_gen_cols),
@@ -760,7 +1016,7 @@ BuildPointUpdatePhysicalPlan(const BoundUpdate& upd,
   update_node->estimated_rows = 1.0;
   update_node->estimated_cost = child_cost;
 
-  return WrapPhysicalDmlReturning(std::move(update_node), *upd.table,
+  return WrapPhysicalDmlReturning(std::move(update_node), *target_table,
                                   upd.table_index, upd.returning_list, lctx);
 }
 
@@ -782,8 +1038,19 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
     }
   }
 
+  std::shared_ptr<const TableCatalogEntry> target_table = del.table;
+  if (del.table->IsPartitionedParent()) {
+    auto child = ResolveSinglePointPartitionChildFromWhere(
+        *del.table, del.table_index, del.where_expr.get(), opt_ctx.catalog);
+    if (child == nullptr ||
+        ChildHasExtraUncompiledDmlArtifacts(*del.table, *child)) {
+      return std::unique_ptr<PhysicalPlanNode>{nullptr};
+    }
+    target_table = std::move(child);
+  }
+
   auto match_opt =
-      MatchUniquePointKey(*del.table, del.table_index, del.where_expr.get(),
+      MatchUniquePointKey(*target_table, del.table_index, del.where_expr.get(),
                           opt_ctx.snapshot_read_ts);
   if (!match_opt.has_value()) {
     return std::unique_ptr<PhysicalPlanNode>{nullptr};
@@ -792,7 +1059,7 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
   LowerContext lctx;
   lctx.opt_ctx = opt_ctx;
 
-  const size_t total_cols = del.table->columns.size();
+  const size_t total_cols = target_table->columns.size();
   SlotMap full_slots;
   std::vector<uint32_t> target_col_slots;
   full_slots.reserve(total_cols);
@@ -803,7 +1070,7 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
   }
 
   auto scan_res =
-      BuildPointDmlScanChild(del.table, *match_opt, full_slots, lctx);
+      BuildPointDmlScanChild(target_table, *match_opt, full_slots, lctx);
   if (!scan_res.ok()) {
     return scan_res.status();
   }
@@ -845,15 +1112,15 @@ BuildPointDeletePhysicalPlan(const BoundDelete& del,
   const double child_cost = child->estimated_cost;
   const bool has_returning = !del.returning_list.empty();
   auto delete_node = std::make_unique<PhysicalDeleteNode>(
-      del.table, std::move(child), std::move(epq_where_res).value(),
-      has_returning, BuildDmlReturningSchema(*del.table, has_returning),
+      target_table, std::move(child), std::move(epq_where_res).value(),
+      has_returning, BuildDmlReturningSchema(*target_table, has_returning),
       /*from_clause_flag=*/false, std::move(target_col_slots),
       /*extra_ret_slots=*/std::vector<uint32_t>{}, std::move(phys_fk_exprs),
       std::move(phys_inline_idxs));
   delete_node->estimated_rows = 1.0;
   delete_node->estimated_cost = child_cost;
 
-  return WrapPhysicalDmlReturning(std::move(delete_node), *del.table,
+  return WrapPhysicalDmlReturning(std::move(delete_node), *target_table,
                                   del.table_index, del.returning_list, lctx);
 }
 
@@ -883,6 +1150,21 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
     return std::unique_ptr<PointPlan>{nullptr};
   }
 
+  // For a partitioned parent `SELECT`, resolve the unique concrete child
+  // partition strictly from non-param `BoundConstantExpr` partition key
+  // equalities so generic cached plans with `$1` partition keys never pin a
+  // single child, while literal or custom-substituted point lookups stay on
+  // the sub-millisecond `PointPlan` fast path!
+  std::shared_ptr<const TableCatalogEntry> target_table = base_ref.table;
+  if (base_ref.table->IsPartitionedParent()) {
+    target_table = ResolveSinglePointPartitionChildFromWhere(
+        *base_ref.table, base_ref.table_index, sel.where_expr.get(),
+        opt_ctx.catalog);
+    if (target_table == nullptr) {
+      return std::unique_ptr<PointPlan>{nullptr};
+    }
+  }
+
   // Reject any expression containing subqueries, outer refs, aggregates, or
   // windows across WHERE, SELECT, LIMIT, and OFFSET.
   if (HasDisallowedPointExpr(sel.where_expr.get()) ||
@@ -909,7 +1191,7 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
   // Collect all base-table column indices referenced by `select_list` up front
   // so `MatchUniquePointKey` can prefer covering unique secondary indexes.
   bool has_non_standard_bm25 = false;
-  for (const IndexCatalogEntry& idx : base_ref.table->indexes) {
+  for (const IndexCatalogEntry& idx : target_table->indexes) {
     const Bm25IndexSpec* bm25 = idx.SpecAs<Bm25IndexSpec>();
     if (bm25 != nullptr && idx.created_commit_ts <= opt_ctx.snapshot_read_ts &&
         bm25->tokenizer != TextTokenizerKind::STANDARD) {
@@ -954,7 +1236,7 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
   }
 
   auto match_opt = MatchUniquePointKey(
-      *base_ref.table, base_ref.table_index, sel.where_expr.get(),
+      *target_table, base_ref.table_index, sel.where_expr.get(),
       opt_ctx.snapshot_read_ts, /*check_covering=*/true, &select_needed_cols);
   if (!match_opt.has_value()) {
     return std::unique_ptr<PointPlan>{nullptr};
@@ -966,7 +1248,7 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
   std::vector<uint32_t> needed_cols = std::move(select_needed_cols);
   for (const BoundExpr* res_c : match.residual_conjuncts) {
     if (!CollectReferencedTableCols(res_c, base_ref.table_index,
-                                    base_ref.table->columns.size(),
+                                    target_table->columns.size(),
                                     &needed_cols)) {
       return std::unique_ptr<PointPlan>{nullptr};
     }
@@ -988,7 +1270,7 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
   const SlotMap empty_slots;
 
   auto plan = std::make_unique<PointPlan>();
-  plan->table = base_ref.table;
+  plan->table = target_table;
   plan->unique_index = match.unique_index;
   plan->is_covering = match.is_covering;
   plan->needed_col_indices = std::move(needed_cols);

@@ -55,6 +55,7 @@
 #include "optimizer/optimizer_internal.hpp"
 #include "optimizer/rewrites/constraint_rewrites.hpp"
 #include "optimizer/rewrites/outer_join_simplify.hpp"
+#include "optimizer/rewrites/partition_pruning.hpp"
 #include "optimizer/rewrites/partitioned_topn.hpp"
 
 namespace rocksql {
@@ -428,6 +429,20 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     ctx.stats->rewrite_converged = converged;
   }
 
+  // Stage 2.2: Static compile-time partition pruning on logical `GET` nodes
+  // targeting partitioned parents. Runs strictly AFTER Stage 2 (predicate
+  // pushdown, equivalence-class propagation, constant folding) and BEFORE
+  // Stage 2.5/3 so DPhyp join ordering prices partitioned tables at their
+  // post-pruning surviving-child cardinality while keeping 1 join relation.
+  if (ctx.catalog) {
+    plan = PrunePartitionsInPlan(std::move(plan), ctx);
+    if (plan == nullptr) {
+      RSQL_LOG(OPTIMIZER, ERROR, "optimizer_pass_returned_null",
+               KV("pass", "stage2_2_partition_pruning"));
+      return nullptr;
+    }
+  }
+
   // Stage 2.5: Post-rewrite CBO structural rewrites:
   //   1. Cost-Based CTE materialization vs inlining (runs before Eager Agg &
   //      Stage 3 so pushed consumer filters & inlined joins optimize globally).
@@ -488,8 +503,13 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
     }
   }
 
-  // Stage 4: Idempotent post-reorder top-down column pruning on pure logical IR.
+  // Stage 4: Idempotent post-reorder top-down column pruning on pure logical IR,
+  // followed by an idempotent partition-pruning refresh if Stage 2.5/3 (CTE
+  // inlining or `IN`-list rewrite) exposed tighter constants above a parent GET.
   PruneColumnsInPlan(plan.get(), ctx.catalog);
+  if (ctx.catalog) {
+    plan = PrunePartitionsInPlan(std::move(plan), ctx);
+  }
 
   return plan;
 }

@@ -199,8 +199,44 @@ LogicalProperties LogicalPropertyDeriver::ComputeScanNode(
         props.estimated_rows = CostModel::kDefaultTableRows;
         return props;
       }
-      props.estimated_rows =
-          CostModel::EstimateSeqScanRows(*get.table, catalog_);
+
+      // For a partitioned parent after static pruning, price cardinality as
+      // the exact sum of surviving child partitions so DPhyp join ordering
+      // reflects partition pruning while keeping 1 join relation.
+      if (get.table->IsPartitionedParent() &&
+          get.partition_pruning.has_value() &&
+          get.partition_pruning->static_pruning_applied) {
+        const auto& pp = *get.partition_pruning;
+        if (pp.surviving_child_ids.empty()) {
+          props.estimated_rows = 0.0;
+          props.known_empty = true;
+          props.max_one_row = true;
+          return props;
+        }
+        double sum_rows = 0.0;
+        const double parent_rows =
+            CostModel::EstimateSeqScanRows(*get.table, catalog_);
+        const double fallback_share =
+            (pp.total_partition_count > 0)
+                ? (parent_rows / static_cast<double>(pp.total_partition_count))
+                : parent_rows;
+        for (uint32_t cid : pp.surviving_child_ids) {
+          auto c_res = catalog_.GetTableById(cid);
+          if (c_res.ok() && c_res.value() != nullptr) {
+            const LiveTableStatsView cstats = catalog_.GetLiveTableStats(cid);
+            if (cstats.base != nullptr) {
+              sum_rows += static_cast<double>(cstats.EffectiveRowCount());
+            } else {
+              sum_rows += fallback_share;
+            }
+          }
+        }
+        props.estimated_rows = sum_rows;
+      } else {
+        props.estimated_rows =
+            CostModel::EstimateSeqScanRows(*get.table, catalog_);
+      }
+
       props.column_stats = BuildBaseScanStatMap(
           get.table_index, *get.table, get.projected_col_indices, catalog_);
       PopulateBaseTableConstraints(get.table_index, *get.table,
