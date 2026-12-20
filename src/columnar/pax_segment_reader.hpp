@@ -18,17 +18,21 @@
 //     on `Close()` or destruction.
 // =============================================================================
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
 #include "columnar/pax_format.hpp"
+#include "columnar/pax_pk_bloom.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -39,6 +43,24 @@
 namespace rocksql {
 
 struct PaxDecodeScratch;
+
+// Segment-wide raw MemComparable primary-key range derived from every
+// RowGroup's `kSystemPkColId` ZoneMap in the `.pax` footer.
+struct PaxPkRangeBounds {
+  std::string_view min_pk;
+  std::string_view max_pk;
+};
+
+// Result of probing one immutable `.pax` segment for a single raw primary key
+// (`kSystemPkColId`) at MVCC snapshot `read_ts`.
+struct PaxPkLookupMatch {
+  bool found = false;
+  uint32_t row_group_idx = 0;
+  uint32_t mini_block_idx = 0;
+  uint32_t row_in_mini_block = 0;
+  uint64_t commit_ts = 0;
+  std::vector<Value> values;
+};
 
 class PaxSegmentReader {
  public:
@@ -147,9 +169,44 @@ class PaxSegmentReader {
       uint64_t* bytes_read_out = nullptr,
       PaxDecodeScratch* scratch = nullptr) const;
 
+  // --- Cold-Partition Primary-Key ZoneMap, Lazy Bloom & Point Lookup --------
+
+  // Returns the segment-wide `[min_pk, max_pk]` MemComparable byte range when
+  // every non-empty RowGroup has a valid `kSystemPkColId` ZoneMap, or
+  // `std::nullopt` if the segment is empty or any RowGroup exceeded the
+  // ZoneMap key length cap (`kMaxZoneMapKeyBytes`).
+  [[nodiscard]] std::optional<PaxPkRangeBounds> PkRange() const noexcept;
+
+  // Probes this segment for `raw_pk_bytes` visible at `read_ts`:
+  //   1. O(1) ledger/footer `commit_ts` and segment `PkRange()` rejection
+  //      (without building the Bloom filter).
+  //   2. Lazy per-segment Blocked PK Bloom Filter (`COLUMNAR_CACHE`-accounted,
+  //      gracefully degrading on memory-pool budget denial).
+  //   3. RowGroup `kSystemPkColId` ZoneMap + 4K Mini-Block probe.
+  //   4. On match, decodes ONLY `needed_col_indices` for the matching row
+  //      (respecting O(1) `ADD COLUMN` `missing_default_value` evolution).
+  [[nodiscard]] Result<PaxPkLookupMatch> LookupRowByPk(
+      const TableCatalogEntry& table, std::string_view raw_pk_bytes,
+      uint64_t read_ts, uint64_t ledger_commit_ts,
+      std::span<const uint32_t> needed_col_indices = {},
+      PaxDecodeScratch* scratch = nullptr) const;
+
+  // Diagnostic accessors for lazy Blocked PK Bloom Filter state.
+  [[nodiscard]] bool HasPkBloom() const noexcept {
+    return pk_bloom_built_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] bool PkBloomBudgetDenied() const noexcept {
+    return pk_bloom_budget_denied_.load(std::memory_order_acquire);
+  }
+  [[nodiscard]] uint64_t PkBloomMemoryBytes() const noexcept {
+    return tracked_bloom_bytes_.load(std::memory_order_acquire);
+  }
+
  private:
   PaxSegmentReader(std::string file_path, int fd, uint64_t file_size,
                    PaxSegmentFooter footer, RootMemoryPool* memory_pool);
+
+  void EnsurePkBloomBuilt() const;
 
   [[nodiscard]] Status PreadExact(uint64_t offset, void* dst, size_t len) const;
   [[nodiscard]] uint64_t EstimateMetadataBytes() const noexcept;
@@ -161,6 +218,19 @@ class PaxSegmentReader {
   std::vector<ankerl::unordered_dense::map<uint32_t, uint32_t>> rg_col_index_;
   RootMemoryPool* memory_pool_ = nullptr;
   uint64_t tracked_metadata_bytes_ = 0;
+
+  // Segment-wide `kSystemPkColId` ZoneMap bounds precomputed from footer.
+  bool has_pk_range_ = false;
+  std::string seg_min_pk_;
+  std::string seg_max_pk_;
+
+  // Lazily constructed Blocked PK Bloom Filter (built at most once on the
+  // first in-range PK probe, strictly accounted under `COLUMNAR_CACHE`).
+  mutable std::once_flag pk_bloom_once_;
+  mutable std::unique_ptr<PaxPkBloomFilter> pk_bloom_;
+  mutable std::atomic<bool> pk_bloom_built_{false};
+  mutable std::atomic<bool> pk_bloom_budget_denied_{false};
+  mutable std::atomic<uint64_t> tracked_bloom_bytes_{0};
 };
 
 }  // namespace rocksql

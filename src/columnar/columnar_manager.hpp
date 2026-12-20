@@ -69,6 +69,49 @@ struct PinnedLedgerSegment {
   bool is_uncommitted_ryow = false;
 };
 
+// Outcome of `ColumnarManager::LookupColdRowByPk()` probing RYOW + `S_patch`
+// followed by visible authoritative cold `.pax` segments.
+enum class ColdPkLookupStatus : uint8_t {
+  NOT_FOUND = 0,            // Absent from both S_patch and cold .pax segments
+  FOUND_IN_PATCH = 1,       // Live row found in RYOW or S_patch
+  TOMBSTONED_IN_PATCH = 2,  // Explicitly masked by kColdPatchTombstone
+  FOUND_IN_COLD_PAX = 3,    // Live row found in a visible cold .pax segment
+};
+
+// Result returned by `ColumnarManager::LookupColdRowByPk()`.
+struct ColdPkLookupResult {
+  ColdPkLookupStatus status = ColdPkLookupStatus::NOT_FOUND;
+  std::string raw_row_value;          // Populated when FOUND_IN_PATCH
+  std::vector<Value> decoded_needed;  // Populated when needed_col_indices non-empty
+  uint64_t commit_ts = 0;             // Row commit_ts (for SSI / diagnostics)
+};
+
+// Tuning and cancellation options for building authoritative cold `.pax`
+// segments during online `HOT -> COLD` sealing and cold patch re-compaction.
+struct ColdSegmentBuildOptions {
+  // Split into a new immutable `.pax` segment once a segment reaches either
+  // row or estimated uncompressed-byte target (defaults: 4M rows / 256 MiB).
+  uint64_t target_segment_rows = 4ULL * 1024ULL * 1024ULL;
+  uint64_t target_segment_bytes = 256ULL * 1024ULL * 1024ULL;
+
+  // Optional in-memory `S_patch` key-set ceiling during cold re-compaction
+  // before degrading to O(1)-RAM storage-iterator suppression probes.
+  uint64_t max_in_memory_patch_bytes = 16ULL * 1024ULL * 1024ULL;
+
+  std::function<Status()> cancel_check;
+  const std::atomic<bool>* stop_flag = nullptr;
+};
+
+// Metadata for one freshly fsync'd and atomically renamed cold `.pax` segment
+// produced by `BuildColdSegmentsFromRowStore()` or
+// `BuildColdSegmentsFromColdMerged()`.
+struct BuiltColdSegment {
+  uint64_t segment_id = 0;
+  std::string pax_filename;
+  std::string full_path;
+  PaxSegmentMeta meta;
+};
+
 // Runtime tuning thresholds for `ColumnarManager`.
 struct ColumnarManagerConfig {
   // Auto-flush `DeltaStore` to a new immutable `.pax` segment once tracked
@@ -274,6 +317,53 @@ class ColumnarManager final : public SidecarEngine {
   // Evicts a retired ledger segment's cached `PaxSegmentReader` from
   // `ledger_readers_` (invoked during MVCC GC reclamation before unlinking).
   void EvictLedgerReader(uint64_t artifact_id, uint64_t segment_id) noexcept;
+
+  // --- Tiered Cold Point Lookup & Authoritative Cold Segment Builders -------
+
+  // Unified cold-partition PK lookup shared by `PointExecutor`,
+  // `PhysicalIndexScan` PK point-lookup mode, `PhysicalInsert` (uniqueness &
+  // `ON CONFLICT`), `PhysicalUpdate`, `PhysicalDelete`, `PhysicalLockRows`,
+  // and `FkEnforcer`:
+  //   1. Registers `(read_sid -> table.table_id)` SSI mapping and probes RYOW
+  //      + `S_patch` (`Transaction::Get` or `GetIncludingStatement` when
+  //      `include_statement == true`).
+  //   2. Short-circuits on `RowCodec::IsColdPatchTombstone()`
+  //      (`TOMBSTONED_IN_PATCH`).
+  //   3. On patch miss, pins visible cold `.pax` segments at `read_ts` and
+  //      probes each via `PaxSegmentReader::LookupRowByPk()` (segment PK
+  //      ZoneMap -> lazy Blocked PK Bloom Filter -> RowGroup ZoneMap ->
+  //      Mini-Block probe -> single-row column decode).
+  [[nodiscard]] Result<ColdPkLookupResult> LookupColdRowByPk(
+      const TableCatalogEntry& table, Transaction* txn, uint64_t read_ts,
+      std::string_view raw_pk_bytes,
+      std::span<const uint32_t> needed_col_indices = {},
+      bool include_statement = false,
+      ScanReadOptions read_opts = kOltpScanReadOptions);
+
+  // Builds immutable, fsync'd, atomically renamed cold `.pax` segments inside
+  // `<data_dir>/columnar/r_<artifact_id>/` by streaming `0x01[source_storage_id]`
+  // at MVCC snapshot `snapshot_ts` (inlining any `cf_blob` TOAST cells).
+  // Streams directly in native PK ascending order when `columnar_order_by` is
+  // unset, or clusters via `PaxClusteringSorter` when set. Unlinks all newly
+  // written segment files on error or cancellation.
+  [[nodiscard]] Result<std::vector<BuiltColdSegment>>
+  BuildColdSegmentsFromRowStore(
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      uint32_t source_storage_id, uint64_t artifact_id, uint64_t snapshot_ts,
+      uint64_t* next_segment_id_io, const ColdSegmentBuildOptions& opts = {});
+
+  // Builds merged cold `.pax` segments for cold patch re-compaction (`VACUUM;`
+  // / automatic `S_patch` compaction) by merging all visible ledger segments
+  // at `snapshot_ts` with `0x01[patch_storage_id]` at `snapshot_ts` (suppressing
+  // tombstoned and overwritten PKs, inlining `S_patch` TOAST blobs, and
+  // degrading cleanly to O(1)-RAM storage probes if `S_patch` exceeds
+  // `opts.max_in_memory_patch_bytes`). Unlinks all newly written segment files
+  // on error or cancellation.
+  [[nodiscard]] Result<std::vector<BuiltColdSegment>>
+  BuildColdSegmentsFromColdMerged(
+      const std::shared_ptr<const TableCatalogEntry>& table,
+      uint32_t patch_storage_id, uint64_t artifact_id, uint64_t snapshot_ts,
+      uint64_t* next_segment_id_io, const ColdSegmentBuildOptions& opts = {});
 
   // --- Watermark & Telemetry ------------------------------------------------
 

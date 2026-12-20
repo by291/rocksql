@@ -259,6 +259,13 @@ class RootMemoryPool {
   [[nodiscard]] bool TryReserve(uint64_t bytes, MemoryClass cls,
                                 bool is_spillable) noexcept;
 
+  // Attempts to atomically reserve `bytes` under `MemoryPoolKind::COLUMNAR_CACHE`
+  // strictly within `EffectiveStandardTotalCapBytes()` (so resident PAX caches
+  // and lazy PK Bloom filters never encroach on `OLTP_SHIELDED` or breach
+  // `global_limit_`). Always succeeds and tracks counters when
+  // `global_limit_ == 0`.
+  [[nodiscard]] bool TryReserveColumnarCache(uint64_t bytes) noexcept;
+
   // Unconditionally reserves `bytes` in `tier` (e.g., spill scratch forward
   // progress or resident `TXN_WRITE` buffers) and updates peak watermarks.
   void ForceReserve(uint64_t bytes, MemoryPoolKind tier) noexcept;

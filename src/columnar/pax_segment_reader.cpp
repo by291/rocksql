@@ -316,6 +316,9 @@ PaxSegmentReader::PaxSegmentReader(std::string file_path, int fd,
       footer_(std::move(footer)),
       memory_pool_(memory_pool) {
   rg_col_index_.resize(footer_.row_groups.size());
+  bool all_rgs_have_pk_zm = !footer_.row_groups.empty();
+  bool any_pk_bounds = false;
+
   for (size_t rg_idx = 0; rg_idx < footer_.row_groups.size(); ++rg_idx) {
     const RowGroupMeta& rg = footer_.row_groups[rg_idx];
     auto& index = rg_col_index_[rg_idx];
@@ -323,6 +326,36 @@ PaxSegmentReader::PaxSegmentReader(std::string file_path, int fd,
     for (size_t c = 0; c < rg.columns.size(); ++c) {
       index.emplace(rg.columns[c].col_id, static_cast<uint32_t>(c));
     }
+
+    if (rg.row_count == 0) {
+      continue;
+    }
+
+    const ColumnChunkMeta* pk_col = FindColumn(static_cast<uint32_t>(rg_idx),
+                                               kSystemPkColId);
+    if (pk_col == nullptr || !pk_col->zone_map.has_zone_map ||
+        !pk_col->zone_map.has_non_null) {
+      all_rgs_have_pk_zm = false;
+    } else if (all_rgs_have_pk_zm) {
+      if (!any_pk_bounds) {
+        seg_min_pk_ = pk_col->zone_map.min_encoded_key;
+        seg_max_pk_ = pk_col->zone_map.max_encoded_key;
+        any_pk_bounds = true;
+      } else {
+        if (pk_col->zone_map.min_encoded_key < seg_min_pk_) {
+          seg_min_pk_ = pk_col->zone_map.min_encoded_key;
+        }
+        if (pk_col->zone_map.max_encoded_key > seg_max_pk_) {
+          seg_max_pk_ = pk_col->zone_map.max_encoded_key;
+        }
+      }
+    }
+  }
+
+  has_pk_range_ = all_rgs_have_pk_zm && any_pk_bounds;
+  if (!has_pk_range_) {
+    seg_min_pk_.clear();
+    seg_max_pk_.clear();
   }
 
   tracked_metadata_bytes_ = EstimateMetadataBytes();
@@ -340,6 +373,14 @@ void PaxSegmentReader::Close() noexcept {
   if (fd_ >= 0) {
     ::close(fd_);
     fd_ = -1;
+  }
+
+  pk_bloom_.reset();
+  pk_bloom_built_.store(false, std::memory_order_release);
+  const uint64_t bloom_bytes =
+      tracked_bloom_bytes_.exchange(0, std::memory_order_acq_rel);
+  if (memory_pool_ != nullptr && bloom_bytes > 0) {
+    memory_pool_->Release(bloom_bytes, MemoryPoolKind::COLUMNAR_CACHE);
   }
 
   if (memory_pool_ != nullptr && tracked_metadata_bytes_ > 0) {
@@ -628,6 +669,287 @@ Status PaxSegmentReader::DecodeMiniBlockPkBytes(
   return DecodeMiniBlockColumn(
       rg_idx, mb_idx, kSystemPkColId, LogicalType{TypeId::BYTEA}, out_bytea_vec,
       optional_sel, sel_count, std::nullopt, bytes_read_out, scratch);
+}
+
+// =============================================================================
+// Cold-Partition PK ZoneMap, Lazy Blocked Bloom & Point Lookup
+// =============================================================================
+
+std::optional<PaxPkRangeBounds> PaxSegmentReader::PkRange() const noexcept {
+  if (!has_pk_range_) {
+    return std::nullopt;
+  }
+  return PaxPkRangeBounds{
+      .min_pk = seg_min_pk_,
+      .max_pk = seg_max_pk_,
+  };
+}
+
+void PaxSegmentReader::EnsurePkBloomBuilt() const {
+  std::call_once(pk_bloom_once_, [this]() {
+    if (fd_ < 0 || footer_.total_rows == 0 || footer_.row_groups.empty()) {
+      return;
+    }
+
+    const uint64_t required_bytes =
+        PaxPkBloomFilter::ComputeRequiredBytes(footer_.total_rows);
+    if (required_bytes == 0) {
+      return;
+    }
+
+    // Reserve Bloom memory under `COLUMNAR_CACHE`. On memory-pool denial,
+    // cleanly degrade to RowGroup PK ZoneMap + Mini-Block probing without
+    // failing the query.
+    if (memory_pool_ != nullptr &&
+        !memory_pool_->TryReserveColumnarCache(required_bytes)) {
+      pk_bloom_budget_denied_.store(true, std::memory_order_release);
+      return;
+    }
+
+    auto release_on_fail = [this, required_bytes]() noexcept {
+      if (memory_pool_ != nullptr) {
+        memory_pool_->Release(required_bytes, MemoryPoolKind::COLUMNAR_CACHE);
+      }
+    };
+
+    auto filter = std::make_unique<PaxPkBloomFilter>();
+    filter->Init(footer_.total_rows);
+
+    PaxDecodeScratch local_scratch;
+    Vector pk_vec(LogicalType{TypeId::BYTEA}, kMiniBlockRows);
+    UnifiedVectorFormat pk_fmt;
+
+    for (uint32_t rg_idx = 0;
+         rg_idx < static_cast<uint32_t>(footer_.row_groups.size()); ++rg_idx) {
+      const RowGroupMeta& rg = footer_.row_groups[rg_idx];
+      const uint32_t mb_count = rg.MiniBlockCount();
+
+      for (uint32_t mb_idx = 0; mb_idx < mb_count; ++mb_idx) {
+        Status st = DecodeMiniBlockPkBytes(rg_idx, mb_idx, &pk_vec, nullptr, 0,
+                                           nullptr, &local_scratch);
+        if (!st.ok()) {
+          // Leave `pk_bloom_` null so the caller's RowGroup scan surfaces the
+          // exact I/O or checksum corruption status cleanly.
+          release_on_fail();
+          return;
+        }
+
+        const uint64_t mb_start =
+            static_cast<uint64_t>(mb_idx) * rg.mini_block_rows;
+        const uint32_t mb_rows = static_cast<uint32_t>(
+            std::min<uint64_t>(rg.mini_block_rows, rg.row_count - mb_start));
+        pk_vec.ToUnifiedFormat(mb_rows, &pk_fmt);
+        const auto* pks = pk_fmt.GetData<std::string_view>();
+        for (uint32_t r = 0; r < mb_rows; ++r) {
+          const uint32_t phys = pk_fmt.get_index(r);
+          if (pk_fmt.IsValid(phys)) {
+            filter->Add(pks[phys]);
+          }
+        }
+      }
+    }
+
+    pk_bloom_ = std::move(filter);
+    tracked_bloom_bytes_.store(required_bytes, std::memory_order_release);
+    pk_bloom_built_.store(true, std::memory_order_release);
+  });
+}
+
+Result<PaxPkLookupMatch> PaxSegmentReader::LookupRowByPk(
+    const TableCatalogEntry& table, std::string_view raw_pk_bytes,
+    uint64_t read_ts, uint64_t ledger_commit_ts,
+    std::span<const uint32_t> needed_col_indices,
+    PaxDecodeScratch* scratch) const {
+  if (fd_ < 0) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxSegmentReader::LookupRowByPk: segment is closed");
+  }
+
+  PaxPkLookupMatch empty_match;
+  if (footer_.total_rows == 0 || footer_.row_groups.empty()) {
+    return empty_match;
+  }
+
+  // 1. O(1) commit-timestamp visibility reject.
+  if (footer_.uses_ledger_commit_ts) {
+    if (ledger_commit_ts > read_ts) {
+      return empty_match;
+    }
+  } else if (footer_.min_commit_ts > read_ts) {
+    return empty_match;
+  }
+
+  // 2. O(1) segment-wide `kSystemPkColId` ZoneMap reject (zero disk I/O and
+  //    zero Bloom construction for disjoint PK ranges).
+  if (has_pk_range_ &&
+      (raw_pk_bytes < seg_min_pk_ || raw_pk_bytes > seg_max_pk_)) {
+    return empty_match;
+  }
+
+  // 3. Lazy per-segment Blocked PK Bloom Filter reject.
+  EnsurePkBloomBuilt();
+  if (pk_bloom_built_.load(std::memory_order_acquire) && pk_bloom_ != nullptr &&
+      !pk_bloom_->MayContain(raw_pk_bytes)) {
+    return empty_match;
+  }
+
+  // 4. RowGroup `kSystemPkColId` ZoneMap + 4K Mini-Block probe.
+  PaxDecodeScratch local_scratch;
+  PaxDecodeScratch* active_scratch =
+      (scratch != nullptr) ? scratch : &local_scratch;
+  Vector pk_vec(LogicalType{TypeId::BYTEA}, kMiniBlockRows);
+  UnifiedVectorFormat pk_fmt;
+  std::vector<uint64_t> commit_ts_vec;
+
+  bool matched = false;
+  uint32_t best_rg = 0;
+  uint32_t best_mb = 0;
+  uint32_t best_row = 0;
+  uint64_t best_commit_ts = 0;
+
+  for (uint32_t rg_idx = 0;
+       rg_idx < static_cast<uint32_t>(footer_.row_groups.size()); ++rg_idx) {
+    const RowGroupMeta& rg = footer_.row_groups[rg_idx];
+    if (rg.row_count == 0) {
+      continue;
+    }
+
+    const ColumnChunkMeta* pk_col = FindColumn(rg_idx, kSystemPkColId);
+    if (pk_col == nullptr) {
+      return Status::Errorf(
+          SqlState::DATA_CORRUPTED,
+          "PaxSegmentReader::LookupRowByPk: missing system PK column in {}",
+          file_path_);
+    }
+
+    if (pk_col->zone_map.has_zone_map) {
+      if (!pk_col->zone_map.has_non_null) {
+        continue;
+      }
+      if (raw_pk_bytes < pk_col->zone_map.min_encoded_key ||
+          raw_pk_bytes > pk_col->zone_map.max_encoded_key) {
+        continue;
+      }
+    }
+
+    if (!footer_.uses_ledger_commit_ts) {
+      const ColumnChunkMeta* ts_col = FindColumn(rg_idx, kSystemCommitTsColId);
+      if (ts_col != nullptr && ts_col->zone_map.has_zone_map &&
+          ts_col->zone_map.has_non_null &&
+          ts_col->zone_map.min_encoded_key.size() == sizeof(uint64_t)) {
+        const uint64_t rg_min_ts = binary_codec::DecodeU64Be(
+            ts_col->zone_map.min_encoded_key.data());
+        if (rg_min_ts > read_ts) {
+          continue;
+        }
+      }
+    }
+
+    const uint32_t mb_count = rg.MiniBlockCount();
+    for (uint32_t mb_idx = 0; mb_idx < mb_count; ++mb_idx) {
+      if (Status st = DecodeMiniBlockPkBytes(rg_idx, mb_idx, &pk_vec, nullptr,
+                                             0, nullptr, active_scratch);
+          !st.ok()) {
+        return st;
+      }
+
+      const uint64_t mb_start =
+          static_cast<uint64_t>(mb_idx) * rg.mini_block_rows;
+      const uint32_t mb_rows = static_cast<uint32_t>(
+          std::min<uint64_t>(rg.mini_block_rows, rg.row_count - mb_start));
+      pk_vec.ToUnifiedFormat(mb_rows, &pk_fmt);
+      const auto* pks = pk_fmt.GetData<std::string_view>();
+
+      bool decoded_ts_for_mb = false;
+      for (uint32_t r = 0; r < mb_rows; ++r) {
+        const uint32_t phys = pk_fmt.get_index(r);
+        if (!pk_fmt.IsValid(phys)) {
+          continue;
+        }
+        const std::string_view candidate = pks[phys];
+        if (candidate != raw_pk_bytes) {
+          continue;
+        }
+
+        if (footer_.uses_ledger_commit_ts) {
+          matched = true;
+          best_rg = rg_idx;
+          best_mb = mb_idx;
+          best_row = r;
+          best_commit_ts = ledger_commit_ts;
+          break;
+        }
+
+        if (!decoded_ts_for_mb) {
+          if (Status ts_st = DecodeMiniBlockCommitTs(
+                  rg_idx, mb_idx, &commit_ts_vec, nullptr, active_scratch,
+                  ledger_commit_ts);
+              !ts_st.ok()) {
+            return ts_st;
+          }
+          decoded_ts_for_mb = true;
+        }
+
+        if (r < commit_ts_vec.size() && commit_ts_vec[r] <= read_ts) {
+          if (!matched || commit_ts_vec[r] >= best_commit_ts) {
+            matched = true;
+            best_rg = rg_idx;
+            best_mb = mb_idx;
+            best_row = r;
+            best_commit_ts = commit_ts_vec[r];
+          }
+        }
+      }
+
+      if (matched && footer_.uses_ledger_commit_ts) {
+        break;
+      }
+    }
+
+    if (matched && footer_.uses_ledger_commit_ts) {
+      break;
+    }
+  }
+
+  if (!matched) {
+    return empty_match;
+  }
+
+  // 5. Decode strictly the requested columns for the single matched row (using
+  //    Late Materialization `sel_count = 1` + O(1) `ADD COLUMN` defaults).
+  PaxPkLookupMatch out;
+  out.found = true;
+  out.row_group_idx = best_rg;
+  out.mini_block_idx = best_mb;
+  out.row_in_mini_block = best_row;
+  out.commit_ts = best_commit_ts;
+
+  if (!needed_col_indices.empty()) {
+    out.values.reserve(needed_col_indices.size());
+    SelectionVector single_sel;
+    single_sel.indices.push_back(best_row);
+
+    for (uint32_t col_idx : needed_col_indices) {
+      if (col_idx >= table.columns.size()) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "PaxSegmentReader::LookupRowByPk: col_idx {} out of bounds ({})",
+            col_idx, table.columns.size());
+      }
+      const ColumnDef& col = table.columns[col_idx];
+      Vector col_vec(col.type, 1);
+      if (Status st = DecodeMiniBlockColumn(
+              best_rg, best_mb, col.col_id, col.type, &col_vec, &single_sel,
+              /*sel_count=*/1, col.missing_default_value, nullptr,
+              active_scratch);
+          !st.ok()) {
+        return st;
+      }
+      out.values.push_back(col_vec.GetValue(0));
+    }
+  }
+
+  return out;
 }
 
 }  // namespace rocksql

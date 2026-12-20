@@ -545,64 +545,41 @@ Status PaxClusteringSorter::AppendBatch(
 // Global Merge & Emission to `PaxSegmentWriter`
 // =============================================================================
 
-Status PaxClusteringSorter::EmitPayload(
-    std::string_view payload, PaxSegmentWriter* writer, uint64_t* emitted_gid,
-    const std::function<void(PaxSortRowOrigin origin, uint64_t new_gid)>&
-        on_row_emitted) {
-  if (Status st = CheckCancelAndYield(); !st.ok()) {
-    return st;
-  }
-
-  if (payload.size() < kPayloadHeaderBytes) {
-    return Status::Error(
-        SqlState::DATA_CORRUPTED,
-        "PaxClusteringSorter::DrainTo: truncated sorted row payload header");
-  }
-
-  const uint64_t commit_ts = binary_codec::DecodeU64Le(payload.data());
-  PaxSortRowOrigin origin;
-  origin.src_seg_idx = binary_codec::DecodeU32Le(payload.data() + 8);
-  origin.src_gid = binary_codec::DecodeU64Le(payload.data() + 12);
-  const uint32_t pk_len = binary_codec::DecodeU32Le(payload.data() + 20);
-
-  if (payload.size() < kPayloadHeaderBytes + pk_len) {
-    return Status::Error(
-        SqlState::DATA_CORRUPTED,
-        "PaxClusteringSorter::DrainTo: truncated sorted row pk_bytes");
-  }
-
-  const std::string_view pk_view = payload.substr(kPayloadHeaderBytes, pk_len);
-  const std::string_view row_view =
-      payload.substr(kPayloadHeaderBytes + pk_len);
-
-  auto row_res = RowCodec::DecodeRow(row_view, col_types_, all_col_indices_);
-  if (!row_res.ok()) {
-    return row_res.status();
-  }
-
-  if (Status st = writer->AppendRow(pk_view, commit_ts, row_res.value());
-      !st.ok()) {
-    return st;
-  }
-
-  if (on_row_emitted) {
-    on_row_emitted(origin, *emitted_gid);
-  }
-  ++(*emitted_gid);
-  return Status::Ok();
-}
-
 Status PaxClusteringSorter::DrainTo(
     PaxSegmentWriter* writer,
     const std::function<void(PaxSortRowOrigin origin, uint64_t new_gid)>&
         on_row_emitted) {
+  if (writer == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "PaxClusteringSorter::DrainTo: null writer");
+  }
+
+  uint64_t emitted_gid = 0;
+  return DrainToCallback([&](std::string_view pk_view, uint64_t commit_ts,
+                             std::span<const Value> values,
+                             PaxSortRowOrigin origin) -> Status {
+    if (Status st = writer->AppendRow(pk_view, commit_ts, values); !st.ok()) {
+      return st;
+    }
+    if (on_row_emitted) {
+      on_row_emitted(origin, emitted_gid);
+    }
+    ++emitted_gid;
+    return Status::Ok();
+  });
+}
+
+Status PaxClusteringSorter::DrainToCallback(
+    const std::function<Status(std::string_view pk_bytes, uint64_t commit_ts,
+                               std::span<const Value> values,
+                               PaxSortRowOrigin origin)>& on_row) {
   if (!initialized_) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PaxClusteringSorter::DrainTo: Init() not called");
   }
-  if (writer == nullptr) {
+  if (!on_row) {
     return Status::Error(SqlState::INTERNAL_ERROR,
-                         "PaxClusteringSorter::DrainTo: null writer");
+                         "PaxClusteringSorter::DrainToCallback: null callback");
   }
 
   // Always release transient RAM and unlink temporary spill files before
@@ -622,6 +599,41 @@ Status PaxClusteringSorter::DrainTo(
     return Status::Ok();
   }
 
+  auto dispatch_payload = [&](std::string_view payload) -> Status {
+    if (Status st = CheckCancelAndYield(); !st.ok()) {
+      return st;
+    }
+    if (payload.size() < kPayloadHeaderBytes) {
+      return Status::Error(
+          SqlState::DATA_CORRUPTED,
+          "PaxClusteringSorter::DrainTo: truncated sorted row payload header");
+    }
+
+    const uint64_t commit_ts = binary_codec::DecodeU64Le(payload.data());
+    PaxSortRowOrigin origin;
+    origin.src_seg_idx = binary_codec::DecodeU32Le(payload.data() + 8);
+    origin.src_gid = binary_codec::DecodeU64Le(payload.data() + 12);
+    const uint32_t pk_len = binary_codec::DecodeU32Le(payload.data() + 20);
+
+    if (payload.size() < kPayloadHeaderBytes + pk_len) {
+      return Status::Error(
+          SqlState::DATA_CORRUPTED,
+          "PaxClusteringSorter::DrainTo: truncated sorted row pk_bytes");
+    }
+
+    const std::string_view pk_view =
+        payload.substr(kPayloadHeaderBytes, pk_len);
+    const std::string_view row_view =
+        payload.substr(kPayloadHeaderBytes + pk_len);
+
+    auto row_res = RowCodec::DecodeRow(row_view, col_types_, all_col_indices_);
+    if (!row_res.ok()) {
+      return row_res.status();
+    }
+
+    return on_row(pk_view, commit_ts, row_res.value(), origin);
+  };
+
   if (!in_mem_rows_.empty()) {
     std::sort(in_mem_rows_.begin(), in_mem_rows_.end(),
               [](const BufferedRow& a, const BufferedRow& b) {
@@ -629,14 +641,10 @@ Status PaxClusteringSorter::DrainTo(
               });
   }
 
-  uint64_t emitted_gid = 0;
-
   // Fast path: all rows fit inside the in-memory budget (zero spill runs).
   if (!spill_file_.HasRuns()) {
     for (const BufferedRow& row : in_mem_rows_) {
-      if (Status st =
-              EmitPayload(row.payload, writer, &emitted_gid, on_row_emitted);
-          !st.ok()) {
+      if (Status st = dispatch_payload(row.payload); !st.ok()) {
         return st;
       }
     }
@@ -658,9 +666,7 @@ Status PaxClusteringSorter::DrainTo(
                           ScanDirection::FORWARD);
 
   while (cursor.Valid()) {
-    if (Status st =
-            EmitPayload(cursor.Value(), writer, &emitted_gid, on_row_emitted);
-        !st.ok()) {
+    if (Status st = dispatch_payload(cursor.Value()); !st.ok()) {
       return st;
     }
     cursor.Next();

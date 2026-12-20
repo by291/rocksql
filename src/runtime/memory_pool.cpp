@@ -613,6 +613,32 @@ bool RootMemoryPool::TryReserve(uint64_t bytes, MemoryClass cls,
   return reserved;
 }
 
+bool RootMemoryPool::TryReserveColumnarCache(uint64_t bytes) noexcept {
+  if (bytes == 0u) {
+    return true;
+  }
+  if (global_limit_ == 0u) {
+    ForceReserve(bytes, MemoryPoolKind::COLUMNAR_CACHE);
+    return true;
+  }
+
+  uint64_t cur_total = total_tracked_bytes_.load(std::memory_order_relaxed);
+  for (;;) {
+    const uint64_t eff_cap = EffectiveStandardTotalCapBytes();
+    if (bytes > eff_cap || cur_total > eff_cap - bytes) {
+      return false;
+    }
+    const uint64_t next_total = cur_total + bytes;
+    if (total_tracked_bytes_.compare_exchange_weak(
+            cur_total, next_total, std::memory_order_acq_rel,
+            std::memory_order_relaxed)) {
+      RecordTierAddition(bytes, MemoryPoolKind::COLUMNAR_CACHE, next_total);
+      MaybeAdjustElasticCache();
+      return true;
+    }
+  }
+}
+
 void RootMemoryPool::ForceReserve(uint64_t bytes,
                                   MemoryPoolKind tier) noexcept {
   if (bytes == 0u || TierCounter(tier) == nullptr) {

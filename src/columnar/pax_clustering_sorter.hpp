@@ -128,6 +128,15 @@ class PaxClusteringSorter {
       const std::function<void(PaxSortRowOrigin origin, uint64_t new_gid)>&
           on_row_emitted = nullptr);
 
+  // Sorts and merges all buffered/spilled rows in global clustering order,
+  // invoking `on_row(pk_bytes, commit_ts, values, origin)` for each row.
+  // Enables multi-segment output splitting (e.g., cold-partition sealing and
+  // compaction) without duplicating external K-Way merge logic.
+  [[nodiscard]] Status DrainToCallback(
+      const std::function<Status(std::string_view pk_bytes, uint64_t commit_ts,
+                                 std::span<const Value> values,
+                                 PaxSortRowOrigin origin)>& on_row);
+
   // Discards buffered rows, unlinks any active spill file, releases all
   // tracked `COLUMNAR_CACHE` memory, and resets row/spill counters. Idempotent.
   void Reset() noexcept;
@@ -145,10 +154,6 @@ class PaxClusteringSorter {
   [[nodiscard]] Status BufferEncodedRow(std::string sort_key,
                                         std::string payload);
   [[nodiscard]] Status FlushRunToSpill();
-  [[nodiscard]] Status EmitPayload(
-      std::string_view payload, PaxSegmentWriter* writer, uint64_t* emitted_gid,
-      const std::function<void(PaxSortRowOrigin origin, uint64_t new_gid)>&
-          on_row_emitted);
 
   void ReleaseBufferedMemory() noexcept;
 

@@ -349,6 +349,7 @@ add_library(rocksql_execution STATIC
   # columnar
   "${COLUMNAR_PROTO_PB_CC}"
   src/columnar/columnar_manager.cpp
+  src/columnar/columnar_manager_cold.cpp
   src/columnar/columnar_manifest.cpp
   src/columnar/columnar_replica.cpp
   src/columnar/delta_store.cpp
@@ -356,6 +357,7 @@ add_library(rocksql_execution STATIC
   src/columnar/pax_clustering_sorter.cpp
   src/columnar/pax_decoder.cpp
   src/columnar/pax_encoder.cpp
+  src/columnar/pax_pk_bloom.cpp
   src/columnar/pax_segment_reader.cpp
   src/columnar/pax_segment_writer.cpp
   src/columnar/segment_delete_map.cpp
@@ -758,6 +760,7 @@ if(BUILD_TESTING)
     tests/unit/spatial_index_scan_test.cpp
     tests/unit/spatial_join_operator_test.cpp
     tests/unit/pax_clustering_sorter_test.cpp
+    tests/unit/pax_pk_bloom_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE
