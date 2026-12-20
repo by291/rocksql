@@ -403,6 +403,7 @@ void HoistSubqueriesInExpr(std::unique_ptr<BoundExpr>& expr,
     case BoundExprKind::COLUMN_REF:
     case BoundExprKind::OUTER_COLUMN_REF:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::GAPFILL_FUNC:
       return;
 
     case BoundExprKind::UNARY:

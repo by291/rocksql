@@ -541,6 +541,12 @@ void CollectViewExprDeps(const BoundExpr* expr,
       return;
     }
 
+    case BoundExprKind::GAPFILL_FUNC: {
+      const auto& gf = static_cast<const BoundGapfillExpr&>(*expr);
+      CollectViewExprDeps(gf.arg.get(), view_state, out_cols, out_type_ids);
+      return;
+    }
+
     case BoundExprKind::WINDOW: {
       const auto& w = static_cast<const BoundWindowExpr&>(*expr);
       for (const auto& a : w.args) {

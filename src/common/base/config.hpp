@@ -235,6 +235,13 @@ struct TxnBufferConfig {
 inline constexpr uint64_t kDefaultLockEscalationThreshold = 5000;
 inline constexpr uint64_t kMaxLockEscalationThreshold = 10'000'000;
 
+// Maximum synthetic bucket count allowed per group in a single
+// `time_bucket_gapfill` query before aborting with SQLSTATE `54000`
+// (`program_limit_exceeded`).
+inline constexpr uint64_t kMinMaxGapfillBuckets = 1ULL;
+inline constexpr uint64_t kDefaultMaxGapfillBuckets = 1'000'000ULL;
+inline constexpr uint64_t kMaxMaxGapfillBuckets = 100'000'000ULL;
+
 // Configuration knobs controlling `LockManager` row-to-table escalation.
 struct LockManagerConfig {
   // Per-(transaction, table) held row-lock count at which `LockManager`
@@ -416,6 +423,9 @@ struct DbConfig {
   uint64_t pax_staging_flush_bytes = kDefaultPaxStagingFlushBytes;
   uint64_t pax_staging_flush_interval_ms = kDefaultPaxStagingFlushIntervalMs;
   uint64_t pax_compaction_min_segments = kDefaultPaxCompactionMinSegments;
+
+  // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`.
+  uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;
 
   // Intra-query morsel-driven parallel execution and Runtime Filter pushdown:
   //   - `max_parallel_workers_per_gather`: session GUC default `[0, 64]`.

@@ -559,11 +559,13 @@ Result<std::unique_ptr<PhysicalExpr>> LowerBoundExprImpl(
 
     case BoundExprKind::AGGREGATE:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::GAPFILL_FUNC:
     case BoundExprKind::WINDOW:
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "LowerBoundExprToPhysical: logical-only AGGREGATE/GROUPING/WINDOW "
-          "expressions cannot be lowered to scalar PhysicalExpr");
+          "LowerBoundExprToPhysical: logical-only "
+          "AGGREGATE/GROUPING/GAPFILL/WINDOW expressions cannot be lowered to "
+          "scalar PhysicalExpr");
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,

@@ -488,6 +488,7 @@ bool IsGuaranteedNullWhenNull(const BoundExpr& expr,
     case BoundExprKind::COALESCE:
     case BoundExprKind::AGGREGATE:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::GAPFILL_FUNC:
     case BoundExprKind::WINDOW:
     case BoundExprKind::SUBQUERY:
       return false;

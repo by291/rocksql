@@ -201,6 +201,9 @@ struct QueryConfig {
   // from RocksDB `S_stage` to streaming Direct-to-PAX (`0` forces immediate
   // Direct-to-PAX even for 1-row statements).
   uint64_t pax_direct_write_min_rows = kDefaultPaxDirectWriteMinRows;
+
+  // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`.
+  uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;
 };
 
 // Mutable per-scope / per-plan execution state shared across operators and

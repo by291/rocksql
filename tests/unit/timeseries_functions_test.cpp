@@ -9,7 +9,9 @@
 #include <string>
 #include <vector>
 
+#include "binder/binder.hpp"
 #include "common/base/status.hpp"
+#include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
@@ -438,6 +440,123 @@ TEST(TimeSeriesAggregatesTest, FirstLastArgMinArgMaxCounterDeltaRateAndLttb) {
   auto lttb_bad = env.session->Execute("SELECT lttb(x, y, 1) FROM wave");
   ASSERT_FALSE(lttb_bad.ok());
   EXPECT_EQ(lttb_bad.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+}
+
+TEST(GapfillBinderAndGucTest, GucLifecycleAndBinderValidationRules) {
+  TimeSeriesFuncEnv env("gapfill_binder_guc");
+
+  // 1. GUC SHOW / SET / SET LOCAL / ROLLBACK / RESET.
+  auto show_def = env.session->Execute("SHOW rocksql.max_gapfill_buckets");
+  ASSERT_TRUE(show_def.ok()) << show_def.status().message();
+  EXPECT_EQ(show_def.value()[0].rows[0][0].GetText(), "1000000");
+
+  ASSERT_TRUE(
+      env.session->Execute("SET rocksql.max_gapfill_buckets = 5000").ok());
+  EXPECT_EQ(
+      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+          .value()[0]
+          .rows[0][0]
+          .GetText(),
+      "5000");
+
+  ASSERT_TRUE(env.session->Execute("BEGIN").ok());
+  ASSERT_TRUE(
+      env.session->Execute("SET LOCAL rocksql.max_gapfill_buckets = 123").ok());
+  EXPECT_EQ(
+      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+          .value()[0]
+          .rows[0][0]
+          .GetText(),
+      "123");
+  ASSERT_TRUE(env.session->Execute("ROLLBACK").ok());
+  EXPECT_EQ(
+      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+          .value()[0]
+          .rows[0][0]
+          .GetText(),
+      "5000");
+
+  ASSERT_TRUE(
+      env.session->Execute("RESET rocksql.max_gapfill_buckets").ok());
+  EXPECT_EQ(
+      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+          .value()[0]
+          .rows[0][0]
+          .GetText(),
+      "1000000");
+
+  // 2. Binder validation rules for `time_bucket_gapfill`, `locf`, `interpolate`.
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE readings ("
+              "  ts TIMESTAMPTZ NOT NULL,"
+              "  dev INT NOT NULL,"
+              "  temp DOUBLE PRECISION,"
+              "  note TEXT"
+              ")")
+          .ok());
+
+  auto bind_sql = [&](const std::string& sql) -> Result<std::unique_ptr<BoundStatement>> {
+    auto parsed = Parser::Parse(sql);
+    if (!parsed.ok()) {
+      return parsed.status();
+    }
+    CatalogView cv(env.db->catalog());
+    return Binder::Bind(*parsed.value()[0], cv);
+  };
+
+  // Valid query with `locf` BEFORE `time_bucket_gapfill` and WHERE-inferred
+  // strict `>` / inclusive `<=` bounds!
+  auto ok_bind = bind_sql(
+      "SELECT locf(AVG(temp)), interpolate(AVG(temp)), "
+      "       time_bucket_gapfill('5 minutes', ts) AS b, dev "
+      "FROM readings "
+      "WHERE ts > '2026-06-01 00:00:00+00' AND ts <= '2026-06-01 01:00:00+00' "
+      "GROUP BY b, dev");
+  ASSERT_TRUE(ok_bind.ok()) << ok_bind.status().message();
+  const auto& sel = static_cast<const BoundSelect&>(*ok_bind.value());
+  ASSERT_TRUE(sel.gapfill_spec.has_value());
+  EXPECT_EQ(sel.gapfill_spec->bucket_group_by_idx, 0u);
+  EXPECT_TRUE(sel.gapfill_spec->start_exclusive);
+  EXPECT_TRUE(sel.gapfill_spec->finish_inclusive);
+  EXPECT_EQ(sel.gapfill_exprs.size(), 2u);
+
+  // `locf` without `time_bucket_gapfill` -> 0A000.
+  auto err_no_gf = bind_sql("SELECT dev, locf(AVG(temp)) FROM readings GROUP BY dev");
+  ASSERT_FALSE(err_no_gf.ok());
+  EXPECT_EQ(err_no_gf.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+
+  // `interpolate` on TEXT -> 42883.
+  auto err_bad_interp = bind_sql(
+      "SELECT time_bucket_gapfill('5 min', ts, '2026-06-01 00:00+00', "
+      "'2026-06-01 01:00+00') AS b, interpolate(min(note)) "
+      "FROM readings GROUP BY b");
+  ASSERT_FALSE(err_bad_interp.ok());
+  EXPECT_EQ(err_bad_interp.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+
+  // Missing GROUP BY -> 0A000.
+  auto err_no_gb = bind_sql(
+      "SELECT time_bucket_gapfill('5 min', ts, '2026-06-01 00:00+00', "
+      "'2026-06-01 01:00+00') FROM readings");
+  ASSERT_FALSE(err_no_gb.ok());
+  EXPECT_EQ(err_no_gb.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+
+  // GROUPING SETS / ROLLUP -> 0A000.
+  auto err_gsets = bind_sql(
+      "SELECT time_bucket_gapfill('5 min', ts, '2026-06-01 00:00+00', "
+      "'2026-06-01 01:00+00') AS b, dev, count(*) "
+      "FROM readings GROUP BY ROLLUP(b, dev)");
+  ASSERT_FALSE(err_gsets.ok());
+  EXPECT_EQ(err_gsets.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
+
+  // Missing both explicit bounds and WHERE bounds -> 22023.
+  auto err_no_bounds = bind_sql(
+      "SELECT time_bucket_gapfill('5 min', ts) AS b, count(*) "
+      "FROM readings GROUP BY b");
+  ASSERT_FALSE(err_no_bounds.ok());
+  EXPECT_EQ(err_no_bounds.status().sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
 }
 
 }  // namespace

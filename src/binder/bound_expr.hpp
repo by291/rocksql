@@ -93,6 +93,7 @@ enum class BoundExprKind {
   SCALAR_FUNC,
   AGGREGATE,
   GROUPING_FUNC,
+  GAPFILL_FUNC,
   WINDOW,
   SUBQUERY,
   JSON_EXPR
@@ -547,6 +548,38 @@ struct BoundGroupingExpr : BoundExpr {
 
   [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
     return CloneGrouping();
+  }
+};
+
+// Gapfill post-aggregation fill strategy for `locf(...)` and `interpolate(...)`.
+enum class GapfillFuncKind : uint8_t {
+  LOCF = 0,
+  INTERPOLATE = 1,
+};
+
+// Bound SQL gapfill fill-function call (`locf(expr[, treat_null_as_missing])`
+// or `interpolate(expr)`), evaluated lazily by `LogicalGapfill` /
+// `PhysicalGapfill` above `LogicalAggregate` and strictly below `HAVING`.
+struct BoundGapfillExpr : BoundExpr {
+  GapfillFuncKind func_kind = GapfillFuncKind::LOCF;
+  std::unique_ptr<BoundExpr> arg;
+  bool treat_null_as_missing = true;
+
+  BoundGapfillExpr(GapfillFuncKind kind_in, std::unique_ptr<BoundExpr> operand,
+                   LogicalType ret_type, bool treat_null = true)
+      : BoundExpr(BoundExprKind::GAPFILL_FUNC, std::move(ret_type)),
+        func_kind(kind_in),
+        arg(std::move(operand)),
+        treat_null_as_missing(treat_null) {}
+
+  [[nodiscard]] std::unique_ptr<BoundGapfillExpr> CloneGapfill() const {
+    return std::make_unique<BoundGapfillExpr>(
+        func_kind, arg ? arg->Clone() : nullptr, return_type,
+        treat_null_as_missing);
+  }
+
+  [[nodiscard]] std::unique_ptr<BoundExpr> Clone() const override {
+    return CloneGapfill();
   }
 };
 

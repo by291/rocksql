@@ -172,6 +172,9 @@ bool ForEachChildExpr(const BoundExpr& expr, Fn&& fn) {
       return true;
     }
 
+    case BoundExprKind::GAPFILL_FUNC:
+      return visit(static_cast<const BoundGapfillExpr&>(expr).arg);
+
     case BoundExprKind::WINDOW: {
       const auto& w = static_cast<const BoundWindowExpr&>(expr);
       for (const auto& arg : w.args) {
@@ -310,6 +313,9 @@ bool ForEachChildExprMut(BoundExpr& expr, Fn&& fn) {
       }
       return true;
     }
+
+    case BoundExprKind::GAPFILL_FUNC:
+      return visit(static_cast<BoundGapfillExpr&>(expr).arg);
 
     case BoundExprKind::WINDOW: {
       auto& w = static_cast<BoundWindowExpr&>(expr);
@@ -792,6 +798,20 @@ bool VisitBoundSelectAtDepth(const BoundSelect& sel, uint32_t depth,
       return false;
     }
   }
+  if (sel.gapfill_spec.has_value()) {
+    const BoundGapfillSpec& gs = *sel.gapfill_spec;
+    if (!visit(gs.bucket_expr) || !visit(gs.ts_expr) || !visit(gs.width_expr) ||
+        !visit(gs.start_expr) || !visit(gs.finish_expr) ||
+        !visit(gs.origin_expr) || !visit(gs.offset_expr) ||
+        !visit(gs.timezone_expr)) {
+      return false;
+    }
+  }
+  for (const auto& gfe : sel.gapfill_exprs) {
+    if (gfe != nullptr && !detail::InvokeDepthBool(fn, *gfe, depth)) {
+      return false;
+    }
+  }
   if (!visit(sel.having_expr)) {
     return false;
   }
@@ -899,6 +919,20 @@ bool VisitBoundSelectAtDepthMut(BoundSelect& sel, uint32_t depth, ExprFn&& fn) {
           return false;
         }
       }
+    }
+  }
+  if (sel.gapfill_spec.has_value()) {
+    BoundGapfillSpec& gs = *sel.gapfill_spec;
+    if (!visit(gs.bucket_expr) || !visit(gs.ts_expr) || !visit(gs.width_expr) ||
+        !visit(gs.start_expr) || !visit(gs.finish_expr) ||
+        !visit(gs.origin_expr) || !visit(gs.offset_expr) ||
+        !visit(gs.timezone_expr)) {
+      return false;
+    }
+  }
+  for (auto& gfe : sel.gapfill_exprs) {
+    if (gfe != nullptr && !visit(gfe->arg)) {
+      return false;
     }
   }
   if (!visit(sel.having_expr)) {
@@ -1185,6 +1219,20 @@ bool VisitBoundSelectExprs(const BoundSelect& sel, ExprFn&& fn) {
       return false;
     }
   }
+  if (sel.gapfill_spec.has_value()) {
+    const BoundGapfillSpec& gs = *sel.gapfill_spec;
+    if (!visit(gs.bucket_expr) || !visit(gs.ts_expr) || !visit(gs.width_expr) ||
+        !visit(gs.start_expr) || !visit(gs.finish_expr) ||
+        !visit(gs.origin_expr) || !visit(gs.offset_expr) ||
+        !visit(gs.timezone_expr)) {
+      return false;
+    }
+  }
+  for (const auto& gfe : sel.gapfill_exprs) {
+    if (gfe != nullptr && !detail::InvokeChildBool(fn, *gfe)) {
+      return false;
+    }
+  }
   if (!visit(sel.having_expr)) {
     return false;
   }
@@ -1295,6 +1343,20 @@ bool VisitBoundSelectExprsMut(BoundSelect& sel, ExprFn&& fn) {
           return false;
         }
       }
+    }
+  }
+  if (sel.gapfill_spec.has_value()) {
+    BoundGapfillSpec& gs = *sel.gapfill_spec;
+    if (!visit(gs.bucket_expr) || !visit(gs.ts_expr) || !visit(gs.width_expr) ||
+        !visit(gs.start_expr) || !visit(gs.finish_expr) ||
+        !visit(gs.origin_expr) || !visit(gs.offset_expr) ||
+        !visit(gs.timezone_expr)) {
+      return false;
+    }
+  }
+  for (auto& gfe : sel.gapfill_exprs) {
+    if (gfe != nullptr && !visit(gfe->arg)) {
+      return false;
     }
   }
   if (!visit(sel.having_expr)) {

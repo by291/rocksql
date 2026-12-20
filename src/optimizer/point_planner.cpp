@@ -63,6 +63,7 @@ using planner_detail::SlotMap;
       case BoundExprKind::OUTER_COLUMN_REF:
       case BoundExprKind::AGGREGATE:
       case BoundExprKind::GROUPING_FUNC:
+      case BoundExprKind::GAPFILL_FUNC:
       case BoundExprKind::WINDOW:
         disallowed = true;
         return VisitControl::STOP;
@@ -96,6 +97,7 @@ using planner_detail::SlotMap;
       case BoundExprKind::SUBQUERY:
       case BoundExprKind::AGGREGATE:
       case BoundExprKind::GROUPING_FUNC:
+      case BoundExprKind::GAPFILL_FUNC:
       case BoundExprKind::WINDOW:
         valid = false;
         return VisitControl::STOP;
@@ -1149,7 +1151,8 @@ Result<std::unique_ptr<PointPlan>> PointPlanner::TryBuildPointSelectPlan(
   if (!sel.ctes.empty() || sel.set_op != ast::SetOpKind::NONE ||
       !sel.values_rows.empty() || sel.is_distinct || !sel.group_by.empty() ||
       !sel.grouping_sets.empty() || !sel.aggregates.empty() ||
-      !sel.grouping_funcs.empty() || sel.having_expr != nullptr ||
+      !sel.grouping_funcs.empty() || sel.gapfill_spec.has_value() ||
+      !sel.gapfill_exprs.empty() || sel.having_expr != nullptr ||
       !sel.windows.empty() || !sel.row_locks.empty() ||
       sel.select_list.empty() || sel.where_expr == nullptr ||
       sel.from_ref == nullptr ||

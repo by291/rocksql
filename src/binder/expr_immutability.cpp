@@ -96,6 +96,7 @@ Status ValidateRec(const BoundExpr& expr, const TableCatalogEntry& table,
 
     case BoundExprKind::AGGREGATE:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::GAPFILL_FUNC:
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
           "aggregate functions are not allowed in generated column or index "

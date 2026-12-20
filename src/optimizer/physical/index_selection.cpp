@@ -294,6 +294,7 @@ bool IsScanInvariantIndexBound(const BoundExpr& expr) noexcept {
       case BoundExprKind::COLUMN_REF:
       case BoundExprKind::AGGREGATE:
       case BoundExprKind::GROUPING_FUNC:
+      case BoundExprKind::GAPFILL_FUNC:
       case BoundExprKind::WINDOW:
         invariant = false;
         return VisitControl::STOP;

@@ -67,7 +67,8 @@ bool IsPureLocalFdExpr(const BoundExpr* expr) noexcept {
   return !AnyBoundExpr(*expr, [](const BoundExpr& node) {
     return node.kind == BoundExprKind::AGGREGATE ||
            node.kind == BoundExprKind::WINDOW ||
-           node.kind == BoundExprKind::GROUPING_FUNC;
+           node.kind == BoundExprKind::GROUPING_FUNC ||
+           node.kind == BoundExprKind::GAPFILL_FUNC;
   });
 }
 

@@ -72,6 +72,7 @@ bool IsValidInljBoundExpr(
 
       case BoundExprKind::AGGREGATE:
       case BoundExprKind::GROUPING_FUNC:
+      case BoundExprKind::GAPFILL_FUNC:
       case BoundExprKind::WINDOW:
       case BoundExprKind::SUBQUERY:
         valid = false;

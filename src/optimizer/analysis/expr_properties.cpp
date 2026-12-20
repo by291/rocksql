@@ -68,6 +68,10 @@ uint32_t ComputeExprProperties(const BoundExpr* expr) noexcept {
         props |= kExprPropAggregate;
         break;
 
+      case BoundExprKind::GAPFILL_FUNC:
+        props |= kExprPropWindow;
+        break;
+
       case BoundExprKind::WINDOW:
         props |= kExprPropWindow;
         break;

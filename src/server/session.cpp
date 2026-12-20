@@ -277,6 +277,7 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   effective_ctx.config.search_path = eff.search_path_snapshot;
   effective_ctx.config.lock_timeout_ms = eff.lock_timeout_ms;
   effective_ctx.config.work_mem_bytes = eff.optimizer.work_mem_bytes;
+  effective_ctx.config.max_gapfill_buckets = eff.max_gapfill_buckets;
   effective_ctx.config.enable_runtime_filter =
       eff.optimizer.toggles.enable_runtime_filter;
   effective_ctx.config.enable_aqe = eff.enable_aqe;

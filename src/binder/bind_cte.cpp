@@ -876,7 +876,8 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
                           std::vector<BoundRowLockTarget>* out_targets) {
   if (!bound.group_by.empty() || !bound.grouping_sets.empty() ||
       !bound.aggregates.empty() || !bound.grouping_funcs.empty() ||
-      !bound.windows.empty() || has_window_clause ||
+      bound.gapfill_spec.has_value() || !bound.windows.empty() ||
+      has_window_clause ||
       bound.having_expr != nullptr || bound.is_distinct ||
       bound.set_op != ast::SetOpKind::NONE) {
     return Status::Error(

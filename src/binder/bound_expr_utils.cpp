@@ -363,6 +363,14 @@ std::unique_ptr<BoundSelect> CloneBoundSelect(const BoundSelect& src) {
     copy->grouping_funcs.push_back(gf ? gf->CloneGrouping() : nullptr);
   }
 
+  if (src.gapfill_spec.has_value()) {
+    copy->gapfill_spec = src.gapfill_spec->Clone();
+  }
+  copy->gapfill_exprs.reserve(src.gapfill_exprs.size());
+  for (const auto& gfe : src.gapfill_exprs) {
+    copy->gapfill_exprs.push_back(gfe ? gfe->CloneGapfill() : nullptr);
+  }
+
   copy->having_expr = src.having_expr ? src.having_expr->Clone() : nullptr;
 
   copy->windows.reserve(src.windows.size());
@@ -623,6 +631,8 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
       a.grouping_sets != b.grouping_sets ||
       a.aggregates.size() != b.aggregates.size() ||
       a.grouping_funcs.size() != b.grouping_funcs.size() ||
+      a.gapfill_spec.has_value() != b.gapfill_spec.has_value() ||
+      a.gapfill_exprs.size() != b.gapfill_exprs.size() ||
       a.windows.size() != b.windows.size() ||
       a.order_by.size() != b.order_by.size() ||
       a.row_locks.size() != b.row_locks.size()) {
@@ -711,6 +721,38 @@ bool BoundSelectEqualsImpl(const BoundSelect& a, const BoundSelect& b,
   for (size_t i = 0; i < a.grouping_funcs.size(); ++i) {
     if (!NullableBoundExprEqualsImpl(a.grouping_funcs[i].get(),
                                      b.grouping_funcs[i].get(), env)) {
+      return false;
+    }
+  }
+
+  if (a.gapfill_spec.has_value()) {
+    const BoundGapfillSpec& ga = *a.gapfill_spec;
+    const BoundGapfillSpec& gb = *b.gapfill_spec;
+    if (ga.bucket_group_by_idx != gb.bucket_group_by_idx ||
+        ga.start_exclusive != gb.start_exclusive ||
+        ga.finish_inclusive != gb.finish_inclusive ||
+        !NullableBoundExprEqualsImpl(ga.bucket_expr.get(), gb.bucket_expr.get(),
+                                     env) ||
+        !NullableBoundExprEqualsImpl(ga.ts_expr.get(), gb.ts_expr.get(), env) ||
+        !NullableBoundExprEqualsImpl(ga.width_expr.get(), gb.width_expr.get(),
+                                     env) ||
+        !NullableBoundExprEqualsImpl(ga.start_expr.get(), gb.start_expr.get(),
+                                     env) ||
+        !NullableBoundExprEqualsImpl(ga.finish_expr.get(), gb.finish_expr.get(),
+                                     env) ||
+        !NullableBoundExprEqualsImpl(ga.origin_expr.get(), gb.origin_expr.get(),
+                                     env) ||
+        !NullableBoundExprEqualsImpl(ga.offset_expr.get(), gb.offset_expr.get(),
+                                     env) ||
+        !NullableBoundExprEqualsImpl(ga.timezone_expr.get(),
+                                     gb.timezone_expr.get(), env)) {
+      return false;
+    }
+  }
+
+  for (size_t i = 0; i < a.gapfill_exprs.size(); ++i) {
+    if (!NullableBoundExprEqualsImpl(a.gapfill_exprs[i].get(),
+                                     b.gapfill_exprs[i].get(), env)) {
       return false;
     }
   }
@@ -931,6 +973,14 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
         }
       }
       return true;
+    }
+
+    case BoundExprKind::GAPFILL_FUNC: {
+      const auto& ga = static_cast<const BoundGapfillExpr&>(a);
+      const auto& gb = static_cast<const BoundGapfillExpr&>(b);
+      return ga.func_kind == gb.func_kind &&
+             ga.treat_null_as_missing == gb.treat_null_as_missing &&
+             NullableBoundExprEqualsImpl(ga.arg.get(), gb.arg.get(), env);
     }
 
     case BoundExprKind::WINDOW: {

@@ -230,8 +230,12 @@ struct BindContext {
   bool allow_windows = false;
   bool inside_window = false;
   bool binding_window_agg = false;
+  bool allow_gapfill = false;
+  bool allow_gapfill_funcs = false;
+  bool inside_gapfill = false;
   std::vector<std::unique_ptr<BoundAggExpr>>* collected_aggs = nullptr;
   std::vector<std::unique_ptr<BoundWindowExpr>>* collected_windows = nullptr;
+  std::optional<BoundGapfillSpec>* collected_gapfill = nullptr;
   const std::unordered_map<std::string, ResolvedWindowSpec>* named_windows =
       nullptr;
   ParamBindState* params = nullptr;

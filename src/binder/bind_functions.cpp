@@ -422,6 +422,505 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveAggregate(
 }
 
 // -----------------------------------------------------------------------------
+// Tier 2b: Time-Series Gapfill Special Forms (`time_bucket_gapfill`, `locf`,
+//          `interpolate`)
+// -----------------------------------------------------------------------------
+
+bool IsGapfillTimestampLike(const ast::Expr& raw,
+                            const BoundExpr& bound) noexcept {
+  const TypeId id = bound.return_type.id;
+  return id == TypeId::TIMESTAMP || id == TypeId::TIMESTAMPTZ ||
+         id == TypeId::DATE || id == TypeId::SQL_NULL ||
+         (id == TypeId::TEXT && raw.kind == ast::ExprKind::LITERAL);
+}
+
+bool IsGapfillIntervalLike(const ast::Expr& raw,
+                           const BoundExpr& bound) noexcept {
+  const TypeId id = bound.return_type.id;
+  return id == TypeId::INTERVAL || id == TypeId::SQL_NULL ||
+         (id == TypeId::TEXT && raw.kind == ast::ExprKind::LITERAL);
+}
+
+bool IsGapfillIntLike(TypeId id) noexcept {
+  return id == TypeId::INT4 || id == TypeId::INT8;
+}
+
+bool IsGapfillInterpolateNumeric(TypeId id) noexcept {
+  return id == TypeId::INT4 || id == TypeId::INT8 || id == TypeId::FLOAT8 ||
+         id == TypeId::NUMERIC;
+}
+
+Result<std::unique_ptr<BoundExpr>> BindTimeBucketGapfill(
+    const ast::FuncCallExpr& fc, const BindContext& ctx) {
+  if (!ctx.allow_gapfill || ctx.inside_aggregate || ctx.inside_window ||
+      ctx.inside_gapfill || ctx.collected_gapfill == nullptr) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "time_bucket_gapfill is only allowed in SELECT, GROUP BY, HAVING, and "
+        "ORDER BY clauses");
+  }
+
+  const size_t nargs = fc.args.size();
+  if (nargs < 2 || nargs > 6) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function time_bucket_gapfill expects 2 to 6 arguments, got {}", nargs);
+  }
+
+  constexpr size_t kUnset = std::numeric_limits<size_t>::max();
+  size_t idx_width = kUnset;
+  size_t idx_ts = kUnset;
+  size_t idx_start = kUnset;
+  size_t idx_finish = kUnset;
+  size_t idx_origin = kUnset;
+  size_t idx_offset = kUnset;
+  size_t idx_tz = kUnset;
+
+  auto assign_slot = [&](size_t& slot, size_t arg_i,
+                         std::string_view label) -> Status {
+    if (slot != kUnset) {
+      return Status::Errorf(
+          SqlState::SYNTAX_ERROR,
+          "argument \"{}\" specified more than once in time_bucket_gapfill",
+          label);
+    }
+    slot = arg_i;
+    return Status::Ok();
+  };
+
+  for (size_t i = 0; i < nargs; ++i) {
+    const std::string_view name = (i < fc.arg_names.size())
+                                      ? std::string_view{fc.arg_names[i]}
+                                      : std::string_view{};
+    Status st = Status::Ok();
+    if (name.empty()) {
+      if (i == 0) {
+        st = assign_slot(idx_width, i, "bucket_width");
+      } else if (i == 1) {
+        st = assign_slot(idx_ts, i, "ts");
+      } else if (i == 2) {
+        st = assign_slot(idx_start, i, "start");
+      } else if (i == 3) {
+        st = assign_slot(idx_finish, i, "finish");
+      } else if (i == 4) {
+        st = assign_slot(idx_origin, i, "origin");
+      } else {
+        st = assign_slot(idx_offset, i, "offset");
+      }
+    } else if (name == "bucket_width") {
+      st = assign_slot(idx_width, i, "bucket_width");
+    } else if (name == "ts") {
+      st = assign_slot(idx_ts, i, "ts");
+    } else if (name == "start") {
+      st = assign_slot(idx_start, i, "start");
+    } else if (name == "finish") {
+      st = assign_slot(idx_finish, i, "finish");
+    } else if (name == "origin") {
+      st = assign_slot(idx_origin, i, "origin");
+    } else if (name == "offset" || name == "bucket_offset") {
+      st = assign_slot(idx_offset, i, "offset");
+    } else if (name == "timezone") {
+      st = assign_slot(idx_tz, i, "timezone");
+    } else {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "unknown named argument \"{}\" for function time_bucket_gapfill",
+          name);
+    }
+    if (!st.ok()) {
+      return st;
+    }
+  }
+
+  if (idx_width == kUnset || idx_ts == kUnset) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function time_bucket_gapfill requires bucket_width and ts arguments");
+  }
+  if (idx_tz != kUnset && (idx_origin != kUnset || idx_offset != kUnset)) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "time_bucket_gapfill cannot combine timezone with origin or offset");
+  }
+
+  BindContext arg_ctx = ctx;
+  arg_ctx.allow_aggregates = false;
+  arg_ctx.allow_windows = false;
+  arg_ctx.allow_gapfill = false;
+  arg_ctx.allow_gapfill_funcs = false;
+  arg_ctx.inside_gapfill = true;
+
+  std::vector<std::unique_ptr<BoundExpr>> bound_args(nargs);
+  // Bind `ts` first so `start`/`finish`/`origin` can inherit its type hint.
+  {
+    auto ts_res = BindExpr(*fc.args[idx_ts], arg_ctx);
+    if (!ts_res.ok()) {
+      return ts_res.status();
+    }
+    bound_args[idx_ts] = std::move(ts_res).value();
+  }
+  const LogicalType ts_hint = bound_args[idx_ts]->return_type;
+
+  for (size_t i = 0; i < nargs; ++i) {
+    if (i == idx_ts) {
+      continue;
+    }
+    LogicalType hint{TypeId::INVALID};
+    if (i == idx_start || i == idx_finish || i == idx_origin) {
+      if (ts_hint.id == TypeId::TIMESTAMP ||
+          ts_hint.id == TypeId::TIMESTAMPTZ || IsGapfillIntLike(ts_hint.id)) {
+        hint = ts_hint;
+      }
+    } else if (i == idx_tz) {
+      hint = LogicalType{TypeId::TEXT};
+    } else if (i == idx_offset) {
+      hint = IsGapfillIntLike(ts_hint.id) ? LogicalType{TypeId::INT8}
+                                          : LogicalType{TypeId::INTERVAL};
+    }
+
+    auto res = BindExpr(*fc.args[i], arg_ctx, hint);
+    if (!res.ok()) {
+      return res.status();
+    }
+    bound_args[i] = std::move(res).value();
+  }
+
+  const bool is_int_family =
+      IsGapfillIntLike(bound_args[idx_width]->return_type.id) ||
+      IsGapfillIntLike(bound_args[idx_ts]->return_type.id);
+
+  LogicalType bucket_type{TypeId::INVALID};
+  LogicalType width_type{TypeId::INVALID};
+
+  if (is_int_family) {
+    if (idx_origin != kUnset || idx_tz != kUnset) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "integer time_bucket_gapfill does not support origin or timezone");
+    }
+    auto check_int = [&](size_t idx) -> bool {
+      const TypeId tid = bound_args[idx]->return_type.id;
+      return IsGapfillIntLike(tid) || tid == TypeId::SQL_NULL;
+    };
+    if (!check_int(idx_width) || !check_int(idx_ts) ||
+        (idx_start != kUnset && !check_int(idx_start)) ||
+        (idx_finish != kUnset && !check_int(idx_finish)) ||
+        (idx_offset != kUnset && !check_int(idx_offset))) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "integer time_bucket_gapfill expects integer arguments");
+    }
+    bucket_type = LogicalType{TypeId::INT8};
+    width_type = LogicalType{TypeId::INT8};
+  } else {
+    if (!IsGapfillIntervalLike(*fc.args[idx_width], *bound_args[idx_width]) ||
+        !IsGapfillTimestampLike(*fc.args[idx_ts], *bound_args[idx_ts])) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function time_bucket_gapfill({}, {}) does not exist",
+          bound_args[idx_width]->return_type.Name(),
+          bound_args[idx_ts]->return_type.Name());
+    }
+    if (idx_tz != kUnset) {
+      const TypeId ts_id = bound_args[idx_ts]->return_type.id;
+      if (ts_id == TypeId::TIMESTAMP || ts_id == TypeId::DATE) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "time_bucket_gapfill with timezone requires TIMESTAMPTZ input");
+      }
+      const TypeId tz_id = bound_args[idx_tz]->return_type.id;
+      if (tz_id != TypeId::TEXT && tz_id != TypeId::SQL_NULL) {
+        return Status::Error(
+            SqlState::UNDEFINED_FUNCTION,
+            "time_bucket_gapfill timezone argument must be TEXT");
+      }
+    }
+    if (idx_start != kUnset &&
+        !IsGapfillTimestampLike(*fc.args[idx_start], *bound_args[idx_start])) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "time_bucket_gapfill start argument must be TIMESTAMP or "
+          "TIMESTAMPTZ");
+    }
+    if (idx_finish != kUnset &&
+        !IsGapfillTimestampLike(*fc.args[idx_finish],
+                                *bound_args[idx_finish])) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "time_bucket_gapfill finish argument must be TIMESTAMP or "
+          "TIMESTAMPTZ");
+    }
+    if (idx_origin != kUnset &&
+        !IsGapfillTimestampLike(*fc.args[idx_origin],
+                                *bound_args[idx_origin])) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "time_bucket_gapfill origin argument must be TIMESTAMP or "
+          "TIMESTAMPTZ");
+    }
+    if (idx_offset != kUnset &&
+        !IsGapfillIntervalLike(*fc.args[idx_offset], *bound_args[idx_offset])) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "time_bucket_gapfill offset argument must be INTERVAL");
+    }
+
+    const bool is_tz =
+        (bound_args[idx_ts]->return_type.id == TypeId::TIMESTAMPTZ ||
+         idx_tz != kUnset ||
+         (idx_start != kUnset &&
+          bound_args[idx_start]->return_type.id == TypeId::TIMESTAMPTZ) ||
+         (idx_finish != kUnset &&
+          bound_args[idx_finish]->return_type.id == TypeId::TIMESTAMPTZ) ||
+         (idx_origin != kUnset &&
+          bound_args[idx_origin]->return_type.id == TypeId::TIMESTAMPTZ));
+    bucket_type = is_tz ? LogicalType{TypeId::TIMESTAMPTZ}
+                        : LogicalType{TypeId::TIMESTAMP};
+    width_type = LogicalType{TypeId::INTERVAL};
+  }
+
+  auto coerce = [&](std::unique_ptr<BoundExpr>& expr,
+                    const LogicalType& target) {
+    PropagateParamType(expr.get(), target, ctx.params, /*allow_widen=*/false);
+    expr = EnsureCast(std::move(expr), target);
+  };
+
+  coerce(bound_args[idx_width], width_type);
+  coerce(bound_args[idx_ts], bucket_type);
+  if (idx_start != kUnset) {
+    coerce(bound_args[idx_start], bucket_type);
+  }
+  if (idx_finish != kUnset) {
+    coerce(bound_args[idx_finish], bucket_type);
+  }
+  if (idx_origin != kUnset) {
+    coerce(bound_args[idx_origin], bucket_type);
+  }
+  if (idx_offset != kUnset) {
+    coerce(bound_args[idx_offset], width_type);
+  }
+  if (idx_tz != kUnset) {
+    coerce(bound_args[idx_tz], LogicalType{TypeId::TEXT});
+  }
+
+  // Construct canonical `time_bucket(...)` expression used as the inner
+  // `GROUP BY` key for `LogicalAggregate`.
+  const ScalarFunction* tb_fn =
+      FunctionRegistry::Instance().LookupScalar("time_bucket");
+  if (tb_fn == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "built-in scalar function time_bucket not registered");
+  }
+
+  std::vector<std::unique_ptr<BoundExpr>> tb_args;
+  tb_args.push_back(bound_args[idx_width]->Clone());
+  tb_args.push_back(bound_args[idx_ts]->Clone());
+  if (idx_tz != kUnset) {
+    tb_args.push_back(bound_args[idx_tz]->Clone());
+  } else {
+    if (idx_origin != kUnset) {
+      tb_args.push_back(bound_args[idx_origin]->Clone());
+    }
+    if (idx_offset != kUnset) {
+      tb_args.push_back(bound_args[idx_offset]->Clone());
+    }
+  }
+
+  auto canonical_tb = std::make_unique<BoundScalarFuncExpr>(
+      tb_fn, bucket_type, std::move(tb_args));
+
+  // Record or deduplicate `BoundGapfillSpec` on the enclosing `BoundSelect`.
+  BoundGapfillSpec spec;
+  spec.bucket_expr = canonical_tb->Clone();
+  spec.ts_expr = bound_args[idx_ts]->Clone();
+  spec.width_expr = std::move(bound_args[idx_width]);
+  if (idx_start != kUnset) {
+    spec.start_expr = std::move(bound_args[idx_start]);
+  }
+  if (idx_finish != kUnset) {
+    spec.finish_expr = std::move(bound_args[idx_finish]);
+  }
+  if (idx_origin != kUnset) {
+    spec.origin_expr = std::move(bound_args[idx_origin]);
+  }
+  if (idx_offset != kUnset) {
+    spec.offset_expr = std::move(bound_args[idx_offset]);
+  }
+  if (idx_tz != kUnset) {
+    spec.timezone_expr = std::move(bound_args[idx_tz]);
+  }
+
+  if (!ctx.collected_gapfill->has_value()) {
+    *ctx.collected_gapfill = std::move(spec);
+  } else {
+    BoundGapfillSpec& existing = **ctx.collected_gapfill;
+    if (!BoundExprEquals(*existing.bucket_expr, *spec.bucket_expr)) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "only one time_bucket_gapfill specification is supported per SELECT "
+          "query");
+    }
+    if (spec.start_expr != nullptr) {
+      if (existing.start_expr == nullptr) {
+        existing.start_expr = std::move(spec.start_expr);
+      } else if (!BoundExprEquals(*existing.start_expr, *spec.start_expr)) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "conflicting start bounds in repeated time_bucket_gapfill calls");
+      }
+    }
+    if (spec.finish_expr != nullptr) {
+      if (existing.finish_expr == nullptr) {
+        existing.finish_expr = std::move(spec.finish_expr);
+      } else if (!BoundExprEquals(*existing.finish_expr, *spec.finish_expr)) {
+        return Status::Error(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "conflicting finish bounds in repeated time_bucket_gapfill calls");
+      }
+    }
+  }
+
+  return canonical_tb;
+}
+
+Result<std::unique_ptr<BoundExpr>> BindGapfillFillFunc(
+    const ast::FuncCallExpr& fc, const BindContext& ctx,
+    GapfillFuncKind kind) {
+  if (!ctx.allow_gapfill_funcs || ctx.inside_aggregate || ctx.inside_window ||
+      ctx.inside_gapfill) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "{}() is only allowed as a top-level post-aggregation expression in "
+        "SELECT, HAVING, or ORDER BY of a time_bucket_gapfill query",
+        fc.func_name);
+  }
+
+  if (kind == GapfillFuncKind::INTERPOLATE) {
+    if (!fc.arg_names.empty()) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "named arguments are not supported for function interpolate");
+    }
+    if (fc.args.size() != 1) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function interpolate expects 1 argument, got {}", fc.args.size());
+    }
+
+    BindContext inner_ctx = ctx;
+    inner_ctx.inside_gapfill = true;
+    inner_ctx.allow_windows = false;
+    inner_ctx.allow_gapfill = false;
+    inner_ctx.allow_gapfill_funcs = false;
+
+    auto arg_res = BindExpr(*fc.args[0], inner_ctx);
+    if (!arg_res.ok()) {
+      return arg_res.status();
+    }
+    std::unique_ptr<BoundExpr> arg = std::move(arg_res).value();
+
+    if (!IsGapfillInterpolateNumeric(arg->return_type.id)) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function interpolate({}) does not exist: numeric input required",
+          arg->return_type.Name());
+    }
+
+    LogicalType ret_type = arg->return_type;
+    return std::make_unique<BoundGapfillExpr>(
+        GapfillFuncKind::INTERPOLATE, std::move(arg), std::move(ret_type),
+        /*treat_null=*/true);
+  }
+
+  // `locf(expr[, treat_null_as_missing := true])`.
+  if (fc.args.empty() || fc.args.size() > 2) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function locf expects 1 or 2 arguments, got {}", fc.args.size());
+  }
+
+  size_t idx_val = 0;
+  size_t idx_treat_null = std::numeric_limits<size_t>::max();
+  if (!fc.arg_names.empty()) {
+    idx_val = std::numeric_limits<size_t>::max();
+    for (size_t i = 0; i < fc.args.size(); ++i) {
+      const std::string_view name = (i < fc.arg_names.size())
+                                        ? std::string_view{fc.arg_names[i]}
+                                        : std::string_view{};
+      if (name.empty()) {
+        if (i == 0) {
+          idx_val = 0;
+        } else {
+          idx_treat_null = 1;
+        }
+      } else if (name == "v" || name == "value") {
+        if (idx_val != std::numeric_limits<size_t>::max()) {
+          return Status::Error(SqlState::SYNTAX_ERROR,
+                               "argument specified more than once in locf");
+        }
+        idx_val = i;
+      } else if (name == "treat_null_as_missing") {
+        if (idx_treat_null != std::numeric_limits<size_t>::max()) {
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "argument \"treat_null_as_missing\" specified more than once in "
+              "locf");
+        }
+        idx_treat_null = i;
+      } else {
+        return Status::Errorf(
+            SqlState::UNDEFINED_FUNCTION,
+            "unknown named argument \"{}\" for function locf", name);
+      }
+    }
+    if (idx_val == std::numeric_limits<size_t>::max()) {
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "function locf requires a value argument");
+    }
+  } else if (fc.args.size() == 2) {
+    idx_treat_null = 1;
+  }
+
+  BindContext inner_ctx = ctx;
+  inner_ctx.inside_gapfill = true;
+  inner_ctx.allow_windows = false;
+  inner_ctx.allow_gapfill = false;
+  inner_ctx.allow_gapfill_funcs = false;
+
+  auto val_res = BindExpr(*fc.args[idx_val], inner_ctx);
+  if (!val_res.ok()) {
+    return val_res.status();
+  }
+  std::unique_ptr<BoundExpr> val_expr = std::move(val_res).value();
+
+  bool treat_null = true;
+  if (idx_treat_null != std::numeric_limits<size_t>::max()) {
+    BindContext flag_ctx = inner_ctx;
+    flag_ctx.allow_aggregates = false;
+    auto flag_res = BindExpr(*fc.args[idx_treat_null], flag_ctx,
+                             LogicalType{TypeId::BOOLEAN});
+    if (!flag_res.ok()) {
+      return flag_res.status();
+    }
+    const BoundExpr& fe = *flag_res.value();
+    if (fe.kind != BoundExprKind::CONSTANT ||
+        fe.return_type.id != TypeId::BOOLEAN ||
+        static_cast<const BoundConstantExpr&>(fe).value.IsNull()) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "locf treat_null_as_missing argument must be a non-NULL boolean "
+          "constant");
+    }
+    treat_null = static_cast<const BoundConstantExpr&>(fe).value.GetBool();
+  }
+
+  LogicalType ret_type = val_expr->return_type;
+  return std::make_unique<BoundGapfillExpr>(
+      GapfillFuncKind::LOCF, std::move(val_expr), std::move(ret_type),
+      treat_null);
+}
+
+// -----------------------------------------------------------------------------
 // Tier 2: Special Syntactic Form (`NULLIF` -> `CASE WHEN a = b THEN NULL ...`)
 // -----------------------------------------------------------------------------
 
@@ -1169,6 +1668,15 @@ Result<std::unique_ptr<BoundExpr>> BindFuncCall(
   // Tier 2: Special syntactic SQL forms desugared at bind time.
   if (fc.func_name == "nullif") {
     return BindNullIf(fc, ctx);
+  }
+  if (fc.func_name == "time_bucket_gapfill") {
+    return BindTimeBucketGapfill(fc, ctx);
+  }
+  if (fc.func_name == "locf") {
+    return BindGapfillFillFunc(fc, ctx, GapfillFuncKind::LOCF);
+  }
+  if (fc.func_name == "interpolate") {
+    return BindGapfillFillFunc(fc, ctx, GapfillFuncKind::INTERPOLATE);
   }
 
   // Tier 3: Built-in scalar functions from `FunctionRegistry`.

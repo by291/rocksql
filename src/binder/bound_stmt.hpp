@@ -678,6 +678,54 @@ struct BoundRowLockTarget {
   uint64_t table_index = ColumnBinding::kInvalidTableIndex;
 };
 
+// Bound specification for a `time_bucket_gapfill(...)` query block.
+// Recorded during `BindSelectNode` and lowered into `LogicalGapfill` directly
+// above `LogicalAggregate` and strictly below `HAVING`.
+struct BoundGapfillSpec {
+  // 0-based index into `BoundSelect::group_by` matching the canonical
+  // `time_bucket(...)` expression.
+  size_t bucket_group_by_idx = 0;
+
+  // Canonical `time_bucket(width, ts[, origin[, offset | tz]])` expression
+  // computed as a grouping key by `LogicalAggregate`.
+  std::unique_ptr<BoundExpr> bucket_expr;
+
+  // Raw timestamp/integer expression `ts` (used to infer `WHERE` range bounds
+  // when explicit `start` / `finish` arguments are omitted).
+  std::unique_ptr<BoundExpr> ts_expr;
+
+  // Constant or `$k`-parameterized grid parameters evaluated once at
+  // `PhysicalGapfillOperator` initialization.
+  std::unique_ptr<BoundExpr> width_expr;
+  std::unique_ptr<BoundExpr> start_expr;
+  std::unique_ptr<BoundExpr> finish_expr;
+  std::unique_ptr<BoundExpr> origin_expr;    // optional
+  std::unique_ptr<BoundExpr> offset_expr;    // optional
+  std::unique_ptr<BoundExpr> timezone_expr;  // optional
+
+  // Boundary modifiers preserved when `start` / `finish` are inferred from
+  // strict `ts > L` or inclusive `ts <= U` predicates in `WHERE` (applied at
+  // runtime after evaluating prepared-statement parameters).
+  bool start_exclusive = false;
+  bool finish_inclusive = false;
+
+  [[nodiscard]] BoundGapfillSpec Clone() const {
+    BoundGapfillSpec out;
+    out.bucket_group_by_idx = bucket_group_by_idx;
+    out.bucket_expr = bucket_expr ? bucket_expr->Clone() : nullptr;
+    out.ts_expr = ts_expr ? ts_expr->Clone() : nullptr;
+    out.width_expr = width_expr ? width_expr->Clone() : nullptr;
+    out.start_expr = start_expr ? start_expr->Clone() : nullptr;
+    out.finish_expr = finish_expr ? finish_expr->Clone() : nullptr;
+    out.origin_expr = origin_expr ? origin_expr->Clone() : nullptr;
+    out.offset_expr = offset_expr ? offset_expr->Clone() : nullptr;
+    out.timezone_expr = timezone_expr ? timezone_expr->Clone() : nullptr;
+    out.start_exclusive = start_exclusive;
+    out.finish_inclusive = finish_inclusive;
+    return out;
+  }
+};
+
 // Bound `SELECT [DISTINCT] target_list [FROM from_ref] [WHERE ...]
 //              [GROUP BY ...] [HAVING ...] [ORDER BY ...] [LIMIT ...] [OFFSET ...]`.
 //
@@ -716,6 +764,12 @@ struct BoundSelect : BoundStatement {
   // `having_expr`, and `order_by` (emitted as trailing `INT4` slots of
   // `LogicalAggregate`).
   std::vector<std::unique_ptr<BoundGroupingExpr>> grouping_funcs;
+
+  // Optional `time_bucket_gapfill(...)` grid specification and deduplicated
+  // `locf(...)` / `interpolate(...)` calls evaluated in `LogicalGapfill`
+  // between `LogicalAggregate` and `HAVING`.
+  std::optional<BoundGapfillSpec> gapfill_spec;
+  std::vector<std::unique_ptr<BoundGapfillExpr>> gapfill_exprs;
 
   std::unique_ptr<BoundExpr> having_expr;
 

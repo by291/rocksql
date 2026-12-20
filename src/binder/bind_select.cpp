@@ -1035,6 +1035,235 @@ Status ResolveAndValidateGroupingFuncs(BoundSelect* bound) {
   return err;
 }
 
+// Returns true iff `expr` contains any column or outer-column reference,
+// aggregate, window, or subquery (disallowed in gapfill grid bounds).
+bool GapfillParamExprHasColumnRef(const BoundExpr* expr) {
+  if (expr == nullptr) {
+    return false;
+  }
+  bool bad = false;
+  VisitBoundExpr(*expr, [&](const BoundExpr& node) {
+    if (node.kind == BoundExprKind::COLUMN_REF ||
+        node.kind == BoundExprKind::OUTER_COLUMN_REF ||
+        node.kind == BoundExprKind::AGGREGATE ||
+        node.kind == BoundExprKind::GROUPING_FUNC ||
+        node.kind == BoundExprKind::GAPFILL_FUNC ||
+        node.kind == BoundExprKind::WINDOW ||
+        node.kind == BoundExprKind::SUBQUERY) {
+      bad = true;
+      return false;
+    }
+    return true;
+  });
+  return bad;
+}
+
+// Walks top-level `AND` conjuncts of `WHERE` to infer missing `start_expr`
+// (`ts >= L` / `ts > L`) and `finish_expr` (`ts < U` / `ts <= U`) bounds for
+// `time_bucket_gapfill(width, ts)` when explicit start/finish arguments were
+// omitted. Boundary modifiers (`start_exclusive`, `finish_inclusive`) are
+// deferred to runtime so `$1`/`$2` prepared-statement parameters work cleanly.
+void InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
+                                 BoundGapfillSpec* spec) {
+  if (where_expr == nullptr || spec == nullptr || spec->ts_expr == nullptr) {
+    return;
+  }
+
+  std::vector<const BoundExpr*> conjuncts;
+  auto split_and = [&](auto& self, const BoundExpr* e) -> void {
+    if (e == nullptr) {
+      return;
+    }
+    if (e->kind == BoundExprKind::BOOL) {
+      const auto& b = static_cast<const BoundBoolExpr&>(*e);
+      if (b.op == BoolOp::AND) {
+        for (const auto& arg : b.args) {
+          self(self, arg.get());
+        }
+        return;
+      }
+    }
+    conjuncts.push_back(e);
+  };
+  split_and(split_and, where_expr);
+
+  const LogicalType& ts_type = spec->ts_expr->return_type;
+  auto flip_op = [](BinaryOp op) noexcept -> BinaryOp {
+    switch (op) {
+      case BinaryOp::LT:
+        return BinaryOp::GT;
+      case BinaryOp::LTE:
+        return BinaryOp::GTE;
+      case BinaryOp::GT:
+        return BinaryOp::LT;
+      case BinaryOp::GTE:
+        return BinaryOp::LTE;
+      default:
+        return op;
+    }
+  };
+
+  for (const BoundExpr* conj : conjuncts) {
+    if (conj == nullptr || conj->kind != BoundExprKind::BINARY) {
+      continue;
+    }
+    const auto& bin = static_cast<const BoundBinaryExpr&>(*conj);
+    if (bin.left == nullptr || bin.right == nullptr) {
+      continue;
+    }
+
+    const BoundExpr* bound_rhs = nullptr;
+    BinaryOp op = bin.op;
+    if (BoundExprEquals(*bin.left, *spec->ts_expr)) {
+      bound_rhs = bin.right.get();
+    } else if (BoundExprEquals(*bin.right, *spec->ts_expr)) {
+      bound_rhs = bin.left.get();
+      op = flip_op(bin.op);
+    } else {
+      continue;
+    }
+
+    if (GapfillParamExprHasColumnRef(bound_rhs)) {
+      continue;
+    }
+
+    if ((op == BinaryOp::GTE || op == BinaryOp::GT) &&
+        spec->start_expr == nullptr) {
+      spec->start_expr = EnsureCast(bound_rhs->Clone(), ts_type);
+      spec->start_exclusive = (op == BinaryOp::GT);
+    } else if ((op == BinaryOp::LT || op == BinaryOp::LTE) &&
+               spec->finish_expr == nullptr) {
+      spec->finish_expr = EnsureCast(bound_rhs->Clone(), ts_type);
+      spec->finish_inclusive = (op == BinaryOp::LTE);
+    }
+  }
+}
+
+// Deferred post-clause validation for `time_bucket_gapfill`, `locf`, and
+// `interpolate` (runs AFTER all `SELECT`/`GROUP BY`/`HAVING`/`ORDER BY`
+// clauses are bound so `SELECT locf(AVG(x)), time_bucket_gapfill(...)` works
+// regardless of target column order).
+Status ResolveAndValidateGapfill(BoundSelect* bound) {
+  Status err = Status::Ok();
+
+  auto collect_gapfill_exprs = [&](const BoundExpr* root) {
+    if (!err.ok() || root == nullptr) {
+      return;
+    }
+    VisitBoundExpr(*root, [&](const BoundExpr& node) {
+      if (!err.ok()) {
+        return false;
+      }
+      if (node.kind == BoundExprKind::WINDOW) {
+        // Reject `locf`/`interpolate` nested inside any window expression.
+        bool found_inner = false;
+        ForEachChildExpr(node, [&](const BoundExpr& child) {
+          VisitBoundExpr(child, [&](const BoundExpr& sub) {
+            if (sub.kind == BoundExprKind::GAPFILL_FUNC) {
+              found_inner = true;
+              return false;
+            }
+            return true;
+          });
+          return !found_inner;
+        });
+        if (found_inner) {
+          err = Status::Error(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "locf() and interpolate() cannot be used inside window "
+              "functions");
+          return false;
+        }
+        return true;
+      }
+      if (node.kind != BoundExprKind::GAPFILL_FUNC) {
+        return true;
+      }
+
+      const auto& gf = static_cast<const BoundGapfillExpr&>(node);
+      bool already_recorded = false;
+      for (const auto& existing : bound->gapfill_exprs) {
+        if (existing != nullptr && BoundExprEquals(*existing, gf)) {
+          already_recorded = true;
+          break;
+        }
+      }
+      if (!already_recorded) {
+        bound->gapfill_exprs.push_back(gf.CloneGapfill());
+      }
+      return true;
+    });
+  };
+
+  for (const BoundSelectItem& item : bound->select_list) {
+    collect_gapfill_exprs(item.expr.get());
+  }
+  collect_gapfill_exprs(bound->having_expr.get());
+  for (const BoundOrderByItem& ob : bound->order_by) {
+    collect_gapfill_exprs(ob.expr.get());
+  }
+  if (!err.ok()) {
+    return err;
+  }
+
+  if (!bound->gapfill_spec.has_value()) {
+    if (!bound->gapfill_exprs.empty()) {
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "locf() and interpolate() require time_bucket_gapfill() in the same "
+          "SELECT query");
+    }
+    return Status::Ok();
+  }
+
+  if (!bound->grouping_sets.empty()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "time_bucket_gapfill cannot be used with GROUPING SETS, ROLLUP, or "
+        "CUBE");
+  }
+
+  BoundGapfillSpec& spec = *bound->gapfill_spec;
+  size_t match_idx = bound->group_by.size();
+  for (size_t i = 0; i < bound->group_by.size(); ++i) {
+    if (bound->group_by[i] != nullptr && spec.bucket_expr != nullptr &&
+        BoundExprEquals(*bound->group_by[i], *spec.bucket_expr)) {
+      match_idx = i;
+      break;
+    }
+  }
+  if (match_idx == bound->group_by.size()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "time_bucket_gapfill must appear in the GROUP BY clause");
+  }
+  spec.bucket_group_by_idx = match_idx;
+
+  if (spec.start_expr == nullptr || spec.finish_expr == nullptr) {
+    InferGapfillBoundsFromWhere(bound->where_expr.get(), &spec);
+  }
+  if (spec.start_expr == nullptr || spec.finish_expr == nullptr) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "time_bucket_gapfill requires explicit start/finish arguments or "
+        "WHERE bounds on the time column");
+  }
+
+  if (GapfillParamExprHasColumnRef(spec.width_expr.get()) ||
+      GapfillParamExprHasColumnRef(spec.start_expr.get()) ||
+      GapfillParamExprHasColumnRef(spec.finish_expr.get()) ||
+      GapfillParamExprHasColumnRef(spec.origin_expr.get()) ||
+      GapfillParamExprHasColumnRef(spec.offset_expr.get()) ||
+      GapfillParamExprHasColumnRef(spec.timezone_expr.get())) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "time_bucket_gapfill grid parameters (width, start, finish, origin, "
+        "offset, timezone) must not reference table columns");
+  }
+
+  return Status::Ok();
+}
+
 // Binds `ORDER BY`:
 //   - Integer constant literal `1..select_list.size()` -> ordinal clone.
 //   - Bare unqualified identifier matching `select_list` output name ->
@@ -1345,8 +1574,11 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   //    unqualified `*`), collecting aggregates and window functions.
   ctx.allow_aggregates = true;
   ctx.allow_windows = true;
+  ctx.allow_gapfill = true;
+  ctx.allow_gapfill_funcs = true;
   ctx.collected_aggs = &bound->aggregates;
   ctx.collected_windows = &bound->windows;
+  ctx.collected_gapfill = &bound->gapfill_spec;
   std::vector<bool> select_has_explicit_alias;
   if (Status st =
           BindSelectTargets(stmt.targets, ctx, bound.get(),
@@ -1371,8 +1603,11 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   //    aggregates and window functions; resolving integer ordinals and aliases).
   ctx.allow_aggregates = false;
   ctx.allow_windows = false;
+  ctx.allow_gapfill = true;
+  ctx.allow_gapfill_funcs = false;
   ctx.collected_aggs = nullptr;
   ctx.collected_windows = nullptr;
+  ctx.collected_gapfill = &bound->gapfill_spec;
   if (Status st = BindGroupByClause(stmt, ctx, bound.get()); !st.ok()) {
     return st;
   }
@@ -1380,8 +1615,11 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   // 4. Bind `HAVING` (aggregates & `GROUPING(...)` allowed; windows rejected).
   ctx.allow_aggregates = true;
   ctx.allow_windows = false;
+  ctx.allow_gapfill = true;
+  ctx.allow_gapfill_funcs = true;
   ctx.collected_aggs = &bound->aggregates;
   ctx.collected_windows = nullptr;
+  ctx.collected_gapfill = &bound->gapfill_spec;
   auto having_res = BindBooleanPredicate(stmt.having.get(), ctx, "HAVING");
   if (!having_res.ok()) {
     return having_res.status();
@@ -1390,7 +1628,10 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
 
   // 5. Bind `ORDER BY` (aggregates, `GROUPING(...)`, and windows allowed).
   ctx.allow_windows = true;
+  ctx.allow_gapfill = true;
+  ctx.allow_gapfill_funcs = true;
   ctx.collected_windows = &bound->windows;
+  ctx.collected_gapfill = &bound->gapfill_spec;
   if (Status st = BindOrderByClause(stmt.order_by, ctx,
                                     select_has_explicit_alias, bound.get());
       !st.ok()) {
@@ -1399,6 +1640,12 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
 
   // 5b. Validate & collect `GROUPING(...)` expressions against `bound->group_by`.
   if (Status st = ResolveAndValidateGroupingFuncs(bound.get()); !st.ok()) {
+    return st;
+  }
+
+  // 5c. Validate & collect `time_bucket_gapfill` / `locf` / `interpolate`
+  //     (deferred post-clause pass so column ordering in `SELECT` is flexible).
+  if (Status st = ResolveAndValidateGapfill(bound.get()); !st.ok()) {
     return st;
   }
 
@@ -1412,8 +1659,11 @@ Result<std::unique_ptr<BoundSelect>> BindSelectNode(
   //    no aggregates or windows permitted).
   ctx.allow_aggregates = false;
   ctx.allow_windows = false;
+  ctx.allow_gapfill = false;
+  ctx.allow_gapfill_funcs = false;
   ctx.collected_aggs = nullptr;
   ctx.collected_windows = nullptr;
+  ctx.collected_gapfill = nullptr;
   auto lim_res = BindLimitOrOffset(stmt.limit.get(), ctx, "LIMIT");
   if (!lim_res.ok()) {
     return lim_res.status();

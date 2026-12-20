@@ -222,6 +222,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   normalized.pax_compaction_min_segments = std::clamp<uint64_t>(
       normalized.pax_compaction_min_segments, kMinPaxCompactionMinSegments,
       kMaxPaxCompactionMinSegments);
+  normalized.max_gapfill_buckets = std::clamp<uint64_t>(
+      normalized.max_gapfill_buckets, kMinMaxGapfillBuckets,
+      kMaxMaxGapfillBuckets);
   normalized.auto_analyze_threshold = std::clamp<uint64_t>(
       normalized.auto_analyze_threshold, 1, kMaxAutoAnalyzeThreshold);
   if (!std::isfinite(normalized.auto_analyze_scale_factor) ||

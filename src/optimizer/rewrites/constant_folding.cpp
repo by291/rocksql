@@ -841,6 +841,7 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
     case BoundExprKind::OUTER_COLUMN_REF:
     case BoundExprKind::AGGREGATE:
     case BoundExprKind::GROUPING_FUNC:
+    case BoundExprKind::GAPFILL_FUNC:
     case BoundExprKind::WINDOW:
     case BoundExprKind::SUBQUERY:
       return expr;

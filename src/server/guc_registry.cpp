@@ -1829,6 +1829,34 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
+  d.push_back(GucDescriptor{
+      "rocksql.max_gapfill_buckets",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        uint64_t val = ctx.config->reset_baseline().max_gapfill_buckets;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              "rocksql.max_gapfill_buckets", stmt.value_text,
+              kMinMaxGapfillBuckets, kMaxMaxGapfillBuckets);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().max_gapfill_buckets = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().max_gapfill_buckets = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return std::to_string(ctx.config->effective().max_gapfill_buckets);
+      },
+  });
+
   // --- 7. Read-Only Internal GUCs (7) --------------------------------------
   d.push_back(GucDescriptor{
       "server_version",

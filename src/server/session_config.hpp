@@ -112,6 +112,10 @@ struct SessionGucs {
   uint64_t pax_staging_flush_interval_ms = kDefaultPaxStagingFlushIntervalMs;
   uint64_t pax_compaction_min_segments = kDefaultPaxCompactionMinSegments;
 
+  // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`
+  // (`rocksql.max_gapfill_buckets`, `USERSET`).
+  uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;
+
   [[nodiscard]] bool operator==(const SessionGucs& o) const {
     return statement_timeout_ms == o.statement_timeout_ms &&
            idle_in_txn_timeout_ms == o.idle_in_txn_timeout_ms &&
@@ -140,7 +144,8 @@ struct SessionGucs {
            pax_staging_flush_rows == o.pax_staging_flush_rows &&
            pax_staging_flush_bytes == o.pax_staging_flush_bytes &&
            pax_staging_flush_interval_ms == o.pax_staging_flush_interval_ms &&
-           pax_compaction_min_segments == o.pax_compaction_min_segments;
+           pax_compaction_min_segments == o.pax_compaction_min_segments &&
+           max_gapfill_buckets == o.max_gapfill_buckets;
   }
 };
 
@@ -186,6 +191,7 @@ class SessionConfig {
       base.pax_staging_flush_interval_ms =
           db_cfg->pax_staging_flush_interval_ms;
       base.pax_compaction_min_segments = db_cfg->pax_compaction_min_segments;
+      base.max_gapfill_buckets = db_cfg->max_gapfill_buckets;
     }
 
     if (!startup_timezone.empty()) {
