@@ -24,6 +24,9 @@ enum PaxEncodingPb {
   PAX_ENCODING_DICTIONARY = 2;
   PAX_ENCODING_FOR_BITPACK = 3;
   PAX_ENCODING_DELTA_BITPACK = 4;
+  PAX_ENCODING_DELTA_OF_DELTA = 5;
+  PAX_ENCODING_ALP = 6;
+  PAX_ENCODING_CHIMP128 = 7;
 }
 
 // Outer block compression applied to an encoded Mini-Block payload when the

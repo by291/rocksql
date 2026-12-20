@@ -28,6 +28,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "columnar/pax_codec_internal.hpp"
+#include "columnar/pax_ts_codecs.hpp"
 #include "columnar/proto/columnar.pb.h"
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
@@ -327,6 +328,12 @@ pb::PaxEncodingPb ToPbEncoding(PaxEncoding enc) noexcept {
       return pb::PAX_ENCODING_FOR_BITPACK;
     case PaxEncoding::DELTA_BITPACK:
       return pb::PAX_ENCODING_DELTA_BITPACK;
+    case PaxEncoding::DELTA_OF_DELTA:
+      return pb::PAX_ENCODING_DELTA_OF_DELTA;
+    case PaxEncoding::ALP:
+      return pb::PAX_ENCODING_ALP;
+    case PaxEncoding::CHIMP128:
+      return pb::PAX_ENCODING_CHIMP128;
   }
   return pb::PAX_ENCODING_PLAIN;
 }
@@ -343,8 +350,14 @@ Result<PaxEncoding> FromPbEncoding(pb::PaxEncodingPb enc) {
       return PaxEncoding::FOR_BITPACK;
     case pb::PAX_ENCODING_DELTA_BITPACK:
       return PaxEncoding::DELTA_BITPACK;
+    case pb::PAX_ENCODING_DELTA_OF_DELTA:
+      return PaxEncoding::DELTA_OF_DELTA;
+    case pb::PAX_ENCODING_ALP:
+      return PaxEncoding::ALP;
+    case pb::PAX_ENCODING_CHIMP128:
+      return PaxEncoding::CHIMP128;
     default:
-      return Status::Errorf(SqlState::INTERNAL_ERROR,
+      return Status::Errorf(SqlState::DATA_CORRUPTED,
                             "PAX footer: unknown PaxEncodingPb {}",
                             static_cast<int>(enc));
   }
@@ -754,7 +767,8 @@ template <typename ResolveFn>
 
 Result<EncodedMiniBlock> EncodePaxMiniBlock(
     const PaxRawColumnSlice& slice, ColumnarCompression compression,
-    int zstd_level, std::optional<PaxEncoding> forced_encoding) {
+    int zstd_level, std::optional<PaxEncoding> forced_encoding,
+    bool enable_ts_codecs) {
   EncodedMiniBlock result;
   result.meta.row_count = slice.row_count;
 
@@ -842,7 +856,8 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
                                    : (num_runs * elem_bytes);
   const size_t rle_size = 4u + num_runs * 4u + rle_val_bytes;
 
-  // Step 3: Analyze `DELTA_BITPACK` & `FOR_BITPACK` for integer-like types.
+  // Step 3: Analyze `DELTA_BITPACK`, `FOR_BITPACK`, and (when Stage 3B time-
+  // series codecs are enabled) `DELTA_OF_DELTA` for integer-like types.
   const bool int_bitpackable =
       pax_detail::IsBitpackableIntType(slice.type.id) || slice.is_unsigned_u64;
   bool is_monotonic = false;
@@ -852,16 +867,34 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
   uint8_t for_bw = 64;
   size_t for_size = std::numeric_limits<size_t>::max();
 
+  std::vector<uint64_t> dense_int_u64;
+  pax_ts::DeltaOfDeltaAnalysis dod_analysis;
+
   if (int_bitpackable && n >= 2u) {
     is_monotonic = true;
     uint64_t max_delta = 0;
 
+    const bool need_dod =
+        (n >= pax_ts::kDeltaOfDeltaMinRows) &&
+        (enable_ts_codecs ||
+         (forced_encoding.has_value() &&
+          *forced_encoding == PaxEncoding::DELTA_OF_DELTA));
+    if (need_dod) {
+      dense_int_u64.resize(n);
+    }
+
     if (slice.is_unsigned_u64) {
       uint64_t prev = ReadIntAsU64(slice, non_null_rows[0]);
+      if (need_dod) {
+        dense_int_u64[0] = prev;
+      }
       uint64_t min_v = prev;
       uint64_t max_v = prev;
       for (size_t i = 1; i < n; ++i) {
         const uint64_t cur = ReadIntAsU64(slice, non_null_rows[i]);
+        if (need_dod) {
+          dense_int_u64[i] = cur;
+        }
         if (cur < min_v)
           min_v = cur;
         if (cur > max_v)
@@ -883,11 +916,17 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
     } else {
       int64_t prev =
           static_cast<int64_t>(ReadIntAsU64(slice, non_null_rows[0]));
+      if (need_dod) {
+        dense_int_u64[0] = static_cast<uint64_t>(prev);
+      }
       int64_t min_v = prev;
       int64_t max_v = prev;
       for (size_t i = 1; i < n; ++i) {
         const int64_t cur =
             static_cast<int64_t>(ReadIntAsU64(slice, non_null_rows[i]));
+        if (need_dod) {
+          dense_int_u64[i] = static_cast<uint64_t>(cur);
+        }
         if (cur < min_v)
           min_v = cur;
         if (cur > max_v)
@@ -917,15 +956,30 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
                      : static_cast<uint8_t>(std::bit_width(max_delta));
       delta_size = 9u + pax_detail::BitPackedBytes(n - 1u, delta_bw);
     }
+    if (need_dod) {
+      dod_analysis = pax_ts::AnalyzeDeltaOfDelta(dense_int_u64);
+    }
   }
 
-  // Step 4: Choose encoding (either forced for testing or adaptive priority:
-  //   1. RLE when `num_runs <= row_count / 4`
-  //   2. DICTIONARY when `distinct <= min(4096, row_count / 2)`
-  //   3. DELTA_BITPACK / FOR_BITPACK for integer-like types
-  //   4. PLAIN fallback).
+  // Helper materializing dense `FLOAT8` bit patterns on demand for `ALP` and
+  // `CHIMP128`.
+  std::vector<uint64_t> dense_f64_bits;
+  auto ensure_dense_f64 = [&]() -> std::span<const uint64_t> {
+    if (dense_f64_bits.empty() && slice.type.id == TypeId::FLOAT8) {
+      dense_f64_bits.resize(n);
+      for (size_t i = 0; i < n; ++i) {
+        dense_f64_bits[i] = slice.u64s[slice.start_row + non_null_rows[i]];
+      }
+    }
+    return dense_f64_bits;
+  };
+
+  // Step 4: Choose encoding (either forced for testing or unified byte-cost
+  // competition across `RLE`, `DICTIONARY`, integer bitpackers, and Stage 3B
+  // time-series codecs `DELTA_OF_DELTA` / `ALP` / `CHIMP128`).
   PaxEncoding chosen = PaxEncoding::PLAIN;
   DictionaryCandidate dict_cand;
+  std::string preencoded_ts_payload;
 
   if (forced_encoding.has_value()) {
     switch (*forced_encoding) {
@@ -949,6 +1003,33 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
                      ? PaxEncoding::DELTA_BITPACK
                      : PaxEncoding::PLAIN;
         break;
+      case PaxEncoding::DELTA_OF_DELTA:
+        chosen = (int_bitpackable && dod_analysis.eligible)
+                     ? PaxEncoding::DELTA_OF_DELTA
+                     : PaxEncoding::PLAIN;
+        break;
+      case PaxEncoding::ALP: {
+        if (slice.type.id == TypeId::FLOAT8 && n >= pax_ts::kAlpMinRows &&
+            n <= pax_ts::kAlpMaxRows &&
+            pax_ts::TryEncodeAlp(ensure_dense_f64(),
+                                 /*allow_all_exceptions=*/true,
+                                 &preencoded_ts_payload)) {
+          chosen = PaxEncoding::ALP;
+        } else {
+          chosen = PaxEncoding::PLAIN;
+        }
+        break;
+      }
+      case PaxEncoding::CHIMP128: {
+        if (slice.type.id == TypeId::FLOAT8 && n >= pax_ts::kChimp128MinRows &&
+            pax_ts::EncodeChimp128(ensure_dense_f64(),
+                                   &preencoded_ts_payload)) {
+          chosen = PaxEncoding::CHIMP128;
+        } else {
+          chosen = PaxEncoding::PLAIN;
+        }
+        break;
+      }
     }
   } else if (slice.type.id == TypeId::VECTOR ||
              slice.type.id == TypeId::GEOMETRY) {
@@ -956,28 +1037,95 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
     // encoding so flush paths skip ineffective RLE / dictionary passes.
     chosen = PaxEncoding::PLAIN;
   } else {
+    // Fast dominant RLE path (constant or heavily run-length columns).
     const bool rle_eligible =
         (n >= 4u) && (num_runs <= n / 4u) && (rle_size < plain_size);
     if (rle_eligible) {
       chosen = PaxEncoding::RLE;
     } else {
+      // Unified byte-cost competition starting from `PLAIN`.
+      size_t best_bytes = plain_size;
+
       const size_t dict_cap = std::min<size_t>(4096u, n / 2u);
       if (n >= 4u && dict_cap >= 1u) {
         dict_cand = BuildDictionaryCandidate(slice, non_null_rows, dict_cap);
+        if (dict_cand.eligible && dict_cand.encoded_bytes < best_bytes) {
+          chosen = PaxEncoding::DICTIONARY;
+          best_bytes = dict_cand.encoded_bytes;
+        }
       }
 
-      if (dict_cand.eligible && dict_cand.encoded_bytes < plain_size) {
-        chosen = PaxEncoding::DICTIONARY;
-      } else if (int_bitpackable && n >= 2u) {
-        if (is_monotonic && delta_size <= for_size && delta_size < plain_size) {
-          chosen = PaxEncoding::DELTA_BITPACK;
-        } else if (for_size < plain_size) {
-          chosen = PaxEncoding::FOR_BITPACK;
-        } else {
-          chosen = PaxEncoding::PLAIN;
+      if (int_bitpackable && n >= 2u) {
+        PaxEncoding int_best = PaxEncoding::PLAIN;
+        size_t int_best_bytes = plain_size;
+
+        if (is_monotonic && delta_size <= for_size &&
+            delta_size < int_best_bytes) {
+          int_best = PaxEncoding::DELTA_BITPACK;
+          int_best_bytes = delta_size;
+        } else if (for_size < int_best_bytes) {
+          int_best = PaxEncoding::FOR_BITPACK;
+          int_best_bytes = for_size;
         }
-      } else {
-        chosen = PaxEncoding::PLAIN;
+
+        // Prefer `DELTA_OF_DELTA` over `DELTA_BITPACK` when it saves at least
+        // 5% (`dod_bytes <= 0.95 * delta_bytes`), and over `FOR_BITPACK`
+        // whenever strictly smaller.
+        if (enable_ts_codecs && dod_analysis.eligible) {
+          const bool beats_delta =
+              (!is_monotonic) ||
+              (dod_analysis.encoded_bytes * 100u <= delta_size * 95u);
+          if (beats_delta && dod_analysis.encoded_bytes < int_best_bytes) {
+            int_best = PaxEncoding::DELTA_OF_DELTA;
+            int_best_bytes = dod_analysis.encoded_bytes;
+          }
+        }
+
+        if (int_best != PaxEncoding::PLAIN && int_best_bytes < best_bytes) {
+          chosen = int_best;
+          best_bytes = int_best_bytes;
+        }
+      } else if (enable_ts_codecs && slice.type.id == TypeId::FLOAT8 &&
+                 n >= pax_ts::kChimp128MinRows) {
+        std::span<const uint64_t> f64_bits = ensure_dense_f64();
+        std::string alp_buf;
+        const bool alp_ok =
+            (n <= pax_ts::kAlpMaxRows) &&
+            pax_ts::TryEncodeAlp(f64_bits, /*allow_all_exceptions=*/false,
+                                 &alp_buf);
+
+        // Skip `CHIMP128` trial when `ALP` already compresses below `30%` of
+        // `PLAIN` (`>= 3.3x`), saving encoding CPU on decimal telemetry.
+        std::string chimp_buf;
+        const bool try_chimp =
+            !alp_ok || (alp_buf.size() * 100u > plain_size * 30u);
+        const bool chimp_ok =
+            try_chimp && pax_ts::EncodeChimp128(f64_bits, &chimp_buf);
+
+        PaxEncoding fp_best = PaxEncoding::PLAIN;
+        std::string* fp_buf = nullptr;
+        if (alp_ok && chimp_ok) {
+          // 10% decode-speed tie-break preference for vectorized `ALP`.
+          if (alp_buf.size() * 100u <= chimp_buf.size() * 110u) {
+            fp_best = PaxEncoding::ALP;
+            fp_buf = &alp_buf;
+          } else {
+            fp_best = PaxEncoding::CHIMP128;
+            fp_buf = &chimp_buf;
+          }
+        } else if (alp_ok) {
+          fp_best = PaxEncoding::ALP;
+          fp_buf = &alp_buf;
+        } else if (chimp_ok) {
+          fp_best = PaxEncoding::CHIMP128;
+          fp_buf = &chimp_buf;
+        }
+
+        if (fp_buf != nullptr && fp_buf->size() < best_bytes) {
+          chosen = fp_best;
+          best_bytes = fp_buf->size();
+          preencoded_ts_payload = std::move(*fp_buf);
+        }
       }
     }
   }
@@ -1055,6 +1203,15 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
       pax_detail::BitPackU64(deltas, delta_bw, &raw);
       break;
     }
+
+    case PaxEncoding::DELTA_OF_DELTA:
+      pax_ts::EncodeDeltaOfDelta(dense_int_u64, dod_analysis.bit_width, &raw);
+      break;
+
+    case PaxEncoding::ALP:
+    case PaxEncoding::CHIMP128:
+      raw.append(preencoded_ts_payload);
+      break;
   }
 
   if (raw.size() > pax_detail::kMaxMiniBlockUncompressedBytes) {

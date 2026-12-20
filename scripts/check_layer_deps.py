@@ -209,7 +209,7 @@ CORE_PRIVATE_HEADER_RULES = [
     ),
     (
         "columnar/pax_codec_internal.hpp",
-        re.compile(r"columnar/pax_(?:bitpack|encoder|decoder)\.cpp"),
+        re.compile(r"columnar/pax_(?:bitpack|encoder|decoder|ts_codecs)\.cpp"),
     ),
     (
         "runtime/tuple_data_internal.hpp",

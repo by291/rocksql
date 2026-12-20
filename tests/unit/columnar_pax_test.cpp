@@ -416,6 +416,10 @@ TEST(ColumnarPaxTest, AdaptiveSelectionTriggersAll5EncodingsNaturally) {
   opts.row_group_target_rows = kRows;
   opts.mini_block_rows = kRows;
   opts.compression = ColumnarCompression::ZSTD;
+  // Preserve legacy 5-encoding adaptive regression (`DELTA_BITPACK` on fixed
+  // stride 7); Stage 3B `DELTA_OF_DELTA`/`ALP`/`CHIMP128` selection is tested
+  // in `tests/unit/pax_ts_codecs_test.cpp`.
+  opts.enable_ts_codecs = false;
 
   std::vector<std::vector<Value>> rows;
   rows.reserve(kRows);
@@ -2144,7 +2148,8 @@ TEST(ColumnarPaxTest, All5EncodingsByAll10FixedTypesMatrix) {
 
 TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
   const PaxEncoding encodings[] = {
-      PaxEncoding::DELTA_BITPACK, PaxEncoding::FOR_BITPACK, PaxEncoding::RLE,
+      PaxEncoding::DELTA_BITPACK, PaxEncoding::DELTA_OF_DELTA,
+      PaxEncoding::FOR_BITPACK,   PaxEncoding::RLE,
       PaxEncoding::PLAIN,         PaxEncoding::DICTIONARY,
   };
   const ColumnarCompression compressions[] = {
@@ -2163,6 +2168,11 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
             case PaxEncoding::DELTA_BITPACK:
               expected[i] = 1'000'000'000ULL + static_cast<uint64_t>(i) * 3ULL;
               break;
+            case PaxEncoding::DELTA_OF_DELTA:
+              expected[i] =
+                  1'000'000'000ULL + static_cast<uint64_t>(i) * 1'000'000ULL +
+                  (i % 5u);
+              break;
             case PaxEncoding::FOR_BITPACK:
               expected[i] = (uint64_t{1} << 60u) +
                             ((static_cast<uint64_t>(i) * 73u) % 256u);
@@ -2175,6 +2185,9 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
               break;
             case PaxEncoding::PLAIN:
               expected[i] = std::numeric_limits<uint64_t>::max() - i * 97ULL;
+              break;
+            case PaxEncoding::ALP:
+            case PaxEncoding::CHIMP128:
               break;
           }
         }

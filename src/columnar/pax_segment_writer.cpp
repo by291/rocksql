@@ -1070,7 +1070,8 @@ Status PaxSegmentWriter::FlushRowGroup() {
 
       auto encoded_res =
           EncodePaxMiniBlock(slice, options_.compression, options_.zstd_level,
-                             options_.forced_encoding);
+                             options_.forced_encoding,
+                             options_.enable_ts_codecs);
       if (!encoded_res.ok()) {
         return encoded_res.status();
       }

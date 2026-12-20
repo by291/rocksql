@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
@@ -62,7 +63,34 @@ enum class PaxEncoding : uint8_t {
   DICTIONARY = 2,
   FOR_BITPACK = 3,
   DELTA_BITPACK = 4,
+  DELTA_OF_DELTA = 5,  // Stage 3B: modular 2nd-order ZigZag64 + BitPack
+  ALP = 6,             // Stage 3B: SIGMOD 2024 Adaptive Lossless Floating-Point
+  CHIMP128 = 7,        // Stage 3B: VLDB 2022 128-slot ring-buffer XOR
 };
+
+// Returns the canonical uppercase SQL/telemetry name for a `PaxEncoding` tag.
+[[nodiscard]] constexpr std::string_view PaxEncodingName(
+    PaxEncoding enc) noexcept {
+  switch (enc) {
+    case PaxEncoding::PLAIN:
+      return "PLAIN";
+    case PaxEncoding::RLE:
+      return "RLE";
+    case PaxEncoding::DICTIONARY:
+      return "DICTIONARY";
+    case PaxEncoding::FOR_BITPACK:
+      return "FOR_BITPACK";
+    case PaxEncoding::DELTA_BITPACK:
+      return "DELTA_BITPACK";
+    case PaxEncoding::DELTA_OF_DELTA:
+      return "DELTA_OF_DELTA";
+    case PaxEncoding::ALP:
+      return "ALP";
+    case PaxEncoding::CHIMP128:
+      return "CHIMP128";
+  }
+  return "UNKNOWN";
+}
 
 // Per-column, per-RowGroup ZoneMap summary storing MemComparable ascending
 // bounds (`KeyCodec::EncodeValueAsc` for user columns; raw PK bytes for
@@ -213,6 +241,11 @@ struct PaxWriterOptions {
   // `kSystemCommitTsColId` completely on disk (`0` bytes) and writes
   // `min_commit_ts = max_commit_ts = 0` in the footer.
   bool uses_ledger_commit_ts = false;
+
+  // Stage 3B toggle controlling adaptive selection of time-series lossless
+  // codecs (`DELTA_OF_DELTA`, `ALP`, `CHIMP128`). Populated from
+  // `rocksql.pax_enable_ts_codecs` (`GLOBAL_ADMIN`, default `true`).
+  bool enable_ts_codecs = true;
 };
 
 // Outcome of RowGroup-level ZoneMap and RuntimeFilter pruning.

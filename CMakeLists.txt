@@ -359,6 +359,7 @@ add_library(rocksql_execution STATIC
   src/columnar/pax_clustering_sorter.cpp
   src/columnar/pax_decoder.cpp
   src/columnar/pax_encoder.cpp
+  src/columnar/pax_ts_codecs.cpp
   src/columnar/pax_pk_bloom.cpp
   src/columnar/pax_segment_reader.cpp
   src/columnar/pax_segment_writer.cpp

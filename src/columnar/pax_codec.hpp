@@ -76,13 +76,15 @@ struct EncodedMiniBlock {
 };
 
 // Encodes and optionally compresses one Mini-Block slice (`1..row_count` rows),
-// selecting adaptively among `RLE`, `DICTIONARY`, `DELTA_BITPACK`,
-// `FOR_BITPACK`, and `PLAIN`, applying outer compression (`ZSTD`/`LZ4`) strictly
+// selecting adaptively via unified byte-cost competition among `RLE`,
+// `DICTIONARY`, `DELTA_BITPACK`, `DELTA_OF_DELTA`, `FOR_BITPACK`, `ALP`,
+// `CHIMP128`, and `PLAIN`, applying outer compression (`ZSTD`/`LZ4`) strictly
 // when compressed size `< 95%` of encoded size, and stamping `XXH3-64` checksum.
 [[nodiscard]] Result<EncodedMiniBlock> EncodePaxMiniBlock(
     const PaxRawColumnSlice& slice, ColumnarCompression compression,
     int zstd_level = 3,
-    std::optional<PaxEncoding> forced_encoding = std::nullopt);
+    std::optional<PaxEncoding> forced_encoding = std::nullopt,
+    bool enable_ts_codecs = true);
 
 // Custom deleter for an opaque `ZSTD_DCtx` handle stored in
 // `PaxDecodeScratch`, keeping `<zstd.h>` strictly private to `pax_codec.cpp`.
@@ -101,6 +103,7 @@ struct PaxDecodeScratch {
   std::vector<uint32_t> row_to_dense;
   std::vector<uint32_t> dense_to_run;
   std::vector<uint64_t> u64_buf;
+  std::vector<double> f64_buf;
   std::vector<std::string_view> dict_views_buf;
   std::unique_ptr<void, ZstdDCtxDeleter> zstd_dctx;
 };

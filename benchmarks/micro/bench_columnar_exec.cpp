@@ -81,6 +81,7 @@ void EnsureKernelsRegisteredOnce() {
 // Mini-Block input tailored to a specific `PaxEncoding`.
 struct PaxSliceInput {
   std::vector<int64_t> i64_vals;
+  std::vector<uint64_t> u64_vals;
   std::string varlen_bytes;
   std::vector<uint64_t> varlen_offsets;
   PaxRawColumnSlice slice;
@@ -153,6 +154,47 @@ PaxSliceInput MakePaxSliceInput(PaxEncoding encoding) {
       }
       out.slice.i64s = out.i64_vals.data();
       out.raw_bytes = out.i64_vals.size() * sizeof(int64_t);
+      break;
+    }
+
+    case PaxEncoding::DELTA_OF_DELTA: {
+      // Regular 1-second cadence timestamps with small jitter (`±50` us).
+      out.slice.type = LogicalType{TypeId::TIMESTAMPTZ};
+      out.i64_vals.resize(kPaxMiniBlockBenchRows);
+      for (uint32_t i = 0; i < kPaxMiniBlockBenchRows; ++i) {
+        const int64_t jitter = static_cast<int64_t>(i % 7u) - 3LL;
+        out.i64_vals[i] = 800'000'000'000'000LL +
+                          static_cast<int64_t>(i) * 1'000'000LL + jitter;
+      }
+      out.slice.i64s = out.i64_vals.data();
+      out.raw_bytes = out.i64_vals.size() * sizeof(int64_t);
+      break;
+    }
+
+    case PaxEncoding::ALP: {
+      // 2-decimal IoT telemetry temperatures (`20.00 .. 60.95` C).
+      out.slice.type = LogicalType{TypeId::FLOAT8};
+      out.u64_vals.resize(kPaxMiniBlockBenchRows);
+      for (uint32_t i = 0; i < kPaxMiniBlockBenchRows; ++i) {
+        const double v = 20.0 + static_cast<double>(i % 500u) * 0.05;
+        out.u64_vals[i] = std::bit_cast<uint64_t>(v);
+      }
+      out.slice.u64s = out.u64_vals.data();
+      out.raw_bytes = out.u64_vals.size() * sizeof(double);
+      break;
+    }
+
+    case PaxEncoding::CHIMP128: {
+      // Smooth high-precision scientific floating-point waveform.
+      out.slice.type = LogicalType{TypeId::FLOAT8};
+      out.u64_vals.resize(kPaxMiniBlockBenchRows);
+      for (uint32_t i = 0; i < kPaxMiniBlockBenchRows; ++i) {
+        const double v =
+            std::sin(static_cast<double>(i) * 0.017453292519943295) * 100.0;
+        out.u64_vals[i] = std::bit_cast<uint64_t>(v);
+      }
+      out.slice.u64s = out.u64_vals.data();
+      out.raw_bytes = out.u64_vals.size() * sizeof(double);
       break;
     }
 
@@ -828,6 +870,12 @@ const char* EncodingLabel(PaxEncoding enc) noexcept {
       return "FOR_BITPACK";
     case PaxEncoding::DELTA_BITPACK:
       return "DELTA_BITPACK";
+    case PaxEncoding::DELTA_OF_DELTA:
+      return "DELTA_OF_DELTA";
+    case PaxEncoding::ALP:
+      return "ALP";
+    case PaxEncoding::CHIMP128:
+      return "CHIMP128";
     case PaxEncoding::PLAIN:
       return "PLAIN";
   }

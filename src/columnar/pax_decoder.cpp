@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "columnar/pax_codec_internal.hpp"
+#include "columnar/pax_ts_codecs.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/types/composite_codec.hpp"
 #include "common/vector/type_traits.hpp"
@@ -743,6 +744,53 @@ void ScatterBitpackedTyped(const uint64_t* dense_vals,
                         col_type.Name());
 }
 
+// Scatters dense `double` values into `out_vec` according to non-identity
+// `row_map` (used by `ALP` and `CHIMP128`).
+void ScatterDoublesToVector(std::span<const double> dense_vals,
+                            const RowMapping& row_map, Vector* out_vec) {
+  constexpr uint32_t kNull = std::numeric_limits<uint32_t>::max();
+  const uint32_t out_n = row_map.out_count;
+  const uint32_t* s2d = row_map.slot_to_dense;
+  out_vec->Reset(out_n);
+  double* dst = out_vec->GetData<double>();
+
+  if (!row_map.has_nulls) {
+    for (uint32_t k = 0; k < out_n; ++k) {
+      dst[k] = dense_vals[s2d[k]];
+    }
+    return;
+  }
+
+  ValidityMask& validity = out_vec->validity();
+  for (uint32_t k = 0; k < out_n; ++k) {
+    const uint32_t d = s2d[k];
+    if (d == kNull) {
+      validity.SetInvalid(k);
+    } else {
+      dst[k] = dense_vals[d];
+    }
+  }
+}
+
+// Computes the minimum dense prefix length needed to satisfy `row_map` on a
+// non-identity (`NULL` or `SelectionVector`) scan (`0` if all requested rows
+// are `NULL` or `out_count == 0`).
+[[nodiscard]] uint32_t RequiredDenseEmitCount(const RowMapping& row_map) noexcept {
+  constexpr uint32_t kNull = std::numeric_limits<uint32_t>::max();
+  uint32_t max_dense = 0;
+  bool any_non_null = false;
+  for (uint32_t k = 0; k < row_map.out_count; ++k) {
+    const uint32_t d = row_map.slot_to_dense[k];
+    if (d != kNull) {
+      if (!any_non_null || d > max_dense) {
+        max_dense = d;
+        any_non_null = true;
+      }
+    }
+  }
+  return any_non_null ? (max_dense + 1u) : 0u;
+}
+
 }  // namespace
 
 // =============================================================================
@@ -1181,6 +1229,68 @@ Status DecodePaxMiniBlockToVector(const MiniBlockMeta& meta,
       return ScatterBitpackedIntsToVector(col_type, ws->u64_buf, row_map,
                                           out_vec);
     }
+
+    case PaxEncoding::DELTA_OF_DELTA: {
+      if (!pax_detail::IsBitpackableIntType(col_type.id)) {
+        return Status::Errorf(
+            SqlState::DATA_CORRUPTED,
+            "PAX decode: DELTA_OF_DELTA invalid for column type {}",
+            col_type.Name());
+      }
+
+      if (row_map.is_identity) {
+        out_vec->Reset(row_map.out_count);
+        if (col_type.id == TypeId::INT4 || col_type.id == TypeId::DATE) {
+          return pax_ts::DecodeDeltaOfDeltaI32(payload, avail, non_null_count,
+                                               row_map.out_count,
+                                               out_vec->GetData<int32_t>());
+        }
+        return pax_ts::DecodeDeltaOfDeltaI64(payload, avail, non_null_count,
+                                             row_map.out_count,
+                                             out_vec->GetData<int64_t>());
+      }
+
+      const uint32_t emit_n = RequiredDenseEmitCount(row_map);
+      ws->u64_buf.resize(emit_n);
+      if (Status st = pax_ts::DecodeDeltaOfDeltaU64(
+              payload, avail, non_null_count, emit_n, ws->u64_buf.data());
+          !st.ok()) {
+        return st;
+      }
+      return ScatterBitpackedIntsToVector(col_type, ws->u64_buf, row_map,
+                                          out_vec);
+    }
+
+    case PaxEncoding::ALP:
+    case PaxEncoding::CHIMP128: {
+      if (col_type.id != TypeId::FLOAT8) {
+        return Status::Errorf(
+            SqlState::DATA_CORRUPTED,
+            "PAX decode: {} invalid for non-FLOAT8 column type {}",
+            PaxEncodingName(meta.encoding), col_type.Name());
+      }
+
+      auto decode_f64 = [&](uint32_t emit_n, double* dst) -> Status {
+        if (meta.encoding == PaxEncoding::ALP) {
+          return pax_ts::DecodeAlp(payload, avail, non_null_count, emit_n, dst);
+        }
+        return pax_ts::DecodeChimp128(payload, avail, non_null_count, emit_n,
+                                      dst);
+      };
+
+      if (row_map.is_identity) {
+        out_vec->Reset(row_map.out_count);
+        return decode_f64(row_map.out_count, out_vec->GetData<double>());
+      }
+
+      const uint32_t emit_n = RequiredDenseEmitCount(row_map);
+      ws->f64_buf.resize(emit_n);
+      if (Status st = decode_f64(emit_n, ws->f64_buf.data()); !st.ok()) {
+        return st;
+      }
+      ScatterDoublesToVector(ws->f64_buf, row_map, out_vec);
+      return Status::Ok();
+    }
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1343,6 +1453,19 @@ Status DecodePaxMiniBlockCommitTs(const MiniBlockMeta& meta,
       UnpackBitpackedToPtr<uint64_t>(meta.encoding, hdr, n, out_ts->data());
       return Status::Ok();
     }
+
+    case PaxEncoding::DELTA_OF_DELTA: {
+      out_ts->resize(n);
+      return pax_ts::DecodeDeltaOfDeltaU64(payload, avail, n, n,
+                                           out_ts->data());
+    }
+
+    case PaxEncoding::ALP:
+    case PaxEncoding::CHIMP128:
+      return Status::Errorf(
+          SqlState::DATA_CORRUPTED,
+          "PAX decode: floating-point encoding {} invalid for _commit_ts",
+          PaxEncodingName(meta.encoding));
   }
 
   return Status::Error(SqlState::INTERNAL_ERROR,
