@@ -279,6 +279,9 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
   }
 
   if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr) {
+    if (Status st = RejectPartitionedParentDirectAccess(*rel.table); !st.ok()) {
+      return st;
+    }
     std::shared_ptr<const TableCatalogEntry> table = rel.table;
     Status st = AddRelationBinding(
         out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,

@@ -374,6 +374,10 @@ Result<std::unique_ptr<BoundStatement>> BindAnalyze(
   if (!table_res.ok()) {
     return table_res.status();
   }
+  if (Status st = RejectPartitionedParentDirectAccess(*table_res.value());
+      !st.ok()) {
+    return st;
+  }
   return std::make_unique<BoundAnalyze>(std::move(table_res.value()));
 }
 

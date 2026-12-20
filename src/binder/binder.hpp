@@ -178,6 +178,34 @@ class Binder {
   BindFkCascadeExprs(const TableCatalogEntry& target_table,
                      const CatalogView& catalog, bool root_triggers_delete,
                      bool root_triggers_update);
+
+  // Constant-evaluates, casts, encodes (`KeyCodec::EncodeValueAsc`), and
+  // validates a declarative partition bound (`FOR VALUES ...` / `DEFAULT`)
+  // against `parent`'s `PartitionSpec` and (when `check_existing_overlap` is
+  // true) its current `PartitionDirectory`.
+  [[nodiscard]] static Result<PartitionBoundSpec> BindPartitionBound(
+      const TableCatalogEntry& parent, const ast::PartitionBoundAst& ast_bound,
+      const CatalogView& catalog, bool check_existing_overlap = true);
+
+  // Validates `ALTER TABLE parent ATTACH PARTITION child FOR VALUES ...`:
+  // enforces same-schema (`0A000`), strict ordinal `(name, type)` parity
+  // (allowing shifted `col_id`s), exact PK/`has_hidden_rowid` parity, no child
+  // `IDENTITY`, child `NOT NULL` >= parent `NOT NULL`, homogeneous storage
+  // mode family, and non-overlapping partition bound.
+  [[nodiscard]] static Result<PartitionBoundSpec> ValidateAttachPartition(
+      const TableCatalogEntry& parent, const TableCatalogEntry& child,
+      const ast::PartitionBoundAst& ast_bound, const CatalogView& catalog);
+
+  // Validates `ALTER TABLE parent DETACH PARTITION child`.
+  [[nodiscard]] static Status ValidateDetachPartition(
+      const TableCatalogEntry& parent, const TableCatalogEntry& child);
+
+  // Enforces Stage 1A partitioned-parent (`ADD/DROP PK` `0A000`, `ADD UNIQUE`
+  // partition-key containment) and child-partition structural / inherited
+  // constraint guards (`42809` / `2BP01`) for an `ALTER TABLE` action.
+  [[nodiscard]] static Status ValidateAlterPartitionedTableAction(
+      const TableCatalogEntry& table, const ast::AlterTableAction& action,
+      const CatalogView& catalog);
 };
 
 }  // namespace rocksql

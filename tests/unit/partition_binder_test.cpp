@@ -1,0 +1,425 @@
+// =============================================================================
+// tests/unit/partition_binder_test.cpp — Declarative Partitioning Binder Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <chrono>
+#include <filesystem>
+#include <memory>
+#include <string>
+#include <vector>
+
+#include "binder/binder.hpp"
+#include "binder/bound_stmt.hpp"
+#include "catalog/catalog.hpp"
+#include "parser/parser.hpp"
+#include "storage/rocks_engine.hpp"
+#include "txn/txn.hpp"
+#include "txn/txn_manager.hpp"
+
+namespace rocksql {
+namespace {
+
+class PartitionBinderTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
+    dir_ = std::filesystem::temp_directory_path() /
+           ("rocksql_part_binder_" + std::to_string(ts));
+    std::filesystem::create_directories(dir_);
+
+    auto eng_res = RocksEngine::Open(dir_.string());
+    ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+    engine_ = std::move(eng_res).value();
+
+    auto cat_res = Catalog::Load(engine_.get(), /*sync_wal=*/false);
+    ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+    catalog_ = std::move(cat_res).value();
+
+    txn_mgr_ = std::make_unique<TxnManager>(engine_.get(), /*sync_wal=*/false);
+    catalog_->SetOldestActiveReadTsCallback(
+        [this](uint64_t) { return txn_mgr_->OldestActiveReadTs(); });
+  }
+
+  void TearDown() override {
+    txn_mgr_.reset();
+    catalog_.reset();
+    engine_.reset();
+    std::error_code ec;
+    std::filesystem::remove_all(dir_, ec);
+  }
+
+  Result<std::unique_ptr<ast::Statement>> ParseOne(std::string_view sql) {
+    auto res = Parser::Parse(sql);
+    if (!res.ok()) {
+      return res.status();
+    }
+    if (res.value().size() != 1u || res.value()[0] == nullptr) {
+      return Status::Error(SqlState::INTERNAL_ERROR, "expected 1 statement");
+    }
+    return std::move(res.value()[0]);
+  }
+
+  Result<std::unique_ptr<BoundStatement>> BindSql(std::string_view sql) {
+    auto stmt_res = ParseOne(sql);
+    if (!stmt_res.ok()) {
+      return stmt_res.status();
+    }
+    return Binder::Bind(*stmt_res.value(), catalog_->View());
+  }
+
+  // Helper to commit a mutated `TableCatalogEntry` into `catalog_` so binder
+  // tests can exercise real persisted partitioned parents, children, and linked
+  // indexes before Task 6's `CreateTableInTxn` / `DdlPartitionExecutor` lands.
+  void CommitTableOverlay(TableCatalogEntry mutated) {
+    auto txn = txn_mgr_->Begin(IsolationLevel::READ_COMMITTED);
+    ASSERT_TRUE(catalog_
+                    ->StageTableMutationInTxn(
+                        txn.get(),
+                        std::make_shared<TableCatalogEntry>(std::move(mutated)),
+                        TableOverlayMutationFlags{})
+                    .ok());
+    ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+  }
+
+  std::shared_ptr<const TableCatalogEntry> CreatePersistedTable(
+      const CreateTableRequest& req) {
+    auto txn = txn_mgr_->Begin(IsolationLevel::READ_COMMITTED);
+    auto create_res = catalog_->CreateTableInTxn(req, txn.get());
+    EXPECT_TRUE(create_res.ok()) << create_res.status().message();
+    EXPECT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+    return catalog_->GetTable(req.schema_name, req.table_name).value();
+  }
+
+  std::shared_ptr<const TableCatalogEntry> CreatePersistedRangeParent(
+      const std::string& name, bool with_identity = false,
+      bool with_replica = false) {
+    CreateTableRequest req;
+    req.table_name = name;
+    ColumnDef id_col(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false);
+    req.columns = {
+        id_col,
+        ColumnDef(1, "ts", LogicalType{TypeId::INT4}, /*nullable=*/false),
+        ColumnDef(2, "val", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+    };
+    req.pk_column_names = {"ts", "id"};
+    auto created = CreatePersistedTable(req);
+    EXPECT_NE(created, nullptr);
+
+    TableCatalogEntry parent = *created;
+    if (with_identity) {
+      parent.columns[0].identity = IdentityKind::ALWAYS;
+      parent.columns[0].identity_seq_id = 777;
+    }
+    parent.is_partitioned = true;
+    parent.partition_spec = PartitionSpec{PartitionStrategy::RANGE, {1}};
+    parent.check_constraints.push_back(
+        CheckConstraintDef{"chk_pos", "ts >= 0", /*is_inherited=*/false});
+    if (with_replica) {
+      parent.columnar_mode = ColumnarStorageMode::REPLICA;
+      ColumnarReplicaSpec rep;
+      rep.replica_id = 0;
+      rep.state = ColumnarReplicaState::READY;
+      rep.compression = ColumnarCompression::LZ4;
+      rep.row_group_target_rows = 32768;
+      parent.columnar_replica = rep;
+    }
+    CommitTableOverlay(std::move(parent));
+    return catalog_->GetTable("public", name).value();
+  }
+
+  std::filesystem::path dir_;
+  std::unique_ptr<RocksEngine> engine_;
+  std::unique_ptr<TxnManager> txn_mgr_;
+  std::unique_ptr<Catalog> catalog_;
+};
+
+TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
+  // Valid Stage 1A modes (`none`, `replica`, legacy `columnar_replica`).
+  {
+    auto res = BindSql(
+        "CREATE TABLE t_rep (a INT) WITH (columnar_mode = 'replica', "
+        "columnar_compression = 'lz4')");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    EXPECT_EQ(ct.request.columnar_mode, ColumnarStorageMode::REPLICA);
+    ASSERT_TRUE(ct.request.columnar_replica.has_value());
+    EXPECT_EQ(ct.request.columnar_replica->compression,
+              ColumnarCompression::LZ4);
+  }
+
+  // Conflicting `columnar_replica` and `columnar_mode` -> 22023.
+  EXPECT_EQ(BindSql("CREATE TABLE t_bad (a INT) "
+                    "WITH (columnar_replica = on, columnar_mode = 'none')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Conflicting `USING pax` with `columnar_replica = on` -> 22023.
+  EXPECT_EQ(BindSql("CREATE TABLE t_bad2 (a INT) USING pax "
+                    "WITH (columnar_replica = on)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Unknown access method -> 42704.
+  EXPECT_EQ(BindSql("CREATE TABLE t_bad3 (a INT) USING bogus_am")
+                .status()
+                .sql_state(),
+            SqlState::UNDEFINED_OBJECT);
+
+  // Stage 1C / 2A / 2B / 2C activation gates -> 0A000.
+  EXPECT_EQ(BindSql("CREATE TABLE t_1c (ts INT) PARTITION BY RANGE (ts) "
+                    "WITH (partition_interval = '1 day')")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("CREATE TABLE t_2a (ts INT) "
+                    "WITH (columnar_replica = on, columnar_order_by = 'ts')")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("CREATE TABLE t_2b (ts INT) "
+                    "WITH (columnar_mode = 'tiered')")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("CREATE TABLE t_2c (ts INT) USING pax")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+TEST_F(PartitionBinderTest, ValidatesPartitionByKeyRulesAndConstraints) {
+  // Valid RANGE parent with PK containing partition key.
+  {
+    auto res = BindSql(
+        "CREATE TABLE ev (ts INT, id INT, PRIMARY KEY (ts, id), "
+        "UNIQUE (ts, id)) PARTITION BY RANGE (ts)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    EXPECT_TRUE(ct.request.is_partitioned);
+    ASSERT_TRUE(ct.request.partition_spec.has_value());
+    EXPECT_EQ(ct.request.partition_spec->strategy, PartitionStrategy::RANGE);
+    ASSERT_EQ(ct.request.partition_spec->key_col_ids.size(), 1u);
+    EXPECT_EQ(ct.request.partition_spec->key_col_ids[0], 0u);
+  }
+
+  // PK missing partition key -> 0A000.
+  EXPECT_EQ(BindSql("CREATE TABLE ev_bad_pk (ts INT, id INT PRIMARY KEY) "
+                    "PARTITION BY RANGE (ts)")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // UNIQUE missing partition key -> 0A000.
+  EXPECT_EQ(BindSql("CREATE TABLE ev_bad_uq (ts INT, id INT UNIQUE) "
+                    "PARTITION BY RANGE (ts)")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // LIST with 2 key columns -> 0A000.
+  EXPECT_EQ(BindSql("CREATE TABLE ev_bad_list (a INT, b INT) "
+                    "PARTITION BY LIST (a, b)")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // Ineligible partition key type (`JSONB`) -> 42804.
+  EXPECT_EQ(BindSql("CREATE TABLE ev_bad_type (j JSONB) PARTITION BY HASH (j)")
+                .status()
+                .sql_state(),
+            SqlState::DATATYPE_MISMATCH);
+
+  // Incoming FK referencing partitioned parent -> 0A000.
+  auto parent = CreatePersistedRangeParent("p_parent");
+  ASSERT_NE(parent, nullptr);
+  EXPECT_EQ(
+      BindSql("CREATE TABLE child_ref (ts INT, id INT, "
+              "FOREIGN KEY (ts, id) REFERENCES p_parent (ts, id))")
+          .status()
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+TEST_F(PartitionBinderTest,
+       BindsPartitionOfInheritingSchemaClearingIdentityAndCheckingBounds) {
+  auto parent = CreatePersistedRangeParent("events", /*with_identity=*/true,
+                                           /*with_replica=*/true);
+  ASSERT_NE(parent, nullptr);
+
+  // Valid child partition: inherits columns/col_ids/PK/CHECK/replica template,
+  // clears IDENTITY on child, applies `WITH OPTIONS NOT NULL`.
+  {
+    auto res = BindSql(
+        "CREATE TABLE events_p1 PARTITION OF events "
+        "(val WITH OPTIONS NOT NULL) "
+        "FOR VALUES FROM (0) TO (100)");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    EXPECT_FALSE(ct.request.is_partitioned);
+    EXPECT_EQ(ct.request.parent_table_id, parent->table_id);
+    EXPECT_TRUE(ct.request.preserve_column_ids);
+    ASSERT_EQ(ct.request.columns.size(), 3u);
+    EXPECT_EQ(ct.request.columns[0].identity, IdentityKind::NONE);
+    EXPECT_EQ(ct.request.columns[0].identity_seq_id, 0u);
+    EXPECT_FALSE(ct.request.columns[2].nullable);
+    EXPECT_EQ(ct.request.columnar_mode, ColumnarStorageMode::REPLICA);
+    ASSERT_TRUE(ct.request.columnar_replica.has_value());
+    EXPECT_EQ(ct.request.columnar_replica->compression,
+              ColumnarCompression::LZ4);
+    ASSERT_EQ(ct.request.check_constraints.size(), 1u);
+    EXPECT_TRUE(ct.request.check_constraints[0].is_inherited);
+    ASSERT_TRUE(ct.request.partition_bound.has_value());
+    EXPECT_FALSE(ct.request.partition_bound->is_default);
+  }
+
+  // Child overrides columnar_mode to 'none' within {NONE, REPLICA} family.
+  {
+    auto res = BindSql(
+        "CREATE TABLE events_p2 PARTITION OF events "
+        "FOR VALUES FROM (100) TO (200) WITH (columnar_mode = 'none')");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    EXPECT_EQ(ct.request.columnar_mode, ColumnarStorageMode::NONE);
+    EXPECT_FALSE(ct.request.columnar_replica.has_value());
+  }
+
+  // Inverted RANGE bound `[100, 50)` rejected (`42P17`).
+  EXPECT_EQ(BindSql("CREATE TABLE events_inv PARTITION OF events "
+                    "FOR VALUES FROM (100) TO (50)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_OBJECT_DEFINITION);
+
+  // NULL in RANGE bound rejected (`42P17`).
+  EXPECT_EQ(BindSql("CREATE TABLE events_null PARTITION OF events "
+                    "FOR VALUES FROM (NULL) TO (50)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_OBJECT_DEFINITION);
+
+  // Cross-schema partition rejected (`0A000`).
+  {
+    auto txn = txn_mgr_->Begin(IsolationLevel::READ_COMMITTED);
+    ASSERT_TRUE(catalog_->CreateSchemaInTxn("other_sch", false, txn.get()).ok());
+    ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
+  }
+  EXPECT_EQ(BindSql("CREATE TABLE other_sch.events_x PARTITION OF events "
+                    "FOR VALUES FROM (0) TO (10)")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // Unknown column in child WITH OPTIONS rejected by binder (`42P16`).
+  EXPECT_EQ(BindSql("CREATE TABLE events_newcol PARTITION OF events "
+                    "(extra WITH OPTIONS NOT NULL) FOR VALUES FROM (0) TO (10)")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_TABLE_DEFINITION);
+}
+
+TEST_F(PartitionBinderTest,
+       EnforcesAttachParityAlterGuardsIndexGuardsAndStage1AParentGate) {
+  auto parent = CreatePersistedRangeParent("metrics");
+  ASSERT_NE(parent, nullptr);
+
+  // Create a standalone table with shifted `col_id`s (10, 20, 30) matching
+  // parent's ordinal `(name, type)` and PK exactly -> `ValidateAttachPartition`
+  // MUST succeed!
+  CreateTableRequest standalone_req;
+  standalone_req.table_name = "metrics_stage";
+  standalone_req.columns = {
+      ColumnDef(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      ColumnDef(1, "ts", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      ColumnDef(2, "val", LogicalType{TypeId::TEXT}, /*nullable=*/true),
+  };
+  standalone_req.pk_column_names = {"ts", "id"};
+  auto created_stage = CreatePersistedTable(standalone_req);
+  ASSERT_NE(created_stage, nullptr);
+  TableCatalogEntry shifted = *created_stage;
+  shifted.columns[0].col_id = 10;
+  shifted.columns[1].col_id = 20;
+  shifted.columns[2].col_id = 30;
+  shifted.next_col_id = 31;
+  CommitTableOverlay(shifted);
+  auto child_entry = catalog_->GetTable("public", "metrics_stage").value();
+
+  auto attach_stmt_res = ParseOne(
+      "ALTER TABLE metrics ATTACH PARTITION metrics_stage "
+      "FOR VALUES FROM (0) TO (100)");
+  ASSERT_TRUE(attach_stmt_res.ok());
+  const auto& attach_stmt =
+      static_cast<const ast::AlterTableStmt&>(*attach_stmt_res.value());
+  ASSERT_EQ(attach_stmt.actions.size(), 1u);
+  ASSERT_TRUE(attach_stmt.actions[0].partition_bound.has_value());
+
+  auto attach_bound = Binder::ValidateAttachPartition(
+      *parent, *child_entry, *attach_stmt.actions[0].partition_bound,
+      catalog_->View());
+  ASSERT_TRUE(attach_bound.ok()) << attach_bound.status().message();
+
+  // Stage 1A parent direct query/DML/ANALYZE gates -> 0A000.
+  EXPECT_EQ(BindSql("SELECT * FROM metrics").status().sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("INSERT INTO metrics VALUES (1, 10, 'a')").status().sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("UPDATE metrics SET val = 'b'").status().sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("DELETE FROM metrics").status().sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("ANALYZE metrics").status().sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+
+  // `CREATE UNIQUE INDEX ON parent` missing partition key -> 0A000; including
+  // partition key -> OK!
+  EXPECT_EQ(BindSql("CREATE UNIQUE INDEX uq_bad ON metrics (id)")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_TRUE(BindSql("CREATE UNIQUE INDEX uq_ok ON metrics (ts, id)").ok());
+
+  // Linked child index (`parent_index_id != 0`) cannot be dropped directly ->
+  // 2BP01.
+  TableCatalogEntry attached = *child_entry;
+  attached.parent_table_id = parent->table_id;
+  attached.partition_bound = attach_bound.value();
+  IndexCatalogEntry linked_idx;
+  linked_idx.index_id = 9001;
+  linked_idx.schema_name = "public";
+  linked_idx.index_name = "metrics_stage_val_idx";
+  linked_idx.table_id = attached.table_id;
+  linked_idx.key_columns = {IndexColumnDef{2, false}};
+  linked_idx.parent_index_id = 500;
+  attached.indexes.push_back(linked_idx);
+  CommitTableOverlay(std::move(attached));
+
+  EXPECT_EQ(BindSql("DROP INDEX metrics_stage_val_idx").status().sql_state(),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+
+  // Child structural ALTER guard (`ADD COLUMN` -> 42809) & parent `ADD PK`
+  // guard (`0A000`).
+  auto child_now = catalog_->GetTable("public", "metrics_stage").value();
+  auto alter_child = ParseOne("ALTER TABLE metrics_stage ADD COLUMN z INT");
+  ASSERT_TRUE(alter_child.ok());
+  const auto& ac = static_cast<const ast::AlterTableStmt&>(*alter_child.value());
+  EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(*child_now,
+                                                        ac.actions[0],
+                                                        catalog_->View())
+                .sql_state(),
+            SqlState::WRONG_OBJECT_TYPE);
+
+  auto alter_parent = ParseOne("ALTER TABLE metrics ADD PRIMARY KEY (ts, id)");
+  ASSERT_TRUE(alter_parent.ok());
+  const auto& ap =
+      static_cast<const ast::AlterTableStmt&>(*alter_parent.value());
+  EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(*parent, ap.actions[0],
+                                                        catalog_->View())
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+}  // namespace
+}  // namespace rocksql

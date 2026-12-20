@@ -173,6 +173,32 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
                           "{} indexes do not support UNIQUE", am.display_name);
   }
+
+  // PostgreSQL invariant: any UNIQUE index on a partitioned parent MUST
+  // include every partitioning key column as a plain key column.
+  if (stmt.is_unique && table->IsPartitionedParent() &&
+      table->partition_spec.has_value()) {
+    std::unordered_set<uint32_t> plain_key_col_ids;
+    plain_key_col_ids.reserve(req.key_columns.size());
+    for (const IndexColumnDef& kc : req.key_columns) {
+      if (!kc.is_expression && kc.col_idx < table->columns.size()) {
+        plain_key_col_ids.insert(table->columns[kc.col_idx].col_id);
+      }
+    }
+    for (uint32_t part_col_id : table->partition_spec->key_col_ids) {
+      if (!plain_key_col_ids.contains(part_col_id)) {
+        const auto pidx = table->FindColumnIndexById(part_col_id);
+        const std::string_view key_name =
+            pidx.has_value() ? std::string_view(table->columns[*pidx].name)
+                             : std::string_view("?");
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "unique index on partitioned table \"{}\" must include all "
+            "partitioning columns (missing \"{}\")",
+            table->table_name, key_name);
+      }
+    }
+  }
   if (stmt.columns.size() < am.min_key_columns ||
       stmt.columns.size() > am.max_key_columns) {
     if (am.min_key_columns == am.max_key_columns) {
@@ -762,13 +788,19 @@ Result<std::unique_ptr<BoundStatement>> BindDropIndex(
   }
 
   std::string schema = stmt.schema_name;
-  if (schema.empty()) {
-    if (auto idx_res = catalog.ResolveIndex("", stmt.index_name);
-        idx_res.ok()) {
-      schema = idx_res.value().schema_name;
-    } else {
-      schema = std::string(Catalog::kDefaultSchema);
+  auto idx_res = catalog.ResolveIndex(schema, stmt.index_name);
+  if (idx_res.ok()) {
+    if (idx_res.value().parent_index_id != 0) {
+      return Status::Errorf(
+          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+          "cannot drop index \"{}\" because partition parent index requires it",
+          stmt.index_name);
     }
+    if (schema.empty()) {
+      schema = idx_res.value().schema_name;
+    }
+  } else if (schema.empty()) {
+    schema = std::string(Catalog::kDefaultSchema);
   }
   return std::make_unique<BoundDropIndex>(std::move(schema), stmt.index_name,
                                           stmt.if_exists, stmt.cascade);

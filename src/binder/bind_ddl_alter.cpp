@@ -241,6 +241,14 @@ Result<ForeignKeyConstraintDef> Binder::ValidateAndBuildAlterForeignKey(
   }
   const TableCatalogEntry& parent = *parent_ptr;
 
+  if (parent.IsPartitionedParent()) {
+    return Status::Errorf(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "foreign key referencing partitioned table \"{}\" is not supported in "
+        "Stage 1A",
+        parent.table_name);
+  }
+
   const uint32_t parent_user_cols =
       (parent.has_hidden_rowid && !parent.columns.empty())
           ? static_cast<uint32_t>(parent.columns.size() - 1)
@@ -1174,8 +1182,218 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
       continue;
     }
 
+    if (key == "columnar_mode") {
+      if (is_reset) {
+        out.columnar_mode = ColumnarStorageMode::NONE;
+        continue;
+      }
+
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected 'none', 'replica', "
+            "'tiered', or 'append_only'",
+            key);
+      }
+      const std::string val = to_lower_ascii(opt.str_val);
+      if (val == "none") {
+        out.columnar_mode = ColumnarStorageMode::NONE;
+      } else if (val == "replica") {
+        out.columnar_mode = ColumnarStorageMode::REPLICA;
+      } else if (val == "tiered") {
+        out.columnar_mode = ColumnarStorageMode::TIERED;
+      } else if (val == "append_only") {
+        out.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
+      } else {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value \"{}\" for parameter \"{}\": expected 'none', "
+            "'replica', 'tiered', or 'append_only'",
+            opt.str_val, key);
+      }
+      continue;
+    }
+
+    if (key == "columnar_order_by") {
+      if (is_reset) {
+        out.columnar_order_by = std::string{};
+        continue;
+      }
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING ||
+          opt.str_val.empty()) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected non-empty column "
+            "list string",
+            key);
+      }
+      out.columnar_order_by = opt.str_val;
+      continue;
+    }
+
+    if (key == "columnar_tier_after") {
+      if (is_reset) {
+        out.columnar_tier_after = std::string{};
+        continue;
+      }
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING ||
+          opt.str_val.empty()) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected non-empty interval "
+            "string",
+            key);
+      }
+      out.columnar_tier_after = opt.str_val;
+      continue;
+    }
+
+    if (key == "columnar_hot_replica") {
+      if (is_reset) {
+        out.columnar_hot_replica = false;
+        continue;
+      }
+      switch (opt.value_kind) {
+        case ast::TableStorageOption::ValueKind::NONE:
+          out.columnar_hot_replica = true;
+          break;
+        case ast::TableStorageOption::ValueKind::BOOLEAN:
+          out.columnar_hot_replica = opt.bool_val;
+          break;
+        case ast::TableStorageOption::ValueKind::INTEGER:
+          if (opt.int_val == 1) {
+            out.columnar_hot_replica = true;
+          } else if (opt.int_val == 0) {
+            out.columnar_hot_replica = false;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid value \"{}\" for boolean parameter \"{}\"",
+                opt.int_val, key);
+          }
+          break;
+        case ast::TableStorageOption::ValueKind::STRING: {
+          const std::string val = to_lower_ascii(opt.str_val);
+          if (val == "on" || val == "true" || val == "1") {
+            out.columnar_hot_replica = true;
+          } else if (val == "off" || val == "false" || val == "0") {
+            out.columnar_hot_replica = false;
+          } else {
+            return Status::Errorf(
+                SqlState::INVALID_PARAMETER_VALUE,
+                "invalid value \"{}\" for boolean parameter \"{}\"",
+                opt.str_val, key);
+          }
+          break;
+        }
+        case ast::TableStorageOption::ValueKind::FLOAT:
+          return Status::Errorf(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "invalid value \"{}\" for boolean parameter \"{}\"", opt.str_val,
+              key);
+      }
+      continue;
+    }
+
+    if (key == "columnar_tier") {
+      if (is_reset) {
+        out.columnar_tier = PartitionStorageTier::HOT;
+        continue;
+      }
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected 'hot' or 'cold'",
+            key);
+      }
+      const std::string val = to_lower_ascii(opt.str_val);
+      if (val == "hot") {
+        out.columnar_tier = PartitionStorageTier::HOT;
+      } else if (val == "cold") {
+        out.columnar_tier = PartitionStorageTier::COLD;
+      } else {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value \"{}\" for parameter \"{}\": expected 'hot' or "
+            "'cold'",
+            opt.str_val, key);
+      }
+      continue;
+    }
+
+    if (key == "partition_interval" || key == "retention") {
+      if (is_reset) {
+        if (key == "partition_interval") {
+          out.partition_interval = std::string{};
+        } else {
+          out.retention = std::string{};
+        }
+        continue;
+      }
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING ||
+          opt.str_val.empty()) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected non-empty interval "
+            "or step string",
+            key);
+      }
+      if (key == "partition_interval") {
+        out.partition_interval = opt.str_val;
+      } else {
+        out.retention = opt.str_val;
+      }
+      continue;
+    }
+
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                           "unrecognized parameter \"{}\"", key);
+  }
+
+  // Validate cross-option consistency (`22023`) BEFORE checking Stage 1A
+  // feature activation gates (`0A000`) so contradictory parameter combinations
+  // always report `INVALID_PARAMETER_VALUE`.
+  if (!is_reset && out.columnar_replica.has_value() &&
+      out.columnar_mode.has_value()) {
+    const bool want_replica = *out.columnar_replica;
+    const ColumnarStorageMode mode = *out.columnar_mode;
+    const bool consistent =
+        (want_replica && mode == ColumnarStorageMode::REPLICA) ||
+        (!want_replica && mode == ColumnarStorageMode::NONE);
+    if (!consistent) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "conflicting options: columnar_replica = {} cannot be combined with "
+          "columnar_mode = '{}'",
+          want_replica ? "on" : "off", ColumnarStorageModeName(mode));
+    }
+  }
+
+  // Explicit Stage 1A runtime activation gates (`SQLSTATE 0A000`) for
+  // multi-stage options whose wire schema and syntax are already locked.
+  if (out.partition_interval.has_value() || out.retention.has_value()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "automatic partition_interval / retention requires Stage 1C");
+  }
+  if (out.columnar_order_by.has_value()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "columnar_order_by clustering requires Stage 2A");
+  }
+  if ((out.columnar_mode.has_value() &&
+       *out.columnar_mode == ColumnarStorageMode::TIERED) ||
+      out.columnar_tier_after.has_value() ||
+      out.columnar_hot_replica.has_value() || out.columnar_tier.has_value()) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "tiered columnar storage requires Stage 2B");
+  }
+  if (out.columnar_mode.has_value() &&
+      *out.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "append_only (USING pax) storage requires Stage 2C");
   }
 
   return out;

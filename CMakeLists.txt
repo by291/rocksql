@@ -503,6 +503,7 @@ add_library(rocksql_frontend STATIC
   src/binder/binder.cpp
   src/binder/bind_cte.cpp
   src/binder/bind_ddl.cpp
+  src/binder/bind_ddl_partition.cpp
   src/binder/bind_ddl_alter.cpp
   src/binder/bind_ddl_index.cpp
   src/binder/bind_dml.cpp
@@ -787,6 +788,7 @@ if(BUILD_TESTING)
     tests/unit/sql_json_parser_test.cpp
     tests/unit/json_table_plan_test.cpp
     tests/unit/partition_parser_test.cpp
+    tests/unit/partition_binder_test.cpp
   )
   target_link_libraries(rocksql_frontend_opt_tests
     PRIVATE

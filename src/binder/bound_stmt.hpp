@@ -87,6 +87,15 @@ struct BoundTableStorageOptions {
   std::optional<uint32_t> columnar_row_group_rows;
   std::optional<uint32_t> toast_threshold;
   std::optional<ToastCompression> toast_compression;
+
+  // Multi-mode columnar & declarative partitioning lifecycle options.
+  std::optional<ColumnarStorageMode> columnar_mode;
+  std::optional<std::string> columnar_order_by;
+  std::optional<std::string> columnar_tier_after;
+  std::optional<bool> columnar_hot_replica;
+  std::optional<PartitionStorageTier> columnar_tier;
+  std::optional<std::string> partition_interval;
+  std::optional<std::string> retention;
 };
 
 // Bound `CREATE TABLE`: carries a validated `CreateTableRequest` ready for

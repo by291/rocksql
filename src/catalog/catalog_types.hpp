@@ -204,6 +204,7 @@ struct CreateTableForeignKeySpec {
   std::vector<std::string> ref_col_names;
   ForeignKeyAction on_delete = ForeignKeyAction::NO_ACTION;
   ForeignKeyAction on_update = ForeignKeyAction::NO_ACTION;
+  bool is_inherited = false;
 };
 
 // Flags describing catalog side effects staged alongside a transactional table
@@ -1162,6 +1163,23 @@ struct CreateTableRequest {
   // toast_compression = ...)`.
   ToastStorageOptions toast_options;
 
+  // Declarative partitioning & storage-mode metadata (Stage 1A).
+  bool is_partitioned = false;
+  uint32_t parent_table_id = 0;
+  std::optional<PartitionSpec> partition_spec;
+  std::optional<PartitionBoundSpec> partition_bound;
+  std::optional<PartitionLifecyclePolicy> partition_policy;
+  ColumnarStorageMode columnar_mode = ColumnarStorageMode::NONE;
+  PartitionStorageTier storage_tier = PartitionStorageTier::HOT;
+
+  // When true (set for `CREATE TABLE ... PARTITION OF`), `CreateTableInTxn`
+  // preserves the caller-supplied `ColumnDef::col_id` values and initializes
+  // `next_col_id = max(initial_next_col_id, max_col_id + 1)` so child
+  // partitions match their parent's exact column IDs even after parent schema
+  // evolution.
+  bool preserve_column_ids = false;
+  uint32_t initial_next_col_id = 0;
+
   // When true (set by SQL `Binder`), standalone `Catalog::CreateTable`
   // strictly enforces that `schema_name` exists under `cache_mu_` (`3F000`).
   bool require_schema_exists = false;
@@ -1201,6 +1219,7 @@ struct CreateIndexRequest {
   std::shared_ptr<const IndexAmSpec> am_spec;
   std::optional<std::string> predicate_sql;
   std::vector<uint32_t> predicate_ref_col_ids;
+  uint32_t parent_index_id = 0;
 
   [[nodiscard]] bool HasExpressions() const noexcept {
     for (const IndexColumnDef& kc : key_columns) {

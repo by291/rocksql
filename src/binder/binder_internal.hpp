@@ -548,6 +548,16 @@ BindTableCheckConstraints(const TableCatalogEntry& table, uint64_t table_index,
 
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     const ast::CreateTableStmt& stmt, const CatalogView& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
+BindCreatePartitionChildTable(const ast::CreateTableStmt& stmt,
+                              const CatalogView& catalog);
+[[nodiscard]] Status BindPartitionSpecForCreateTable(
+    const ast::PartitionSpecAst& spec_ast, CreateTableRequest* req);
+[[nodiscard]] Status ValidateCreateTableAccessMethodAndOptions(
+    std::string_view access_method, const ast::TableStorageOptions& raw_options,
+    const TableCatalogEntry* parent_defaults, CreateTableRequest* req);
+[[nodiscard]] Status RejectPartitionedParentDirectAccess(
+    const TableCatalogEntry& table);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropTable(
     const ast::DropTableStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindTruncate(

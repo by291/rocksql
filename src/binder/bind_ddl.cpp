@@ -36,6 +36,10 @@ Result<CreateSequenceRequest> BuildCreateSequenceRequest(
 
 Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     const ast::CreateTableStmt& stmt, const CatalogView& catalog) {
+  if (stmt.partition_of_parent.has_value()) {
+    return BindCreatePartitionChildTable(stmt, catalog);
+  }
+
   if (stmt.table_name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
   }
@@ -453,6 +457,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     std::vector<LogicalType> parent_types;
 
     if (is_self_ref) {
+      if (stmt.partition_spec.has_value()) {
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "foreign key referencing partitioned table \"{}\" is not supported "
+            "in Stage 1A",
+            req.table_name);
+      }
       if (resolved_ref_cols.empty()) {
         if (req.pk_column_names.empty()) {
           return Status::Error(
@@ -523,6 +534,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
         return parent_res.status();
       }
       const TableCatalogEntry& parent = *parent_res.value();
+      if (parent.IsPartitionedParent()) {
+        return Status::Errorf(
+            SqlState::FEATURE_NOT_SUPPORTED,
+            "foreign key referencing partitioned table \"{}\" is not supported "
+            "in Stage 1A",
+            parent.table_name);
+      }
       ref_schema = parent.schema_name;
 
       if (resolved_ref_cols.empty()) {
@@ -637,41 +655,21 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
     }
   }
 
-  // 6. Validate optional `WITH (...)` table storage parameters.
-  if (!stmt.storage_options.empty()) {
-    auto opts_res = Binder::BindTableStorageOptions(stmt.storage_options,
-                                                    /*is_reset=*/false);
-    if (!opts_res.ok()) {
-      return opts_res.status();
+  // 6. Validate optional `PARTITION BY` specification and enforce PK/UNIQUE
+  //    partition-key containment.
+  if (stmt.partition_spec.has_value()) {
+    if (Status st = BindPartitionSpecForCreateTable(*stmt.partition_spec, &req);
+        !st.ok()) {
+      return st;
     }
-    const BoundTableStorageOptions& opts = opts_res.value();
-    const bool enable_replica = opts.columnar_replica.value_or(false);
-    if (!enable_replica) {
-      if (opts.columnar_compression.has_value() ||
-          opts.columnar_row_group_rows.has_value()) {
-        return Status::Error(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "cannot set columnar_compression or columnar_row_group_rows "
-            "without columnar_replica = on");
-      }
-    } else {
-      ColumnarReplicaSpec spec;
-      spec.replica_id = 0;  // Allocated atomically in `CreateTableInTxn`.
-      spec.state = ColumnarReplicaState::READY;
-      spec.row_group_target_rows =
-          opts.columnar_row_group_rows.value_or(65536u);
-      spec.compression =
-          opts.columnar_compression.value_or(ColumnarCompression::ZSTD);
-      spec.auto_managed = false;
-      req.columnar_replica = spec;
-    }
+  }
 
-    if (opts.toast_threshold.has_value()) {
-      req.toast_options.toast_threshold = *opts.toast_threshold;
-    }
-    if (opts.toast_compression.has_value()) {
-      req.toast_options.compression = *opts.toast_compression;
-    }
+  // 7. Validate optional `USING <am>` and `WITH (...)` table storage options.
+  if (Status st = ValidateCreateTableAccessMethodAndOptions(
+          stmt.access_method, stmt.storage_options,
+          /*parent_defaults=*/nullptr, &req);
+      !st.ok()) {
+    return st;
   }
 
   return std::make_unique<BoundCreateTable>(std::move(req));

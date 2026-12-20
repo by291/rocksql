@@ -660,6 +660,9 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     return table_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
+  if (Status st = RejectPartitionedParentDirectAccess(*table); !st.ok()) {
+    return st;
+  }
 
   const uint32_t user_col_count = UserColumnCount(*table);
   std::vector<uint32_t> target_col_indices;
@@ -1017,6 +1020,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     return table_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
+  if (Status st = RejectPartitionedParentDirectAccess(*table); !st.ok()) {
+    return st;
+  }
 
   const uint64_t target_table_index = AllocateTableIndex();
 
@@ -1138,6 +1144,9 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
     return table_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
+  if (Status st = RejectPartitionedParentDirectAccess(*table); !st.ok()) {
+    return st;
+  }
 
   const uint64_t target_table_index = AllocateTableIndex();
 
