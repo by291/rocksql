@@ -120,6 +120,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
   cfg.temp_file_limit_bytes = kCliDefaultTempFileLimitBytes;
   cfg.auto_analyze_interval_ms = 5000;
   cfg.partition_maintenance_interval_ms = 10000;
+  cfg.append_only_maintenance_interval_ms = 1000;
   cfg.unix_socket_dir = "/tmp";
   cfg.log_async = true;
   cfg.health_log_interval_ms = 60000;

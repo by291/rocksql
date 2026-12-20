@@ -33,6 +33,7 @@
 #include "common/obs/session_activity.hpp"
 #include "notify/notification_broker.hpp"
 #include "runtime/spill_engine.hpp"
+#include "server/append_only_storage_manager.hpp"
 #include "server/partition_lifecycle_manager.hpp"
 #include "server/tiered_storage_manager.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -162,6 +163,22 @@ class Database final : public EngineTelemetryProvider {
   // via `resource_scheduler_`.
   [[nodiscard]] Result<PartitionMaintenanceStats> RunPartitionMaintenanceNow();
 
+  // Executes one synchronous `APPEND_ONLY` staging-flush & compaction pass,
+  // serialized with the background `append_only_maint_thread_` via
+  // `resource_scheduler_`.
+  [[nodiscard]] Result<AppendOnlyMaintenanceStats>
+  RunAppendOnlyMaintenanceNow(bool force_flush = false,
+                              bool force_compact = false);
+
+  // Executes targeted `VACUUM [schema.]table;` (cascading partitioned parents
+  // to their concrete children, flushing/compacting `APPEND_ONLY` and cold
+  // `TIERED` partitions, and advancing MVCC GC).
+  [[nodiscard]] Result<GcStats> RunVacuumTable(
+      std::string_view schema_name, std::string_view table_name,
+      std::span<const std::string> search_path,
+      SessionActivity* activity = nullptr, uint64_t lock_timeout_ms = 0,
+      uint32_t session_pid = 0);
+
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_.get(); }
   [[nodiscard]] StorageAccess* storage_access() const noexcept;
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
@@ -184,6 +201,9 @@ class Database final : public EngineTelemetryProvider {
   }
   [[nodiscard]] TieredStorageManager* tiered_storage() const noexcept {
     return tiered_storage_.get();
+  }
+  [[nodiscard]] AppendOnlyStorageManager* append_only_storage() const noexcept {
+    return append_only_storage_.get();
   }
   [[nodiscard]] ColumnarManager* columnar_manager() const noexcept;
   [[nodiscard]] VectorIndexManager* vector_index_manager() const noexcept;
@@ -350,6 +370,7 @@ class Database final : public EngineTelemetryProvider {
   std::unique_ptr<SidecarCoordinator> sidecars_;
   std::unique_ptr<PartitionLifecycleManager> partition_lifecycle_;
   std::unique_ptr<TieredStorageManager> tiered_storage_;
+  std::unique_ptr<AppendOnlyStorageManager> append_only_storage_;
 
   // High-water marks observed on the most recent successful GC sweep (guarded
   // by `resource_scheduler_`'s GC serialization mutex). Used by background GC

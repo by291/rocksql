@@ -53,7 +53,8 @@ void ResourceScheduler::StartMaintenance(
     std::function<void()> gc_tick_fn,
     std::function<void()> auto_analyze_tick_fn,
     std::function<void()> health_tick_fn,
-    std::function<void()> partition_maint_tick_fn) {
+    std::function<void()> partition_maint_tick_fn,
+    std::function<void()> append_only_maint_tick_fn) {
   std::lock_guard<std::mutex> lock(lifecycle_mu_);
   if (stopped_ || maintenance_started_) {
     return;
@@ -63,6 +64,7 @@ void ResourceScheduler::StartMaintenance(
   auto_analyze_tick_fn_ = std::move(auto_analyze_tick_fn);
   health_tick_fn_ = std::move(health_tick_fn);
   partition_maint_tick_fn_ = std::move(partition_maint_tick_fn);
+  append_only_maint_tick_fn_ = std::move(append_only_maint_tick_fn);
   maintenance_started_ = true;
 
   const ConcurrencyPolicy cur_policy = policy();
@@ -85,6 +87,13 @@ void ResourceScheduler::StartMaintenance(
     partition_maint_thread_running_.store(true, std::memory_order_release);
     partition_maint_thread_ =
         std::thread([this]() { PartitionMaintenanceLoop(); });
+  }
+
+  if (cur_policy.append_only_maintenance_interval_ms > 0 &&
+      append_only_maint_tick_fn_) {
+    append_only_maint_thread_running_.store(true, std::memory_order_release);
+    append_only_maint_thread_ =
+        std::thread([this]() { AppendOnlyMaintenanceLoop(); });
   }
 }
 
@@ -234,6 +243,72 @@ void ResourceScheduler::RunPartitionMaintenanceNow() {
   }
 }
 
+void ResourceScheduler::RunAppendOnlyMaintenanceNow() {
+  std::unique_lock<std::mutex> lock(append_only_maint_run_mu_);
+  if (!append_only_maint_tick_fn_ ||
+      append_only_maint_stop_.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
+    return;
+  }
+
+  struct AppendOnlyMaintCompletion {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  auto completion = std::make_shared<AppendOnlyMaintCompletion>();
+  const uint64_t fair_key = scheduler_->NextFairKey();
+
+  const auto submit_st = scheduler_->TrySubmit(
+      WorkloadTier::L2_OLAP,
+      [this, completion]() {
+        struct DoneGuard {
+          std::shared_ptr<AppendOnlyMaintCompletion> st;
+          ~DoneGuard() noexcept {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->done = true;
+            st->cv.notify_all();
+          }
+        } guard{completion};
+
+        if (!append_only_maint_stop_.load(std::memory_order_acquire)) {
+          append_only_maint_tick_fn_();
+        }
+      },
+      fair_key, /*bypass_queue_cap=*/true);
+
+  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+    const bool stopping =
+        append_only_maint_stop_.load(std::memory_order_acquire) ||
+        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
+    lock.unlock();
+    if (!stopping) {
+      RSQL_LOG_EVERY_N_MS(
+          GOVERNANCE, WARN, 5000, "append_only_maintenance_submit_dropped",
+          KV("reason",
+             submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL
+                 ? "queue_full"
+                 : "rejected"));
+    }
+    return;
+  }
+
+  std::unique_lock<std::mutex> lk(completion->mu);
+  while (!completion->done) {
+    lk.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      lk.lock();
+      completion->cv.wait(lk, [&]() { return completion->done; });
+      lk.unlock();
+    }
+    lk.lock();
+  }
+}
+
 void ResourceScheduler::ReconfigureLimits(
     const ConcurrencyPolicy& updated_policy) {
   {
@@ -280,15 +355,21 @@ void ResourceScheduler::Stop() {
     std::lock_guard<std::mutex> pm_lock(partition_maint_cv_mu_);
     partition_maint_stop_.store(true, std::memory_order_release);
   }
+  {
+    std::lock_guard<std::mutex> ao_lock(append_only_maint_cv_mu_);
+    append_only_maint_stop_.store(true, std::memory_order_release);
+  }
   auto_analyze_cv_.notify_all();
   gc_cv_.notify_all();
   health_cv_.notify_all();
   partition_maint_cv_.notify_all();
+  append_only_maint_cv_.notify_all();
 
   // Join all background maintenance threads strictly BEFORE stopping
   // `scheduler_` so any active `L2_OLAP` task observes its stop flag and
   // completes cleanly before worker threads tear down.
   StopHealthThread();
+  StopAppendOnlyMaintenanceThread();
   StopPartitionMaintenanceThread();
   StopAutoAnalyzeThread();
   StopGcThread();
@@ -316,6 +397,8 @@ ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
       auto_analyze_thread_running_.load(std::memory_order_acquire);
   snap.partition_maintenance_thread_running =
       partition_maint_thread_running_.load(std::memory_order_acquire);
+  snap.append_only_maintenance_thread_running =
+      append_only_maint_thread_running_.load(std::memory_order_acquire);
   return snap;
 }
 
@@ -496,6 +579,51 @@ void ResourceScheduler::StopPartitionMaintenanceThread() {
     partition_maint_thread_.join();
   }
   partition_maint_thread_running_.store(false, std::memory_order_release);
+}
+
+void ResourceScheduler::AppendOnlyMaintenanceLoop() {
+  const auto interval = std::chrono::milliseconds(std::min(
+      policy().append_only_maintenance_interval_ms,
+      kMaxMaintenanceWaitIntervalMs));
+
+  while (true) {
+    {
+      std::unique_lock<std::mutex> lock(append_only_maint_cv_mu_);
+      if (append_only_maint_cv_.wait_for(lock, interval, [this]() {
+            return append_only_maint_stop_.load(std::memory_order_acquire);
+          })) {
+        break;
+      }
+    }
+
+    try {
+      RunAppendOnlyMaintenanceNow();
+    } catch (const std::exception& ex) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "append_only_maintenance"),
+               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+    } catch (...) {
+      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+               KV("loop", "append_only_maintenance"),
+               KV("msg", "unknown exception"));
+    }
+  }
+
+  append_only_maint_thread_running_.store(false, std::memory_order_release);
+}
+
+void ResourceScheduler::StopAppendOnlyMaintenanceThread() {
+  {
+    std::lock_guard<std::mutex> lock(append_only_maint_cv_mu_);
+    append_only_maint_stop_.store(true, std::memory_order_release);
+  }
+
+  append_only_maint_cv_.notify_all();
+
+  if (append_only_maint_thread_.joinable()) {
+    append_only_maint_thread_.join();
+  }
+  append_only_maint_thread_running_.store(false, std::memory_order_release);
 }
 
 }  // namespace rocksql

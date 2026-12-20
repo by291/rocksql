@@ -71,6 +71,7 @@ Database::Database(
       sidecars_(std::move(sidecars)),
       partition_lifecycle_(std::make_unique<PartitionLifecycleManager>(this)),
       tiered_storage_(std::make_unique<TieredStorageManager>(this)),
+      append_only_storage_(std::make_unique<AppendOnlyStorageManager>(this)),
       resource_scheduler_(std::move(resource_scheduler)) {}
 
 StorageAccess* Database::storage_access() const noexcept {
@@ -202,6 +203,8 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       std::min(normalized.auto_analyze_interval_ms, kMaxAutoAnalyzeIntervalMs);
   normalized.partition_maintenance_interval_ms = std::min(
       normalized.partition_maintenance_interval_ms, kMaxAutoAnalyzeIntervalMs);
+  normalized.append_only_maintenance_interval_ms = std::min(
+      normalized.append_only_maintenance_interval_ms, kMaxAutoAnalyzeIntervalMs);
   normalized.auto_analyze_threshold = std::clamp<uint64_t>(
       normalized.auto_analyze_threshold, 1, kMaxAutoAnalyzeThreshold);
   if (!std::isfinite(normalized.auto_analyze_scale_factor) ||
@@ -657,6 +660,11 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
     db->last_health_state_.dropped_logs = GetLogStats().dropped_async_messages;
   }
 
+  // Seed non-empty pre-restart `APPEND_ONLY` `S_stage` prefixes so buffered
+  // rows flush automatically within `rocksql.pax_staging_flush_interval_ms`
+  // even if zero new post-restart writes arrive.
+  db->append_only_storage_->SeedNonEmptyStagesOnStartup();
+
   // Launch background workers only after all owned subsystems are constructed.
   Database* raw_db = db.get();
   db->resource_scheduler_->StartMaintenance(
@@ -679,6 +687,14 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
         if (raw_db->partition_lifecycle_ != nullptr) {
           (void)raw_db->partition_lifecycle_->RunMaintenancePass(
               raw_db->resource_scheduler_->partition_maintenance_stop_flag());
+        }
+      },
+      [raw_db]() {
+        if (raw_db->append_only_storage_ != nullptr) {
+          (void)raw_db->append_only_storage_->MaintainAllAppendOnlyTables(
+              /*force_flush=*/false, /*force_compact=*/false,
+              /*non_blocking_mdl=*/true,
+              raw_db->resource_scheduler_->append_only_maintenance_stop_flag());
         }
       });
 
@@ -1172,6 +1188,81 @@ Result<PartitionMaintenanceStats> Database::RunPartitionMaintenanceNow() {
   });
 }
 
+Result<AppendOnlyMaintenanceStats> Database::RunAppendOnlyMaintenanceNow(
+    bool force_flush, bool force_compact) {
+  if (append_only_storage_ == nullptr || resource_scheduler_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "append-only storage manager not initialized");
+  }
+  return resource_scheduler_->RunAppendOnlyMaintenanceSerialized([&]() {
+    return append_only_storage_->MaintainAllAppendOnlyTables(
+        force_flush, force_compact, /*non_blocking_mdl=*/false,
+        resource_scheduler_->append_only_maintenance_stop_flag());
+  });
+}
+
+Result<GcStats> Database::RunVacuumTable(
+    std::string_view schema_name, std::string_view table_name,
+    std::span<const std::string> search_path, SessionActivity* activity,
+    uint64_t lock_timeout_ms, uint32_t session_pid) {
+  if (catalog_ == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR, "catalog not initialized");
+  }
+
+  CatalogView view(catalog_.get(), /*txn=*/nullptr, search_path);
+  auto rel_res = view.ResolveRelation(schema_name, table_name);
+  if (!rel_res.ok()) {
+    return rel_res.status();
+  }
+  if (rel_res.value().kind != ResolvedRelationKind::TABLE ||
+      rel_res.value().table == nullptr) {
+    return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
+                          "\"{}\" is not a table", table_name);
+  }
+  const std::shared_ptr<const TableCatalogEntry>& target =
+      rel_res.value().table;
+
+  std::vector<uint32_t> concrete_tids;
+  if (target->IsPartitionedParent()) {
+    concrete_tids = catalog_->GetChildPartitionIds(target->table_id);
+  } else {
+    concrete_tids.push_back(target->table_id);
+  }
+
+  for (uint32_t tid : concrete_tids) {
+    auto tbl_res = catalog_->GetTableById(tid);
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+      continue;
+    }
+    const std::shared_ptr<const TableCatalogEntry>& tbl = tbl_res.value();
+    if (tbl->IsAppendOnly() && append_only_storage_ != nullptr) {
+      auto flush_res = append_only_storage_->FlushStagingToPax(
+          tid, /*force=*/true, /*non_blocking_mdl=*/false, activity,
+          /*stop_flag=*/nullptr, lock_timeout_ms, session_pid);
+      if (!flush_res.ok()) {
+        return flush_res.status();
+      }
+      auto comp_res = append_only_storage_->CompactAppendOnlySegments(
+          tid, /*force=*/true, /*non_blocking_mdl=*/false, activity,
+          /*stop_flag=*/nullptr, lock_timeout_ms, session_pid);
+      if (!comp_res.ok()) {
+        return comp_res.status();
+      }
+    } else if (tbl->IsTieredCold() && tiered_storage_ != nullptr) {
+      auto comp_res = tiered_storage_->CompactColdPartitionPatches(
+          tid, /*force_if_any_patch_or_stale_order=*/true,
+          /*non_blocking_mdl=*/false, activity, /*stop_flag=*/nullptr,
+          lock_timeout_ms, session_pid);
+      if (!comp_res.ok()) {
+        return comp_res.status();
+      }
+    }
+  }
+
+  // Reclaim any newly retired `.pax` segments and `DeferredDropQueue` ranges.
+  return RunVacuum();
+}
+
 Result<GcStats> Database::RunGcNow() {
   return resource_scheduler_->RunGcSerialized(
       [this]() { return RunVacuumBody("background"); });
@@ -1195,6 +1286,11 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
     (void)tiered_storage_->CompactAllEligibleColdPartitions(
         /*force_if_any_patch_or_stale_order=*/true,
         /*non_blocking_mdl=*/false);
+  }
+  if (trigger == "vacuum" && append_only_storage_ != nullptr) {
+    (void)append_only_storage_->MaintainAllAppendOnlyTables(
+        /*force_flush=*/true, /*force_compact=*/true,
+        /*non_blocking_mdl=*/true);
   }
 
   const uint64_t current_global_ts = txn_manager_->CurrentTimestamp();

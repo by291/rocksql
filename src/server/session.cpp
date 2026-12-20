@@ -1230,7 +1230,22 @@ Result<QueryResult> Session::ExecuteInIdleState(
         return st;
       }
     }
-    auto gc_res = db_->RunVacuum();
+    const auto& vac_stmt = static_cast<const ast::VacuumStmt&>(stmt);
+    Result<GcStats> gc_res = GcStats{};
+    if (!vac_stmt.target_table.empty()) {
+      if (txn_ctrl_.txn_state() == TxnState::IN_TXN) {
+        return Status::Error(SqlState::ACTIVE_SQL_TRANSACTION,
+                             "VACUUM cannot run inside a transaction block");
+      }
+      const SessionGucs& eff = config_.effective();
+      const uint32_t session_pid = (activity_ != nullptr) ? activity_->pid() : 0;
+      gc_res = db_->RunVacuumTable(vac_stmt.target_schema,
+                                   vac_stmt.target_table, eff.search_path,
+                                   activity_.get(), eff.lock_timeout_ms,
+                                   session_pid);
+    } else {
+      gc_res = db_->RunVacuum();
+    }
     if (!gc_res.ok()) {
       return gc_res.status();
     }

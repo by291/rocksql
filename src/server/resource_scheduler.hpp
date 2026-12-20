@@ -61,6 +61,7 @@ struct ResourceSchedulerSnapshot {
   bool gc_thread_running = false;
   bool auto_analyze_thread_running = false;
   bool partition_maintenance_thread_running = false;
+  bool append_only_maintenance_thread_running = false;
 };
 
 class ResourceScheduler {
@@ -86,7 +87,8 @@ class ResourceScheduler {
   void StartMaintenance(std::function<void()> gc_tick_fn,
                         std::function<void()> auto_analyze_tick_fn,
                         std::function<void()> health_tick_fn = {},
-                        std::function<void()> partition_maint_tick_fn = {});
+                        std::function<void()> partition_maint_tick_fn = {},
+                        std::function<void()> append_only_maint_tick_fn = {});
 
   // Executes `fn` serialized against periodic background GC sweeps under
   // `gc_run_mu_`.
@@ -112,6 +114,14 @@ class ResourceScheduler {
     return std::forward<Fn>(fn)();
   }
 
+  // Executes `fn` serialized against periodic background `APPEND_ONLY`
+  // staging-flush / compaction passes under `append_only_maint_run_mu_`.
+  template <typename Fn>
+  decltype(auto) RunAppendOnlyMaintenanceSerialized(Fn&& fn) {
+    std::lock_guard<std::mutex> lock(append_only_maint_run_mu_);
+    return std::forward<Fn>(fn)();
+  }
+
   // Synchronously triggers the registered GC callback once under `gc_run_mu_`.
   void RunGcNow();
 
@@ -124,6 +134,11 @@ class ResourceScheduler {
   // under `partition_maint_run_mu_`, dispatched onto `CooperativeScheduler` at
   // `WorkloadTier::L2_OLAP`.
   void RunPartitionMaintenanceNow();
+
+  // Synchronously triggers the registered `APPEND_ONLY` maintenance callback
+  // once under `append_only_maint_run_mu_`, dispatched onto
+  // `CooperativeScheduler` at `WorkloadTier::L2_OLAP`.
+  void RunAppendOnlyMaintenanceNow();
 
   // Live-updates the shared `CooperativeScheduler` limits and stored policy
   // snapshot (used when `PgServer::Start()` applies explicit non-zero
@@ -149,6 +164,10 @@ class ResourceScheduler {
       const noexcept {
     return &partition_maint_stop_;
   }
+  [[nodiscard]] const std::atomic<bool>* append_only_maintenance_stop_flag()
+      const noexcept {
+    return &append_only_maint_stop_;
+  }
 
   [[nodiscard]] ResourceSchedulerSnapshot GetSnapshot() const noexcept;
 
@@ -157,11 +176,13 @@ class ResourceScheduler {
   void AutoAnalyzeLoop();
   void HealthLoop();
   void PartitionMaintenanceLoop();
+  void AppendOnlyMaintenanceLoop();
 
   void StopGcThread();
   void StopAutoAnalyzeThread();
   void StopHealthThread();
   void StopPartitionMaintenanceThread();
+  void StopAppendOnlyMaintenanceThread();
 
   DbConfig config_;
 
@@ -211,6 +232,16 @@ class ResourceScheduler {
   std::function<void()> partition_maint_tick_fn_;
   std::thread partition_maint_thread_;
   std::atomic<bool> partition_maint_thread_running_{false};
+
+  // Background `AppendOnlyStorageManager` maintenance loop synchronization &
+  // cooperative stop flag.
+  std::mutex append_only_maint_cv_mu_;
+  std::condition_variable append_only_maint_cv_;
+  std::atomic<bool> append_only_maint_stop_{false};
+  std::mutex append_only_maint_run_mu_;
+  std::function<void()> append_only_maint_tick_fn_;
+  std::thread append_only_maint_thread_;
+  std::atomic<bool> append_only_maint_thread_running_{false};
 };
 
 }  // namespace rocksql
