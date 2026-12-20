@@ -185,11 +185,7 @@ PhysicalMultiIndexScan::PhysicalMultiIndexScan(
 
   output_types_.reserve(projected_col_indices_.size());
   for (uint32_t col_idx : projected_col_indices_) {
-    if (col_idx < table_->columns.size()) {
-      output_types_.push_back(table_->columns[col_idx].type);
-    } else {
-      output_types_.push_back(LogicalType{TypeId::INVALID});
-    }
+    output_types_.push_back(ResolveProjectedColumnType(*table_, col_idx));
   }
 
   pk_types_.reserve(table_->pk_col_indices.size());
@@ -890,8 +886,16 @@ Result<SourceResult> PhysicalMultiIndexScan::GetDataFallbackSeqScan(
     if (!projected_col_indices_.empty()) {
       for (size_t out_c = 0; out_c < projected_col_indices_.size(); ++out_c) {
         const uint32_t src_c = projected_col_indices_[out_c];
-        const Vector& src_vec = fallback_scratch_.data(src_c);
         Vector& dst_vec = chunk->data(out_c);
+        if (src_c == kPartitionTableIdColIdx) {
+          const Value tid_val =
+              Value::MakeInt4(static_cast<int32_t>(table_->table_id));
+          for (size_t i = 0; i < matched; ++i) {
+            dst_vec.SetValue(i, tid_val);
+          }
+          continue;
+        }
+        const Vector& src_vec = fallback_scratch_.data(src_c);
         for (size_t i = 0; i < matched; ++i) {
           dst_vec.SetValue(i, src_vec.GetValue(fallback_sel_.indices[i]));
         }

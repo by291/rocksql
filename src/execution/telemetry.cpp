@@ -188,6 +188,20 @@ void PipelineTelemetryTable::AddColumnarStats(
       records[idx].fell_back_to_row_store || fell_back_to_row_store;
 }
 
+void PipelineTelemetryTable::AddPartitionStats(
+    const PhysicalPlanNode* node, uint32_t partitions_total,
+    uint32_t partitions_pruned_static, uint32_t partitions_pruned_dynamic) {
+  if (node == nullptr) {
+    return;
+  }
+
+  std::lock_guard<std::mutex> lk(mu);
+  const size_t idx = RegisterLocked(node);
+  records[idx].partitions_total = partitions_total;
+  records[idx].partitions_pruned_static = partitions_pruned_static;
+  records[idx].partitions_pruned_dynamic = partitions_pruned_dynamic;
+}
+
 void PipelineTelemetryTable::AddVectorIndexStats(
     const PhysicalPlanNode* node, uint64_t hnsw_visited, uint64_t delta_scanned,
     uint64_t mvcc_filtered, uint64_t filter_rejected, bool fallback_exact) {

@@ -41,11 +41,7 @@ SidecarScanSchema BuildSidecarScanSchema(
   schema.output_types.reserve(projected_col_indices.size() +
                               (emit_metric_col ? 1u : 0u));
   for (uint32_t col_idx : projected_col_indices) {
-    if (col_idx < ncols) {
-      schema.output_types.push_back(table->columns[col_idx].type);
-    } else {
-      schema.output_types.push_back(LogicalType{TypeId::INVALID});
-    }
+    schema.output_types.push_back(ResolveProjectedColumnType(*table, col_idx));
   }
   if (emit_metric_col) {
     schema.output_types.push_back(LogicalType{TypeId::FLOAT8});
@@ -229,8 +225,22 @@ Status VerifyAndFetchBaseRows(
   // filter or exact reranking needs unprojected columns, or projected-only
   // columns otherwise.
   const bool decode_full = (filter_exec != nullptr) || require_full_row;
+  std::vector<uint32_t> storage_proj_cols;
+  bool has_virtual_part_id = false;
+  if (!decode_full) {
+    for (uint32_t col_idx : projected_col_indices) {
+      if (col_idx == kPartitionTableIdColIdx) {
+        has_virtual_part_id = true;
+      } else {
+        storage_proj_cols.push_back(col_idx);
+      }
+    }
+  }
   const std::span<const uint32_t> decode_cols =
-      decode_full ? all_col_indices : projected_col_indices;
+      decode_full ? all_col_indices
+                  : (has_virtual_part_id
+                         ? std::span<const uint32_t>(storage_proj_cols)
+                         : projected_col_indices);
   out->rows_are_full_schema = decode_full;
 
   std::vector<size_t> live_indices;
@@ -253,8 +263,24 @@ Status VerifyAndFetchBaseRows(
     if (!row_res.ok()) {
       return row_res.status();
     }
+    if (!decode_full && has_virtual_part_id) {
+      std::vector<Value> reassembled;
+      reassembled.reserve(projected_col_indices.size());
+      size_t src_pos = 0;
+      const Value part_tid_val =
+          Value::MakeInt4(static_cast<int32_t>(table.table_id));
+      for (uint32_t col_idx : projected_col_indices) {
+        if (col_idx == kPartitionTableIdColIdx) {
+          reassembled.push_back(part_tid_val);
+        } else {
+          reassembled.push_back(std::move(row_res.value()[src_pos++]));
+        }
+      }
+      decoded_rows.push_back(std::move(reassembled));
+    } else {
+      decoded_rows.push_back(std::move(row_res).value());
+    }
     live_indices.push_back(i);
-    decoded_rows.push_back(std::move(row_res).value());
   }
 
   if (live_indices.empty()) {

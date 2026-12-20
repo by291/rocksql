@@ -2322,13 +2322,16 @@ void AppendPlanLines(
         (node.kind == PhysicalPlanKind::RECURSIVE_UNION && ci == 1);
     const bool is_dep_inner =
         (node.kind == PhysicalPlanKind::DEPENDENT_JOIN && ci == 1);
+    const bool is_part_child =
+        (node.kind == PhysicalPlanKind::PARTITION_APPEND);
     const std::vector<ColumnSchema>* child_override_schema =
         (is_inlj_inner && node.children[0] != nullptr)
             ? &node.children[0]->schema
             : nullptr;
 
     AppendPlanLines(*child, depth + 1,
-                    is_subplan || is_inlj_inner || is_rec_term || is_dep_inner,
+                    is_subplan || is_inlj_inner || is_rec_term ||
+                        is_dep_inner || is_part_child,
                     actual_stats, show_buffers, next_subplan_id, buf,
                     child_override_schema);
   }

@@ -25,6 +25,7 @@
 #include "common/types/composite_codec.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "execution/operator_base.hpp"
+#include "plan/plan_types.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/toast_codec.hpp"
@@ -442,18 +443,42 @@ Status DecodeLiveRowToChunk(std::string_view raw_val,
         "DecodeLiveRowToChunk: null chunk or column count mismatch");
   }
 
-  return ForEachTableRowCellEx(
-      table, raw_val, full_schema, projected_col_indices,
-      [&](size_t out_c, const LogicalType& col_type, bool is_null,
-          std::string_view cell, bool is_toasted) -> Status {
-        return DecodeMaybeToastedCellToVector(
-            &dst->data(out_c), dst_row, col_type, is_null, is_toasted, cell,
-            projected_col_indices[out_c], toast_resolver, skip_detoast_columns);
-      },
-      [&](size_t out_c, const Value& default_val) -> Status {
-        dst->data(out_c).SetValue(dst_row, default_val);
-        return Status::Ok();
-      });
+  // Check if any projected slot requests the virtual `__part_table_id` column.
+  // Regular queries take the zero-allocation fast path directly.
+  bool has_virtual_part_id = false;
+  for (uint32_t col_idx : projected_col_indices) {
+    if (col_idx == kPartitionTableIdColIdx) {
+      has_virtual_part_id = true;
+      break;
+    }
+  }
+  if (!has_virtual_part_id) {
+    return ForEachTableRowCellEx(
+        table, raw_val, full_schema, projected_col_indices,
+        [&](size_t out_c, const LogicalType& col_type, bool is_null,
+            std::string_view cell, bool is_toasted) -> Status {
+          return DecodeMaybeToastedCellToVector(
+              &dst->data(out_c), dst_row, col_type, is_null, is_toasted, cell,
+              projected_col_indices[out_c], toast_resolver,
+              skip_detoast_columns);
+        },
+        [&](size_t out_c, const Value& default_val) -> Status {
+          dst->data(out_c).SetValue(dst_row, default_val);
+          return Status::Ok();
+        });
+  }
+
+  std::vector<ProjectedColumnTarget> targets;
+  targets.reserve(projected_col_indices.size());
+  for (size_t c = 0; c < projected_col_indices.size(); ++c) {
+    targets.push_back(ProjectedColumnTarget{
+        .table_col_idx = projected_col_indices[c],
+        .out_col_idx = static_cast<uint32_t>(c),
+    });
+  }
+  return DecodeLiveRowColumnsToChunk(raw_val, table, full_schema, targets, dst,
+                                     dst_row, toast_resolver,
+                                     skip_detoast_columns);
 }
 
 Status DecodeLiveRowColumnsToChunk(
@@ -477,38 +502,60 @@ Status DecodeLiveRowColumnsToChunk(
     }
   }
 
-  // Avoid heap allocation on the common path (`<= 64` columns per stage) while
-  // still delegating to `ForEachTableRowCellEx` so row headers and schema
-  // versions are always validated even when `targets.empty()`.
+  // Strip virtual `kPartitionTableIdColIdx` targets before storage decoding
+  // and synthesize `table.table_id` directly into their output `Vector` slots.
   constexpr size_t kStackCap = 64;
   uint32_t stack_cols[kStackCap];
+  uint32_t stack_out_slots[kStackCap];
   std::vector<uint32_t> heap_cols;
-  std::span<const uint32_t> table_cols;
+  std::vector<uint32_t> heap_out_slots;
+  size_t real_count = 0;
+  const Value part_tid_val =
+      Value::MakeInt4(static_cast<int32_t>(table.table_id));
 
   if (targets.size() <= kStackCap) {
     for (size_t i = 0; i < targets.size(); ++i) {
-      stack_cols[i] = targets[i].table_col_idx;
+      if (targets[i].table_col_idx == kPartitionTableIdColIdx) {
+        dst->data(targets[i].out_col_idx).SetValue(dst_row, part_tid_val);
+      } else {
+        stack_cols[real_count] = targets[i].table_col_idx;
+        stack_out_slots[real_count] = targets[i].out_col_idx;
+        ++real_count;
+      }
     }
-    table_cols = std::span<const uint32_t>(stack_cols, targets.size());
   } else {
-    heap_cols.resize(targets.size());
+    heap_cols.reserve(targets.size());
+    heap_out_slots.reserve(targets.size());
     for (size_t i = 0; i < targets.size(); ++i) {
-      heap_cols[i] = targets[i].table_col_idx;
+      if (targets[i].table_col_idx == kPartitionTableIdColIdx) {
+        dst->data(targets[i].out_col_idx).SetValue(dst_row, part_tid_val);
+      } else {
+        heap_cols.push_back(targets[i].table_col_idx);
+        heap_out_slots.push_back(targets[i].out_col_idx);
+      }
     }
-    table_cols = heap_cols;
+    real_count = heap_cols.size();
   }
+
+  std::span<const uint32_t> table_cols =
+      (targets.size() <= kStackCap)
+          ? std::span<const uint32_t>(stack_cols, real_count)
+          : std::span<const uint32_t>(heap_cols);
+  std::span<const uint32_t> out_slots =
+      (targets.size() <= kStackCap)
+          ? std::span<const uint32_t>(stack_out_slots, real_count)
+          : std::span<const uint32_t>(heap_out_slots);
 
   return ForEachTableRowCellEx(
       table, raw_val, full_schema, table_cols,
       [&](size_t pos, const LogicalType& col_type, bool is_null,
           std::string_view cell, bool is_toasted) -> Status {
         return DecodeMaybeToastedCellToVector(
-            &dst->data(targets[pos].out_col_idx), dst_row, col_type, is_null,
-            is_toasted, cell, targets[pos].table_col_idx, toast_resolver,
-            skip_detoast_columns);
+            &dst->data(out_slots[pos]), dst_row, col_type, is_null, is_toasted,
+            cell, table_cols[pos], toast_resolver, skip_detoast_columns);
       },
       [&](size_t pos, const Value& default_val) -> Status {
-        dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);
+        dst->data(out_slots[pos]).SetValue(dst_row, default_val);
         return Status::Ok();
       });
 }
@@ -538,21 +585,52 @@ Status DecodeLiveRowBatchColumnsToChunk(
 
   constexpr size_t kStackCap = 64;
   uint32_t stack_cols[kStackCap];
+  uint32_t stack_out_slots[kStackCap];
   std::vector<uint32_t> heap_cols;
-  std::span<const uint32_t> table_cols;
+  std::vector<uint32_t> heap_out_slots;
+  size_t real_count = 0;
+  const Value part_tid_val =
+      Value::MakeInt4(static_cast<int32_t>(table.table_id));
+
+  auto fill_part_id_batch = [&](uint32_t out_c) {
+    Vector& vec = dst->data(out_c);
+    for (size_t i = 0; i < raw_rows.size(); ++i) {
+      vec.SetValue(dst_row_offset + i, part_tid_val);
+    }
+  };
 
   if (targets.size() <= kStackCap) {
     for (size_t i = 0; i < targets.size(); ++i) {
-      stack_cols[i] = targets[i].table_col_idx;
+      if (targets[i].table_col_idx == kPartitionTableIdColIdx) {
+        fill_part_id_batch(targets[i].out_col_idx);
+      } else {
+        stack_cols[real_count] = targets[i].table_col_idx;
+        stack_out_slots[real_count] = targets[i].out_col_idx;
+        ++real_count;
+      }
     }
-    table_cols = std::span<const uint32_t>(stack_cols, targets.size());
   } else {
-    heap_cols.resize(targets.size());
+    heap_cols.reserve(targets.size());
+    heap_out_slots.reserve(targets.size());
     for (size_t i = 0; i < targets.size(); ++i) {
-      heap_cols[i] = targets[i].table_col_idx;
+      if (targets[i].table_col_idx == kPartitionTableIdColIdx) {
+        fill_part_id_batch(targets[i].out_col_idx);
+      } else {
+        heap_cols.push_back(targets[i].table_col_idx);
+        heap_out_slots.push_back(targets[i].out_col_idx);
+      }
     }
-    table_cols = heap_cols;
+    real_count = heap_cols.size();
   }
+
+  std::span<const uint32_t> table_cols =
+      (targets.size() <= kStackCap)
+          ? std::span<const uint32_t>(stack_cols, real_count)
+          : std::span<const uint32_t>(heap_cols);
+  std::span<const uint32_t> out_slots =
+      (targets.size() <= kStackCap)
+          ? std::span<const uint32_t>(stack_out_slots, real_count)
+          : std::span<const uint32_t>(heap_out_slots);
 
   std::vector<PendingExternalToast> pending_ext;
 
@@ -564,7 +642,7 @@ Status DecodeLiveRowBatchColumnsToChunk(
         table, raw_rows[i], full_schema, table_cols,
         [&](size_t pos, const LogicalType& col_type, bool is_null,
             std::string_view cell, bool is_toasted) -> Status {
-          const uint32_t out_c = targets[pos].out_col_idx;
+          const uint32_t out_c = out_slots[pos];
           if (is_null) {
             dst->data(out_c).SetNull(dst_row);
             return Status::Ok();
@@ -575,8 +653,7 @@ Status DecodeLiveRowBatchColumnsToChunk(
                                          /*is_null=*/false, cell);
           }
 
-          if (ShouldSkipDetoast(targets[pos].table_col_idx,
-                                skip_detoast_columns)) {
+          if (ShouldSkipDetoast(table_cols[pos], skip_detoast_columns)) {
             dst->data(out_c).SetNull(dst_row);
             return Status::Ok();
           }
@@ -619,7 +696,7 @@ Status DecodeLiveRowBatchColumnsToChunk(
               tag);
         },
         [&](size_t pos, const Value& default_val) -> Status {
-          dst->data(targets[pos].out_col_idx).SetValue(dst_row, default_val);
+          dst->data(out_slots[pos]).SetValue(dst_row, default_val);
           return Status::Ok();
         });
     if (!st.ok()) {

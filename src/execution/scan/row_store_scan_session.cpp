@@ -329,7 +329,7 @@ Status RowStoreScanSession::Open(const TableScanRequest& req) {
 
   output_types_.reserve(projected_col_indices_.size());
   for (uint32_t col_idx : projected_col_indices_) {
-    output_types_.push_back(table_->columns[col_idx].type);
+    output_types_.push_back(ResolveProjectedColumnType(*table_, col_idx));
   }
 
   read_opts_ = req.read_opts_override.has_value() ? *req.read_opts_override

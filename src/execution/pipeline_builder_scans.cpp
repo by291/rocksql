@@ -23,6 +23,7 @@
 #include "execution/operators/bm25_index_scan.hpp"
 #include "execution/operators/gin_index_scan.hpp"
 #include "execution/operators/json_table_operator.hpp"
+#include "execution/operators/partition_append.hpp"
 #include "execution/operators/scan_operators.hpp"
 #include "execution/operators/spatial_index_scan.hpp"
 #include "execution/operators/trigram_index_scan.hpp"
@@ -93,6 +94,65 @@ namespace {
   return safe && distinct_cols < projected_col_count;
 }
 
+// Recursively collects all Runtime Filter producer stage dependencies across a
+// child branch beneath `PhysicalPartitionAppendNode`.
+void CollectPartitionBranchRfDeps(const PhysicalPlanNode* node,
+                                  const DagBuildContext* dag,
+                                  std::vector<size_t>* out_deps) {
+  if (node == nullptr) {
+    return;
+  }
+  switch (node->kind) {
+    case PhysicalPlanKind::SEQ_SCAN:
+      AddRfProbeDeps(static_cast<const PhysicalSeqScanNode&>(*node).rf_probes,
+                     dag, out_deps);
+      break;
+    case PhysicalPlanKind::INDEX_SCAN:
+      AddRfProbeDeps(static_cast<const PhysicalIndexScanNode&>(*node).rf_probes,
+                     dag, out_deps);
+      break;
+    case PhysicalPlanKind::MULTI_INDEX_SCAN:
+      AddRfProbeDeps(
+          static_cast<const PhysicalMultiIndexScanNode&>(*node).rf_probes, dag,
+          out_deps);
+      break;
+    case PhysicalPlanKind::PARTITION_APPEND:
+      AddRfProbeDeps(
+          static_cast<const PhysicalPartitionAppendNode&>(*node).rf_probes, dag,
+          out_deps);
+      break;
+    default:
+      break;
+  }
+  for (const auto& ch : node->children) {
+    CollectPartitionBranchRfDeps(ch.get(), dag, out_deps);
+  }
+}
+
+// Recursively verifies whether any node or expression inside a child partition
+// branch requires serial execution (e.g., VOLATILE functions, subqueries, or
+// serial-only virtual scans).
+[[nodiscard]] bool PartitionBranchNeedsSerial(
+    const PhysicalPlanNode* node) noexcept {
+  if (node == nullptr) {
+    return false;
+  }
+  if (PlanNodeExprsNeedSerial(node)) {
+    return true;
+  }
+  if (node->kind == PhysicalPlanKind::VIRTUAL_SCAN ||
+      node->kind == PhysicalPlanKind::TABLE_FUNC ||
+      node->kind == PhysicalPlanKind::JSON_TABLE) {
+    return true;
+  }
+  for (const auto& ch : node->children) {
+    if (PartitionBranchNeedsSerial(ch.get())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
@@ -108,6 +168,60 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
           /*filter_plan_node=*/nullptr, scan.preserve_order,
           scan.max_batch_rows, /*read_opts_override=*/std::nullopt,
           scan.scan_format, scan.skip_detoast_columns);
+      out.source_plan = &node;
+      return out;
+    }
+
+    case PhysicalPlanKind::PARTITION_APPEND: {
+      const auto& append = static_cast<const PhysicalPartitionAppendNode&>(node);
+      LoweredChain out;
+      AddRfProbeDeps(append.rf_probes, ctx.dag, &out.direct_deps);
+
+      bool branch_needs_serial =
+          append.preserve_order || PlanNodeExprsNeedSerial(&node);
+      for (const auto& ch : append.children) {
+        CollectPartitionBranchRfDeps(ch.get(), ctx.dag, &out.direct_deps);
+        if (!branch_needs_serial && PartitionBranchNeedsSerial(ch.get())) {
+          branch_needs_serial = true;
+        }
+      }
+      if (branch_needs_serial) {
+        out.must_run_serial = true;
+      }
+
+      const bool parallel_safe = !branch_needs_serial;
+      Transaction* txn = ctx.txn;
+      Catalog* catalog = ctx.catalog;
+      const ExecContext* exec_ctx = ctx.exec_ctx;
+      detail::PipelineTelemetryTable* telemetry = ctx.telemetry;
+
+      PartitionBranchFactory factory =
+          [txn, catalog, exec_ctx, telemetry](
+              const PhysicalPlanNode& child_plan)
+          -> Result<BuiltPartitionBranch> {
+        LowerChainContext local_ctx{
+            .txn = txn,
+            .catalog = catalog,
+            .exec_ctx = exec_ctx,
+            .telemetry = telemetry,
+            .pipelines = nullptr,
+            .dag = nullptr,
+        };
+        auto chain_res = LowerScanOrStreamingNode(child_plan, local_ctx);
+        if (!chain_res.ok()) {
+          return chain_res.status();
+        }
+        BuiltPartitionBranch built;
+        built.source = std::move(chain_res.value().source);
+        built.source_plan = chain_res.value().source_plan;
+        built.ops = std::move(chain_res.value().ops);
+        built.op_plans = std::move(chain_res.value().op_plans);
+        return built;
+      };
+
+      out.source = std::make_unique<PhysicalPartitionAppendSource>(
+          &append, std::move(factory), ctx.exec_ctx, ctx.telemetry,
+          parallel_safe);
       out.source_plan = &node;
       return out;
     }

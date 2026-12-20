@@ -285,7 +285,8 @@ Status AdaptiveInljProbeOp::EnsureModeDecided() {
   std::vector<LogicalType> inner_scan_types;
   inner_scan_types.reserve(inner_scan_cols.size());
   for (uint32_t col_idx : inner_scan_cols) {
-    inner_scan_types.push_back(inner_table_->columns[col_idx].type);
+    inner_scan_types.push_back(
+        ResolveProjectedColumnType(*inner_table_, col_idx));
   }
 
   std::vector<std::unique_ptr<PhysicalExpr>> build_keys;

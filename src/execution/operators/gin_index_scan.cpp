@@ -904,13 +904,15 @@ PhysicalGinIndexScan::PhysicalGinIndexScan(
     }
     output_types_.reserve(projected_col_indices_.size());
     for (uint32_t col_idx : projected_col_indices_) {
-      output_types_.push_back(table_->columns[col_idx].type);
+      output_types_.push_back(ResolveProjectedColumnType(*table_, col_idx));
     }
 
-    // Ensure `fetch_col_indices_` covers every projected column and stays
-    // sorted/deduplicated for `DecodeTableRow`.
+    // Ensure `fetch_col_indices_` covers every physical projected column
+    // (excluding virtual `kPartitionTableIdColIdx`) and stays sorted/deduped.
     for (uint32_t col_idx : projected_col_indices_) {
-      fetch_col_indices_.push_back(col_idx);
+      if (col_idx != kPartitionTableIdColIdx) {
+        fetch_col_indices_.push_back(col_idx);
+      }
     }
     std::sort(fetch_col_indices_.begin(), fetch_col_indices_.end());
     fetch_col_indices_.erase(
@@ -1292,9 +1294,17 @@ Status PhysicalGinIndexScan::FilterAndProjectBatch(
   }
 
   for (size_t out_c = 0; out_c < projected_col_indices_.size(); ++out_c) {
+    Vector& dst_col = out->data(out_c);
+    if (projected_col_indices_[out_c] == kPartitionTableIdColIdx) {
+      const Value tid_val =
+          Value::MakeInt4(static_cast<int32_t>(table_->table_id));
+      for (size_t i = 0; i < passing.size(); ++i) {
+        dst_col.SetValue(i, tid_val);
+      }
+      continue;
+    }
     const Vector& src_col =
         eval_batch_chunk_.data(projected_col_indices_[out_c]);
-    Vector& dst_col = out->data(out_c);
     for (size_t i = 0; i < passing.size(); ++i) {
       dst_col.SetValue(i, src_col.GetValue(passing[i]));
     }

@@ -361,9 +361,9 @@ TEST_F(PartitionBinderTest,
       catalog_->View());
   ASSERT_TRUE(attach_bound.ok()) << attach_bound.status().message();
 
-  // Stage 1A parent direct query/DML/ANALYZE gates -> 0A000.
-  EXPECT_EQ(BindSql("SELECT * FROM metrics").status().sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  // Stage 1B Task 4 enables parent `SELECT`; DML & `ANALYZE` remain gated
+  // until Tasks 5–7.
+  EXPECT_TRUE(BindSql("SELECT * FROM metrics").ok());
   EXPECT_EQ(BindSql("INSERT INTO metrics VALUES (1, 10, 'a')").status().sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(BindSql("UPDATE metrics SET val = 'b'").status().sql_state(),

@@ -468,6 +468,8 @@ class PhysicalIndexScan final : public PhysicalSource {
   struct CoveringSlot {
     bool from_idx = false;
     size_t pos = 0;
+    bool is_partition_table_id = false;
+    uint32_t partition_table_id = 0;
   };
 
   using ActiveRuntimeFilter = rocksql::ActiveRuntimeFilter;

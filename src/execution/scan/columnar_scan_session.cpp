@@ -17,6 +17,7 @@
 #include "common/obs/session_activity.hpp"
 #include "common/vector/type_traits.hpp"
 #include "execution/tuple_utils.hpp"
+#include "plan/plan_types.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn.hpp"
 
@@ -643,7 +644,7 @@ void ColumnarScanSession::BuildColumnPlans() {
   col_idx_to_output_slot.reserve(projected_col_indices_.size());
   for (uint32_t slot = 0; slot < projected_col_indices_.size(); ++slot) {
     const uint32_t col_idx = projected_col_indices_[slot];
-    output_types_.push_back(table_->columns[col_idx].type);
+    output_types_.push_back(ResolveProjectedColumnType(*table_, col_idx));
     col_idx_to_output_slot.emplace(col_idx, slot);
   }
 
@@ -726,7 +727,7 @@ void ColumnarScanSession::BuildColumnPlans() {
     const uint32_t slot =
         static_cast<uint32_t>(delta_needed_col_indices_.size());
     delta_needed_col_indices_.push_back(col_idx);
-    delta_needed_types_.push_back(table_->columns[col_idx].type);
+    delta_needed_types_.push_back(ResolveProjectedColumnType(*table_, col_idx));
     col_idx_to_delta_slot_.emplace(col_idx, slot);
     return slot;
   };
@@ -1014,6 +1015,14 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
         out_vec.Reset(kMiniBlockRows);
       }
       const uint32_t col_idx = projected_col_indices_[out_slot];
+      if (col_idx == kPartitionTableIdColIdx) {
+        const Value tid_val =
+            Value::MakeInt4(static_cast<int32_t>(table_->table_id));
+        for (uint32_t r = 0; r < mb_sel_count; ++r) {
+          out_vec.SetValue(r, tid_val);
+        }
+        continue;
+      }
       const ColumnDef& col = table_->columns[col_idx];
       if (Status st = reader.DecodeMiniBlockColumn(
               rg_idx, mb_idx, col.col_id, col.type, &out_vec, &w->mb_sel,

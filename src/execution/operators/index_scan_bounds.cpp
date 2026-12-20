@@ -308,7 +308,8 @@ namespace index_scan_detail {
           pk_cursor, pk_types, std::span<const bool>{},
           [&](size_t pk_pos, const KeyCodec::UnboxedKeyCell& cell) {
             for (size_t c = 0; c < covering_slots.size(); ++c) {
-              if (!covering_slots[c].from_idx &&
+              if (!covering_slots[c].is_partition_table_id &&
+                  !covering_slots[c].from_idx &&
                   covering_slots[c].pos == pk_pos) {
                 WriteUnboxedKeyCellToVector(cell, &chunk->data(c), dst_row);
               }
@@ -316,6 +317,15 @@ namespace index_scan_detail {
           });
       !st.ok()) {
     return st;
+  }
+
+  for (size_t c = 0; c < covering_slots.size(); ++c) {
+    if (covering_slots[c].is_partition_table_id) {
+      chunk->data(c).SetValue(
+          dst_row,
+          Value::MakeInt4(
+              static_cast<int32_t>(covering_slots[c].partition_table_id)));
+    }
   }
 
   if (!key_cursor.empty() || !val_cursor.empty()) {

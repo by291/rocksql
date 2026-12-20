@@ -1413,14 +1413,6 @@ Result<std::unique_ptr<CopyOutSession>> CopyOutSession::Open(
                                          "cannot copy from sequence \"{}\"",
                                          stmt.table_name));
       }
-      if (rel.value().kind == ResolvedRelationKind::TABLE &&
-          rel.value().table != nullptr &&
-          rel.value().table->IsPartitionedParent()) {
-        return fail_early(Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "querying or modifying partitioned parent table directly is not "
-            "yet implemented (Stage 1B)"));
-      }
     }
     synthesized = BuildSelectForTableCopy(stmt);
     query_ptr = synthesized.get();

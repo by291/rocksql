@@ -274,7 +274,8 @@ void RegisterPlanTelemetry(const PhysicalPlanNode& node,
       const bool skip_auto_loop =
           (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1) ||
           (node.kind == PhysicalPlanKind::DEPENDENT_JOIN && ci == 1) ||
-          (node.kind == PhysicalPlanKind::RECURSIVE_UNION);
+          (node.kind == PhysicalPlanKind::RECURSIVE_UNION) ||
+          (node.kind == PhysicalPlanKind::PARTITION_APPEND);
       const bool child_inc = increment_loops && !skip_auto_loop;
       RegisterPlanTelemetry(*child, telemetry, child_inc);
     }
@@ -296,7 +297,8 @@ void IncrementPlanLoops(const PhysicalPlanNode& node,
     const bool skip_auto_loop =
         (node.kind == PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN && ci == 1) ||
         (node.kind == PhysicalPlanKind::DEPENDENT_JOIN && ci == 1) ||
-        (node.kind == PhysicalPlanKind::RECURSIVE_UNION);
+        (node.kind == PhysicalPlanKind::RECURSIVE_UNION) ||
+        (node.kind == PhysicalPlanKind::PARTITION_APPEND);
     if (child != nullptr && !skip_auto_loop) {
       IncrementPlanLoops(*child, telemetry);
     }
@@ -640,9 +642,7 @@ Result<LoweredChain> BuildPipelineChain(const PhysicalPlanNode& node,
       return LowerAnalyticsNode(node, ctx);
 
     case PhysicalPlanKind::PARTITION_APPEND:
-      return Status::Error(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "PhysicalPartitionAppend lowering is pending Task 4");
+      return LowerScanOrStreamingNode(node, ctx);
 
     case PhysicalPlanKind::UNION:
     case PhysicalPlanKind::SET_OP:

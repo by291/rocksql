@@ -42,6 +42,20 @@ namespace rocksql {
 // (unset sentinel). Strictly lives in `plan/plan_types.hpp` (Rule 2v).
 inline constexpr uint32_t kPartitionTableIdColIdx = UINT32_MAX - 1u;
 
+// Resolves the `LogicalType` of a projected column index on `table`, handling
+// the virtual `kPartitionTableIdColIdx` (`TypeId::INT4`) without out-of-bounds
+// access into `table.columns`.
+[[nodiscard]] inline LogicalType ResolveProjectedColumnType(
+    const TableCatalogEntry& table, uint32_t col_idx) noexcept {
+  if (col_idx == kPartitionTableIdColIdx) {
+    return LogicalType{TypeId::INT4};
+  }
+  if (col_idx < table.columns.size()) {
+    return table.columns[col_idx].type;
+  }
+  return LogicalType{TypeId::INVALID};
+}
+
 // Output column descriptor shared across LogicalPlan, PhysicalPlan, and
 // QueryResult schemas.
 struct ColumnSchema {
