@@ -2696,6 +2696,9 @@ Result<std::string> SerializeViewProto(const ViewCatalogEntry& entry) {
   for (uint32_t typid : entry.dep_type_ids) {
     doc.add_dep_type_ids(typid);
   }
+  for (uint32_t mvid : entry.dep_matview_ids) {
+    doc.add_dep_matview_ids(mvid);
+  }
 
   return SerializeProtoStrict(doc, "ViewCatalogEntry");
 }
@@ -2751,6 +2754,8 @@ Result<ViewCatalogEntry> DeserializeViewProto(std::string_view raw_bytes,
   }
   entry.dep_type_ids.assign(doc.dep_type_ids().begin(),
                             doc.dep_type_ids().end());
+  entry.dep_matview_ids.assign(doc.dep_matview_ids().begin(),
+                               doc.dep_matview_ids().end());
 
   return entry;
 }

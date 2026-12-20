@@ -75,7 +75,8 @@ namespace {
          old_tbl.partition_bound == new_tbl.partition_bound && mode_ok &&
          old_tbl.storage_tier == new_tbl.storage_tier &&
          old_tbl.pax_ledger_artifact_id == new_tbl.pax_ledger_artifact_id &&
-         old_tbl.auto_created_partition == new_tbl.auto_created_partition;
+         old_tbl.auto_created_partition == new_tbl.auto_created_partition &&
+         old_tbl.is_internal_backing == new_tbl.is_internal_backing;
 }
 
 // Returns true iff `old_tbl` and `new_tbl` differ strictly in `storage_id` /
@@ -112,7 +113,33 @@ namespace {
          old_tbl.columnar_mode == new_tbl.columnar_mode &&
          old_tbl.storage_tier == new_tbl.storage_tier &&
          old_tbl.pax_ledger_artifact_id == new_tbl.pax_ledger_artifact_id &&
-         old_tbl.auto_created_partition == new_tbl.auto_created_partition;
+         old_tbl.auto_created_partition == new_tbl.auto_created_partition &&
+         old_tbl.is_internal_backing == new_tbl.is_internal_backing;
+}
+
+// Returns true iff `old_mv` and `new_mv` are identical across every structural
+// and policy field, differing strictly in incremental materialization state
+// (`is_populated`, watermark, refresh timestamps). Enables targeted
+// `watermark_epoch`-only bumps without invalidating structural metadata or
+// global `schema_ddl_epoch`.
+[[nodiscard]] bool MatviewDiffersOnlyInWatermark(
+    const MaterializedViewCatalogEntry& old_mv,
+    const MaterializedViewCatalogEntry& new_mv) noexcept {
+  return old_mv.matview_id == new_mv.matview_id &&
+         old_mv.schema_id == new_mv.schema_id &&
+         old_mv.schema_name == new_mv.schema_name &&
+         old_mv.view_name == new_mv.view_name &&
+         old_mv.query_sql == new_mv.query_sql &&
+         old_mv.source_table_id == new_mv.source_table_id &&
+         old_mv.source_schema_name == new_mv.source_schema_name &&
+         old_mv.source_table_name == new_mv.source_table_name &&
+         old_mv.dep_source_col_ids == new_mv.dep_source_col_ids &&
+         old_mv.backing_table_id == new_mv.backing_table_id &&
+         old_mv.backing_table_name == new_mv.backing_table_name &&
+         old_mv.columns == new_mv.columns &&
+         old_mv.bucket_spec == new_mv.bucket_spec &&
+         old_mv.policy == new_mv.policy &&
+         old_mv.group_key_col_indices == new_mv.group_key_col_indices;
 }
 
 }  // namespace
@@ -158,6 +185,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         return committed->types_by_id.contains(obj_id);
       case KeyCodec::kMetaSequenceKind:
         return committed->sequences_by_id.contains(obj_id);
+      case KeyCodec::kMetaMatviewKind:
+        return committed->matviews_by_id.contains(obj_id);
       default:
         return false;
     }
@@ -246,6 +275,17 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           }
           break;
         }
+        case KeyCodec::kMetaMatviewKind: {
+          if (const auto bit = base_snap->matview_epochs.find(obj_id);
+              bit != base_snap->matview_epochs.end()) {
+            const auto lit = committed->matview_epochs.find(obj_id);
+            if (lit == committed->matview_epochs.end() ||
+                lit->second != bit->second) {
+              conflict = true;
+            }
+          }
+          break;
+        }
         default:
           break;
       }
@@ -293,6 +333,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     bool replica_mutated = false;
     bool topology_mutated = false;
     bool storage_gen_mutated = false;
+    bool cagg_mutated = false;
   };
   ankerl::unordered_dense::map<uint32_t, AggEpochMutation> table_epoch_muts;
   for (const TxnDdlJournal::TableEpochMutation& mut :
@@ -303,6 +344,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     slot.topology_mutated = slot.topology_mutated || mut.topology_mutated;
     slot.storage_gen_mutated =
         slot.storage_gen_mutated || mut.storage_gen_mutated;
+    slot.cagg_mutated = slot.cagg_mutated || mut.cagg_mutated;
   }
 
   for (const StagedMetaWrite& mw : meta_writes) {
@@ -344,7 +386,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
         const auto ep_it = next_snap->table_epochs.find(obj_id);
         if (ep_it == next_snap->table_epochs.end()) {
           next_snap->table_epochs.emplace(obj_id,
-                                          TableEpochState{1u, 1u, 1u, 1u});
+                                          TableEpochState{1u, 1u, 1u, 1u, 1u});
           bumped_table_ids.insert(obj_id);
         } else {
           const auto mut_it = table_epoch_muts.find(obj_id);
@@ -404,6 +446,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
               mut_it->second.storage_gen_mutated && !storage_gen_only) {
             ++ep_it->second.storage_gen_epoch;
           }
+          if (mut_it != table_epoch_muts.end() &&
+              mut_it->second.cagg_mutated) {
+            ++ep_it->second.cagg_epoch;
+          }
         }
       }
     } else if (kind == KeyCodec::kMetaViewKind) {
@@ -412,6 +458,27 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       } else {
         uint64_t& ep = next_snap->view_schema_epochs[obj_id];
         ep = (ep == 0u) ? 1u : (ep + 1u);
+      }
+    } else if (kind == KeyCodec::kMetaMatviewKind) {
+      if (mw.is_delete) {
+        next_snap->matview_epochs.erase(obj_id);
+      } else {
+        const auto ep_it = next_snap->matview_epochs.find(obj_id);
+        if (ep_it == next_snap->matview_epochs.end()) {
+          next_snap->matview_epochs.emplace(obj_id, MatviewEpochState{1u, 1u});
+        } else {
+          const auto old_mv_it = committed->matviews_by_id.find(obj_id);
+          const bool watermark_only =
+              old_mv_it != committed->matviews_by_id.end() &&
+              old_mv_it->second != nullptr && delta.matview != nullptr &&
+              MatviewDiffersOnlyInWatermark(*old_mv_it->second, *delta.matview);
+          if (watermark_only) {
+            ++ep_it->second.watermark_epoch;
+          } else {
+            ++ep_it->second.schema_epoch;
+            ++ep_it->second.watermark_epoch;
+          }
+        }
       }
     } else if (kind == KeyCodec::kMetaSchemaKind) {
       schema_changed = true;
@@ -958,7 +1025,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
       auto ep_it = next_snap->table_epochs.find(parent_tid);
       if (ep_it == next_snap->table_epochs.end()) {
         ep_it = next_snap->table_epochs
-                    .emplace(parent_tid, TableEpochState{1u, 1u, 1u, 1u})
+                    .emplace(parent_tid, TableEpochState{1u, 1u, 1u, 1u, 1u})
                     .first;
       }
       if (child_is_partition && is_inherited_fk) {
@@ -1003,9 +1070,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     }
     auto ep_it = next_snap->table_epochs.find(tid);
     if (ep_it == next_snap->table_epochs.end()) {
-      ep_it =
-          next_snap->table_epochs.emplace(tid, TableEpochState{1u, 1u, 1u, 1u})
-              .first;
+      ep_it = next_snap->table_epochs
+                  .emplace(tid, TableEpochState{1u, 1u, 1u, 1u, 1u})
+                  .first;
     }
     if (mut.schema_mutated) {
       ++ep_it->second.schema_epoch;
@@ -1018,6 +1085,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     }
     if (mut.replica_mutated) {
       ++ep_it->second.replica_epoch;
+    }
+    if (mut.cagg_mutated) {
+      ++ep_it->second.cagg_epoch;
     }
   }
 

@@ -154,6 +154,21 @@ Status ApplyDecodedMetaEntry(CatalogSnapshot* target, char kind,
       return Status::Ok();
     }
 
+    case KeyCodec::kMetaMatviewKind: {
+      if (is_delete) {
+        target->matviews_by_id.erase(obj_id);
+        return Status::Ok();
+      }
+      auto dec = catalog_detail::DeserializeMatviewProto(raw_bytes, obj_id);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      target->matviews_by_id[obj_id] =
+          std::make_shared<const MaterializedViewCatalogEntry>(
+              std::move(dec).value());
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "CatalogStore: unrecognized cf_meta key kind byte");
@@ -240,6 +255,17 @@ Status DecodeMetaWriteToDelta(char kind, uint32_t obj_id, bool is_delete,
       return Status::Ok();
     }
 
+    case KeyCodec::kMetaMatviewKind: {
+      auto dec = catalog_detail::DeserializeMatviewProto(raw_bytes, obj_id);
+      if (!dec.ok()) {
+        return dec.status();
+      }
+      delta.matview = std::make_shared<const MaterializedViewCatalogEntry>(
+          std::move(dec).value());
+      *out_delta = std::move(delta);
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "CatalogStore: unrecognized cf_meta key kind byte");
@@ -259,9 +285,12 @@ Status CatalogSnapshot::RebuildDerivedIndexes() {
   pk_table_id_by_name.clear();
   schema_id_by_name.clear();
   view_id_by_name.clear();
+  matview_id_by_name.clear();
   type_id_by_name.clear();
   seq_id_by_name.clear();
   referencing_fks_by_target_id.clear();
+  caggs_by_source_table_id.clear();
+  matview_by_backing_table_id.clear();
 
   // 1. Schemas.
   for (const auto& [sid, sch] : schemas_by_id) {
@@ -385,6 +414,26 @@ Status CatalogSnapshot::RebuildDerivedIndexes() {
         CatalogSchemaObjectKey{ct->schema_name, ct->type_name}, typid);
   }
 
+  // 5b. Continuous Aggregate Materialized Views & derived reverse indexes.
+  for (const auto& [mvid, mv] : matviews_by_id) {
+    if (!mv) {
+      continue;
+    }
+    if (Status st = claim_rel_name(mv->schema_name, mv->view_name,
+                                   SqlState::DUPLICATE_TABLE);
+        !st.ok()) {
+      return st;
+    }
+    matview_id_by_name.emplace(
+        CatalogSchemaObjectKey{mv->schema_name, mv->view_name}, mvid);
+    caggs_by_source_table_id[mv->source_table_id].push_back(mvid);
+    matview_by_backing_table_id.emplace(mv->backing_table_id, mvid);
+  }
+  for (auto& [src_tid, vec] : caggs_by_source_table_id) {
+    (void)src_tid;
+    std::sort(vec.begin(), vec.end());
+  }
+
   // 6. Partition topology directories & child self-bound lookup descriptors.
   if (Status st = RebuildAllPartitionIndexes(); !st.ok()) {
     return st;
@@ -504,8 +553,9 @@ bool CatalogSnapshot::RelationNameExists(std::string_view norm_schema,
                                          std::string_view name) const noexcept {
   const CatalogSchemaObjectView key{norm_schema, name};
   return table_id_by_name.contains(key) || view_id_by_name.contains(key) ||
-         seq_id_by_name.contains(key) || type_id_by_name.contains(key) ||
-         index_loc_by_name.contains(key) || pk_table_id_by_name.contains(key);
+         matview_id_by_name.contains(key) || seq_id_by_name.contains(key) ||
+         type_id_by_name.contains(key) || index_loc_by_name.contains(key) ||
+         pk_table_id_by_name.contains(key);
 }
 
 void CatalogSnapshot::RemoveTableFromDerivedIndexes(
@@ -582,6 +632,24 @@ void CatalogSnapshot::RemoveObjectFromDerivedIndexes(char kind,
           it != sequences_by_id.end()) {
         seq_id_by_name.erase(CatalogSchemaObjectView{it->second.schema_name,
                                                      it->second.seq_name});
+      }
+      break;
+    }
+    case KeyCodec::kMetaMatviewKind: {
+      if (const auto it = matviews_by_id.find(obj_id);
+          it != matviews_by_id.end() && it->second != nullptr) {
+        const MaterializedViewCatalogEntry& mv = *it->second;
+        matview_id_by_name.erase(
+            CatalogSchemaObjectView{mv.schema_name, mv.view_name});
+        matview_by_backing_table_id.erase(mv.backing_table_id);
+        if (const auto sit = caggs_by_source_table_id.find(mv.source_table_id);
+            sit != caggs_by_source_table_id.end()) {
+          auto& vec = sit->second;
+          std::erase(vec, obj_id);
+          if (vec.empty()) {
+            caggs_by_source_table_id.erase(sit);
+          }
+        }
       }
       break;
     }
@@ -719,6 +787,27 @@ Status CatalogSnapshot::InsertObjectIntoDerivedIndexes(
       return Status::Ok();
     }
 
+    case KeyCodec::kMetaMatviewKind: {
+      if (delta.matview == nullptr) {
+        return Status::Ok();
+      }
+      const MaterializedViewCatalogEntry& mv = *delta.matview;
+      if (RelationNameExists(mv.schema_name, mv.view_name)) {
+        return Status::Error(
+            SqlState::DUPLICATE_TABLE,
+            "relation \"" + mv.view_name + "\" already exists");
+      }
+      matview_id_by_name.emplace(
+          CatalogSchemaObjectKey{mv.schema_name, mv.view_name}, delta.obj_id);
+      auto& vec = caggs_by_source_table_id[mv.source_table_id];
+      const auto pos = std::lower_bound(vec.begin(), vec.end(), delta.obj_id);
+      if (pos == vec.end() || *pos != delta.obj_id) {
+        vec.insert(pos, delta.obj_id);
+      }
+      matview_by_backing_table_id.emplace(mv.backing_table_id, delta.obj_id);
+      return Status::Ok();
+    }
+
     default:
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -799,6 +888,14 @@ Status CatalogSnapshot::ApplyIncrementalMetaDelta(
           sequences_by_id.erase(delta.obj_id);
         } else if (delta.sequence.has_value()) {
           sequences_by_id[delta.obj_id] = *delta.sequence;
+        }
+        break;
+
+      case KeyCodec::kMetaMatviewKind:
+        if (delta.is_delete) {
+          matviews_by_id.erase(delta.obj_id);
+        } else {
+          matviews_by_id[delta.obj_id] = delta.matview;
         }
         break;
 

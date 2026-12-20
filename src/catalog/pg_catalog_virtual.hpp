@@ -103,6 +103,20 @@ inline constexpr int64_t kPgClassRelOid = 1259;
   return 300'000'000LL + static_cast<int64_t>(schema_id);
 }
 
+[[nodiscard]] constexpr int64_t PgMatviewOid(uint32_t matview_id) noexcept {
+  return 400'000'000LL + static_cast<int64_t>(matview_id);
+}
+
+[[nodiscard]] constexpr std::optional<uint32_t> DecodePgMatviewOid(
+    int64_t oid) noexcept {
+  constexpr int64_t kMatviewBase = 400'000'000LL;
+  constexpr int64_t kMatviewMax = 499'999'999LL;
+  if (oid <= kMatviewBase || oid > kMatviewMax) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(oid - kMatviewBase);
+}
+
 [[nodiscard]] constexpr int64_t PgSequenceOid(uint32_t seq_id) noexcept {
   return 500'000'000LL + static_cast<int64_t>(seq_id);
 }

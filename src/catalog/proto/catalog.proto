@@ -489,6 +489,7 @@ message TableCatalogEntryPb {
   PartitionStorageTierPb storage_tier = 29;
   uint64 pax_ledger_artifact_id = 30;
   bool auto_created_partition = 31;
+  bool is_internal_backing = 32;
 }
 
 // =============================================================================
@@ -525,6 +526,70 @@ message ViewCatalogEntryPb {
   repeated uint32 dep_view_ids = 8;
   repeated TableColDepPb dep_table_cols = 9;
   repeated uint32 dep_type_ids = 10;
+  repeated uint32 dep_matview_ids = 11;
+}
+
+// =============================================================================
+// 3b. Continuous Aggregate Materialized View (`cf_meta`, kind 'M')
+// =============================================================================
+
+message CaggBucketSpecPb {
+  uint32 func_kind = 1;
+  uint32 ts_col_id = 2;
+  string ts_col_name = 3;
+  uint32 ts_type_id = 4;
+  uint32 bucket_col_idx = 5;
+  sint32 stride_months = 6;
+  sint32 stride_days = 7;
+  sint64 stride_micros = 8;
+  sint64 int_stride = 9;
+  bool has_origin = 10;
+  sint64 origin_value = 11;
+  bool has_offset = 12;
+  sint64 offset_micros = 13;
+  string timezone_name = 14;
+}
+
+message ContinuousAggPolicyPb {
+  bool continuous = 1;
+  bool realtime = 2;
+  sint64 refresh_interval_ms = 3;
+  sint64 refresh_lag_units = 4;
+  sint32 partition_interval_months = 5;
+  sint32 partition_interval_days = 6;
+  sint64 partition_interval_micros = 7;
+  sint64 partition_interval_int = 8;
+  bool has_columnar_tier_after = 9;
+  sint32 columnar_tier_after_months = 10;
+  sint32 columnar_tier_after_days = 11;
+  sint64 columnar_tier_after_micros = 12;
+  bool has_retention = 13;
+  sint32 retention_months = 14;
+  sint32 retention_days = 15;
+  sint64 retention_micros = 16;
+}
+
+message MaterializedViewCatalogEntryPb {
+  uint32 matview_id = 1;
+  uint32 schema_id = 2;
+  string schema_name = 3;
+  string view_name = 4;
+  string query_sql = 5;
+  uint32 source_table_id = 6;
+  string source_schema_name = 7;
+  string source_table_name = 8;
+  repeated uint32 dep_source_col_ids = 9;
+  uint32 backing_table_id = 10;
+  string backing_table_name = 11;
+  repeated ViewColumnDefPb columns = 12;
+  CaggBucketSpecPb bucket_spec = 13;
+  ContinuousAggPolicyPb policy = 14;
+  bool is_populated = 15;
+  bool has_materialized_watermark = 16;
+  sint64 materialized_watermark = 17;
+  uint64 last_refresh_commit_ts = 18;
+  sint64 last_refresh_wall_us = 19;
+  repeated uint32 group_key_col_indices = 20;
 }
 
 // User-defined composite type (`CREATE TYPE name AS (...)`, `0x03 0x04 <tid>`).

@@ -4,8 +4,9 @@
 // catalog/catalog_codec_internal.hpp — Private Protobuf Codec Split Helpers
 // =============================================================================
 //
-// Strictly private to `src/catalog/catalog_codec.cpp` and
-// `src/catalog/catalog_codec_partition.cpp` (enforced by Rule 2ac in
+// Strictly private to `src/catalog/catalog_codec.cpp`,
+// `src/catalog/catalog_codec_partition.cpp`, and
+// `src/catalog/catalog_codec_matview.cpp` (enforced by Rule 2ac in
 // `scripts/check_layer_deps.py`).
 //
 // Forward-declares generated Protobuf classes so NO `.pb.h` header is ever

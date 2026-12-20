@@ -206,6 +206,9 @@ Status CatalogStore::LoadFromDisk() {
       case KeyCodec::kMetaSequenceKind:
         floors.max_seq_id = std::max(floors.max_seq_id, obj_id);
         break;
+      case KeyCodec::kMetaMatviewKind:
+        floors.max_matview_id = std::max(floors.max_matview_id, obj_id);
+        break;
       default:
         break;
     }
@@ -254,7 +257,7 @@ Status CatalogStore::LoadFromDisk() {
   uint64_t max_replica_id = 0;
   snap->table_epochs.reserve(snap->tables_by_id.size());
   for (const auto& [tid, tbl] : snap->tables_by_id) {
-    snap->table_epochs.emplace(tid, TableEpochState{1u, 1u, 1u, 1u});
+    snap->table_epochs.emplace(tid, TableEpochState{1u, 1u, 1u, 1u, 1u});
     if (tbl != nullptr) {
       if (tbl->columnar_replica.has_value()) {
         max_replica_id =
@@ -272,6 +275,11 @@ Status CatalogStore::LoadFromDisk() {
   for (const auto& [vid, view] : snap->views_by_id) {
     (void)view;
     snap->view_schema_epochs.emplace(vid, 1u);
+  }
+  snap->matview_epochs.reserve(snap->matviews_by_id.size());
+  for (const auto& [mvid, mv] : snap->matviews_by_id) {
+    (void)mv;
+    snap->matview_epochs.emplace(mvid, MatviewEpochState{1u, 1u});
   }
 
   // 3. Load non-transactional `cf_sys` subsystems against the loaded catalog.
@@ -558,6 +566,20 @@ uint64_t CatalogStore::GetTableStorageGenEpoch(
   return (it != snap->table_epochs.end()) ? it->second.storage_gen_epoch : 0;
 }
 
+uint64_t CatalogStore::GetTableCaggEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
+  const std::shared_ptr<const CatalogSnapshot>& snap =
+      (viewer_txn == nullptr) ? committed_history_.back().snapshot
+                              : SnapshotForReadTsLocked(viewer_txn->read_ts());
+  if (snap == nullptr) {
+    return 0;
+  }
+  const auto it = snap->table_epochs.find(table_id);
+  return (it != snap->table_epochs.end()) ? it->second.cagg_epoch : 0;
+}
+
 std::vector<uint32_t> CatalogStore::GetChildPartitionIds(
     uint32_t parent_table_id, const Transaction* viewer_txn) const {
   auto snap = VisibleSnapshot(viewer_txn);
@@ -624,6 +646,21 @@ uint64_t CatalogStore::GetViewSchemaEpoch(
   }
   const auto it = snap->view_schema_epochs.find(view_id);
   return (it != snap->view_schema_epochs.end()) ? it->second : 0;
+}
+
+MatviewEpochState CatalogStore::GetMatviewEpochs(
+    uint32_t matview_id, const Transaction* viewer_txn) const noexcept {
+  StripedSnapshotLock::ReadGuard lock(snapshot_lock_,
+                                      SnapshotReaderHint(viewer_txn));
+  const std::shared_ptr<const CatalogSnapshot>& snap =
+      (viewer_txn == nullptr) ? committed_history_.back().snapshot
+                              : SnapshotForReadTsLocked(viewer_txn->read_ts());
+  if (snap == nullptr) {
+    return MatviewEpochState{0u, 0u};
+  }
+  const auto it = snap->matview_epochs.find(matview_id);
+  return (it != snap->matview_epochs.end()) ? it->second
+                                            : MatviewEpochState{0u, 0u};
 }
 
 namespace {

@@ -242,6 +242,9 @@ Status WritePartitionMetadataToPb(const TableCatalogEntry& entry,
   if (entry.auto_created_partition) {
     doc->set_auto_created_partition(true);
   }
+  if (entry.is_internal_backing) {
+    doc->set_is_internal_backing(true);
+  }
 
   return Status::Ok();
 }
@@ -294,6 +297,7 @@ Status ReadPartitionMetadataFromPb(const pb::TableCatalogEntryPb& doc,
   entry->storage_tier = static_cast<PartitionStorageTier>(doc.storage_tier());
   entry->pax_ledger_artifact_id = doc.pax_ledger_artifact_id();
   entry->auto_created_partition = doc.auto_created_partition();
+  entry->is_internal_backing = doc.is_internal_backing();
 
   // Backward-compatibility normalization: pre-Stage-1A tables persisted
   // `columnar_replica` with proto3 default `columnar_mode == NONE`.

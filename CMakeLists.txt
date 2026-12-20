@@ -249,9 +249,11 @@ add_library(rocksql_storage STATIC
   "${CATALOG_PROTO_PB_CC}"
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
+  src/catalog/catalog_codec_matview.cpp
   src/catalog/catalog_codec_partition.cpp
   src/catalog/catalog_ddl_commit.cpp
   src/catalog/catalog_ddl_index_seq.cpp
+  src/catalog/catalog_ddl_matview.cpp
   src/catalog/catalog_ddl_schema_view_type.cpp
   src/catalog/catalog_ddl_table.cpp
   src/catalog/catalog_snapshot.cpp

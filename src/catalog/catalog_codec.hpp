@@ -104,6 +104,15 @@ namespace rocksql::catalog_detail {
 [[nodiscard]] Result<ViewCatalogEntry> DeserializeViewProto(
     std::string_view raw_bytes, uint32_t expected_view_id);
 
+// Serializes `entry` (`MaterializedViewCatalogEntry`) to Protobuf bytes.
+[[nodiscard]] Result<std::string> SerializeMatviewProto(
+    const MaterializedViewCatalogEntry& entry);
+
+// Parses and validates a Protobuf `MaterializedViewCatalogEntry`, verifying
+// `matview_id == expected_matview_id`.
+[[nodiscard]] Result<MaterializedViewCatalogEntry> DeserializeMatviewProto(
+    std::string_view raw_bytes, uint32_t expected_matview_id);
+
 // Serializes `entry` to Protobuf bytes.
 [[nodiscard]] Result<std::string> SerializeCompositeTypeProto(
     const CompositeTypeEntry& entry);

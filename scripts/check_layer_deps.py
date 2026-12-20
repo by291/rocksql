@@ -65,6 +65,7 @@ ROCKSDB_HPP_ALLOWLIST = {
 }
 PROTOBUF_CPP_ALLOWLIST = {
     "catalog/catalog_codec.cpp",
+    "catalog/catalog_codec_matview.cpp",
     "catalog/catalog_codec_partition.cpp",
     "columnar/pax_encoder.cpp",
     "columnar/columnar_manifest.cpp",
@@ -183,13 +184,13 @@ UNIT_TARGET_RULES: dict[str, tuple[set[str], set[str], bool]] = {
 CORE_PRIVATE_HEADER_RULES = [
     (
         "catalog/catalog_codec_internal.hpp",
-        re.compile(r"catalog/catalog_codec(?:|_partition)\.cpp"),
+        re.compile(r"catalog/catalog_codec(?:|_matview|_partition)\.cpp"),
     ),
     (
         "catalog/catalog_store_internal.hpp",
         re.compile(
             r"catalog/catalog_(?:store|snapshot|ddl_table|ddl_index_seq|"
-            r"ddl_schema_view_type|ddl_commit)\.cpp"
+            r"ddl_matview|ddl_schema_view_type|ddl_commit)\.cpp"
         ),
     ),
     (

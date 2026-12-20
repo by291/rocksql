@@ -47,7 +47,8 @@ namespace rocksql::pg_catalog_detail {
 double EstimateLiveCatalogRows(const CatalogView& catalog) noexcept {
   const size_t rel_count =
       (static_cast<bool>(catalog))
-          ? (catalog.ListTables().size() + catalog.ListViews().size())
+          ? (catalog.ListTables().size() + catalog.ListViews().size() +
+             catalog.ListMaterializedViews().size())
           : 4u;
   return std::max(1.0, static_cast<double>(rel_count * 4u));
 }
@@ -81,7 +82,13 @@ double EstimatePgNamespaceRows(const CatalogView& catalog) noexcept {
   if (!catalog) {
     return 2.0;
   }
-  return 1.0 + static_cast<double>(catalog.ListSchemas().size());
+  size_t visible = 0;
+  for (const SchemaCatalogEntry& sch : catalog.ListSchemas()) {
+    if (sch.schema_name != Catalog::kInternalSchemaName) {
+      ++visible;
+    }
+  }
+  return 1.0 + static_cast<double>(visible);
 }
 
 std::vector<std::vector<Value>> MaterializePgNamespace(
@@ -105,6 +112,11 @@ std::vector<std::vector<Value>> MaterializePgNamespace(
   }
 
   for (const SchemaCatalogEntry& sch : catalog.ListSchemas()) {
+    // Keep the reserved Continuous Aggregate internal schema hidden from
+    // user-facing `pg_namespace` queries so default namespace lists stay clean.
+    if (sch.schema_name == Catalog::kInternalSchemaName) {
+      continue;
+    }
     const std::vector<Value> row = {
         Value::MakeInt8(PgSchemaOid(sch.schema_id)),
         Value::MakeText(sch.schema_name),
@@ -527,7 +539,8 @@ std::vector<Value> MakePgClassRow(
     int32_t relchecks, double reltuples, std::string relreplident,
     std::optional<Value> reloptions = std::nullopt,
     bool relispartition = false, bool relhassubclass = false,
-    std::optional<std::string> relpartbound = std::nullopt) {
+    std::optional<std::string> relpartbound = std::nullopt,
+    bool relispopulated = true) {
   const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
   return {
       Value::MakeInt8(oid),
@@ -554,7 +567,7 @@ std::vector<Value> MakePgClassRow(
       Value::MakeBool(relhassubclass),
       Value::MakeBool(false),  // relrowsecurity
       Value::MakeBool(false),  // relforcerowsecurity
-      Value::MakeBool(true),   // relispopulated
+      Value::MakeBool(relispopulated),
       Value::MakeText(std::move(relreplident)),
       Value::MakeBool(relispartition),
       Value::MakeInt8(0),  // relrewrite
@@ -577,7 +590,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
   }
 
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
 
@@ -680,6 +693,34 @@ std::vector<std::vector<Value>> MaterializePgClass(
         /*relhasindex=*/false, "v", static_cast<int32_t>(view->columns.size()),
         /*relchecks=*/0, /*reltuples=*/0.0, "n");
     rows.push_back(ProjectVirtualRow(view_row, projected_col_indices));
+  }
+
+  // Emit every Continuous Aggregate materialized view (`relkind = 'm'`) with
+  // `PgMatviewOid(matview_id)`.
+  for (const auto& mv : catalog.ListMaterializedViews()) {
+    if (mv == nullptr) {
+      continue;
+    }
+    const int64_t ns_oid = ResolveNamespaceOid(catalog, mv->schema_name);
+    std::vector<Value> mv_opts;
+    mv_opts.push_back(Value::MakeText("continuous=on"));
+    mv_opts.push_back(
+        Value::MakeText(mv->policy.realtime ? "realtime=on" : "realtime=off"));
+    if (mv->policy.refresh_interval_ms > 0) {
+      mv_opts.push_back(Value::MakeText(
+          "refresh_interval_ms=" +
+          std::to_string(mv->policy.refresh_interval_ms)));
+    }
+    const Value relopts = Value::MakeArray(
+        LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(mv_opts));
+    const std::vector<Value> mv_row = MakePgClassRow(
+        PgMatviewOid(mv->matview_id), mv->view_name, ns_oid,
+        /*relam=*/kPgHeapTableAmOid, /*relhasindex=*/false, "m",
+        static_cast<int32_t>(mv->columns.size()), /*relchecks=*/0,
+        /*reltuples=*/0.0, "n", relopts, /*relispartition=*/false,
+        /*relhassubclass=*/false, /*relpartbound=*/std::nullopt,
+        /*relispopulated=*/mv->is_populated);
+    rows.push_back(ProjectVirtualRow(mv_row, projected_col_indices));
   }
 
   return rows;
@@ -832,7 +873,7 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
   }
 
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
 
@@ -924,6 +965,45 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
     }
   }
 
+  // Emit output columns for every materialized view (`attrelid =
+  // PgMatviewOid(matview_id)`).
+  for (const auto& mv : catalog.ListMaterializedViews()) {
+    if (mv == nullptr) {
+      continue;
+    }
+    const int64_t rel_oid = PgMatviewOid(mv->matview_id);
+    for (size_t i = 0; i < mv->columns.size(); ++i) {
+      const ViewColumnDef& col = mv->columns[i];
+      const PgAttributeMeta meta = BuildPgAttributeMeta(col.type);
+
+      const std::vector<Value> full_row = {
+          Value::MakeInt8(rel_oid),
+          Value::MakeText(col.name),
+          Value::MakeInt8(static_cast<int64_t>(col.type.PgOid())),
+          Value::MakeInt4(-1),  // attstattarget
+          Value::MakeInt4(meta.attlen),
+          Value::MakeInt4(static_cast<int32_t>(i + 1)),  // 1-based attnum
+          Value::MakeInt4(ComputeArrayDims(col.type)),   // attndims
+          Value::MakeInt4(-1),                           // attcacheoff
+          Value::MakeInt4(meta.atttypmod),
+          Value::MakeBool(meta.attbyval),
+          Value::MakeText(meta.attalign),
+          Value::MakeText(meta.attstorage),
+          Value::MakeText(""),     // attcompression
+          Value::MakeBool(false),  // attnotnull
+          Value::MakeBool(false),  // atthasdef
+          Value::MakeBool(false),  // atthasmissing
+          Value::MakeText(""),     // attidentity
+          Value::MakeText(""),     // attgenerated
+          Value::MakeBool(false),  // attisdropped
+          Value::MakeBool(true),   // attislocal
+          Value::MakeInt4(0),      // attinhcount
+          Value::MakeInt8(meta.attcollation),
+      };
+      rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+    }
+  }
+
   return rows;
 }
 
@@ -964,7 +1044,7 @@ std::vector<std::vector<Value>> MaterializePgIndex(
   }
 
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
 
@@ -1094,7 +1174,7 @@ std::vector<std::vector<Value>> MaterializePgAttrdef(
   }
 
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
 
@@ -1262,7 +1342,7 @@ std::vector<std::vector<Value>> MaterializePgConstraint(
   }
 
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
 
@@ -1472,7 +1552,8 @@ std::vector<std::vector<Value>> MaterializePgDepend(
     }
 
     auto tbl_res = catalog.GetTableById(seq.owned_by_table_id);
-    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+    if (!tbl_res.ok() || tbl_res.value() == nullptr ||
+        tbl_res.value()->is_internal_backing) {
       continue;
     }
 
@@ -1526,7 +1607,7 @@ std::vector<std::vector<Value>> MaterializePgInherits(
   }
 
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl == nullptr) {
+    if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
 
@@ -1588,8 +1669,8 @@ std::vector<std::vector<Value>> MaterializePgPartitionedTable(
   }
 
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl == nullptr || !tbl->IsPartitionedParent() ||
-        !tbl->partition_spec.has_value()) {
+    if (tbl == nullptr || tbl->is_internal_backing ||
+        !tbl->IsPartitionedParent() || !tbl->partition_spec.has_value()) {
       continue;
     }
 

@@ -105,6 +105,7 @@ class Catalog final : public TxnCommitParticipant {
   static constexpr const char* kNextSeqIdKey = "seq:next_seq_id";
   static constexpr const char* kNextSchemaIdKey = "seq:next_schema_id";
   static constexpr const char* kNextViewIdKey = "seq:next_view_id";
+  static constexpr const char* kNextMatviewIdKey = "seq:next_matview_id";
   static constexpr const char* kNextTypeIdKey = "seq:next_type_id";
   static constexpr const char* kNextStatIdKey = "seq:next_stat_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
@@ -114,6 +115,7 @@ class Catalog final : public TxnCommitParticipant {
       "next_columnar_replica_id";
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kPgCatalogSchema = "pg_catalog";
+  static constexpr const char* kInternalSchemaName = "pg_rocksql_internal";
   static constexpr const char* kCurrentUserSchema = "rocksql";
   static constexpr const char* kHiddenRowIdColumnName = "_rowid";
   static constexpr uint32_t kPublicSchemaId = 1;
@@ -320,6 +322,32 @@ class Catalog final : public TxnCommitParticipant {
                                               bool if_exists, bool cascade,
                                               Transaction* txn);
 
+  // --- Continuous Aggregate Materialized View DDL (Stage 3C) ---------------
+
+  [[nodiscard]] Result<SchemaCatalogEntry> EnsureInternalSchemaInTxn(
+      Transaction* txn);
+
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  CreateMaterializedViewInTxn(const CreateMaterializedViewRequest& req,
+                              Transaction* txn);
+
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  AlterMaterializedViewInTxn(const AlterMaterializedViewRequest& req,
+                             Transaction* txn);
+
+  [[nodiscard]] Status RenameMaterializedViewInTxn(std::string_view schema,
+                                                   std::string_view old_name,
+                                                   std::string_view new_name,
+                                                   Transaction* txn);
+
+  [[nodiscard]] Status DropMaterializedViewInTxn(std::string_view schema,
+                                                 std::string_view name,
+                                                 bool if_exists, bool cascade,
+                                                 Transaction* txn);
+
+  [[nodiscard]] Status UpdateMaterializedViewStateInTxn(
+      const MaterializedViewCatalogEntry& updated, Transaction* txn);
+
   // Constructs a zero-allocation `CatalogView` binding this `Catalog` to an
   // explicit `(txn, search_path)` viewer context.
   [[nodiscard]] CatalogView View(
@@ -403,6 +431,10 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] Result<std::shared_ptr<const ViewCatalogEntry>> ResolveView(
       std::string_view explicit_schema, std::string_view name,
       CatalogReadContext ctx = {}) const;
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ResolveMaterializedView(std::string_view explicit_schema,
+                          std::string_view name,
+                          CatalogReadContext ctx = {}) const;
   [[nodiscard]] Result<SequenceCatalogEntry> ResolveSequence(
       std::string_view explicit_schema, std::string_view name,
       CatalogReadContext ctx = {}) const;
@@ -444,7 +476,38 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
   ListDependentViewsOfView(uint32_t view_id, CatalogReadContext ctx = {}) const;
   [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListDependentViewsOfMatview(uint32_t matview_id,
+                              CatalogReadContext ctx = {}) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
   ListViewsDependingOnSchema(std::string_view schema,
+                             CatalogReadContext ctx = {}) const;
+
+  // --- Continuous Aggregate Materialized View Read Lookups -----------------
+
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  GetMaterializedView(std::string_view schema, std::string_view name,
+                      CatalogReadContext ctx = {}) const;
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  GetMaterializedViewById(uint32_t matview_id,
+                          CatalogReadContext ctx = {}) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListMaterializedViews(CatalogReadContext ctx = {}) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListMaterializedViewsInSchema(std::string_view schema,
+                                CatalogReadContext ctx = {}) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListDependentMatviewsOfTable(uint32_t table_id,
+                               CatalogReadContext ctx = {}) const;
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListDependentMatviewsOfTableColumn(uint32_t table_id, uint32_t col_id,
+                                     CatalogReadContext ctx = {}) const;
+  // O(1) hot-path lookup returning all Continuous Aggregates tracking mutations
+  // on `table_id` (and `parent_table_id` when `table_id` is a child partition).
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  GetDependentCaggsForTable(uint32_t table_id, uint32_t parent_table_id = 0,
+                            CatalogReadContext ctx = {}) const;
+  [[nodiscard]] std::shared_ptr<const MaterializedViewCatalogEntry>
+  GetMatviewByBackingTableId(uint32_t backing_table_id,
                              CatalogReadContext ctx = {}) const;
 
   // Computes the transitive closure of views depending on `seed_views`
@@ -516,6 +579,9 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] uint64_t GetTableStorageGenEpoch(
       uint32_t table_id,
       const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableCaggEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
 
   // Partition topology lookup helpers (Stage 1A).
   [[nodiscard]] std::vector<uint32_t> GetChildPartitionIds(
@@ -524,6 +590,9 @@ class Catalog final : public TxnCommitParticipant {
       uint32_t parent_table_id, const Transaction* viewer_txn = nullptr) const;
   [[nodiscard]] uint64_t GetViewSchemaEpoch(
       uint32_t view_id, const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] MatviewEpochState GetMatviewEpochs(
+      uint32_t matview_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
   [[nodiscard]] uint64_t GetTableStatsVersion(uint32_t table_id) const noexcept;
 
   // --- Sequence Runtime & `_rowid` Allocation ------------------------------
@@ -733,6 +802,11 @@ class CatalogView {
       std::string_view explicit_schema, std::string_view name) const {
     return catalog_->ResolveView(explicit_schema, name, read_ctx());
   }
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ResolveMaterializedView(std::string_view explicit_schema,
+                          std::string_view name) const {
+    return catalog_->ResolveMaterializedView(explicit_schema, name, read_ctx());
+  }
   [[nodiscard]] Result<SequenceCatalogEntry> ResolveSequence(
       std::string_view explicit_schema, std::string_view name) const {
     return catalog_->ResolveSequence(explicit_schema, name, read_ctx());
@@ -797,8 +871,48 @@ class CatalogView {
     return catalog_->ListDependentViewsOfView(view_id, read_ctx());
   }
   [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
+  ListDependentViewsOfMatview(uint32_t matview_id) const {
+    return catalog_->ListDependentViewsOfMatview(matview_id, read_ctx());
+  }
+  [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
   ListViewsDependingOnSchema(std::string_view schema) const {
     return catalog_->ListViewsDependingOnSchema(schema, read_ctx());
+  }
+
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  GetMaterializedView(std::string_view schema, std::string_view name) const {
+    return catalog_->GetMaterializedView(schema, name, read_ctx());
+  }
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  GetMaterializedViewById(uint32_t matview_id) const {
+    return catalog_->GetMaterializedViewById(matview_id, read_ctx());
+  }
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListMaterializedViews() const {
+    return catalog_->ListMaterializedViews(read_ctx());
+  }
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListMaterializedViewsInSchema(std::string_view schema) const {
+    return catalog_->ListMaterializedViewsInSchema(schema, read_ctx());
+  }
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListDependentMatviewsOfTable(uint32_t table_id) const {
+    return catalog_->ListDependentMatviewsOfTable(table_id, read_ctx());
+  }
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ListDependentMatviewsOfTableColumn(uint32_t table_id, uint32_t col_id) const {
+    return catalog_->ListDependentMatviewsOfTableColumn(table_id, col_id,
+                                                        read_ctx());
+  }
+  [[nodiscard]] std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  GetDependentCaggsForTable(uint32_t table_id,
+                            uint32_t parent_table_id = 0) const {
+    return catalog_->GetDependentCaggsForTable(table_id, parent_table_id,
+                                               read_ctx());
+  }
+  [[nodiscard]] std::shared_ptr<const MaterializedViewCatalogEntry>
+  GetMatviewByBackingTableId(uint32_t backing_table_id) const {
+    return catalog_->GetMatviewByBackingTableId(backing_table_id, read_ctx());
   }
   [[nodiscard]] std::vector<std::shared_ptr<const ViewCatalogEntry>>
   CollectTransitiveDependentViewsReverseTopo(
@@ -865,6 +979,10 @@ class CatalogView {
     return catalog_->GetTableStorageGenEpoch(
         table_id, use_latest_committed_ ? nullptr : txn_);
   }
+  [[nodiscard]] uint64_t GetTableCaggEpoch(uint32_t table_id) const noexcept {
+    return catalog_->GetTableCaggEpoch(table_id,
+                                       use_latest_committed_ ? nullptr : txn_);
+  }
   [[nodiscard]] std::vector<uint32_t> GetChildPartitionIds(
       uint32_t parent_table_id) const {
     return catalog_->GetChildPartitionIds(
@@ -878,6 +996,11 @@ class CatalogView {
   [[nodiscard]] uint64_t GetViewSchemaEpoch(uint32_t view_id) const noexcept {
     return catalog_->GetViewSchemaEpoch(view_id,
                                         use_latest_committed_ ? nullptr : txn_);
+  }
+  [[nodiscard]] MatviewEpochState GetMatviewEpochs(
+      uint32_t matview_id) const noexcept {
+    return catalog_->GetMatviewEpochs(matview_id,
+                                      use_latest_committed_ ? nullptr : txn_);
   }
   [[nodiscard]] bool IsHistoricalSnapshot() const noexcept {
     return !use_latest_committed_ && catalog_->IsHistoricalSnapshot(txn_);

@@ -88,6 +88,7 @@ namespace {
   entry.columnar_mode = req.columnar_mode;
   entry.storage_tier = req.storage_tier;
   entry.auto_created_partition = req.auto_created_partition;
+  entry.is_internal_backing = req.is_internal_backing;
   entry.columns.reserve(req.columns.size() +
                         (req.pk_column_names.empty() ? 1u : 0u));
 

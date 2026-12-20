@@ -476,6 +476,42 @@ Status Catalog::DropCompositeTypeInTxn(std::string_view schema,
                                         txn);
 }
 
+Result<SchemaCatalogEntry> Catalog::EnsureInternalSchemaInTxn(
+    Transaction* txn) {
+  return store_->EnsureInternalSchemaInTxn(txn);
+}
+
+Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::CreateMaterializedViewInTxn(const CreateMaterializedViewRequest& req,
+                                     Transaction* txn) {
+  return store_->CreateMaterializedViewInTxn(req, txn);
+}
+
+Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::AlterMaterializedViewInTxn(const AlterMaterializedViewRequest& req,
+                                    Transaction* txn) {
+  return store_->AlterMaterializedViewInTxn(req, txn);
+}
+
+Status Catalog::RenameMaterializedViewInTxn(std::string_view schema,
+                                            std::string_view old_name,
+                                            std::string_view new_name,
+                                            Transaction* txn) {
+  return store_->RenameMaterializedViewInTxn(schema, old_name, new_name, txn);
+}
+
+Status Catalog::DropMaterializedViewInTxn(std::string_view schema,
+                                          std::string_view name, bool if_exists,
+                                          bool cascade, Transaction* txn) {
+  return store_->DropMaterializedViewInTxn(schema, name, if_exists, cascade,
+                                           txn);
+}
+
+Status Catalog::UpdateMaterializedViewStateInTxn(
+    const MaterializedViewCatalogEntry& updated, Transaction* txn) {
+  return store_->UpdateMaterializedViewStateInTxn(updated, txn);
+}
+
 // =============================================================================
 // Snapshot Compatibility & Foreign-Key Helpers
 // =============================================================================
@@ -887,6 +923,15 @@ Result<ResolvedRelation> Catalog::ResolveRelation(
           .view = snap->views_by_id.at(vit->second),
       };
     }
+    if (const auto mvit =
+            snap->matview_id_by_name.find(CatalogSchemaObjectView{sch, name});
+        mvit != snap->matview_id_by_name.end()) {
+      return ResolvedRelation{
+          .kind = ResolvedRelationKind::MATVIEW,
+          .schema_name = std::string(sch),
+          .matview = snap->matviews_by_id.at(mvit->second),
+      };
+    }
     if (const auto sit =
             snap->seq_id_by_name.find(CatalogSchemaObjectView{sch, name});
         sit != snap->seq_id_by_name.end()) {
@@ -978,6 +1023,32 @@ Result<std::shared_ptr<const ViewCatalogEntry>> Catalog::ResolveView(
   }
   return Status::Error(SqlState::WRONG_OBJECT_TYPE,
                        "\"" + std::string(name) + "\" is not a view");
+}
+
+Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::ResolveMaterializedView(std::string_view explicit_schema,
+                                 std::string_view name,
+                                 CatalogReadContext ctx) const {
+  auto rel_res = ResolveRelation(explicit_schema, name, ctx);
+  if (!rel_res.ok()) {
+    return rel_res.status();
+  }
+  const ResolvedRelation& rel = rel_res.value();
+  if (rel.kind == ResolvedRelationKind::NONE) {
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "materialized view \"" +
+            (explicit_schema.empty()
+                 ? std::string(name)
+                 : (std::string(explicit_schema) + "." + std::string(name))) +
+            "\" does not exist");
+  }
+  if (rel.kind == ResolvedRelationKind::MATVIEW && rel.matview != nullptr) {
+    return rel.matview;
+  }
+  return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                       "\"" + std::string(name) +
+                           "\" is not a materialized view");
 }
 
 Result<SequenceCatalogEntry> Catalog::ResolveSequence(
@@ -1203,6 +1274,150 @@ Catalog::ListDependentViewsOfView(uint32_t view_id,
 }
 
 std::vector<std::shared_ptr<const ViewCatalogEntry>>
+Catalog::ListDependentViewsOfMatview(uint32_t matview_id,
+                                     CatalogReadContext ctx) const {
+  auto all = ListViews(ctx);
+  std::erase_if(all, [&](const auto& v) {
+    return v == nullptr ||
+           std::find(v->dep_matview_ids.begin(), v->dep_matview_ids.end(),
+                     matview_id) == v->dep_matview_ids.end();
+  });
+  return all;
+}
+
+Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::GetMaterializedView(std::string_view schema, std::string_view name,
+                             CatalogReadContext ctx) const {
+  const std::string_view norm_schema = NormalizeSchema(schema);
+  auto snap = SnapshotForContext(ctx);
+  const auto it =
+      snap->matview_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
+  if (it == snap->matview_id_by_name.end()) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "materialized view \"" + std::string(norm_schema) +
+                             "." + std::string(name) + "\" does not exist");
+  }
+  return snap->matviews_by_id.at(it->second);
+}
+
+Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::GetMaterializedViewById(uint32_t matview_id,
+                                 CatalogReadContext ctx) const {
+  auto snap = SnapshotForContext(ctx);
+  const auto it = snap->matviews_by_id.find(matview_id);
+  if (it == snap->matviews_by_id.end() || !it->second) {
+    return Status::Error(SqlState::UNDEFINED_TABLE,
+                         "materialized view with id " +
+                             std::to_string(matview_id) + " does not exist");
+  }
+  return it->second;
+}
+
+std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::ListMaterializedViews(CatalogReadContext ctx) const {
+  auto snap = SnapshotForContext(ctx);
+  std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>> out;
+  out.reserve(snap->matviews_by_id.size());
+  for (const auto& [mvid, mv] : snap->matviews_by_id) {
+    (void)mvid;
+    if (mv) {
+      out.push_back(mv);
+    }
+  }
+  std::sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+    return a->matview_id < b->matview_id;
+  });
+  return out;
+}
+
+std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::ListMaterializedViewsInSchema(std::string_view schema,
+                                       CatalogReadContext ctx) const {
+  const std::string_view norm_schema = NormalizeSchema(schema);
+  auto all = ListMaterializedViews(ctx);
+  std::erase_if(all, [&](const auto& mv) {
+    return mv == nullptr || mv->schema_name != norm_schema;
+  });
+  return all;
+}
+
+std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::ListDependentMatviewsOfTable(uint32_t table_id,
+                                      CatalogReadContext ctx) const {
+  auto snap = SnapshotForContext(ctx);
+  const auto it = snap->caggs_by_source_table_id.find(table_id);
+  if (it == snap->caggs_by_source_table_id.end()) {
+    return {};
+  }
+  std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>> out;
+  out.reserve(it->second.size());
+  for (uint32_t mvid : it->second) {
+    if (const auto mvit = snap->matviews_by_id.find(mvid);
+        mvit != snap->matviews_by_id.end() && mvit->second != nullptr) {
+      out.push_back(mvit->second);
+    }
+  }
+  return out;
+}
+
+std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::ListDependentMatviewsOfTableColumn(uint32_t table_id, uint32_t col_id,
+                                            CatalogReadContext ctx) const {
+  auto all = ListDependentMatviewsOfTable(table_id, ctx);
+  std::erase_if(all, [&](const auto& mv) {
+    return mv == nullptr ||
+           std::find(mv->dep_source_col_ids.begin(),
+                     mv->dep_source_col_ids.end(),
+                     col_id) == mv->dep_source_col_ids.end();
+  });
+  return all;
+}
+
+std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>>
+Catalog::GetDependentCaggsForTable(uint32_t table_id, uint32_t parent_table_id,
+                                   CatalogReadContext ctx) const {
+  auto snap = SnapshotForContext(ctx);
+  if (snap->caggs_by_source_table_id.empty()) {
+    return {};
+  }
+
+  std::vector<std::shared_ptr<const MaterializedViewCatalogEntry>> out;
+  auto append_for = [&](uint32_t tid) {
+    if (tid == 0) {
+      return;
+    }
+    const auto it = snap->caggs_by_source_table_id.find(tid);
+    if (it == snap->caggs_by_source_table_id.end()) {
+      return;
+    }
+    for (uint32_t mvid : it->second) {
+      if (const auto mvit = snap->matviews_by_id.find(mvid);
+          mvit != snap->matviews_by_id.end() && mvit->second != nullptr) {
+        out.push_back(mvit->second);
+      }
+    }
+  };
+
+  append_for(table_id);
+  if (parent_table_id != 0 && parent_table_id != table_id) {
+    append_for(parent_table_id);
+  }
+  return out;
+}
+
+std::shared_ptr<const MaterializedViewCatalogEntry>
+Catalog::GetMatviewByBackingTableId(uint32_t backing_table_id,
+                                    CatalogReadContext ctx) const {
+  auto snap = SnapshotForContext(ctx);
+  const auto it = snap->matview_by_backing_table_id.find(backing_table_id);
+  if (it == snap->matview_by_backing_table_id.end()) {
+    return nullptr;
+  }
+  const auto mvit = snap->matviews_by_id.find(it->second);
+  return (mvit != snap->matviews_by_id.end()) ? mvit->second : nullptr;
+}
+
+std::vector<std::shared_ptr<const ViewCatalogEntry>>
 Catalog::CollectTransitiveDependentViewsReverseTopo(
     std::span<const std::shared_ptr<const ViewCatalogEntry>> seed_views,
     CatalogReadContext ctx) const {
@@ -1232,6 +1447,7 @@ Catalog::ListViewsDependingOnSchema(std::string_view schema,
   auto snap = SnapshotForContext(ctx);
   std::unordered_set<uint32_t> tids;
   std::unordered_set<uint32_t> vids;
+  std::unordered_set<uint32_t> mvids;
   std::unordered_set<uint32_t> typids;
   for (const auto& [tid, tbl] : snap->tables_by_id) {
     if (tbl != nullptr && tbl->schema_name == schema) {
@@ -1241,6 +1457,11 @@ Catalog::ListViewsDependingOnSchema(std::string_view schema,
   for (const auto& [vid, v] : snap->views_by_id) {
     if (v != nullptr && v->schema_name == schema) {
       vids.insert(vid);
+    }
+  }
+  for (const auto& [mvid, mv] : snap->matviews_by_id) {
+    if (mv != nullptr && mv->schema_name == schema) {
+      mvids.insert(mvid);
     }
   }
   for (const auto& [typid, ct] : snap->types_by_id) {
@@ -1265,6 +1486,14 @@ Catalog::ListViewsDependingOnSchema(std::string_view schema,
     if (!dep) {
       for (uint32_t dv : v->dep_view_ids) {
         if (vids.contains(dv)) {
+          dep = true;
+          break;
+        }
+      }
+    }
+    if (!dep) {
+      for (uint32_t dmv : v->dep_matview_ids) {
+        if (mvids.contains(dmv)) {
           dep = true;
           break;
         }
@@ -1548,6 +1777,11 @@ uint64_t Catalog::GetTableStorageGenEpoch(
   return store_->GetTableStorageGenEpoch(table_id, viewer_txn);
 }
 
+uint64_t Catalog::GetTableCaggEpoch(
+    uint32_t table_id, const Transaction* viewer_txn) const noexcept {
+  return store_->GetTableCaggEpoch(table_id, viewer_txn);
+}
+
 std::vector<uint32_t> Catalog::GetChildPartitionIds(
     uint32_t parent_table_id, const Transaction* viewer_txn) const {
   return store_->GetChildPartitionIds(parent_table_id, viewer_txn);
@@ -1561,6 +1795,11 @@ std::shared_ptr<const PartitionDirectory> Catalog::GetPartitionDirectory(
 uint64_t Catalog::GetViewSchemaEpoch(
     uint32_t view_id, const Transaction* viewer_txn) const noexcept {
   return store_->GetViewSchemaEpoch(view_id, viewer_txn);
+}
+
+MatviewEpochState Catalog::GetMatviewEpochs(
+    uint32_t matview_id, const Transaction* viewer_txn) const noexcept {
+  return store_->GetMatviewEpochs(matview_id, viewer_txn);
 }
 
 uint64_t Catalog::GetTableStatsVersion(uint32_t table_id) const noexcept {

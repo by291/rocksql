@@ -154,6 +154,7 @@ struct TableEpochState {
   uint64_t replica_epoch = 1;
   uint64_t topology_epoch = 1;
   uint64_t storage_gen_epoch = 1;
+  uint64_t cagg_epoch = 1;
 
   bool operator==(const TableEpochState&) const = default;
 };
@@ -201,6 +202,9 @@ struct CatalogSnapshot {
                                std::shared_ptr<const CompositeTypeEntry>>
       types_by_id;
   ankerl::unordered_dense::map<uint32_t, SequenceCatalogEntry> sequences_by_id;
+  ankerl::unordered_dense::map<uint32_t,
+                               std::shared_ptr<const MaterializedViewCatalogEntry>>
+      matviews_by_id;
 
   // Derived O(1) lookup maps rebuilt atomically on snapshot construction.
   SchemaObjMap<uint32_t> table_id_by_name;
@@ -209,10 +213,14 @@ struct CatalogSnapshot {
   SchemaObjMap<uint32_t> pk_table_id_by_name;
   StringMap<uint32_t> schema_id_by_name;
   SchemaObjMap<uint32_t> view_id_by_name;
+  SchemaObjMap<uint32_t> matview_id_by_name;
   SchemaObjMap<uint32_t> type_id_by_name;
   SchemaObjMap<uint32_t> seq_id_by_name;
   ankerl::unordered_dense::map<uint32_t, std::vector<ReverseFkEntry>>
       referencing_fks_by_target_id;
+  ankerl::unordered_dense::map<uint32_t, std::vector<uint32_t>>
+      caggs_by_source_table_id;
+  ankerl::unordered_dense::map<uint32_t, uint32_t> matview_by_backing_table_id;
 
   // Derived partition topology maps rebuilt atomically on snapshot bootstrap
   // and incrementally on partition DDL (`ApplyIncrementalMetaDelta`).
@@ -230,6 +238,7 @@ struct CatalogSnapshot {
   // loaded or created table and `1` for every view (`0` indicates absent).
   ankerl::unordered_dense::map<uint32_t, TableEpochPair> table_epochs;
   ankerl::unordered_dense::map<uint32_t, uint64_t> view_schema_epochs;
+  ankerl::unordered_dense::map<uint32_t, MatviewEpochState> matview_epochs;
   uint64_t schema_ddl_epoch = 0;
 
   // Rebuilds all derived lookup maps from the primary ID maps, validating
@@ -248,6 +257,7 @@ struct CatalogSnapshot {
     std::shared_ptr<const ViewCatalogEntry> view;
     std::shared_ptr<const CompositeTypeEntry> type;
     std::optional<SequenceCatalogEntry> sequence;
+    std::shared_ptr<const MaterializedViewCatalogEntry> matview;
   };
 
   // Incrementally applies one object upsert or delete to both the primary ID
@@ -412,6 +422,9 @@ class CatalogStore {
   [[nodiscard]] uint64_t GetTableStorageGenEpoch(
       uint32_t table_id,
       const Transaction* viewer_txn = nullptr) const noexcept;
+  [[nodiscard]] uint64_t GetTableCaggEpoch(
+      uint32_t table_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
 
   // Returns sorted child partition `table_id`s attached to `parent_table_id`
   // (empty vector if absent or not partitioned).
@@ -439,6 +452,10 @@ class CatalogStore {
   // `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).
   [[nodiscard]] uint64_t GetViewSchemaEpoch(
       uint32_t view_id, const Transaction* viewer_txn = nullptr) const noexcept;
+
+  [[nodiscard]] MatviewEpochState GetMatviewEpochs(
+      uint32_t matview_id,
+      const Transaction* viewer_txn = nullptr) const noexcept;
 
   // --- Transactional DDL Staging (`0x03` UDT `cf_meta` + `TxnDdlJournal`) ---
 
@@ -528,6 +545,39 @@ class CatalogStore {
                                               std::string_view type_name,
                                               bool if_exists, bool cascade,
                                               Transaction* txn);
+
+  // --- Continuous Aggregate Materialized View DDL (Stage 3C) ---------------
+
+  // Ensures reserved schema `pg_rocksql_internal` exists inside `txn`,
+  // allocating a fresh `schema_id` lazily on the first Continuous Aggregate
+  // creation without disturbing pre-existing user schema IDs.
+  [[nodiscard]] Result<SchemaCatalogEntry> EnsureInternalSchemaInTxn(
+      Transaction* txn);
+
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  CreateMaterializedViewInTxn(const CreateMaterializedViewRequest& req,
+                              Transaction* txn);
+
+  [[nodiscard]] Result<std::shared_ptr<const MaterializedViewCatalogEntry>>
+  AlterMaterializedViewInTxn(const AlterMaterializedViewRequest& req,
+                             Transaction* txn);
+
+  [[nodiscard]] Status RenameMaterializedViewInTxn(std::string_view schema,
+                                                   std::string_view old_name,
+                                                   std::string_view new_name,
+                                                   Transaction* txn);
+
+  [[nodiscard]] Status DropMaterializedViewInTxn(std::string_view schema,
+                                                 std::string_view name,
+                                                 bool if_exists, bool cascade,
+                                                 Transaction* txn);
+
+  // Atomically stages updated materialization progress (`is_populated`,
+  // `has_materialized_watermark`, `materialized_watermark`,
+  // `last_refresh_commit_ts`, `last_refresh_wall_us`) onto `txn`. Bumps ONLY
+  // `mv.watermark_epoch` on commit.
+  [[nodiscard]] Status UpdateMaterializedViewStateInTxn(
+      const MaterializedViewCatalogEntry& updated, Transaction* txn);
 
   // --- Commit-Time Validation, Stamping & Atomic Publication ---------------
 

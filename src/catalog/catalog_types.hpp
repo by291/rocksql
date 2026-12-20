@@ -39,6 +39,7 @@
 #include "common/base/index_enums.hpp"
 #include "common/base/sql_enums.hpp"
 #include "common/types/geometry_types.hpp"
+#include "common/types/cagg_types.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "storage/key_codec.hpp"
@@ -936,6 +937,12 @@ struct TableCatalogEntry {
   uint64_t pax_ledger_artifact_id = 0;
   bool auto_created_partition = false;
 
+  // True iff this table (or auto-created child partition) is a hidden internal
+  // backing store owned by a Continuous Aggregate inside `pg_rocksql_internal`.
+  // Direct user DDL/DML/SELECT is rejected with `42501` and user-facing
+  // `pg_class`/`pg_tables` omit it.
+  bool is_internal_backing = false;
+
   // Derived, non-persisted partition check descriptors populated on child
   // partitions during `CatalogSnapshot::RebuildDerivedIndexes()` so direct
   // child `INSERT`/`UPDATE`/`COPY` enforces `partition_bound` in O(1) without
@@ -1074,7 +1081,8 @@ struct TableCatalogEntry {
            partition_policy == o.partition_policy &&
            columnar_mode == o.columnar_mode && storage_tier == o.storage_tier &&
            pax_ledger_artifact_id == o.pax_ledger_artifact_id &&
-           auto_created_partition == o.auto_created_partition;
+           auto_created_partition == o.auto_created_partition &&
+           is_internal_backing == o.is_internal_backing;
   }
 
   // Deterministically rebuilds `evolution_layouts` from `(columns,
@@ -1259,6 +1267,7 @@ struct CreateTableRequest {
   ColumnarStorageMode columnar_mode = ColumnarStorageMode::NONE;
   PartitionStorageTier storage_tier = PartitionStorageTier::HOT;
   bool auto_created_partition = false;
+  bool is_internal_backing = false;
 
   // When true (set for `CREATE TABLE ... PARTITION OF`), `CreateTableInTxn`
   // preserves the caller-supplied `ColumnDef::col_id` values and initializes
@@ -1764,6 +1773,7 @@ struct ViewCatalogEntry {
   std::vector<uint32_t> dep_view_ids;
   std::vector<std::pair<uint32_t, uint32_t>> dep_table_cols;
   std::vector<uint32_t> dep_type_ids;
+  std::vector<uint32_t> dep_matview_ids;
 
   bool operator==(const ViewCatalogEntry&) const = default;
 };
@@ -1781,6 +1791,100 @@ struct CreateViewRequest {
   std::vector<uint32_t> dep_view_ids;
   std::vector<std::pair<uint32_t, uint32_t>> dep_table_cols;
   std::vector<uint32_t> dep_type_ids;
+  std::vector<uint32_t> dep_matview_ids;
+};
+
+// Reserved internal schema name hosting hidden Continuous Aggregate backing
+// `TIERED` partitioned tables (`__cagg_<matview_id>`). Created lazily inside
+// the first `CREATE MATERIALIZED VIEW` transaction via `AllocateSchemaId()`.
+inline constexpr std::string_view kInternalSchemaName = "pg_rocksql_internal";
+
+// Persistent catalog metadata for an Incremental Continuous Aggregate
+// (`CREATE MATERIALIZED VIEW ... WITH (continuous = on, ...)`, `pg_class`
+// `relkind = 'm'`), stored in `cf_meta` under `KeyCodec::kMetaMatviewKind`.
+struct MaterializedViewCatalogEntry {
+  uint32_t matview_id = 0;
+  uint32_t schema_id = 0;
+  std::string schema_name = "public";
+  std::string view_name;
+
+  // Canonically deparsed defining `SELECT` query and resolved base source
+  // relation (standalone or partitioned parent table).
+  std::string query_sql;
+  uint32_t source_table_id = 0;
+  std::string source_schema_name;
+  std::string source_table_name;
+  std::vector<uint32_t> dep_source_col_ids;
+
+  // Hidden internal keyless `TIERED` range-partitioned backing table in
+  // `pg_rocksql_internal` (`__cagg_<matview_id>`).
+  uint32_t backing_table_id = 0;
+  std::string backing_table_name;
+
+  // Output column definitions (matching the backing table's user columns).
+  std::vector<ViewColumnDef> columns;
+  CaggBucketSpec bucket_spec;
+  ContinuousAggPolicy policy;
+
+  // Incremental materialization state (`bucket < materialized_watermark` is
+  // durably materialized in `backing_table`).
+  bool is_populated = false;
+  bool has_materialized_watermark = false;
+  int64_t materialized_watermark = 0;
+  uint64_t last_refresh_commit_ts = 0;
+  int64_t last_refresh_wall_us = 0;
+
+  // 0-based ordinals of non-bucket `GROUP BY` columns used to build the
+  // backing table's `columnar_order_by = 'bucket[, group_keys...]'`.
+  std::vector<uint32_t> group_key_col_indices;
+
+  bool operator==(const MaterializedViewCatalogEntry&) const = default;
+};
+
+// Validated input passed to `Catalog::CreateMaterializedViewInTxn`.
+struct CreateMaterializedViewRequest {
+  std::string schema_name;
+  std::string view_name;
+  bool if_not_exists = false;
+  std::string query_sql;
+  uint32_t source_table_id = 0;
+  std::string source_schema_name;
+  std::string source_table_name;
+  std::vector<uint32_t> dep_source_col_ids;
+  std::vector<ViewColumnDef> columns;
+  CaggBucketSpec bucket_spec;
+  ContinuousAggPolicy policy;
+  std::vector<uint32_t> group_key_col_indices;
+};
+
+// Per-materialized-view 2-epoch state separating structural/reloption changes
+// (`schema_epoch`) from periodic incremental watermark advances
+// (`watermark_epoch`).
+struct MatviewEpochState {
+  uint64_t schema_epoch = 1;
+  uint64_t watermark_epoch = 1;
+
+  bool operator==(const MatviewEpochState&) const = default;
+};
+
+// Online reloption patch passed to `Catalog::AlterMaterializedViewInTxn`.
+struct AlterMaterializedViewRequest {
+  std::string schema_name;
+  std::string view_name;
+  bool if_exists = false;
+  std::optional<bool> set_realtime;
+  std::optional<int64_t> set_refresh_interval_ms;
+  std::optional<int64_t> set_refresh_lag_units;
+  bool update_columnar_tier_after = false;
+  bool has_columnar_tier_after = false;
+  int32_t tier_after_months = 0;
+  int32_t tier_after_days = 0;
+  int64_t tier_after_micros = 0;
+  bool update_retention = false;
+  bool has_retention = false;
+  int32_t retention_months = 0;
+  int32_t retention_days = 0;
+  int64_t retention_micros = 0;
 };
 
 // Persistent catalog metadata for a user-defined composite (`STRUCT`) type
@@ -1820,6 +1924,7 @@ enum class ResolvedRelationKind : uint8_t {
   VIEW = 2,
   SEQUENCE = 3,
   VIRTUAL_PG_CATALOG = 4,
+  MATVIEW = 5,
 };
 
 // Result of `Catalog::ResolveRelation`, carrying the resolved schema name and
@@ -1830,6 +1935,7 @@ struct ResolvedRelation {
   std::shared_ptr<const TableCatalogEntry> table;
   std::shared_ptr<const ViewCatalogEntry> view;
   std::optional<SequenceCatalogEntry> sequence;
+  std::shared_ptr<const MaterializedViewCatalogEntry> matview;
 };
 
 }  // namespace rocksql

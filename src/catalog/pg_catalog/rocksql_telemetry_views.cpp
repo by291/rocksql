@@ -1521,6 +1521,71 @@ std::vector<std::vector<Value>> MaterializeRocksqlFlightRecorder(
   return rows;
 }
 
+// =============================================================================
+// 20. rocksql_continuous_aggregates
+// =============================================================================
+
+const VirtualColumnDef kRocksqlContinuousAggregatesCols[] = {
+    {"schema_name", LogicalType{TypeId::TEXT}},
+    {"view_name", LogicalType{TypeId::TEXT}},
+    {"source_table", LogicalType{TypeId::TEXT}},
+    {"bucket_width", LogicalType{TypeId::TEXT}},
+    {"realtime", LogicalType{TypeId::BOOLEAN}},
+    {"is_populated", LogicalType{TypeId::BOOLEAN}},
+    {"materialized_watermark", LogicalType{TypeId::TEXT}},
+    {"pending_dirty_ranges", LogicalType{TypeId::INT8}},
+    {"refresh_interval_ms", LogicalType{TypeId::INT8}},
+    {"refresh_lag_ms", LogicalType{TypeId::INT8}},
+    {"last_refresh_commit_ts", LogicalType{TypeId::INT8}},
+    {"backing_partitions", LogicalType{TypeId::INT8}},
+    {"backing_pax_segments", LogicalType{TypeId::INT8}},
+    {"backing_pax_bytes", LogicalType{TypeId::INT8}},
+};
+
+double EstimateRocksqlContinuousAggregatesRows(
+    const CatalogView& catalog) noexcept {
+  if (!catalog) {
+    return 1.0;
+  }
+  return std::max(1.0,
+                  static_cast<double>(catalog.ListMaterializedViews().size()));
+}
+
+std::vector<std::vector<Value>> MaterializeRocksqlContinuousAggregates(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
+
+  const std::vector<ContinuousAggTelemetryRow> stats =
+      catalog.telemetry_provider()->GetContinuousAggStats();
+  rows.reserve(stats.size());
+
+  for (const ContinuousAggTelemetryRow& r : stats) {
+    const std::vector<Value> full_row = {
+        Value::MakeText(r.schema_name),
+        Value::MakeText(r.view_name),
+        Value::MakeText(r.source_table),
+        Value::MakeText(r.bucket_width),
+        Value::MakeBool(r.realtime),
+        Value::MakeBool(r.is_populated),
+        r.has_watermark ? Value::MakeText(r.materialized_watermark)
+                        : Value::Null(LogicalType{TypeId::TEXT}),
+        Value::MakeInt8(r.pending_dirty_ranges),
+        Value::MakeInt8(r.refresh_interval_ms),
+        Value::MakeInt8(r.refresh_lag_ms),
+        Value::MakeInt8(r.last_refresh_commit_ts),
+        Value::MakeInt8(r.backing_partitions),
+        Value::MakeInt8(r.backing_pax_segments),
+        Value::MakeInt8(r.backing_pax_bytes),
+    };
+    rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  }
+  return rows;
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1603,6 +1668,13 @@ void RegisterRocksqlTelemetryViews(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlPaxEncodingStatsCols,
       .estimate_rows = &EstimateRocksqlPaxEncodingStatsRows,
       .materialize = &MaterializeRocksqlPaxEncodingStats,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_continuous_aggregates",
+      .columns = kRocksqlContinuousAggregatesCols,
+      .estimate_rows = &EstimateRocksqlContinuousAggregatesRows,
+      .materialize = &MaterializeRocksqlContinuousAggregates,
   });
 
   registry.RegisterTable(VirtualTable{

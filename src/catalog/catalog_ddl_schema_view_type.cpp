@@ -346,6 +346,16 @@ Status CatalogStore::DropSchemaInTxn(std::string_view schema_name,
           schema_name, view->view_name);
     }
   }
+  for (const auto& [mvid, mv] : snap->matviews_by_id) {
+    (void)mvid;
+    if (mv != nullptr && mv->schema_name == schema_name) {
+      return Status::Errorf(
+          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+          "cannot drop schema \"{}\" because materialized view \"{}\" depends "
+          "on it",
+          schema_name, mv->view_name);
+    }
+  }
   for (const auto& [sid, seq] : snap->sequences_by_id) {
     (void)sid;
     if (seq.schema_name == schema_name) {
@@ -406,6 +416,7 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
 
   std::unordered_set<uint32_t> old_table_ids;
   std::unordered_set<uint32_t> old_view_ids;
+  std::unordered_set<uint32_t> old_matview_ids;
   std::unordered_set<uint32_t> old_type_ids;
 
   for (const auto& [tid, tbl] : snap->tables_by_id) {
@@ -418,14 +429,33 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
       old_view_ids.insert(vid);
     }
   }
+  for (const auto& [mvid, mv] : snap->matviews_by_id) {
+    if (mv != nullptr && mv->schema_name == old_name) {
+      old_matview_ids.insert(mvid);
+    }
+  }
   for (const auto& [typid, ct] : snap->types_by_id) {
     if (ct != nullptr && ct->schema_name == old_name) {
       old_type_ids.insert(typid);
     }
   }
 
+  // Reject renaming `old_name` while any materialized view depends on a source
+  // table in `old_name` (the persisted `query_sql` references the source schema
+  // by name).
+  for (const auto& [mvid, mv] : snap->matviews_by_id) {
+    (void)mvid;
+    if (mv != nullptr && old_table_ids.contains(mv->source_table_id)) {
+      return Status::Errorf(
+          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+          "cannot rename schema \"{}\" because materialized view \"{}.{}\" "
+          "depends on objects in it",
+          old_name, mv->schema_name, mv->view_name);
+    }
+  }
+
   // Reject renaming `old_name` while any surviving view depends on a table,
-  // view, or composite type in `old_name`.
+  // view, materialized view, or composite type in `old_name`.
   for (const auto& [vid, view] : snap->views_by_id) {
     (void)vid;
     if (!view) {
@@ -442,6 +472,15 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
     }
     for (uint32_t dep_vid : view->dep_view_ids) {
       if (old_view_ids.contains(dep_vid)) {
+        return Status::Errorf(
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+            "cannot rename schema \"{}\" because view \"{}.{}\" depends on "
+            "objects in it",
+            old_name, view->schema_name, view->view_name);
+      }
+    }
+    for (uint32_t dep_mvid : view->dep_matview_ids) {
+      if (old_matview_ids.contains(dep_mvid)) {
         return Status::Errorf(
             SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
             "cannot rename schema \"{}\" because view \"{}.{}\" depends on "
@@ -592,6 +631,24 @@ Status CatalogStore::RenameSchemaInTxn(std::string_view old_name,
     }
   }
 
+  // 4b. Update moved materialized views (those whose source table lives in
+  //     another schema and that have no dependent views).
+  for (const auto& [mvid, mv] : snap->matviews_by_id) {
+    if (mv != nullptr && mv->schema_name == old_name) {
+      MaterializedViewCatalogEntry updated = *mv;
+      updated.schema_name = std::string(new_name);
+      auto mv_pb = catalog_detail::SerializeMatviewProto(updated);
+      if (!mv_pb.ok()) {
+        return mv_pb.status();
+      }
+      if (Status st = txn->ApplyMetaPut(KeyCodec::EncodeMetaMatviewKey(mvid),
+                                        std::move(mv_pb).value());
+          !st.ok()) {
+        return st;
+      }
+    }
+  }
+
   // 5. Update moved composite types.
   for (const auto& [typid, ct] : snap->types_by_id) {
     if (ct != nullptr && ct->schema_name == old_name) {
@@ -727,10 +784,12 @@ Result<std::shared_ptr<const ViewCatalogEntry>> CatalogStore::CreateViewInTxn(
   entry.created_search_path = req.created_search_path;
   entry.dep_table_ids = req.dep_table_ids;
   entry.dep_view_ids = req.dep_view_ids;
+  entry.dep_matview_ids = req.dep_matview_ids;
   entry.dep_table_cols = req.dep_table_cols;
   entry.dep_type_ids = req.dep_type_ids;
   catalog_detail::DeduplicateAndSort(entry.dep_table_ids);
   catalog_detail::DeduplicateAndSort(entry.dep_view_ids);
+  catalog_detail::DeduplicateAndSort(entry.dep_matview_ids);
   catalog_detail::DeduplicateAndSort(entry.dep_table_cols);
   catalog_detail::DeduplicateAndSort(entry.dep_type_ids);
 
@@ -762,6 +821,8 @@ Status CatalogStore::DropViewInTxn(std::string_view schema,
       snap->view_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
   if (vit == snap->view_id_by_name.end()) {
     if (snap->table_id_by_name.contains(
+            CatalogSchemaObjectView{norm_schema, name}) ||
+        snap->matview_id_by_name.contains(
             CatalogSchemaObjectView{norm_schema, name}) ||
         snap->seq_id_by_name.contains(
             CatalogSchemaObjectView{norm_schema, name})) {
@@ -813,6 +874,8 @@ Status CatalogStore::RenameViewInTxn(std::string_view schema,
       CatalogSchemaObjectView{norm_schema, old_name});
   if (vit == snap->view_id_by_name.end()) {
     if (snap->table_id_by_name.contains(
+            CatalogSchemaObjectView{norm_schema, old_name}) ||
+        snap->matview_id_by_name.contains(
             CatalogSchemaObjectView{norm_schema, old_name}) ||
         snap->seq_id_by_name.contains(
             CatalogSchemaObjectView{norm_schema, old_name})) {
