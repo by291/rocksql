@@ -303,11 +303,16 @@ class MdlCollector {
                   if (auto def_res =
                           catalog_.GetTableById(dir->default_partition_id());
                       def_res.ok() && def_res.value() != nullptr) {
+                    // Lock the existing `DEFAULT` partition in `SHARE_LOCK`
+                    // (blocks concurrent `ROW_EXCLUSIVE` writers while allowing
+                    // `SELECT`s) so no uncommitted writer can slip a row
+                    // matching the new sibling's bound past the `DEFAULT`
+                    // conflict scan.
                     AddTarget(LockResourceKind::RELATION,
                               MdlObjectDomain::TABLE,
                               def_res.value()->schema_name,
                               def_res.value()->table_name,
-                              RowLockMode::ACCESS_SHARE,
+                              RowLockMode::SHARE_LOCK,
                               /*check_virtual_unqualified=*/false);
                   }
                 }
@@ -482,11 +487,14 @@ class MdlCollector {
                       if (auto def_res = catalog_.GetTableById(
                               dir->default_partition_id());
                           def_res.ok() && def_res.value() != nullptr) {
+                        // Lock the existing `DEFAULT` partition in `SHARE_LOCK`
+                        // to block concurrent `ROW_EXCLUSIVE` writers while
+                        // scanning `DEFAULT` for bound conflicts.
                         AddTarget(LockResourceKind::RELATION,
                                   MdlObjectDomain::TABLE,
                                   def_res.value()->schema_name,
                                   def_res.value()->table_name,
-                                  RowLockMode::ACCESS_SHARE,
+                                  RowLockMode::SHARE_LOCK,
                                   /*check_virtual_unqualified=*/false);
                       }
                     }

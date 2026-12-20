@@ -986,6 +986,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
           next_snap->table_epochs.emplace(tid, TableEpochState{1u, 1u, 1u, 1u})
               .first;
     }
+    if (mut.schema_mutated) {
+      ++ep_it->second.schema_epoch;
+    }
     if (mut.topology_mutated) {
       ++ep_it->second.topology_epoch;
     }

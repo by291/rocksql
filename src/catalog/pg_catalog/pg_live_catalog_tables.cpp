@@ -369,12 +369,22 @@ std::string FormatPartitionBoundExpr(PartitionStrategy strategy,
     auto txt_res = d.typed_value->CastTo(LogicalType{TypeId::TEXT});
     const std::string rendered =
         txt_res.ok() ? txt_res.value().GetText() : std::string("?");
-    if (d.typed_value->Type().id == TypeId::TEXT ||
-        d.typed_value->Type().id == TypeId::DATE ||
-        d.typed_value->Type().id == TypeId::TIMESTAMP ||
-        d.typed_value->Type().id == TypeId::TIMESTAMPTZ ||
-        d.typed_value->Type().id == TypeId::UUID) {
-      return "'" + rendered + "'";
+    const TypeId tid = d.typed_value->Type().id;
+    if (tid == TypeId::TEXT || tid == TypeId::DATE ||
+        tid == TypeId::TIMESTAMP || tid == TypeId::TIMESTAMPTZ ||
+        tid == TypeId::INTERVAL || tid == TypeId::UUID ||
+        tid == TypeId::BYTEA) {
+      std::string quoted;
+      quoted.reserve(rendered.size() + 2);
+      quoted.push_back('\'');
+      for (char ch : rendered) {
+        if (ch == '\'') {
+          quoted.push_back('\'');
+        }
+        quoted.push_back(ch);
+      }
+      quoted.push_back('\'');
+      return quoted;
     }
     return rendered;
   };
@@ -1481,7 +1491,7 @@ const VirtualColumnDef kPgPartitionedTableCols[] = {
     {"partstrat", LogicalType{TypeId::TEXT}},
     {"partnatts", LogicalType{TypeId::INT4}},
     {"partdefid", LogicalType{TypeId::INT8}},
-    {"partattrs", LogicalType::Array(LogicalType{TypeId::INT4})},
+    {"partattrs", LogicalType{TypeId::TEXT}},
 };
 
 std::vector<std::vector<Value>> MaterializePgPartitionedTable(
@@ -1492,7 +1502,6 @@ std::vector<std::vector<Value>> MaterializePgPartitionedTable(
     return rows;
   }
 
-  const LogicalType int4_arr_t = LogicalType::Array(LogicalType{TypeId::INT4});
   for (const auto& tbl : catalog.ListTables()) {
     if (tbl == nullptr || !tbl->IsPartitionedParent() ||
         !tbl->partition_spec.has_value()) {
@@ -1506,13 +1515,17 @@ std::vector<std::vector<Value>> MaterializePgPartitionedTable(
       partdefid = PgTableOid(dir->default_partition_id());
     }
 
-    std::vector<Value> attr_nums;
-    attr_nums.reserve(spec.key_col_ids.size());
-    for (uint32_t key_cid : spec.key_col_ids) {
-      const auto col_idx = tbl->FindColumnIndexById(key_cid);
+    // Space-separated 1-based column numbers matching PostgreSQL `int2vector`
+    // text representation (consistent with `pg_index.indkey`).
+    std::string partattrs;
+    for (size_t i = 0; i < spec.key_col_ids.size(); ++i) {
+      if (i > 0) {
+        partattrs.push_back(' ');
+      }
+      const auto col_idx = tbl->FindColumnIndexById(spec.key_col_ids[i]);
       const int32_t attnum =
           col_idx.has_value() ? static_cast<int32_t>(*col_idx + 1u) : 0;
-      attr_nums.push_back(Value::MakeInt4(attnum));
+      partattrs += std::to_string(attnum);
     }
 
     const std::vector<Value> row = {
@@ -1520,7 +1533,7 @@ std::vector<std::vector<Value>> MaterializePgPartitionedTable(
         Value::MakeText(std::string(PartitionStrategyPgCode(spec.strategy))),
         Value::MakeInt4(static_cast<int32_t>(spec.key_col_ids.size())),
         Value::MakeInt8(partdefid),
-        Value::MakeArray(int4_arr_t, std::move(attr_nums)),
+        Value::MakeText(std::move(partattrs)),
     };
     rows.push_back(ProjectVirtualRow(row, projected_col_indices));
   }

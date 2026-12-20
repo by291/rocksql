@@ -1193,6 +1193,13 @@ Status CatalogStore::StageTableMutationInTxn(
       tid, /*schema_mutated=*/!flags.replica_only,
       /*replica_mutated=*/flags.replica_only || replica_changed);
 
+  // Logical partitioned parents hold ZERO physical rows, `cf_index` keys,
+  // secondary sidecar artifacts, or columnar replicas (template metadata only).
+  // Never emit `SidecarDdlOp`s for a partitioned parent.
+  if (updated->IsPartitionedParent()) {
+    return Status::Ok();
+  }
+
   // Track per-sidecar-kind whether surviving secondary indexes kept their
   // existing `sidecar_artifact_id`s (O(1) instant DDL, which MUST keep
   // `ChangeStream` capture enabled for same-txn DML) or rotated all artifacts

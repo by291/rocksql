@@ -404,6 +404,25 @@ Result<PartitionDirectory> PartitionDirectory::Build(
     }
 
     const PartitionBoundSpec& bound = *child->partition_bound;
+
+    // For `RANGE`, validate bound structure per child and defer sorting +
+    // adjacent overlap verification to a single O(P log P) pass after the loop
+    // (avoiding O(P^2 log P) incremental re-sorts on large partition tables).
+    if (!bound.is_default && dir.strategy_ == PartitionStrategy::RANGE) {
+      if (Status st = ValidateBoundStructure(dir.strategy_, dir.key_arity_,
+                                             bound);
+          !st.ok()) {
+        return st;
+      }
+      dir.all_child_ids_.push_back(child->table_id);
+      RangeEntry re;
+      re.table_id = child->table_id;
+      re.lower = bound.range_lower;
+      re.upper = bound.range_upper;
+      dir.range_entries_.push_back(std::move(re));
+      continue;
+    }
+
     if (Status st = dir.ValidateNewBound(bound); !st.ok()) {
       return st;
     }
@@ -416,20 +435,8 @@ Result<PartitionDirectory> PartitionDirectory::Build(
     }
 
     switch (dir.strategy_) {
-      case PartitionStrategy::RANGE: {
-        RangeEntry re;
-        re.table_id = child->table_id;
-        re.lower = bound.range_lower;
-        re.upper = bound.range_upper;
-        dir.range_entries_.push_back(std::move(re));
-        // Keep `range_entries_` sorted ascending by `lower` so subsequent
-        // `ValidateNewBound` checks and `RouteRow` binary searches stay O(log P).
-        std::sort(dir.range_entries_.begin(), dir.range_entries_.end(),
-                  [](const RangeEntry& a, const RangeEntry& b) {
-                    return CompareRangeBoundTuples(a.lower, b.lower) < 0;
-                  });
+      case PartitionStrategy::RANGE:
         break;
-      }
 
       case PartitionStrategy::LIST: {
         if (bound.list_has_null) {
@@ -452,6 +459,22 @@ Result<PartitionDirectory> PartitionDirectory::Build(
 
       case PartitionStrategy::NONE:
         break;
+    }
+  }
+
+  if (dir.strategy_ == PartitionStrategy::RANGE &&
+      dir.range_entries_.size() > 1) {
+    std::sort(dir.range_entries_.begin(), dir.range_entries_.end(),
+              [](const RangeEntry& a, const RangeEntry& b) {
+                return CompareRangeBoundTuples(a.lower, b.lower) < 0;
+              });
+    for (size_t i = 1; i < dir.range_entries_.size(); ++i) {
+      if (CompareRangeBoundTuples(dir.range_entries_[i - 1].upper,
+                                  dir.range_entries_[i].lower) > 0) {
+        return Status::Error(
+            SqlState::INVALID_OBJECT_DEFINITION,
+            "partition bound would overlap another RANGE partition");
+      }
     }
   }
 

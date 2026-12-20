@@ -58,6 +58,7 @@ ORDER BY oid
 603	graph	i
 783	gist	i
 2742	gin	i
+3301	pax	t
 
 query ITITT nosort
 SELECT oid, collname, collnamespace, collprovider, collisdeterministic

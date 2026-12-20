@@ -262,7 +262,7 @@ TEST_F(MdlPartitionTest, CreatePartitionOfAndAttachDetachEmitExactModes) {
         RowLockMode::ACCESS_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_def"),
-        RowLockMode::ACCESS_SHARE);
+        RowLockMode::SHARE_LOCK);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "accounts"),
         RowLockMode::SHARE_ROW_EXCLUSIVE);
@@ -291,7 +291,7 @@ TEST_F(MdlPartitionTest, CreatePartitionOfAndAttachDetachEmitExactModes) {
               RowLockMode::ACCESS_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_def"),
-        RowLockMode::ACCESS_SHARE);
+        RowLockMode::SHARE_LOCK);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "accounts"),
         RowLockMode::SHARE_ROW_EXCLUSIVE);

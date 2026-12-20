@@ -91,12 +91,6 @@ struct CatalogSchemaObjectHash {
     return HashPair(v.schema, v.name);
   }
 
-  // Rebuilds derived partition topology and child self-bound descriptors for
-  // all partitioned parents (startup) or a specific affected subset (delta).
-  [[nodiscard]] Status RebuildAllPartitionIndexes();
-  [[nodiscard]] Status RebuildPartitionIndexesForParents(
-      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
-
  private:
   [[nodiscard]] static uint64_t HashPair(std::string_view a,
                                          std::string_view b) noexcept {
@@ -589,12 +583,6 @@ class CatalogStore {
       ReadGuard(ReadGuard&&) = delete;
       ReadGuard& operator=(ReadGuard&&) = delete;
 
-      // Rebuilds derived partition topology and child self-bound descriptors for
-  // all partitioned parents (startup) or a specific affected subset (delta).
-  [[nodiscard]] Status RebuildAllPartitionIndexes();
-  [[nodiscard]] Status RebuildPartitionIndexesForParents(
-      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
-
  private:
       std::mutex& mu_;
     };
@@ -619,21 +607,9 @@ class CatalogStore {
       WriteGuard(WriteGuard&&) = delete;
       WriteGuard& operator=(WriteGuard&&) = delete;
 
-      // Rebuilds derived partition topology and child self-bound descriptors for
-  // all partitioned parents (startup) or a specific affected subset (delta).
-  [[nodiscard]] Status RebuildAllPartitionIndexes();
-  [[nodiscard]] Status RebuildPartitionIndexesForParents(
-      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
-
  private:
       const StripedSnapshotLock& lock_;
     };
-
-    // Rebuilds derived partition topology and child self-bound descriptors for
-  // all partitioned parents (startup) or a specific affected subset (delta).
-  [[nodiscard]] Status RebuildAllPartitionIndexes();
-  [[nodiscard]] Status RebuildPartitionIndexesForParents(
-      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
 
  private:
     struct alignas(128) Stripe {
@@ -654,12 +630,6 @@ class CatalogStore {
   static_assert(alignof(StripedSnapshotLock) == 128);
   static_assert(sizeof(StripedSnapshotLock) ==
                 StripedSnapshotLock::kNumStripes * 128);
-
-  // Rebuilds derived partition topology and child self-bound descriptors for
-  // all partitioned parents (startup) or a specific affected subset (delta).
-  [[nodiscard]] Status RebuildAllPartitionIndexes();
-  [[nodiscard]] Status RebuildPartitionIndexesForParents(
-      const ankerl::unordered_dense::set<uint32_t>& affected_parent_ids);
 
  private:
   struct RyowCacheEntry {

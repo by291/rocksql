@@ -1443,6 +1443,20 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                                                  MdlObjectDomain::SEQUENCE);
                           }
                         }
+                        if (needs_child_check) {
+                          const RowLockMode fk_mode = has_cascade
+                                                          ? RowLockMode::EXCLUSIVE
+                                                          : RowLockMode::SHARE;
+                          for (const auto& [ref_child_tbl, fk] :
+                               cat.ListReferencingForeignKeys(cid)) {
+                            (void)fk;
+                            targets.emplace_back(LockResourceKind::RELATION,
+                                                 ref_child_tbl->schema_name,
+                                                 ref_child_tbl->table_name,
+                                                 fk_mode,
+                                                 MdlObjectDomain::TABLE);
+                          }
+                        }
                       }
                     }
                   }
