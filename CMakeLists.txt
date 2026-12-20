@@ -1259,6 +1259,16 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   )
   target_compile_options(rocksql_bench_timeseries PRIVATE -Wall -Wextra -Wpedantic)
 
+  add_executable(rocksql_bench_kv
+    benchmarks/micro/bench_kv.cpp
+  )
+  target_link_libraries(rocksql_bench_kv
+    PRIVATE
+      rocksql_server
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_kv PRIVATE -Wall -Wextra -Wpedantic)
+
   # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner
   # ---------------------------------------------------------------------------
@@ -1295,6 +1305,7 @@ if(ROCKSQL_BUILD_BENCHMARKS)
     rocksql_bench_partition_columnar
     rocksql_bench_pax_ts_codecs
     rocksql_bench_timeseries
+    rocksql_bench_kv
     rocksql_bench_macro
   )
 endif()
