@@ -283,6 +283,29 @@ TEST(PaxTsCodecsTest, AlpDecimalTelemetryHighMagnitudeAndDictionaryCompetition) 
   EXPECT_LT(alp_enc.meta.uncompressed_size, dict_res.value().meta.uncompressed_size);
 
   VerifyFloat8AllDecodeModes(alp_enc, bits, valid);
+
+  // 2b. Interleaved power-of-2 precision cadence across 4,096 rows (even rows
+  //     have 1 decimal place `.x0`, odd rows have 2 decimal places `.x5`).
+  //     Windowed Stage 1 sampling MUST observe both phases and avoid aliasing!
+  std::vector<uint64_t> interleaved_bits(kRows);
+  for (uint32_t i = 0; i < kRows; ++i) {
+    const int64_t scaled_hundredths =
+        2000 + static_cast<int64_t>((i * 73u) % 500u) * 5;
+    const double v = static_cast<double>(scaled_hundredths) / 100.0;
+    interleaved_bits[i] = std::bit_cast<uint64_t>(v);
+  }
+  PaxRawColumnSlice interleaved_slice;
+  interleaved_slice.type = LogicalType{TypeId::FLOAT8};
+  interleaved_slice.row_count = kRows;
+  interleaved_slice.u64s = interleaved_bits.data();
+
+  auto interleaved_res = EncodePaxMiniBlock(
+      interleaved_slice, ColumnarCompression::NONE, 3, std::nullopt,
+      /*enable_ts_codecs=*/true);
+  ASSERT_TRUE(interleaved_res.ok());
+  EXPECT_EQ(interleaved_res.value().meta.encoding, PaxEncoding::ALP);
+  EXPECT_LT(interleaved_res.value().meta.uncompressed_size, 7000u);
+  VerifyFloat8AllDecodeModes(interleaved_res.value(), interleaved_bits, valid);
 }
 
 TEST(PaxTsCodecsTest, AlpAdversarialIeee754BitExactAndExceptionBudgets) {

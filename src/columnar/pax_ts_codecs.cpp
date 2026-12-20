@@ -384,20 +384,37 @@ bool TryEncodeAlp(std::span<const uint64_t> raw_bits,
     return false;
   }
 
-  // --- Stage 1: Fast Strided Sampling (<= 32 samples) -----------------------
-  // Collect evenly spaced samples across the Mini-Block to find the optimal
-  // `(e, f)` exponent/factor pair before scanning all `n` elements.
+  // --- Stage 1: Cache-Friendly Windowed Sampling (<= 32 samples) ------------
+  // Collect 4 contiguous 8-element micro-windows spaced evenly across `[0, n)`
+  // (or all `n` elements when `n <= 32`). Using contiguous 8-row windows avoids
+  // power-of-2 stride aliasing on interleaved multi-device time-series blocks
+  // (`n = 4096`) while touching at most 4 cache lines.
   constexpr size_t kMaxSamples = 32;
+  constexpr size_t kWindowCount = 4;
+  constexpr size_t kWindowSize = kMaxSamples / kWindowCount;
   const size_t sample_count = std::min(n, kMaxSamples);
   std::array<double, kMaxSamples> samples{};
   size_t finite_samples = 0;
 
-  for (size_t s = 0; s < sample_count; ++s) {
-    const size_t idx = (s * n) / sample_count;
-    const double v = std::bit_cast<double>(raw_bits[idx]);
-    samples[s] = v;
-    if (std::isfinite(v)) {
-      ++finite_samples;
+  if (n <= kMaxSamples) {
+    for (size_t s = 0; s < n; ++s) {
+      const double v = std::bit_cast<double>(raw_bits[s]);
+      samples[s] = v;
+      if (std::isfinite(v)) {
+        ++finite_samples;
+      }
+    }
+  } else {
+    size_t out_s = 0;
+    for (size_t w = 0; w < kWindowCount; ++w) {
+      const size_t base = (w * (n - kWindowSize)) / (kWindowCount - 1u);
+      for (size_t j = 0; j < kWindowSize; ++j) {
+        const double v = std::bit_cast<double>(raw_bits[base + j]);
+        samples[out_s++] = v;
+        if (std::isfinite(v)) {
+          ++finite_samples;
+        }
+      }
     }
   }
 
