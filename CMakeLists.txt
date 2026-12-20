@@ -1016,6 +1016,7 @@ if(BUILD_TESTING)
     tests/integration/columnar_stage2b_test.cpp
     tests/integration/columnar_stage2c_test.cpp
     tests/integration/timeseries_stage3a_test.cpp
+    tests/integration/timeseries_stage3b_test.cpp
     tests/integration/graph_index_lifecycle_integration_test.cpp
     tests/integration/graph_sql_query_integration_test.cpp
     tests/integration/htap_columnar_benchmark_test.cpp
@@ -1219,6 +1220,19 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   target_compile_options(rocksql_bench_partition_columnar PRIVATE -Wall -Wextra -Wpedantic)
 
   # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Stage 3B PAX Time-Series Lossless Codecs
+  # ---------------------------------------------------------------------------
+  add_executable(rocksql_bench_pax_ts_codecs
+    benchmarks/micro/bench_pax_ts_codecs.cpp
+  )
+  target_link_libraries(rocksql_bench_pax_ts_codecs
+    PRIVATE
+      rocksql_execution
+      benchmark::benchmark_main
+  )
+  target_compile_options(rocksql_bench_pax_ts_codecs PRIVATE -Wall -Wextra -Wpedantic)
+
+  # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner
   # ---------------------------------------------------------------------------
   add_executable(rocksql_bench_macro
@@ -1252,6 +1266,7 @@ if(ROCKSQL_BUILD_BENCHMARKS)
     rocksql_bench_document_db
     rocksql_bench_spatial_htap
     rocksql_bench_partition_columnar
+    rocksql_bench_pax_ts_codecs
     rocksql_bench_macro
   )
 endif()
