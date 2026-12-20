@@ -29,6 +29,7 @@
 #include "binder/expr_immutability.hpp"
 #include "binder/parsed_expr_cache.hpp"
 #include "catalog/index_am.hpp"
+#include "catalog/partition_directory.hpp"
 #include "common/base/text_utils.hpp"
 #include "parser/ast_visitor.hpp"
 
@@ -911,6 +912,36 @@ Result<std::vector<BoundInlineIndex>> Binder::BindTableInlineIndexes(
     }
     out.push_back(std::move(bound_res).value());
   }
+
+  // For partitioned parents, also bind any child-local synchronous inline
+  // indexes (`parent_index_id == 0`) so parent DML sinks (`INSERT`/`UPDATE`/
+  // `DELETE`/`COPY FROM`) can maintain child-local expression, partial, and
+  // GIN indexes without recompiling expressions at execution time.
+  if (table.IsPartitionedParent()) {
+    auto dir = catalog.GetPartitionDirectory(table.table_id);
+    if (dir != nullptr) {
+      for (uint32_t child_tid : dir->all_child_ids()) {
+        auto child_res = catalog.GetTableById(child_tid);
+        if (!child_res.ok() || child_res.value() == nullptr) {
+          continue;
+        }
+        const TableCatalogEntry& child_tbl = *child_res.value();
+        for (size_t i = 0; i < child_tbl.indexes.size(); ++i) {
+          const IndexCatalogEntry& cidx = child_tbl.indexes[i];
+          if (!cidx.IsInlineIndex() || cidx.parent_index_id != 0) {
+            continue;
+          }
+          auto bound_res =
+              BindSingleInlineIndex(child_tbl, i, cidx, table_index, catalog);
+          if (!bound_res.ok()) {
+            return bound_res.status();
+          }
+          out.push_back(std::move(bound_res).value());
+        }
+      }
+    }
+  }
+
   return out;
 }
 

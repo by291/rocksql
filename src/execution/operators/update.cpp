@@ -1340,6 +1340,21 @@ Status PhysicalUpdate::FinalizeSlowPath() {
   //     and deferred `23505` on a concurrently inserted key.
   auto key_exists_for_unique_check =
       [&](const std::string& key) -> Result<bool> {
+    // Check current-statement pending writes FIRST so cross-partition
+    // `UPDATE` Phase-1 deletes (`PendingWriteKind::DELETE`) vacate keys in the
+    // destination partition cleanly, while earlier Phase-1 puts
+    // (`PendingWriteKind::PUT`) are caught immediately as `23505`.
+    auto pending = txn_->GetPendingStatementWriteState(key);
+    if (!pending.ok()) {
+      return pending.status();
+    }
+    if (pending.value() == PendingWriteKind::DELETE) {
+      return false;
+    }
+    if (pending.value() == PendingWriteKind::PUT) {
+      return true;
+    }
+
     auto has_local = txn_->HasLocalWrite(key);
     if (!has_local.ok()) {
       return has_local.status();

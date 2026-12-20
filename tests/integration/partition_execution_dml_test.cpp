@@ -13,6 +13,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -21,6 +22,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include "columnar/columnar_manager.hpp"
@@ -645,6 +647,248 @@ TEST(PartitionExecutionDmlTest,
   }
   EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(), 0);
   EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders").rows[0][0].GetInt8(), 4);
+}
+
+TEST(PartitionExecutionDmlTest,
+     ParentUpdateCrossPartitionMigrationToastSwapHalloweenAndConcurrency) {
+  PartExecTestDb t("part_update_migration");
+
+  // 1. Outgoing FK target + partitioned parent with PK, secondary index,
+  //    child-local partial index, and TOAST-eligible `payload` column.
+  t.MustExec("CREATE TABLE tenants (tid INT PRIMARY KEY)");
+  t.MustExec("INSERT INTO tenants VALUES (1), (2)");
+
+  t.MustExec(
+      "CREATE TABLE logs ("
+      "ts INT NOT NULL, "
+      "id INT NOT NULL, "
+      "tid INT NOT NULL REFERENCES tenants(tid), "
+      "tag TEXT NOT NULL, "
+      "payload TEXT, "
+      "PRIMARY KEY (ts, id)"
+      ") PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE logs_p1 PARTITION OF logs FOR VALUES FROM (0) TO (100)");
+  t.MustExec(
+      "CREATE TABLE logs_p2 PARTITION OF logs FOR VALUES FROM (100) TO (200)");
+  t.MustExec(
+      "CREATE TABLE logs_p3 PARTITION OF logs FOR VALUES FROM (200) TO (300)");
+  t.MustExec("CREATE INDEX idx_logs_tag ON logs (tag)");
+  // Child-local partial index on `logs_p1` (maintained seamlessly via parent
+  // DML!).
+  t.MustExec(
+      "CREATE INDEX idx_logs_p1_hot ON logs_p1 (id) WHERE tag = 'hot'");
+
+  const std::string big_blob(6000, 'Z');
+  t.MustExec(
+      "INSERT INTO logs VALUES "
+      "(10, 1, 1, 'hot', '" + big_blob + "'), "
+      "(20, 2, 1, 'warm', 'small_2'), "
+      "(110, 1, 2, 'cold', 'small_110')");
+
+  // 2. Same-partition fast-path `UPDATE` (does not modify partition key `ts`).
+  {
+    auto qr = t.MustExec(
+        "UPDATE logs SET tag = 'warm_updated' WHERE ts = 20 AND id = 2 "
+        "RETURNING ts, id, tag");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 20);
+    EXPECT_EQ(qr.rows[0][2].GetText(), "warm_updated");
+  }
+
+  // 3. Cross-partition `UPDATE` moving `(10, 1)` (with >4 KiB TOASTed payload)
+  //    from `logs_p1` -> `logs_p2`, verifying child-local index cleanup, dest
+  //    index insertion, and `RETURNING`.
+  {
+    auto qr = t.MustExec(
+        "UPDATE logs SET ts = 150, tag = 'moved' WHERE ts = 10 AND id = 1 "
+        "RETURNING ts, id, tag");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 150);
+    EXPECT_EQ(qr.rows[0][1].GetInt4(), 1);
+    EXPECT_EQ(qr.rows[0][2].GetText(), "moved");
+  }
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p1").rows[0][0].GetInt8(), 1);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p2").rows[0][0].GetInt8(), 2);
+  EXPECT_EQ(
+      t.MustExec("SELECT COUNT(*) FROM logs_p1 WHERE tag = 'hot'")
+          .rows[0][0]
+          .GetInt8(),
+      0);
+
+  // 4. CRITICAL TOAST INVARIANT: drop source partition `logs_p1` AFTER moving
+  //    its TOASTed row to `logs_p2`, then verify the moved row in `logs_p2`
+  //    still decodes the full 6,000-byte payload intact (proving fresh dest
+  //    `cf_blob` allocation and zero cross-partition TOAST pointer sharing)!
+  t.MustExec("DROP TABLE logs_p1");
+  {
+    auto qr = t.MustExec(
+        "SELECT payload FROM logs WHERE ts = 150 AND id = 1");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetText(), big_blob);
+  }
+
+  // Re-attach a fresh `logs_p1` for swap, Halloween, FROM, and concurrency tests.
+  t.MustExec(
+      "CREATE TABLE logs_p1 PARTITION OF logs FOR VALUES FROM (0) TO (100)");
+  t.MustExec("INSERT INTO logs VALUES (50, 10, 1, 'swap_a', 'pa')");
+  t.MustExec("INSERT INTO logs VALUES (150, 10, 2, 'swap_b', 'pb')");
+
+  // 5. Simultaneous cross-partition swap (`p1 <-> p2`) in ONE statement!
+  //    `(50, 10)` <-> `(150, 10)` swap keys across partitions without false
+  //    `23505` because Phase-1 deletes vacate both keys before Phase-2 inserts!
+  {
+    auto qr = t.MustExec(
+        "UPDATE logs SET ts = CASE WHEN ts = 50 THEN 150 ELSE 50 END "
+        "WHERE id = 10 RETURNING ts, tag");
+    ASSERT_EQ(qr.rows.size(), 2u);
+  }
+  EXPECT_EQ(
+      t.MustExec("SELECT tag FROM logs_p1 WHERE ts = 50 AND id = 10")
+          .rows[0][0]
+          .GetText(),
+      "swap_b");
+  EXPECT_EQ(
+      t.MustExec("SELECT tag FROM logs_p2 WHERE ts = 150 AND id = 10")
+          .rows[0][0]
+          .GetText(),
+      "swap_a");
+
+  // 6. Halloween protection: shifting rows forward (`p1 -> p2`, `p2 -> p3`) in
+  //    one `UPDATE` must move each row ONCE, never re-scanning Phase-2 inserts!
+  {
+    auto qr = t.MustExec(
+        "UPDATE logs SET ts = ts + 100 WHERE id = 10 RETURNING ts, tag");
+    ASSERT_EQ(qr.rows.size(), 2u);
+  }
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p1 WHERE id = 10")
+                .rows[0][0]
+                .GetInt8(),
+            0);
+  EXPECT_EQ(
+      t.MustExec("SELECT tag FROM logs_p2 WHERE ts = 150 AND id = 10")
+          .rows[0][0]
+          .GetText(),
+      "swap_b");
+  EXPECT_EQ(
+      t.MustExec("SELECT tag FROM logs_p3 WHERE ts = 250 AND id = 10")
+          .rows[0][0]
+          .GetText(),
+      "swap_a");
+
+  // 7. `UPDATE ... FROM ... RETURNING` with cross-partition move AND
+  //    multi-match deduplication!
+  t.MustExec("CREATE TABLE shifts (id INT, delta INT, label TEXT)");
+  t.MustExec("INSERT INTO shifts VALUES (10, -200, 'first_match'), "
+             "(10, -100, 'dup_match')");
+  {
+    auto qr = t.MustExec(
+        "UPDATE logs SET ts = logs.ts + s.delta, tag = s.label "
+        "FROM shifts s WHERE logs.id = s.id AND logs.ts = 250 "
+        "RETURNING logs.ts, logs.tag, s.label");
+    ASSERT_EQ(qr.rows.size(), 1u);
+    EXPECT_EQ(qr.rows[0][0].GetInt4(), 50);
+    EXPECT_EQ(qr.rows[0][1].GetText(), "first_match");
+    EXPECT_EQ(qr.rows[0][2].GetText(), "first_match");
+  }
+  EXPECT_EQ(
+      t.MustExec("SELECT tag FROM logs_p1 WHERE ts = 50 AND id = 10")
+          .rows[0][0]
+          .GetText(),
+      "first_match");
+
+  // 8. Outgoing FK enforcement on cross-partition `UPDATE` (`23503`) + missing
+  //    destination partition (`23514`)!
+  EXPECT_EQ(
+      t.ExecStatus(
+           "UPDATE logs SET ts = 260, tid = 999 WHERE ts = 50 AND id = 10")
+          .sql_state(),
+      SqlState::FOREIGN_KEY_VIOLATION);
+  EXPECT_EQ(
+      t.ExecStatus("UPDATE logs SET ts = 999 WHERE ts = 50 AND id = 10")
+          .sql_state(),
+      SqlState::CHECK_VIOLATION);
+  // Original row remains intact after failed statements.
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p1 WHERE ts = 50 AND id = 10")
+                .rows[0][0]
+                .GetInt8(),
+            1);
+
+  // 9. Keyless partitioned table cross-partition `UPDATE` (fresh `_rowid`).
+  t.MustExec(
+      "CREATE TABLE keyless_part (ts INT NOT NULL, msg TEXT) "
+      "PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE keyless_p1 PARTITION OF keyless_part "
+      "FOR VALUES FROM (0) TO (100)");
+  t.MustExec(
+      "CREATE TABLE keyless_p2 PARTITION OF keyless_part "
+      "FOR VALUES FROM (100) TO (200)");
+  t.MustExec("INSERT INTO keyless_part VALUES (10, 'a'), (20, 'b')");
+  {
+    auto qr = t.MustExec(
+        "UPDATE keyless_part SET ts = ts + 100 RETURNING ts, msg");
+    ASSERT_EQ(qr.rows.size(), 2u);
+  }
+  EXPECT_EQ(
+      t.MustExec("SELECT COUNT(*) FROM keyless_p1").rows[0][0].GetInt8(), 0);
+  EXPECT_EQ(
+      t.MustExec("SELECT COUNT(*) FROM keyless_p2").rows[0][0].GetInt8(), 2);
+
+  // 10. Concurrent `REPEATABLE READ` `40001` conflict AND `READ COMMITTED` EPQ
+  //     refresh on partitioned cross-partition `UPDATE`!
+  {
+    auto s1 = t.db->CreateSession();
+    auto s2 = t.db->CreateSession();
+
+    // (a) `REPEATABLE READ`: `s1` snapshots `(50, 10)`, `s2` updates `tag` and
+    //     commits, `s1` attempts cross-partition `UPDATE` -> `40001`!
+    ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+    ASSERT_TRUE(s1->Execute("SELECT COUNT(*) FROM logs").ok());
+    ASSERT_TRUE(
+        s2->Execute("UPDATE logs SET tag = 'rr_other' WHERE ts = 50 AND id = 10")
+            .ok());
+    auto rr_res = s1->Execute(
+        "UPDATE logs SET ts = 260 WHERE ts = 50 AND id = 10");
+    ASSERT_FALSE(rr_res.ok());
+    EXPECT_EQ(rr_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+    ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
+
+    // (b) `READ COMMITTED` EPQ: `s2` holds lock on `(50, 10)`, updates `tag`
+    //     to `'rc_fresh'` and commits while `s1` (in `READ COMMITTED`) waits
+    //     on the row lock -> `s1` refreshes `fresh_row` via EPQ and moves the
+    //     FRESH `'rc_fresh'` tag across partitions to `logs_p3`!
+    ASSERT_TRUE(s2->Execute("BEGIN").ok());
+    ASSERT_TRUE(
+        s2->Execute("UPDATE logs SET tag = 'rc_fresh' WHERE ts = 50 AND id = 10")
+            .ok());
+    ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
+
+    std::atomic<bool> s1_done{false};
+    Status s1_status = Status::Ok();
+    std::thread worker([&]() {
+      auto res = s1->Execute(
+          "UPDATE logs SET ts = 260 WHERE ts = 50 AND id = 10");
+      if (res.ok()) {
+        auto cm = s1->Execute("COMMIT");
+        s1_status = cm.status();
+      } else {
+        s1_status = res.status();
+      }
+      s1_done.store(true, std::memory_order_release);
+    });
+    // Give `s1` a brief window to queue on `s2`'s exclusive row lock, then
+    // commit `s2`.
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    ASSERT_TRUE(s2->Execute("COMMIT").ok());
+    worker.join();
+    ASSERT_TRUE(s1_status.ok()) << s1_status.message();
+
+    auto moved_qr = t.MustExec(
+        "SELECT tag FROM logs_p3 WHERE ts = 260 AND id = 10");
+    ASSERT_EQ(moved_qr.rows.size(), 1u);
+    EXPECT_EQ(moved_qr.rows[0][0].GetText(), "rc_fresh");
+  }
 }
 
 }  // namespace

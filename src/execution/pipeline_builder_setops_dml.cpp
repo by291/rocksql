@@ -112,13 +112,23 @@ Result<DmlSinkBuildResult> BuildDmlSink(const PhysicalPlanNode& dml_node,
       inline_idxs.push_back(idx.Clone());
     }
 
-    auto s = std::make_unique<PhysicalUpdate>(
-        upd.table, std::move(assigns), ctx.txn,
-        upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
-        ctx.exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
-        upd.extra_returning_col_slots, std::move(checks), effective_catalog,
-        upd.fk_cascade_exprs, std::move(gen_cols), std::move(inline_idxs),
-        upd.skip_detoast_columns);
+    std::unique_ptr<PhysicalSink> s;
+    if (upd.table != nullptr && upd.table->IsPartitionedParent()) {
+      s = std::make_unique<PhysicalPartitionUpdate>(
+          upd.table, upd.partition_id_col_slot, std::move(assigns), ctx.txn,
+          upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
+          ctx.exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
+          upd.extra_returning_col_slots, std::move(checks), effective_catalog,
+          upd.fk_cascade_exprs, std::move(gen_cols), std::move(inline_idxs));
+    } else {
+      s = std::make_unique<PhysicalUpdate>(
+          upd.table, std::move(assigns), ctx.txn,
+          upd.where_predicate ? upd.where_predicate->Clone() : nullptr,
+          ctx.exec_ctx, ret_state, upd.has_from_clause, upd.target_col_slots,
+          upd.extra_returning_col_slots, std::move(checks), effective_catalog,
+          upd.fk_cascade_exprs, std::move(gen_cols), std::move(inline_idxs),
+          upd.skip_detoast_columns);
+    }
     if (!with_returning) {
       res.update_sink = s.get();
     }

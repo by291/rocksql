@@ -15,6 +15,22 @@
 //       Dispatches rows tagged with virtual `kPartitionTableIdColIdx` to
 //       lazily instantiated per-child `PhysicalDelete` sinks (with single-child
 //       zero-copy fast path and unified `DmlReturningState` finalization).
+//   - `PhysicalPartitionUpdate`:
+//       Handles partitioned parent `UPDATE` / `UPDATE ... FROM`:
+//         * Fast path (`!modifies_partition_key_`): strips virtual
+//           `partition_id_col_slot` via zero-copy `DataChunk` view when
+//           `!has_from_clause_` and delegates directly to lazily instantiated
+//           per-child `PhysicalUpdate` sinks.
+//         * Cross-partition path (`modifies_partition_key_`): runs two-phase
+//           row movement — Phase 1 locks/EPQ-checks source rows, forwards
+//           same-partition rows to `child_updates_`, and deletes cross-partition
+//           source rows (PK + inline indexes + external TOAST blobs + incoming
+//           FKs) while staging fully detoasted destination rows into a
+//           spillable `CrossPartitionMoveBuffer`; Phase 2 finalizes all
+//           `child_updates_`, drains moved rows into `child_inserts_` (fresh
+//           TOAST re-encoding under destination `storage_id`/`col_id`, fresh
+//           `_rowid` on keyless tables, `PendingWriteKind`-aware swap safety),
+//           and seals `DmlReturningState` once.
 // =============================================================================
 
 #include <cstdint>
@@ -143,6 +159,134 @@ class PhysicalPartitionDelete final : public PhysicalSink {
   ankerl::unordered_dense::map<uint32_t, std::unique_ptr<PhysicalDelete>>
       child_deletes_;
   std::vector<uint32_t> child_order_;
+};
+
+namespace partition_dml_detail {
+
+// Clones parent/child-local `CompiledInlineIndex` templates matching
+// `child_tbl`'s concrete indexes (`child_idx.index_id == ci.index_id` for
+// child-local indexes or `child_idx.parent_index_id == ci.index_id` for
+// inherited indexes) and remaps each `index_id` onto `child_idx.index_id`.
+[[nodiscard]] std::vector<CompiledInlineIndex> RemapInlineIndexesForChild(
+    const TableCatalogEntry& child_tbl,
+    std::span<const CompiledInlineIndex> parent_inline_indexes);
+
+// Clones parent `PhysicalCheckConstraint` templates for a concrete child.
+[[nodiscard]] std::vector<PhysicalCheckConstraint> CloneCheckConstraints(
+    std::span<const PhysicalCheckConstraint> src);
+
+// Clones parent `CompiledGeneratedCol` templates for a concrete child.
+[[nodiscard]] std::vector<CompiledGeneratedCol> CloneGeneratedCols(
+    std::span<const CompiledGeneratedCol> src);
+
+// Extracts `DataChunk` column types for initializing per-child sub-chunks.
+[[nodiscard]] std::vector<LogicalType> ExtractChunkTypes(
+    const DataChunk& chunk);
+
+}  // namespace partition_dml_detail
+
+// Partitioned parent `UPDATE` / `UPDATE ... FROM` sink supporting both
+// same-partition fast delegation and two-phase cross-partition row migration.
+class PhysicalPartitionUpdate final : public PhysicalSink {
+ public:
+  PhysicalPartitionUpdate(
+      std::shared_ptr<const TableCatalogEntry> parent_table,
+      uint32_t partition_id_col_slot,
+      std::vector<PhysicalUpdateAssignment> assignments, Transaction* txn,
+      std::unique_ptr<PhysicalExpr> where_predicate = nullptr,
+      const ExecContext* exec_ctx = nullptr,
+      std::shared_ptr<DmlReturningState> returning_state = nullptr,
+      bool has_from_clause = false, std::vector<uint32_t> target_col_slots = {},
+      std::vector<uint32_t> extra_returning_col_slots = {},
+      std::vector<PhysicalCheckConstraint> check_constraints = {},
+      Catalog* catalog = nullptr,
+      std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs =
+          nullptr,
+      std::vector<CompiledGeneratedCol> generated_cols = {},
+      std::vector<CompiledInlineIndex> inline_indexes = {});
+
+  ~PhysicalPartitionUpdate() override;
+
+  [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override;
+  [[nodiscard]] Status Finalize() override;
+
+  [[nodiscard]] uint64_t RowsAffected() const noexcept override;
+
+ private:
+  struct CrossPartitionMoveBuffer;
+
+  struct CachedSourceChild {
+    std::shared_ptr<const TableCatalogEntry> table;
+    std::vector<CompiledInlineIndex> inline_indexes;
+    bool compat_checked = false;
+    bool has_incoming_fks = false;
+  };
+
+  [[nodiscard]] Result<CachedSourceChild*> GetOrCacheSourceChild(
+      uint32_t child_tid);
+  [[nodiscard]] Result<PhysicalUpdate*> GetOrCreateChildUpdate(
+      uint32_t child_tid);
+  [[nodiscard]] Result<PhysicalInsert*> GetOrCreateChildInsert(
+      uint32_t child_tid);
+
+  [[nodiscard]] Status DispatchToChildUpdate(uint32_t child_tid,
+                                             const DataChunk& chunk);
+  [[nodiscard]] Status DispatchContiguousRunsToChildUpdates(
+      const DataChunk& chunk, std::span<const uint32_t> row_tids);
+
+  [[nodiscard]] Result<uint32_t> RouteKeyValues(
+      std::span<const Value> key_vals,
+      std::shared_ptr<const PartitionDirectory>* cached_dir);
+
+  [[nodiscard]] Status EvaluateAssignments(const DataChunk& chunk,
+                                           std::vector<Vector>* out_vecs);
+
+  [[nodiscard]] Status DeleteMovedSourceRow(
+      const CachedSourceChild& src, std::string_view old_pk_key,
+      std::span<const Value> old_row, std::span<const Value> pk_vals,
+      std::string_view old_raw_row, std::optional<uint64_t> epq_conflict_ts);
+
+  std::shared_ptr<const TableCatalogEntry> parent_table_;
+  uint32_t partition_id_col_slot_ = UINT32_MAX;
+  std::vector<PhysicalUpdateAssignment> assignments_;
+  ExpressionExecutor assignment_exec_;
+  bool assignment_exec_ready_ = false;
+  Transaction* txn_ = nullptr;
+  std::unique_ptr<PhysicalExpr> where_predicate_;
+  const ExecContext* exec_ctx_ = nullptr;
+  std::shared_ptr<DmlReturningState> returning_state_;
+  bool has_from_clause_ = false;
+  std::vector<uint32_t> target_col_slots_;
+  std::vector<uint32_t> extra_returning_col_slots_;
+  std::vector<PhysicalCheckConstraint> check_constraints_;
+  Catalog* catalog_ = nullptr;
+  std::shared_ptr<const PhysicalFkCascadeExprMap> fk_cascade_exprs_;
+  std::vector<CompiledGeneratedCol> generated_cols_;
+  std::vector<CompiledGeneratedCol> affected_generated_cols_;
+  std::vector<CompiledInlineIndex> inline_indexes_;
+
+  size_t user_col_count_ = 0;
+  std::vector<LogicalType> full_schema_types_;
+  std::vector<uint32_t> all_col_indices_;
+  std::vector<LogicalType> user_schema_types_;
+  std::vector<uint32_t> user_col_indices_;
+  std::vector<LogicalType> extra_returning_types_;
+  std::vector<uint32_t> extra_returning_indices_;
+  std::vector<uint32_t> key_col_indices_;
+  bool modifies_partition_key_ = false;
+
+  ankerl::unordered_dense::map<uint32_t, CachedSourceChild> source_children_;
+  ankerl::unordered_dense::map<uint32_t, std::unique_ptr<PhysicalUpdate>>
+      child_updates_;
+  std::vector<uint32_t> child_update_order_;
+  ankerl::unordered_dense::map<uint32_t, std::unique_ptr<PhysicalInsert>>
+      child_inserts_;
+  std::vector<uint32_t> child_insert_order_;
+
+  std::unique_ptr<DmlTargetPkSet> seen_target_pks_;
+  std::unique_ptr<FkEnforcer> src_fk_enforcer_;
+  std::unique_ptr<CrossPartitionMoveBuffer> move_buffer_;
+  uint64_t moved_rows_ = 0;
 };
 
 }  // namespace rocksql

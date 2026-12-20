@@ -2113,31 +2113,69 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
 
   std::string pk_key = KeyCodec::EncodeTableLogicalKey(write_sid, pk_values);
 
-  auto pending_pk = txn_->GetPendingStatementWriteState(pk_key);
-  if (!pending_pk.ok()) {
-    return pending_pk.status();
-  }
-  if (pending_pk.value() == PendingWriteKind::PUT) {
-    return Status::Error(SqlState::UNIQUE_VIOLATION,
-                         "duplicate key value violates unique constraint \"" +
-                             table_->table_name + "_pkey\"");
-  }
-  if (pending_pk.value() == PendingWriteKind::NONE) {
-    auto existing = txn_->Get(pk_key);
-    if (!existing.ok()) {
-      return existing.status();
+  SessionActivity* activity =
+      (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
+  const uint64_t lock_timeout_ms =
+      (exec_ctx_ != nullptr) ? exec_ctx_->config.lock_timeout_ms : 0;
+
+  // Checks whether `key` currently holds a live entry after acquiring its
+  // destination `EXCLUSIVE` row lock, honoring current-statement tombstones
+  // (`PendingWriteKind::DELETE`) and `READ COMMITTED` post-snapshot writes.
+  auto check_dest_key_collision = [&](const std::string& key,
+                                      const std::string& constraint_name)
+      -> Status {
+    auto pending = txn_->GetPendingStatementWriteState(key);
+    if (!pending.ok()) {
+      return pending.status();
     }
-    if (existing.value().has_value()) {
+    if (pending.value() == PendingWriteKind::PUT) {
       return Status::Error(
           SqlState::UNIQUE_VIOLATION,
           "duplicate key value violates unique constraint \"" +
-              table_->table_name + "_pkey\"");
+              constraint_name + "\"");
     }
-  }
+    if (pending.value() == PendingWriteKind::DELETE) {
+      return Status::Ok();
+    }
+
+    auto has_local = txn_->HasLocalWrite(key);
+    if (!has_local.ok()) {
+      return has_local.status();
+    }
+    if (has_local.value() ||
+        txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
+      auto existing = txn_->Get(key);
+      if (!existing.ok()) {
+        return existing.status();
+      }
+      if (existing.value().has_value()) {
+        return Status::Error(
+            SqlState::UNIQUE_VIOLATION,
+            "duplicate key value violates unique constraint \"" +
+                constraint_name + "\"");
+      }
+      return Status::Ok();
+    }
+
+    auto latest = txn_->GetLatestCommittedRow(key);
+    if (!latest.ok()) {
+      return latest.status();
+    }
+    if (latest.value().exists && !latest.value().is_tombstone) {
+      return Status::Error(
+          SqlState::UNIQUE_VIOLATION,
+          "duplicate key value violates unique constraint \"" +
+              constraint_name + "\"");
+    }
+    return Status::Ok();
+  };
 
   struct StagedIndexPut {
     std::string key;
     std::string value;
+    uint32_t index_id = 0;
+    std::string index_name;
+    bool is_unique_non_null = false;
   };
   std::vector<StagedIndexPut> staged_index_puts;
   staged_index_puts.reserve(table_->indexes.size());
@@ -2166,8 +2204,13 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       }
       for (const std::string& gk : keys_res.value()) {
         staged_index_puts.push_back(StagedIndexPut{
-            KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk, pk_values),
-            std::string{}});
+            .key = KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
+                                               pk_values),
+            .value = std::string{},
+            .index_id = idx.index_id,
+            .index_name = idx.index_name,
+            .is_unique_non_null = false,
+        });
       }
       continue;
     }
@@ -2213,33 +2256,53 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       continue;
     }
 
-    if (rec_opt->is_unique_non_null) {
-      auto pending_idx = txn_->GetPendingStatementWriteState(rec_opt->key);
-      if (!pending_idx.ok()) {
-        return pending_idx.status();
-      }
-      if (pending_idx.value() == PendingWriteKind::PUT) {
-        return Status::Error(
-            SqlState::UNIQUE_VIOLATION,
-            "duplicate key value violates unique constraint \"" +
-                idx.index_name + "\"");
-      }
-      if (pending_idx.value() == PendingWriteKind::NONE) {
-        auto existing_idx = txn_->Get(rec_opt->key);
-        if (!existing_idx.ok()) {
-          return existing_idx.status();
-        }
-        if (existing_idx.value().has_value()) {
-          return Status::Error(
-              SqlState::UNIQUE_VIOLATION,
-              "duplicate key value violates unique constraint \"" +
-                  idx.index_name + "\"");
-        }
-      }
-    }
+    staged_index_puts.push_back(StagedIndexPut{
+        .key = std::move(rec_opt->key),
+        .value = std::move(rec_opt->val),
+        .index_id = idx.index_id,
+        .index_name = idx.index_name,
+        .is_unique_non_null = rec_opt->is_unique_non_null,
+    });
+  }
 
-    staged_index_puts.push_back(
-        StagedIndexPut{std::move(rec_opt->key), std::move(rec_opt->val)});
+  // Acquire destination `EXCLUSIVE` row locks in canonical order: non-NULL
+  // UNIQUE secondary index keys sorted by `index_id` FIRST, then `pk_key`
+  // SECOND, preventing deadlocks against concurrent `INSERT ... ON CONFLICT`
+  // or `UPDATE` sessions targeting the destination partition.
+  std::vector<size_t> unique_put_indices;
+  for (size_t i = 0; i < staged_index_puts.size(); ++i) {
+    if (staged_index_puts[i].is_unique_non_null) {
+      unique_put_indices.push_back(i);
+    }
+  }
+  std::sort(unique_put_indices.begin(), unique_put_indices.end(),
+            [&](size_t a, size_t b) {
+              return staged_index_puts[a].index_id <
+                     staged_index_puts[b].index_id;
+            });
+
+  for (size_t i : unique_put_indices) {
+    const StagedIndexPut& uq = staged_index_puts[i];
+    auto idx_lock = txn_->AcquireRowLock(
+        uq.key, table_->table_id, RowLockMode::EXCLUSIVE,
+        LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+    if (!idx_lock.ok()) {
+      return idx_lock.status();
+    }
+    if (Status st = check_dest_key_collision(uq.key, uq.index_name); !st.ok()) {
+      return st;
+    }
+  }
+
+  auto pk_lock = txn_->AcquireRowLock(
+      pk_key, table_->table_id, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK,
+      activity, lock_timeout_ms);
+  if (!pk_lock.ok()) {
+    return pk_lock.status();
+  }
+  if (Status st = check_dest_key_collision(pk_key, table_->table_name + "_pkey");
+      !st.ok()) {
+    return st;
   }
 
   auto encoded_res = detail::EncodeTableRowWithToastAndStageBlobs(

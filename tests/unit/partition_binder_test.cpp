@@ -361,12 +361,11 @@ TEST_F(PartitionBinderTest,
       catalog_->View());
   ASSERT_TRUE(attach_bound.ok()) << attach_bound.status().message();
 
-  // Stage 1B Tasks 4-5 enable parent `SELECT`, `INSERT`, `DELETE`; `UPDATE` &
-  // `ANALYZE` remain gated until Tasks 6-7.
+  // Stage 1B Tasks 4-6 enable parent `SELECT`, `INSERT`, `UPDATE`, `DELETE`;
+  // `ANALYZE` remains gated until Task 7.
   EXPECT_TRUE(BindSql("SELECT * FROM metrics").ok());
   EXPECT_TRUE(BindSql("INSERT INTO metrics VALUES (1, 10, 'a')").ok());
-  EXPECT_EQ(BindSql("UPDATE metrics SET val = 'b'").status().sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_TRUE(BindSql("UPDATE metrics SET val = 'b'").ok());
   EXPECT_TRUE(BindSql("DELETE FROM metrics").ok());
   EXPECT_EQ(BindSql("ANALYZE metrics").status().sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);

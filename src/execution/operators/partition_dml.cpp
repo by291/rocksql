@@ -35,19 +35,17 @@
 #include "txn/txn.hpp"
 
 namespace rocksql {
-namespace {
+namespace partition_dml_detail {
 
-// Clones parent `CompiledInlineIndex` templates and remaps each `index_id` from
-// parent's logical index ID to `child_tbl`'s matching concrete `index_id`
-// (`child_idx.parent_index_id == parent_idx_id`).
-[[nodiscard]] std::vector<CompiledInlineIndex> RemapInlineIndexesForChild(
+std::vector<CompiledInlineIndex> RemapInlineIndexesForChild(
     const TableCatalogEntry& child_tbl,
     std::span<const CompiledInlineIndex> parent_inline_indexes) {
   std::vector<CompiledInlineIndex> out;
   out.reserve(parent_inline_indexes.size());
   for (const CompiledInlineIndex& parent_ci : parent_inline_indexes) {
     for (const IndexCatalogEntry& child_idx : child_tbl.indexes) {
-      if (child_idx.parent_index_id == parent_ci.index_id) {
+      if (child_idx.index_id == parent_ci.index_id ||
+          child_idx.parent_index_id == parent_ci.index_id) {
         CompiledInlineIndex cloned = parent_ci.Clone();
         cloned.index_id = child_idx.index_id;
         out.push_back(std::move(cloned));
@@ -58,8 +56,7 @@ namespace {
   return out;
 }
 
-// Clones parent `PhysicalCheckConstraint` templates for a concrete child.
-[[nodiscard]] std::vector<PhysicalCheckConstraint> CloneCheckConstraints(
+std::vector<PhysicalCheckConstraint> CloneCheckConstraints(
     std::span<const PhysicalCheckConstraint> src) {
   std::vector<PhysicalCheckConstraint> out;
   out.reserve(src.size());
@@ -69,8 +66,7 @@ namespace {
   return out;
 }
 
-// Clones parent `CompiledGeneratedCol` templates for a concrete child.
-[[nodiscard]] std::vector<CompiledGeneratedCol> CloneGeneratedCols(
+std::vector<CompiledGeneratedCol> CloneGeneratedCols(
     std::span<const CompiledGeneratedCol> src) {
   std::vector<CompiledGeneratedCol> out;
   out.reserve(src.size());
@@ -79,6 +75,24 @@ namespace {
   }
   return out;
 }
+
+std::vector<LogicalType> ExtractChunkTypes(const DataChunk& chunk) {
+  std::vector<LogicalType> types;
+  types.reserve(chunk.column_count());
+  for (size_t c = 0; c < chunk.column_count(); ++c) {
+    types.push_back(chunk.data(c).type());
+  }
+  return types;
+}
+
+}  // namespace partition_dml_detail
+
+namespace {
+
+using partition_dml_detail::CloneCheckConstraints;
+using partition_dml_detail::CloneGeneratedCols;
+using partition_dml_detail::ExtractChunkTypes;
+using partition_dml_detail::RemapInlineIndexesForChild;
 
 // Clones and remaps a parent `PhysicalOnConflict` spec onto `child_tbl`
 // (remapping `UNIQUE_INDEX` arbiter `index_id` via `parent_index_id`).
@@ -108,17 +122,6 @@ namespace {
     child_oc.arbiter_index_id = mapped_id;
   }
   return std::optional<PhysicalOnConflict>{std::move(child_oc)};
-}
-
-// Extracts `DataChunk` column types for initializing per-child sub-chunks.
-[[nodiscard]] std::vector<LogicalType> ExtractChunkTypes(
-    const DataChunk& chunk) {
-  std::vector<LogicalType> types;
-  types.reserve(chunk.column_count());
-  for (size_t c = 0; c < chunk.column_count(); ++c) {
-    types.push_back(chunk.data(c).type());
-  }
-  return types;
 }
 
 }  // namespace

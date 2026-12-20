@@ -1017,9 +1017,6 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     return table_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
-  if (Status st = RejectPartitionedParentDirectAccess(*table); !st.ok()) {
-    return st;
-  }
 
   const uint64_t target_table_index = AllocateTableIndex();
 
