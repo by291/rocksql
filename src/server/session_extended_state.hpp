@@ -52,6 +52,7 @@
 
 namespace rocksql {
 
+struct KvDirectPlan;
 struct PlanCacheState;
 struct PortalExecuteResult;
 struct PreparedStatementStats;
@@ -77,6 +78,7 @@ class ExtendedQueryRegistry {
     std::string sql;
     std::shared_ptr<const ast::Statement> parsed_ast;
     std::shared_ptr<PlanCacheState> plan_cache;
+    std::shared_ptr<const KvDirectPlan> kv_plan;
     std::vector<uint32_t> param_oids;
     std::vector<LogicalType> param_types;
     std::vector<ColumnSchema> columns;
@@ -105,6 +107,7 @@ class ExtendedQueryRegistry {
     std::string sql;
     std::shared_ptr<const ast::Statement> parsed_ast;
     std::shared_ptr<PlanCacheState> plan_cache;
+    std::shared_ptr<const KvDirectPlan> kv_plan;
     std::vector<LogicalType> param_types;
     std::vector<ColumnSchema> columns;
     std::vector<Value> bound_params;

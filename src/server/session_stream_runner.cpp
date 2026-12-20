@@ -43,6 +43,7 @@
 #include "parser/parser.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
+#include "server/kv_direct_planner.hpp"
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
 #include "txn/txn.hpp"
@@ -862,6 +863,60 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
       out.has_more_statements =
           (simple_stream_ != nullptr &&
            simple_stream_->next_idx < simple_stream_->stmts.size());
+      return out;
+    }
+  }
+
+  // Zero-txn, zero-catalog, zero-pipeline post-parse KV direct path for Simple
+  // Query (`SELECT rocksql_kv_<op>(...)`), reusing the exact same AST compiler
+  // as Extended Protocol.
+  if (s->txn_state() != Session::TxnState::FAILED_TXN &&
+      direct_point_sink != nullptr && stmt_ptr->kind == ast::StmtKind::SELECT) {
+    if (auto kv_plan = TryCompileKvDirectPlan(*stmt_ptr, {});
+        kv_plan != nullptr) {
+      if (s->activity_ != nullptr) {
+        if (Status cancel_st = s->activity_->CheckCancelled();
+            !cancel_st.ok()) {
+          return fail_stmt(s->FailInTxn(std::move(cancel_st)));
+        }
+      }
+
+      const bool is_read_only =
+          (s->active_txn() != nullptr)
+              ? (s->active_txn()->access_mode() == AccessMode::READ_ONLY)
+              : (s->config_.default_txn_chars().access_mode ==
+                 AccessMode::READ_ONLY);
+
+      auto kv_res = ExecuteKvDirectPlan(*kv_plan, {}, s->db_->kv(),
+                                        is_read_only,
+                                        s->config_.effective().kv_sync_wal);
+      if (!kv_res.ok()) {
+        return fail_stmt(s->FailInTxn(std::move(kv_res.status())));
+      }
+
+      std::vector<Value> row;
+      row.push_back(std::move(kv_res).value());
+      direct_point_sink->ConsumeSingleRow(
+          row, s->config_.effective().timezone_spec.get());
+      direct_point_sink->OnCommandComplete("SELECT 1");
+
+      const double ms = elapsed_ms();
+      if (s->ShouldLogQueryComplete(ms)) {
+        s->LogQueryComplete("simple", sql, s->last_txn_id_, "SELECT 1", 1u, ms);
+      }
+      const bool more_stmts =
+          (simple_stream_ != nullptr &&
+           simple_stream_->next_idx < simple_stream_->stmts.size());
+      FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/false);
+
+      if (direct_point_status != nullptr) {
+        direct_point_status->finished = true;
+      }
+
+      SimpleStatementStart out;
+      out.is_streaming = true;
+      out.has_more_statements = more_stmts;
+      out.columns = {kv_plan->output_column};
       return out;
     }
   }

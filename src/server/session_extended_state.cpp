@@ -42,7 +42,9 @@
 #include "optimizer/planner.hpp"
 #include "parser/ast.hpp"
 #include "parser/parser.hpp"
+#include "plan/kv_plan.hpp"
 #include "server/database.hpp"
+#include "server/kv_direct_planner.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"
 #include "server/session_internal.hpp"
@@ -356,6 +358,27 @@ Status ExtendedQueryRegistry::Parse(const std::string& stmt_name,
                       "Session::Parse encountered null parsed statement")));
   }
 
+  // Zero-catalog permanent `KvDirectPlan` cache for top-level single-call
+  // `SELECT rocksql_kv_<op>(...)` statements compiled directly from the real
+  // `libpg_query` AST (zero DDL invalidation, zero Binder/MDL overhead).
+  if (auto kv_plan = TryCompileKvDirectPlan(*stmts[0], param_hints);
+      kv_plan != nullptr) {
+    entry.parsed_ast =
+        std::shared_ptr<const ast::Statement>(std::move(stmts[0]));
+    entry.param_types = kv_plan->param_types;
+    entry.param_oids.resize(kv_plan->param_types.size(), 0u);
+    for (size_t i = 0; i < kv_plan->param_types.size(); ++i) {
+      if (entry.param_oids[i] == 0u) {
+        entry.param_oids[i] = kv_plan->param_types[i].PgOid();
+      }
+    }
+    entry.columns = {kv_plan->output_column};
+    entry.returns_rows = true;
+    entry.kv_plan = std::move(kv_plan);
+    prepared_statements_.insert_or_assign(stmt_name, std::move(entry));
+    return Status::Ok();
+  }
+
   // Snapshot the parsed immutable AST and allocate a fresh `PlanCacheState`
   // immediately BEFORE any early-return branch (`SET_GUC`, `SHOW_GUC`,
   // `ALTER_TABLE`, `CREATE_TABLE_AS`) so every non-empty `PreparedStatement`
@@ -586,6 +609,7 @@ Status ExtendedQueryRegistry::BindWithDecoder(
   portal.sql = stmt.sql;
   portal.parsed_ast = stmt.parsed_ast;
   portal.plan_cache = stmt.plan_cache;
+  portal.kv_plan = stmt.kv_plan;
   portal.param_types = stmt.param_types;
   portal.columns = stmt.columns;
   portal.bound_params = std::move(bound_params);
@@ -874,10 +898,74 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
     const std::string stmt_name_snapshot = portal.stmt_name;
     const std::shared_ptr<const ast::Statement> parsed_ast = portal.parsed_ast;
     const std::shared_ptr<PlanCacheState> plan_cache = portal.plan_cache;
+    const std::shared_ptr<const KvDirectPlan> kv_plan = portal.kv_plan;
     const std::vector<LogicalType> param_types = portal.param_types;
     const std::vector<Value> bound_params = portal.bound_params;
     const bool is_txn_end = portal.is_txn_end;
     const bool is_rollback_to_savepoint = portal.is_rollback_to_savepoint;
+
+    // Zero-txn, zero-catalog, zero-pipeline Extended Protocol KV fast path.
+    if (kv_plan != nullptr) {
+      if (s->activity_ != nullptr) {
+        if (Status cancel_st = s->activity_->CheckCancelled();
+            !cancel_st.ok()) {
+          Status err = s->FailInTxn(std::move(cancel_st));
+          if (auto live = portals_.find(portal_name); live != portals_.end()) {
+            live->second.failed_status = err;
+          }
+          disarm_activity();
+          s->LogQueryError("extended", sql, s->last_txn_id_, err, elapsed_ms());
+          return err;
+        }
+      }
+
+      const bool is_read_only =
+          (s->active_txn() != nullptr)
+              ? (s->active_txn()->access_mode() == AccessMode::READ_ONLY)
+              : (s->config_.default_txn_chars().access_mode ==
+                 AccessMode::READ_ONLY);
+
+      auto kv_res = ExecuteKvDirectPlan(*kv_plan, bound_params, s->db_->kv(),
+                                        is_read_only,
+                                        s->config_.effective().kv_sync_wal);
+      if (!kv_res.ok()) {
+        Status err = s->FailInTxn(std::move(kv_res.status()));
+        if (auto live = portals_.find(portal_name); live != portals_.end()) {
+          live->second.failed_status = err;
+        }
+        disarm_activity();
+        s->LogQueryError("extended", sql, s->last_txn_id_, err, elapsed_ms());
+        return err;
+      }
+
+      std::vector<Value> row;
+      row.push_back(std::move(kv_res).value());
+      sink.ConsumeSingleRow(row, s->config_.effective().timezone_spec.get());
+      sink.OnCommandComplete("SELECT 1");
+
+      std::vector<ColumnSchema> cols = {kv_plan->output_column};
+      if (rows_fetched_this_execute != nullptr) {
+        *rows_fetched_this_execute = 1u;
+      }
+      if (out_columns != nullptr) {
+        *out_columns = cols;
+      }
+      if (auto live = portals_.find(portal_name); live != portals_.end()) {
+        live->second.ResetMaterializedState();
+        live->second.columns = cols;
+        live->second.materialized_columns = std::move(cols);
+        live->second.materialized_command_tag = "SELECT 1";
+        live->second.executed = true;
+        live->second.failed_status.reset();
+      }
+      const double ms = elapsed_ms();
+      if (s->ShouldLogQueryComplete(ms)) {
+        s->LogQueryComplete("extended", sql, s->last_txn_id_, "SELECT 1", 1u,
+                            ms);
+      }
+      disarm_activity();
+      return StreamBatchStatus{.finished = true, .suspended = false};
+    }
 
     // Keep per-session plan-cache LRU accounting synchronized after execution
     // (checking `PlanCacheState` pointer identity so a closed-and-reprepared

@@ -1612,30 +1612,33 @@ const std::vector<VirtualColumnDef> kRocksqlKvStatsCols = {
 std::vector<std::vector<Value>> MaterializeRocksqlKvStats(
     const CatalogView& catalog,
     std::span<const uint32_t> projected_col_indices) {
-  const EngineTelemetryProvider* provider = catalog.telemetry_provider();
-  const KvTelemetrySnapshot snap =
-      (provider != nullptr) ? provider->SnapshotKvStats()
-                            : KvTelemetrySnapshot{};
+  std::vector<std::vector<Value>> rows;
+  if (!catalog || catalog.telemetry_provider() == nullptr) {
+    return rows;
+  }
 
-  std::vector<Value> full_row = {
-      Value::MakeInt8(static_cast<int64_t>(snap.gets)),
-      Value::MakeInt8(static_cast<int64_t>(snap.get_hits)),
-      Value::MakeInt8(static_cast<int64_t>(snap.get_misses)),
-      Value::MakeInt8(static_cast<int64_t>(snap.puts)),
-      Value::MakeInt8(static_cast<int64_t>(snap.deletes)),
-      Value::MakeInt8(static_cast<int64_t>(snap.prefix_deletes)),
-      Value::MakeInt8(static_cast<int64_t>(snap.incrs)),
-      Value::MakeInt8(static_cast<int64_t>(snap.cas_successes)),
-      Value::MakeInt8(static_cast<int64_t>(snap.cas_failures)),
-      Value::MakeInt8(static_cast<int64_t>(snap.scans)),
-      Value::MakeInt8(static_cast<int64_t>(snap.ttl_expired_reads)),
-      Value::MakeInt8(static_cast<int64_t>(snap.ttl_compacted_keys)),
-      Value::MakeInt8(static_cast<int64_t>(snap.direct_plan_hits)),
-      Value::MakeInt8(static_cast<int64_t>(snap.estimated_keys)),
-      Value::MakeInt8(static_cast<int64_t>(snap.sst_bytes)),
-      Value::MakeInt8(static_cast<int64_t>(snap.memtable_bytes)),
+  const KvTelemetrySnapshot snap =
+      catalog.telemetry_provider()->SnapshotKvStats();
+  const std::vector<Value> full_row = {
+      Value::MakeInt8(ClampUint64ToInt8(snap.gets)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.get_hits)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.get_misses)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.puts)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.deletes)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.prefix_deletes)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.incrs)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.cas_successes)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.cas_failures)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.scans)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.ttl_expired_reads)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.ttl_compacted_keys)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.direct_plan_hits)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.estimated_keys)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.sst_bytes)),
+      Value::MakeInt8(ClampUint64ToInt8(snap.memtable_bytes)),
   };
-  return {ProjectVirtualRow(full_row, projected_col_indices)};
+  rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
+  return rows;
 }
 
 }  // namespace

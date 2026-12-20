@@ -45,6 +45,7 @@
 #include "parser/parser.hpp"
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
+#include "server/kv_direct_planner.hpp"
 #include "server/partition_lifecycle_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -1402,6 +1403,32 @@ Result<QueryResult> Session::ExecuteInIdleState(
   }
 
   // ---------------------------------------------------------------------------
+  // Zero-Txn / Zero-Pipeline Post-Parse KV Direct Path (IDLE)
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::SELECT &&
+      (param_type_hints == nullptr || param_type_hints->empty())) {
+    if (auto kv_plan = TryCompileKvDirectPlan(stmt, {}); kv_plan != nullptr) {
+      if (activity_ != nullptr) {
+        if (Status cancel_st = activity_->CheckCancelled(); !cancel_st.ok()) {
+          return cancel_st;
+        }
+      }
+      const bool is_read_only =
+          (config_.default_txn_chars().access_mode == AccessMode::READ_ONLY);
+      auto kv_res = ExecuteKvDirectPlan(*kv_plan, {}, db_->kv(), is_read_only,
+                                        config_.effective().kv_sync_wal);
+      if (!kv_res.ok()) {
+        return kv_res.status();
+      }
+      QueryResult out;
+      out.columns = {kv_plan->output_column};
+      out.rows.push_back({std::move(kv_res).value()});
+      out.command_tag = "SELECT 1";
+      return out;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
   // Auto-Commit DML / `SELECT`
   // ---------------------------------------------------------------------------
   auto scope_res =
@@ -1570,6 +1597,33 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
               "transaction block"));
         }
       }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Zero-Pipeline Post-Parse KV Direct Path (`IN_TXN`)
+  // ---------------------------------------------------------------------------
+  if (stmt.kind == ast::StmtKind::SELECT &&
+      (param_type_hints == nullptr || param_type_hints->empty())) {
+    if (auto kv_plan = TryCompileKvDirectPlan(stmt, {}); kv_plan != nullptr) {
+      if (activity_ != nullptr) {
+        if (Status cancel_st = activity_->CheckCancelled(); !cancel_st.ok()) {
+          return FailInTxn(std::move(cancel_st));
+        }
+      }
+      const bool is_read_only =
+          (active_txn() != nullptr &&
+           active_txn()->access_mode() == AccessMode::READ_ONLY);
+      auto kv_res = ExecuteKvDirectPlan(*kv_plan, {}, db_->kv(), is_read_only,
+                                        config_.effective().kv_sync_wal);
+      if (!kv_res.ok()) {
+        return FailInTxn(std::move(kv_res.status()));
+      }
+      QueryResult out;
+      out.columns = {kv_plan->output_column};
+      out.rows.push_back({std::move(kv_res).value()});
+      out.command_tag = "SELECT 1";
+      return out;
     }
   }
 
