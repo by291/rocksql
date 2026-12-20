@@ -4,6 +4,9 @@
 
 #include "server/database.hpp"
 
+#include "server/kv_provider_adapter.hpp"
+#include "storage/kv_store.hpp"
+
 #include <ankerl/unordered_dense.h>
 
 #include <algorithm>
@@ -64,6 +67,15 @@ Database::Database(
       block_cache_min_bytes_(block_cache_min_bytes),
       block_cache_max_bytes_(block_cache_max_bytes),
       engine_(std::move(engine)),
+      kv_store_(std::make_unique<KvStore>(
+          engine_.get(),
+          KvStoreOptions{
+              .default_sync_wal =
+                  config_.kv_sync_wal.value_or(config_.sync_wal),
+              .max_key_bytes = config_.kv_max_key_bytes,
+              .max_value_bytes = config_.kv_max_value_bytes,
+          })),
+      kv_provider_(std::make_unique<KvProviderAdapter>(kv_store_.get())),
       memory_pool_(std::move(memory_pool)),
       spill_engine_(std::move(spill_engine)),
       txn_manager_(std::move(txn_manager)),
@@ -1129,6 +1141,13 @@ std::vector<ContinuousAggTelemetryRow> Database::GetContinuousAggStats() const {
   return continuous_agg_manager_->GetContinuousAggStats();
 }
 
+KvTelemetrySnapshot Database::SnapshotKvStats() const {
+  if (kv_store_ == nullptr) {
+    return {};
+  }
+  return kv_store_->SnapshotStats();
+}
+
 std::vector<VectorIndexTelemetryRow> Database::GetVectorIndexStats() const {
   VectorIndexManager* mgr = vector_index_manager();
   return (mgr != nullptr) ? mgr->GetTelemetryRows()
@@ -1299,6 +1318,12 @@ Result<GcStats> Database::RunVacuum() {
 void Database::SetPartitionClockForTest(PartitionClockFn fn) {
   if (partition_lifecycle_ != nullptr) {
     partition_lifecycle_->SetClockForTest(std::move(fn));
+  }
+}
+
+void Database::SetKvClockForTest(std::function<int64_t()> fn) {
+  if (engine_ != nullptr) {
+    engine_->SetKvClockForTest(std::move(fn));
   }
 }
 

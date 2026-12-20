@@ -1923,6 +1923,33 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
+  d.push_back(GucDescriptor{
+      "rocksql.kv_sync_wal",
+      GucMutability::USERSET,
+      [](const ast::SetGucStmt& stmt, bool persist_session,
+         bool apply_effective, const GucSetContext& ctx) -> Status {
+        bool val = ctx.config->reset_baseline().kv_sync_wal;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParsePgBoolGuc("rocksql.kv_sync_wal", stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        if (persist_session) {
+          ctx.config->mutable_session().kv_sync_wal = val;
+        }
+        if (apply_effective) {
+          ctx.config->mutable_effective().kv_sync_wal = val;
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        return ctx.config->effective().kv_sync_wal ? "on" : "off";
+      },
+  });
+
   // --- 7. Read-Only Internal GUCs (7) --------------------------------------
   d.push_back(GucDescriptor{
       "server_version",

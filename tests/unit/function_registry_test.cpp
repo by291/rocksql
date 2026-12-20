@@ -49,9 +49,9 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 220 built-in scalar functions must be registered with valid metadata
+  // All 237 built-in scalar functions must be registered with valid metadata
   // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 220u);
+  EXPECT_EQ(all.size(), 237u);
 
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
@@ -380,7 +380,7 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 201u);
+  EXPECT_EQ(user_facing_count, 218u);
 
   // Internal tokenizer-pinned BM25 helpers must NOT be callable directly from
   // user SQL.

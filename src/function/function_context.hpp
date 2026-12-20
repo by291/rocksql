@@ -41,6 +41,7 @@ namespace rocksql {
 class CaggRefreshProvider;
 class Catalog;
 class GraphQueryProvider;
+class KvStoreProvider;
 class OperatorMemoryPool;
 class SessionNotifyState;
 class Transaction;
@@ -109,6 +110,12 @@ struct FunctionContext {
   // powers `rocksql_refresh_continuous_aggregate(...)` without pulling
   // `server/` or `txn/txn.hpp` into `src/function/`).
   CaggRefreshProvider* cagg_refresh_provider = nullptr;
+
+  // Database-owned low-latency KV provider (non-owning; powers `rocksql_kv_*`
+  // scalar and streaming TVF built-ins without pulling `storage/` or `server/`
+  // into `src/function/`).
+  KvStoreProvider* kv_provider = nullptr;
+  std::optional<bool> kv_sync_wal;
   bool in_explicit_txn = false;
   bool is_read_only_txn = false;
   bool is_parallel_worker = false;

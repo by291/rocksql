@@ -322,6 +322,7 @@ add_library(rocksql_core STATIC
   src/function/builtins/graph.cpp
   src/function/builtins/jsonb.cpp
   src/function/builtins/jsonpath.cpp
+  src/function/builtins/kv.cpp
   src/function/builtins/sql_json.cpp
   src/function/builtins/math.cpp
   src/function/builtins/pg_catalog.cpp

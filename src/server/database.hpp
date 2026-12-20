@@ -23,6 +23,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -46,6 +47,8 @@ class ChangeStream;
 class ColumnarManager;
 class CooperativeScheduler;
 class GraphIndexManager;
+class KvStore;
+class KvStoreProvider;
 class PartitionLifecycleManager;
 class ResourceScheduler;
 class RocksEngine;
@@ -158,6 +161,10 @@ class Database final : public EngineTelemetryProvider {
   // UTC wall-clock time). Thread-safe.
   void SetPartitionClockForTest(PartitionClockFn fn);
 
+  // Installs a custom UTC Unix-microsecond clock for `KvStore` and RocksDB's
+  // `KvTtlCompactionFilter` (`nullptr` restores real `system_clock`).
+  void SetKvClockForTest(std::function<int64_t()> fn);
+
   // Executes one synchronous 3-phase partition lifecycle maintenance pass
   // (temporal lookahead pre-creation + TTL retention reclamation + Stage 2B
   // tiering slot), serialized with the background `PartitionLifecycleWorker`
@@ -186,6 +193,10 @@ class Database final : public EngineTelemetryProvider {
       uint32_t session_pid = 0);
 
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_.get(); }
+  [[nodiscard]] KvStore* kv() const noexcept { return kv_store_.get(); }
+  [[nodiscard]] KvStoreProvider* kv_provider() const noexcept {
+    return kv_provider_.get();
+  }
   [[nodiscard]] StorageAccess* storage_access() const noexcept;
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
     return txn_manager_.get();
@@ -268,6 +279,7 @@ class Database final : public EngineTelemetryProvider {
       const override;
   [[nodiscard]] std::vector<ContinuousAggTelemetryRow> GetContinuousAggStats()
       const override;
+  [[nodiscard]] KvTelemetrySnapshot SnapshotKvStats() const override;
 
   // Live runtime tiered cold-partition `S_patch` re-compaction thresholds
   // (initialized from `DbConfig`, updated dynamically on `SET rocksql.tiered_*`).
@@ -384,6 +396,8 @@ class Database final : public EngineTelemetryProvider {
   // and maintenance threads stop before any storage/txn/catalog object
   // destructs.
   std::unique_ptr<RocksEngine> engine_;
+  std::unique_ptr<KvStore> kv_store_;
+  std::unique_ptr<KvStoreProvider> kv_provider_;
   std::unique_ptr<RootMemoryPool> memory_pool_;
   std::unique_ptr<SpillEngine> spill_engine_;
   std::unique_ptr<TxnManager> txn_manager_;

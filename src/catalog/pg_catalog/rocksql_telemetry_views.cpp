@@ -1586,6 +1586,58 @@ std::vector<std::vector<Value>> MaterializeRocksqlContinuousAggregates(
   return rows;
 }
 
+// -----------------------------------------------------------------------------
+// 21. rocksql_kv_stats
+// -----------------------------------------------------------------------------
+
+const std::vector<VirtualColumnDef> kRocksqlKvStatsCols = {
+    {"gets", LogicalType{TypeId::INT8}},
+    {"get_hits", LogicalType{TypeId::INT8}},
+    {"get_misses", LogicalType{TypeId::INT8}},
+    {"puts", LogicalType{TypeId::INT8}},
+    {"deletes", LogicalType{TypeId::INT8}},
+    {"prefix_deletes", LogicalType{TypeId::INT8}},
+    {"incrs", LogicalType{TypeId::INT8}},
+    {"cas_successes", LogicalType{TypeId::INT8}},
+    {"cas_failures", LogicalType{TypeId::INT8}},
+    {"scans", LogicalType{TypeId::INT8}},
+    {"ttl_expired_reads", LogicalType{TypeId::INT8}},
+    {"ttl_compacted_keys", LogicalType{TypeId::INT8}},
+    {"direct_plan_hits", LogicalType{TypeId::INT8}},
+    {"estimated_keys", LogicalType{TypeId::INT8}},
+    {"sst_bytes", LogicalType{TypeId::INT8}},
+    {"memtable_bytes", LogicalType{TypeId::INT8}},
+};
+
+std::vector<std::vector<Value>> MaterializeRocksqlKvStats(
+    const CatalogView& catalog,
+    std::span<const uint32_t> projected_col_indices) {
+  const EngineTelemetryProvider* provider = catalog.telemetry_provider();
+  const KvTelemetrySnapshot snap =
+      (provider != nullptr) ? provider->SnapshotKvStats()
+                            : KvTelemetrySnapshot{};
+
+  std::vector<Value> full_row = {
+      Value::MakeInt8(static_cast<int64_t>(snap.gets)),
+      Value::MakeInt8(static_cast<int64_t>(snap.get_hits)),
+      Value::MakeInt8(static_cast<int64_t>(snap.get_misses)),
+      Value::MakeInt8(static_cast<int64_t>(snap.puts)),
+      Value::MakeInt8(static_cast<int64_t>(snap.deletes)),
+      Value::MakeInt8(static_cast<int64_t>(snap.prefix_deletes)),
+      Value::MakeInt8(static_cast<int64_t>(snap.incrs)),
+      Value::MakeInt8(static_cast<int64_t>(snap.cas_successes)),
+      Value::MakeInt8(static_cast<int64_t>(snap.cas_failures)),
+      Value::MakeInt8(static_cast<int64_t>(snap.scans)),
+      Value::MakeInt8(static_cast<int64_t>(snap.ttl_expired_reads)),
+      Value::MakeInt8(static_cast<int64_t>(snap.ttl_compacted_keys)),
+      Value::MakeInt8(static_cast<int64_t>(snap.direct_plan_hits)),
+      Value::MakeInt8(static_cast<int64_t>(snap.estimated_keys)),
+      Value::MakeInt8(static_cast<int64_t>(snap.sst_bytes)),
+      Value::MakeInt8(static_cast<int64_t>(snap.memtable_bytes)),
+  };
+  return {ProjectVirtualRow(full_row, projected_col_indices)};
+}
+
 }  // namespace
 
 // -----------------------------------------------------------------------------
@@ -1675,6 +1727,13 @@ void RegisterRocksqlTelemetryViews(VirtualCatalogRegistry& registry) {
       .columns = kRocksqlContinuousAggregatesCols,
       .estimate_rows = &EstimateRocksqlContinuousAggregatesRows,
       .materialize = &MaterializeRocksqlContinuousAggregates,
+  });
+
+  registry.RegisterTable(VirtualTable{
+      .name = "rocksql_kv_stats",
+      .columns = kRocksqlKvStatsCols,
+      .estimate_rows = &EstimateRocksqlSingleRow,
+      .materialize = &MaterializeRocksqlKvStats,
   });
 
   registry.RegisterTable(VirtualTable{

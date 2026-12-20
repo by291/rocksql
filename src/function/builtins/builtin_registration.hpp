@@ -35,6 +35,7 @@ void RegisterGraphBuiltins(FunctionRegistry& registry);
 void RegisterJsonbBuiltins(FunctionRegistry& registry);
 void RegisterJsonbTableBuiltins(FunctionRegistry& registry);
 void RegisterJsonPathBuiltins(FunctionRegistry& registry);
+void RegisterKvBuiltins(FunctionRegistry& registry);
 void RegisterMathBuiltins(FunctionRegistry& registry);
 void RegisterPgCatalogBuiltins(FunctionRegistry& registry);
 void RegisterSequenceBuiltins(FunctionRegistry& registry);
