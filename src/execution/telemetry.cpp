@@ -165,19 +165,21 @@ void PipelineTelemetryTable::AddColumnarStats(
     const PhysicalPlanNode* node, uint64_t row_groups_total,
     uint64_t row_groups_pruned_zonemap, uint64_t row_groups_pruned_rf,
     uint64_t mini_blocks_skipped_late_mat, uint64_t delta_rows_merged,
-    uint64_t pax_bytes_read, bool fell_back_to_row_store) {
+    uint64_t pax_bytes_read, bool fell_back_to_row_store,
+    uint64_t segments_pruned) {
   if (node == nullptr) {
     return;
   }
-  if (row_groups_total == 0 && row_groups_pruned_zonemap == 0 &&
-      row_groups_pruned_rf == 0 && mini_blocks_skipped_late_mat == 0 &&
-      delta_rows_merged == 0 && pax_bytes_read == 0 &&
-      !fell_back_to_row_store) {
+  if (segments_pruned == 0 && row_groups_total == 0 &&
+      row_groups_pruned_zonemap == 0 && row_groups_pruned_rf == 0 &&
+      mini_blocks_skipped_late_mat == 0 && delta_rows_merged == 0 &&
+      pax_bytes_read == 0 && !fell_back_to_row_store) {
     return;
   }
 
   std::lock_guard<std::mutex> lk(mu);
   const size_t idx = RegisterLocked(node);
+  records[idx].segments_pruned += segments_pruned;
   records[idx].row_groups_total += row_groups_total;
   records[idx].row_groups_pruned_zonemap += row_groups_pruned_zonemap;
   records[idx].row_groups_pruned_rf += row_groups_pruned_rf;

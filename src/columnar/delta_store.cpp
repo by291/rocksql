@@ -5,10 +5,12 @@
 #include "columnar/delta_store.hpp"
 
 #include <algorithm>
+#include <filesystem>
 #include <limits>
 #include <utility>
 
 #include "catalog/table_row_codec.hpp"
+#include "columnar/pax_clustering_sorter.hpp"
 #include "columnar/pax_segment_writer.hpp"
 #include "storage/storage_access.hpp"
 #include "storage/toast_codec.hpp"
@@ -152,10 +154,20 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
     return std::optional<PaxSegmentMeta>{std::nullopt};
   }
 
-  PaxSegmentWriter writer(table, segment_id, pax_path, writer_opts,
-                          memory_pool);
-  if (Status st = writer.Open(); !st.ok()) {
-    return st;
+  const bool do_sort =
+      writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
+
+  std::unique_ptr<PaxClusteringSorter> sorter;
+  if (do_sort) {
+    PaxClusteringSortOptions sort_opts;
+    sort_opts.order_by_col_ids = writer_opts.order_by_col_ids;
+    sort_opts.order_by_desc = writer_opts.order_by_desc;
+    sort_opts.spill_dir = std::filesystem::path(pax_path).parent_path().string();
+    sort_opts.memory_pool = memory_pool;
+    sorter = std::make_unique<PaxClusteringSorter>(table, std::move(sort_opts));
+    if (Status st = sorter->Init(); !st.ok()) {
+      return st;
+    }
   }
 
   // Pre-build `full_schema` and `all_indices` once so evolution-aware
@@ -171,9 +183,20 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
   }
 
   std::vector<std::pair<uint32_t, uint64_t>> intra_segment_deletes;
+  ankerl::unordered_dense::map<uint64_t, uint64_t> pre_sort_deletes;
   uint64_t next_global_row_id = 0;
   const uint64_t ts_low =
       (storage != nullptr) ? storage->FullHistoryTsLow() : 0u;
+
+  std::unique_ptr<PaxSegmentWriter> writer;
+  auto ensure_writer_open = [&]() -> Status {
+    if (writer != nullptr) {
+      return Status::Ok();
+    }
+    writer = std::make_unique<PaxSegmentWriter>(table, segment_id, pax_path,
+                                                writer_opts, memory_pool);
+    return writer->Open();
+  };
 
   for (const DeltaPkChain& chain : chains) {
     for (size_t i = 0; i < chain.versions.size(); ++i) {
@@ -202,31 +225,52 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
       auto decoded_res = DecodeTableRow(*table, ver.raw_row_payload,
                                         full_schema, all_indices, resolver_ptr);
       if (!decoded_res.ok()) {
-        writer.Abort();
+        if (writer != nullptr) {
+          writer->Abort();
+        }
         return decoded_res.status();
       }
 
-      if (Status st = writer.AppendRow(chain.logical_pk, ver.commit_ts,
-                                       decoded_res.value());
-          !st.ok()) {
-        writer.Abort();
-        return st;
+      if (next_global_row_id > std::numeric_limits<uint32_t>::max()) {
+        if (writer != nullptr) {
+          writer->Abort();
+        }
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "DeltaStore::FlushToPaxSegment: row_id exceeds uint32_t");
       }
 
-      // If another version (PUT or DELETE) supersedes this PUT later in the
-      // same PK chain, mark this physical row deleted at the successor's
-      // `commit_ts` so historical snapshots keep seeing this version while
-      // newer snapshots see the successor.
-      if (i + 1 < chain.versions.size()) {
-        if (next_global_row_id > std::numeric_limits<uint32_t>::max()) {
-          writer.Abort();
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "DeltaStore::FlushToPaxSegment: row_id exceeds uint32_t");
+      if (do_sort) {
+        if (i + 1 < chain.versions.size()) {
+          pre_sort_deletes.emplace(next_global_row_id,
+                                   chain.versions[i + 1].commit_ts);
         }
-        intra_segment_deletes.emplace_back(
-            static_cast<uint32_t>(next_global_row_id),
-            chain.versions[i + 1].commit_ts);
+        if (Status st = sorter->AppendRow(
+                chain.logical_pk, ver.commit_ts, decoded_res.value(),
+                PaxSortRowOrigin{0u, next_global_row_id});
+            !st.ok()) {
+          return st;
+        }
+      } else {
+        if (Status st = ensure_writer_open(); !st.ok()) {
+          return st;
+        }
+        if (Status st = writer->AppendRow(chain.logical_pk, ver.commit_ts,
+                                          decoded_res.value());
+            !st.ok()) {
+          writer->Abort();
+          return st;
+        }
+
+        // If another version (PUT or DELETE) supersedes this PUT later in the
+        // same PK chain, mark this physical row deleted at the successor's
+        // `commit_ts` so historical snapshots keep seeing this version while
+        // newer snapshots see the successor.
+        if (i + 1 < chain.versions.size()) {
+          intra_segment_deletes.emplace_back(
+              static_cast<uint32_t>(next_global_row_id),
+              chain.versions[i + 1].commit_ts);
+        }
       }
 
       ++next_global_row_id;
@@ -234,13 +278,33 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
   }
 
   if (next_global_row_id == 0) {
-    writer.Abort();
+    if (writer != nullptr) {
+      writer->Abort();
+    }
     return std::optional<PaxSegmentMeta>{std::nullopt};
   }
 
-  auto meta_res = writer.Finish();
+  if (do_sort) {
+    if (Status st = ensure_writer_open(); !st.ok()) {
+      return st;
+    }
+    Status drain_st = sorter->DrainTo(
+        writer.get(), [&](PaxSortRowOrigin origin, uint64_t new_gid) {
+          const auto it = pre_sort_deletes.find(origin.src_gid);
+          if (it != pre_sort_deletes.end()) {
+            intra_segment_deletes.emplace_back(static_cast<uint32_t>(new_gid),
+                                               it->second);
+          }
+        });
+    if (!drain_st.ok()) {
+      writer->Abort();
+      return drain_st;
+    }
+  }
+
+  auto meta_res = writer->Finish();
   if (!meta_res.ok()) {
-    writer.Abort();
+    writer->Abort();
     return meta_res.status();
   }
 

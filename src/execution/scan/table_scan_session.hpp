@@ -72,6 +72,7 @@ struct TableScanTelemetry {
   uint64_t rows_scanned = 0;
   uint64_t rows_filtered_pushed = 0;
   uint64_t rows_filtered_rf = 0;
+  uint64_t segments_pruned = 0;
   uint64_t row_groups_total = 0;
   uint64_t row_groups_pruned_zonemap = 0;
   uint64_t row_groups_pruned_rf = 0;

@@ -16,6 +16,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/table_row_codec.hpp"
+#include "columnar/pax_clustering_sorter.hpp"
 #include "columnar/pax_segment_writer.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
@@ -60,7 +61,9 @@ namespace fs = std::filesystem;
 }
 
 [[nodiscard]] PaxWriterOptions MakeWriterOptions(
-    const ColumnarReplicaSpec& spec) noexcept {
+    const ColumnarReplicaSpec& spec,
+    const std::shared_ptr<const TableCatalogEntry>& live_table =
+        nullptr) noexcept {
   PaxWriterOptions opts;
   opts.row_group_target_rows = spec.row_group_target_rows > 0
                                    ? spec.row_group_target_rows
@@ -69,7 +72,100 @@ namespace fs = std::filesystem;
   opts.compression = spec.compression;
   opts.fsync_on_finish = true;
   opts.atomic_rename = true;
+
+  const ColumnarReplicaSpec& active_spec =
+      (live_table != nullptr && live_table->columnar_replica.has_value())
+          ? *live_table->columnar_replica
+          : spec;
+  if (!active_spec.order_by_col_ids.empty() &&
+      active_spec.order_by_col_ids.size() == active_spec.order_by_desc.size()) {
+    opts.order_by_col_ids = active_spec.order_by_col_ids;
+    opts.order_by_desc = active_spec.order_by_desc;
+    opts.is_sorted = true;
+  }
   return opts;
+}
+
+// Returns true iff any segment in `segments` does not match the live
+// `columnar_order_by` specification (unsorted or sorted by a stale key).
+[[nodiscard]] bool HasStaleOrderBySegment(
+    const std::vector<std::shared_ptr<LiveSegment>>& segments,
+    const std::vector<uint32_t>& order_by_col_ids,
+    const std::vector<bool>& order_by_desc) noexcept {
+  if (order_by_col_ids.empty() ||
+      order_by_col_ids.size() != order_by_desc.size()) {
+    return false;
+  }
+  for (const std::shared_ptr<LiveSegment>& seg : segments) {
+    if (seg == nullptr || seg->reader == nullptr) {
+      continue;
+    }
+    const PaxSegmentFooter& f = seg->reader->Footer();
+    if (!f.is_sorted || f.order_by_col_ids != order_by_col_ids ||
+        f.order_by_desc != order_by_desc) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Formats an identifier for telemetry `order_by` display, quoting if it
+// contains uppercase letters, whitespace, quotes, or punctuation.
+[[nodiscard]] std::string FormatOrderByIdent(std::string_view name) {
+  bool needs_quote = name.empty();
+  for (size_t i = 0; !needs_quote && i < name.size(); ++i) {
+    const unsigned char c = static_cast<unsigned char>(name[i]);
+    const bool ok_first = (c >= 'a' && c <= 'z') || c == '_';
+    const bool ok_rest = ok_first || (c >= '0' && c <= '9');
+    if ((i == 0 && !ok_first) || (i > 0 && !ok_rest)) {
+      needs_quote = true;
+    }
+  }
+  if (!needs_quote) {
+    return std::string(name);
+  }
+  std::string out;
+  out.reserve(name.size() + 2u);
+  out.push_back('"');
+  for (char c : name) {
+    if (c == '"') {
+      out.push_back('"');
+    }
+    out.push_back(c);
+  }
+  out.push_back('"');
+  return out;
+}
+
+[[nodiscard]] std::string FormatColumnarOrderBy(
+    const ColumnarReplicaSpec& spec,
+    const std::shared_ptr<const TableCatalogEntry>& table) {
+  if (spec.order_by_col_ids.empty() ||
+      spec.order_by_col_ids.size() != spec.order_by_desc.size()) {
+    return {};
+  }
+
+  std::string out;
+  for (size_t i = 0; i < spec.order_by_col_ids.size(); ++i) {
+    if (i > 0) {
+      out += ", ";
+    }
+    const uint32_t cid = spec.order_by_col_ids[i];
+    std::string col_name = "col#" + std::to_string(cid);
+    if (table != nullptr) {
+      for (const ColumnDef& col : table->columns) {
+        if (col.col_id == cid) {
+          col_name = FormatOrderByIdent(col.name);
+          break;
+        }
+      }
+    }
+    out += col_name;
+    if (spec.order_by_desc[i]) {
+      out += " DESC";
+    }
+  }
+  return out;
 }
 
 [[nodiscard]] Status CheckStopFlag(const std::atomic<bool>* stop_flag) {
@@ -466,11 +562,20 @@ Status ColumnarReplica::RebuildFromStorage(
 // =============================================================================
 
 bool ColumnarReplica::IsCompactionEligible(
-    uint64_t safe_gc_ts, uint32_t min_segments,
-    double delete_ratio_threshold) const {
+    uint64_t safe_gc_ts, uint32_t min_segments, double delete_ratio_threshold,
+    const ColumnarReplicaSpec* live_spec) const {
   const std::shared_ptr<const ReplicaSnapshot> snap = PinSnapshot();
   if (snap == nullptr || snap->segments.empty()) {
     return false;
+  }
+
+  // Re-cluster automatically whenever any active segment is unsorted or sorted
+  // by a stale `columnar_order_by` specification after online `ALTER TABLE`.
+  const ColumnarReplicaSpec& active_spec =
+      (live_spec != nullptr) ? *live_spec : snap->spec;
+  if (HasStaleOrderBySegment(snap->segments, active_spec.order_by_col_ids,
+                             active_spec.order_by_desc)) {
+    return true;
   }
 
   if (min_segments > 0 && snap->segments.size() >= min_segments) {
@@ -520,6 +625,9 @@ Status ColumnarReplica::Compact(
   uint64_t base_structural_epoch = 0;
   uint64_t new_seg_id = 0;
   const uint16_t base_schema_version = table->schema_version;
+  const PaxWriterOptions writer_opts = MakeWriterOptions(spec_, table);
+  const bool do_sort =
+      writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
   {
     std::lock_guard<std::mutex> lock(mutate_mu_);
@@ -537,7 +645,10 @@ Status ColumnarReplica::Compact(
     }
 
     if (!force) {
-      bool eligible = (min_segments > 0 && cur_segs.size() >= min_segments);
+      bool eligible =
+          (min_segments > 0 && cur_segs.size() >= min_segments) ||
+          HasStaleOrderBySegment(cur_segs, writer_opts.order_by_col_ids,
+                                 writer_opts.order_by_desc);
       if (!eligible) {
         uint64_t total_rows = 0;
         uint64_t reclaimable_deleted = 0;
@@ -596,10 +707,26 @@ Status ColumnarReplica::Compact(
   const std::string new_del_path =
       (fs::path(replica_dir_) / new_del_filename).string();
 
-  PaxSegmentWriter writer(table, new_seg_id, new_pax_path,
-                          MakeWriterOptions(spec_), memory_pool_);
+  PaxSegmentWriter writer(table, new_seg_id, new_pax_path, writer_opts,
+                          memory_pool_);
   if (Status st = writer.Open(); !st.ok()) {
     return st;
+  }
+
+  std::unique_ptr<PaxClusteringSorter> sorter;
+  if (do_sort) {
+    PaxClusteringSortOptions sort_opts;
+    sort_opts.order_by_col_ids = writer_opts.order_by_col_ids;
+    sort_opts.order_by_desc = writer_opts.order_by_desc;
+    sort_opts.spill_dir = replica_dir_;
+    sort_opts.memory_pool = memory_pool_;
+    sort_opts.scheduler = scheduler;
+    sort_opts.stop_flag = stop_flag;
+    sorter = std::make_unique<PaxClusteringSorter>(table, std::move(sort_opts));
+    if (Status st = sorter->Init(); !st.ok()) {
+      writer.Abort();
+      return st;
+    }
   }
 
   auto new_del_map = std::make_shared<SegmentDeleteMap>(memory_pool_);
@@ -610,6 +737,10 @@ Status ColumnarReplica::Compact(
   // is carried over with exact `delete_ts` into `new_del_map` in Phase 3!
   std::vector<ankerl::unordered_dense::map<uint32_t, uint32_t>> old_to_new(
       base_segments.size());
+  // For sorted compaction: holds historical post-`safe_gc_ts` delete timestamps
+  // indexed by `(s, old_gid)` until `sorter->DrainTo` assigns final `new_gid`s.
+  std::vector<ankerl::unordered_dense::map<uint32_t, uint64_t>>
+      surviving_del_ts(do_sort ? base_segments.size() : 0u);
 
   DataChunk mb_chunk;
   mb_chunk.Initialize(col_types, kMiniBlockRows);
@@ -618,6 +749,7 @@ Status ColumnarReplica::Compact(
   SelectionVector keep_sel;
   std::vector<std::string_view> kept_pks;
   std::vector<uint64_t> kept_commit_ts;
+  std::vector<PaxSortRowOrigin> kept_origins;
 
   for (size_t s = 0; s < base_segments.size(); ++s) {
     const std::shared_ptr<LiveSegment>& seg = base_segments[s];
@@ -659,6 +791,10 @@ Status ColumnarReplica::Compact(
         keep_sel.indices.reserve(mb_rows);
         kept_commit_ts.clear();
         kept_commit_ts.reserve(mb_rows);
+        if (do_sort) {
+          kept_origins.clear();
+          kept_origins.reserve(mb_rows);
+        }
 
         for (uint32_t r = 0; r < mb_rows; ++r) {
           const uint32_t old_gid =
@@ -682,12 +818,21 @@ Status ColumnarReplica::Compact(
                 "ColumnarReplica::Compact: compacted row_id exceeds u32");
           }
 
-          const uint32_t new_rid = static_cast<uint32_t>(next_new_row_id++);
           keep_sel.indices.push_back(r);
           kept_commit_ts.push_back(commit_ts_buf[r]);
-          old_to_new[s].emplace(old_gid, new_rid);
-          if (del_ts.has_value()) {
-            new_del_map->MarkRowDeleted(new_rid, *del_ts);
+          if (do_sort) {
+            ++next_new_row_id;
+            kept_origins.push_back(
+                PaxSortRowOrigin{static_cast<uint32_t>(s), old_gid});
+            if (del_ts.has_value()) {
+              surviving_del_ts[s].emplace(old_gid, *del_ts);
+            }
+          } else {
+            const uint32_t new_rid = static_cast<uint32_t>(next_new_row_id++);
+            old_to_new[s].emplace(old_gid, new_rid);
+            if (del_ts.has_value()) {
+              new_del_map->MarkRowDeleted(new_rid, *del_ts);
+            }
           }
         }
 
@@ -725,12 +870,39 @@ Status ColumnarReplica::Compact(
         }
         mb_chunk.SetCardinality(keep_count);
 
-        if (Status st = writer.AppendBatch(mb_chunk, kept_pks, kept_commit_ts);
-            !st.ok()) {
-          writer.Abort();
-          return st;
+        if (do_sort) {
+          if (Status st = sorter->AppendBatch(mb_chunk, kept_pks,
+                                              kept_commit_ts, kept_origins);
+              !st.ok()) {
+            writer.Abort();
+            return st;
+          }
+        } else {
+          if (Status st =
+                  writer.AppendBatch(mb_chunk, kept_pks, kept_commit_ts);
+              !st.ok()) {
+            writer.Abort();
+            return st;
+          }
         }
       }
+    }
+  }
+
+  if (do_sort && sorter->total_rows() > 0) {
+    Status drain_st = sorter->DrainTo(
+        &writer, [&](PaxSortRowOrigin origin, uint64_t new_gid) {
+          const uint32_t new_rid = static_cast<uint32_t>(new_gid);
+          const uint32_t old_gid = static_cast<uint32_t>(origin.src_gid);
+          old_to_new[origin.src_seg_idx].emplace(old_gid, new_rid);
+          const auto del_it = surviving_del_ts[origin.src_seg_idx].find(old_gid);
+          if (del_it != surviving_del_ts[origin.src_seg_idx].end()) {
+            new_del_map->MarkRowDeleted(new_rid, del_it->second);
+          }
+        });
+    if (!drain_st.ok()) {
+      writer.Abort();
+      return drain_st;
     }
   }
 
@@ -802,19 +974,24 @@ Status ColumnarReplica::Compact(
     return Status::Ok();
   }
 
-  // Verify the table's schema did not evolve (`ADD/DROP COLUMN`) and replica
-  // identity did not change while Phase 2 ran outside `mutate_mu_`.
+  // Verify the table's schema did not evolve (`ADD/DROP COLUMN`), replica
+  // identity did not change, and live `columnar_order_by` did not change while
+  // Phase 2 ran outside `mutate_mu_`.
   if (fetch_latest_table) {
     const std::shared_ptr<const TableCatalogEntry> latest_table =
         fetch_latest_table();
     if (latest_table == nullptr || !latest_table->HasReadyColumnarReplica() ||
         latest_table->columnar_replica->replica_id != replica_id_ ||
-        latest_table->schema_version != base_schema_version) {
+        latest_table->schema_version != base_schema_version ||
+        latest_table->columnar_replica->order_by_col_ids !=
+            writer_opts.order_by_col_ids ||
+        latest_table->columnar_replica->order_by_desc !=
+            writer_opts.order_by_desc) {
       abort_compacted();
       lock.unlock();
       RSQL_LOG(COLUMNAR, DEBUG, "columnar_compaction_aborted",
                KV("table_id", table_id_), KV("replica_id", replica_id_),
-               KV("reason", "schema_changed"));
+               KV("reason", "schema_or_order_by_changed"));
       return Status::Ok();
     }
   }
@@ -954,6 +1131,11 @@ ColumnarReplicaTelemetryRow ColumnarReplica::BuildTelemetryRow(
   row.lag_ts =
       (current_db_ts > row.visible_ts) ? (current_db_ts - row.visible_ts) : 0u;
   row.compaction_count = compaction_count_.load(std::memory_order_acquire);
+  const ColumnarReplicaSpec& live_spec =
+      (latest_table != nullptr && latest_table->columnar_replica.has_value())
+          ? *latest_table->columnar_replica
+          : spec_;
+  row.order_by = FormatColumnarOrderBy(live_spec, latest_table);
 
   if (snap != nullptr) {
     row.segment_count = snap->segments.size();
@@ -963,6 +1145,9 @@ ColumnarReplicaTelemetryRow ColumnarReplica::BuildTelemetryRow(
       }
       if (seg->reader != nullptr) {
         row.row_group_count += seg->reader->RowGroupCount();
+        if (seg->reader->Footer().is_sorted) {
+          ++row.sorted_segments;
+        }
       }
       const uint64_t del_rows = (seg->delete_map != nullptr)
                                     ? seg->delete_map->DeletedRowCount()
@@ -1038,6 +1223,25 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
     all_indices.push_back(static_cast<uint32_t>(i));
   }
 
+  const PaxWriterOptions writer_opts = MakeWriterOptions(spec, table);
+  const bool do_sort =
+      writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
+
+  std::unique_ptr<PaxClusteringSorter> sorter;
+  if (do_sort) {
+    PaxClusteringSortOptions sort_opts;
+    sort_opts.order_by_col_ids = writer_opts.order_by_col_ids;
+    sort_opts.order_by_desc = writer_opts.order_by_desc;
+    sort_opts.spill_dir = replica_dir;
+    sort_opts.memory_pool = memory_pool;
+    sort_opts.scheduler = scheduler;
+    sort_opts.stop_flag = stop_flag;
+    sorter = std::make_unique<PaxClusteringSorter>(table, std::move(sort_opts));
+    if (Status st = sorter->Init(); !st.ok()) {
+      return st;
+    }
+  }
+
   std::vector<std::shared_ptr<LiveSegment>> segments;
   std::unique_ptr<PaxSegmentWriter> writer;
   uint64_t cur_seg_id = 0;
@@ -1085,23 +1289,30 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
       return dec_res.status();
     }
 
-    if (writer == nullptr) {
-      cur_seg_id = (*next_segment_id_io)++;
-      cur_pax_filename = FormatPaxFilename(cur_seg_id);
-      cur_pax_path = (fs::path(replica_dir) / cur_pax_filename).string();
-      writer = std::make_unique<PaxSegmentWriter>(
-          table, cur_seg_id, cur_pax_path, MakeWriterOptions(spec),
-          memory_pool);
-      if (Status open_st = writer->Open(); !open_st.ok()) {
-        return open_st;
+    if (do_sort) {
+      if (Status app_st =
+              sorter->AppendRow(pk_bytes, iter->Timestamp(), dec_res.value());
+          !app_st.ok()) {
+        return app_st;
       }
-    }
+    } else {
+      if (writer == nullptr) {
+        cur_seg_id = (*next_segment_id_io)++;
+        cur_pax_filename = FormatPaxFilename(cur_seg_id);
+        cur_pax_path = (fs::path(replica_dir) / cur_pax_filename).string();
+        writer = std::make_unique<PaxSegmentWriter>(
+            table, cur_seg_id, cur_pax_path, writer_opts, memory_pool);
+        if (Status open_st = writer->Open(); !open_st.ok()) {
+          return open_st;
+        }
+      }
 
-    if (Status app_st =
-            writer->AppendRow(pk_bytes, iter->Timestamp(), dec_res.value());
-        !app_st.ok()) {
-      writer->Abort();
-      return app_st;
+      if (Status app_st =
+              writer->AppendRow(pk_bytes, iter->Timestamp(), dec_res.value());
+          !app_st.ok()) {
+        writer->Abort();
+        return app_st;
+      }
     }
   }
 
@@ -1110,6 +1321,21 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
       writer->Abort();
     }
     return iter_st;
+  }
+
+  if (do_sort && sorter->total_rows() > 0) {
+    cur_seg_id = (*next_segment_id_io)++;
+    cur_pax_filename = FormatPaxFilename(cur_seg_id);
+    cur_pax_path = (fs::path(replica_dir) / cur_pax_filename).string();
+    writer = std::make_unique<PaxSegmentWriter>(table, cur_seg_id, cur_pax_path,
+                                                writer_opts, memory_pool);
+    if (Status open_st = writer->Open(); !open_st.ok()) {
+      return open_st;
+    }
+    if (Status drain_st = sorter->DrainTo(writer.get()); !drain_st.ok()) {
+      writer->Abort();
+      return drain_st;
+    }
   }
 
   if (writer != nullptr && writer->total_rows_written() > 0) {
@@ -1289,8 +1515,8 @@ Status ColumnarReplica::FlushDeltaLocked(
     auto new_del_map = std::make_shared<SegmentDeleteMap>(memory_pool_);
 
     auto flush_res = delta->FlushToPaxSegment(
-        table, new_seg_id, pax_path, MakeWriterOptions(spec_), memory_pool_,
-        new_del_map.get(), storage);
+        table, new_seg_id, pax_path, MakeWriterOptions(spec_, table),
+        memory_pool_, new_del_map.get(), storage);
     if (!flush_res.ok()) {
       return flush_res.status();
     }

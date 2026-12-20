@@ -16,6 +16,7 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "catalog/pax_segment_ledger.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/session_activity.hpp"
 #include "runtime/cooperative_scheduler.hpp"
@@ -23,6 +24,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "storage/toast_codec.hpp"
+#include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -158,6 +160,13 @@ void ColumnarManager::Stop() noexcept {
   for (const std::shared_ptr<ColumnarReplica>& rep : old_replicas) {
     rep->StopAndDetach();
   }
+
+  // Release cached authoritative ledger readers so file descriptors and
+  // `COLUMNAR_CACHE` accounting return cleanly to `0` before pool teardown.
+  {
+    std::unique_lock<std::shared_mutex> lock(ledger_readers_mu_);
+    ledger_readers_.clear();
+  }
 }
 
 // =============================================================================
@@ -170,20 +179,127 @@ Status ColumnarManager::RecoverOnOpen() {
                          "ColumnarManager::RecoverOnOpen: missing dependency");
   }
 
+  // ---------------------------------------------------------------------------
+  // Step A: Reclaim all pre-crash retired authoritative ledger segments.
+  // At startup zero historical MVCC snapshots exist, so every entry with
+  // `retired_commit_ts > 0` can be deleted from `cf_sys` and unlinked safely.
+  // ---------------------------------------------------------------------------
+  PaxSegmentLedger* ledger = catalog_->pax_segment_ledger();
+  if (ledger != nullptr) {
+    auto unlink_cb = [this](uint64_t artifact_id, uint64_t segment_id,
+                            std::string_view pax_filename) {
+      EvictLedgerReader(artifact_id, segment_id);
+      const std::string dir = ReplicaDirPath(artifact_id);
+      if (dir.empty() || pax_filename.empty()) {
+        return;
+      }
+      std::error_code ec;
+      fs::remove(fs::path(dir) / std::string(pax_filename), ec);
+    };
+    auto reclaim_res = ledger->ReclaimRetiredSegments(
+        /*safe_gc_ts=*/0, unlink_cb, /*reclaim_all_retired=*/true);
+    if (!reclaim_res.ok()) {
+      return reclaim_res.status();
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Step B: Collect all live replica IDs AND live authoritative ledger
+  // artifact IDs (`table->pax_ledger_artifact_id != 0` UNION remaining ledger
+  // entries) so Step D's unowned directory sweep never deletes a ledger dir.
+  // ---------------------------------------------------------------------------
   const std::vector<std::shared_ptr<const TableCatalogEntry>> tables =
       catalog_->ListTables();
 
   std::unordered_set<uint64_t> owned_replica_ids;
+  std::unordered_set<uint64_t> live_ledger_artifact_ids;
   std::vector<std::shared_ptr<const TableCatalogEntry>> ready_tables;
   for (const auto& table : tables) {
-    if (table != nullptr && table->HasReadyColumnarReplica()) {
+    if (table == nullptr) {
+      continue;
+    }
+    if (table->HasReadyColumnarReplica()) {
       owned_replica_ids.insert(table->columnar_replica->replica_id);
       ready_tables.push_back(table);
     }
+    if (table->pax_ledger_artifact_id != 0) {
+      live_ledger_artifact_ids.insert(table->pax_ledger_artifact_id);
+    }
+  }
+  if (ledger != nullptr) {
+    for (uint64_t aid : ledger->GetAllArtifactIds()) {
+      if (aid != 0) {
+        live_ledger_artifact_ids.insert(aid);
+      }
+    }
   }
 
-  // Step 1: Clean up stray `.tmp*` files and unowned `r_<id>` directories in
-  // `<data_dir>/columnar/` (left behind by interrupted backfills or drops).
+  // ---------------------------------------------------------------------------
+  // Step C: Fail-closed verification of all active authoritative ledger
+  // segments + orphan `.pax` / `.tmp*` sweep inside each ledger artifact dir.
+  // ---------------------------------------------------------------------------
+  if (ledger != nullptr) {
+    for (uint64_t artifact_id : live_ledger_artifact_ids) {
+      const std::vector<PaxLedgerEntry> entries =
+          ledger->GetAllEntries(artifact_id);
+      std::unordered_set<std::string> expected_filenames;
+      expected_filenames.reserve(entries.size());
+
+      for (const PaxLedgerEntry& entry : entries) {
+        if (entry.retired_commit_ts != 0) {
+          continue;
+        }
+        expected_filenames.insert(entry.pax_filename);
+        auto reader_res = OpenOrGetLedgerReader(
+            entry.artifact_id, entry.segment_id, entry.pax_filename);
+        if (!reader_res.ok()) {
+          RSQL_LOG(COLUMNAR, ERROR, "columnar_ledger_recovery_corrupt_segment",
+                   KV("artifact_id", entry.artifact_id),
+                   KV("segment_id", entry.segment_id),
+                   KV("filename", entry.pax_filename),
+                   KV("msg", reader_res.status().message()));
+          return Status::Errorf(
+              SqlState::DATA_CORRUPTED,
+              "missing or corrupt authoritative PAX segment {} (artifact_id={}, "
+              "segment_id={}): {}",
+              entry.pax_filename, entry.artifact_id, entry.segment_id,
+              reader_res.status().message());
+        }
+      }
+
+      // Sweep orphan `.pax` and `.tmp*` files left by pre-WAL `SIGKILL` or
+      // aborted transactions inside `<data_dir>/columnar/r_<artifact_id>/`.
+      const std::string dir_str = ReplicaDirPath(artifact_id);
+      if (!dir_str.empty()) {
+        std::error_code ec;
+        const fs::path dir_path(dir_str);
+        if (fs::exists(dir_path, ec) && fs::is_directory(dir_path, ec)) {
+          for (const auto& file_entry : fs::directory_iterator(dir_path, ec)) {
+            if (ec) {
+              break;
+            }
+            if (!file_entry.is_regular_file(ec)) {
+              continue;
+            }
+            const std::string name = file_entry.path().filename().string();
+            const bool is_pax =
+                (name.size() >= 4 &&
+                 name.compare(name.size() - 4, 4, ".pax") == 0);
+            if (IsTempArtifactName(name) ||
+                (is_pax && !expected_filenames.contains(name))) {
+              fs::remove(file_entry.path(), ec);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Step D: Clean up stray `.tmp*` files and unowned `r_<id>` directories in
+  // `<data_dir>/columnar/` (preserving BOTH `owned_replica_ids` AND
+  // `live_ledger_artifact_ids`), then recover all `READY` replicas.
+  // ---------------------------------------------------------------------------
   const std::string root_str = ColumnarRootDir();
   if (!root_str.empty()) {
     const fs::path root_path(root_str);
@@ -202,7 +318,11 @@ Status ColumnarManager::RecoverOnOpen() {
         }
         if (entry.is_directory(ec)) {
           const std::optional<uint64_t> dir_rid = ParseReplicaDirId(name);
-          if (!dir_rid.has_value() || !owned_replica_ids.contains(*dir_rid)) {
+          const bool is_live =
+              dir_rid.has_value() &&
+              (owned_replica_ids.contains(*dir_rid) ||
+               live_ledger_artifact_ids.contains(*dir_rid));
+          if (!is_live) {
             fs::remove_all(entry.path(), ec);
           } else {
             CleanupTempFilesInDir(entry.path());
@@ -990,9 +1110,22 @@ bool ColumnarManager::HasCompactionEligibleReplicas(uint64_t safe_gc_ts) const {
   const std::vector<std::shared_ptr<ColumnarReplica>> replicas =
       SnapshotAllReplicas();
   for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
-    if (rep != nullptr &&
-        rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
-                                  config_.compaction_delete_ratio_threshold)) {
+    if (rep == nullptr) {
+      continue;
+    }
+    const ColumnarReplicaSpec* live_spec = nullptr;
+    std::shared_ptr<const TableCatalogEntry> tbl;
+    if (catalog_ != nullptr) {
+      auto tbl_res = catalog_->GetTableById(rep->table_id());
+      if (tbl_res.ok() && tbl_res.value() != nullptr &&
+          tbl_res.value()->columnar_replica.has_value()) {
+        tbl = std::move(tbl_res).value();
+        live_spec = &(*tbl->columnar_replica);
+      }
+    }
+    if (rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
+                                  config_.compaction_delete_ratio_threshold,
+                                  live_spec)) {
       return true;
     }
   }
@@ -1021,9 +1154,7 @@ Status ColumnarManager::CompactEligible(uint64_t safe_gc_ts,
     if (sync_driver_.IsStopped()) {
       break;
     }
-    if (rep == nullptr ||
-        !rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
-                                   config_.compaction_delete_ratio_threshold)) {
+    if (rep == nullptr) {
       continue;
     }
 
@@ -1036,6 +1167,12 @@ Status ColumnarManager::CompactEligible(uint64_t safe_gc_ts,
     }
     if (table == nullptr || !table->HasReadyColumnarReplica() ||
         table->columnar_replica->replica_id != rep->replica_id()) {
+      continue;
+    }
+
+    if (!rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
+                                   config_.compaction_delete_ratio_threshold,
+                                   &(*table->columnar_replica))) {
       continue;
     }
 
@@ -1099,6 +1236,181 @@ Status ColumnarManager::CompactReplica(
 }
 
 // =============================================================================
+// Authoritative PAX Segment Ledger Reader Cache
+// =============================================================================
+
+Result<std::shared_ptr<PaxSegmentReader>>
+ColumnarManager::OpenOrGetLedgerReader(uint64_t artifact_id,
+                                       uint64_t segment_id,
+                                       std::string_view pax_filename) {
+  const LedgerReaderKey key{artifact_id, segment_id};
+
+  // Fast path: cache hit under shared lock.
+  {
+    std::shared_lock<std::shared_mutex> lock(ledger_readers_mu_);
+    const auto it = ledger_readers_.find(key);
+    if (it != ledger_readers_.end() && it->second != nullptr) {
+      return it->second;
+    }
+  }
+
+  const std::string dir = ReplicaDirPath(artifact_id);
+  if (dir.empty() || pax_filename.empty()) {
+    return Status::Errorf(
+        SqlState::DATA_CORRUPTED,
+        "ColumnarManager: empty path for ledger segment (artifact_id={}, "
+        "segment_id={})",
+        artifact_id, segment_id);
+  }
+  const std::string full_path =
+      (fs::path(dir) / std::string(pax_filename)).string();
+
+  // Open and validate file magic/trailer/XXH3 strictly OUTSIDE
+  // `ledger_readers_mu_` so disk I/O never blocks concurrent cache hits.
+  auto opened_res = PaxSegmentReader::Open(full_path, memory_pool_);
+  if (!opened_res.ok()) {
+    return Status::Errorf(
+        SqlState::DATA_CORRUPTED,
+        "ColumnarManager: failed to open authoritative PAX segment {}: {}",
+        full_path, opened_res.status().message());
+  }
+  std::shared_ptr<PaxSegmentReader> reader(std::move(opened_res).value());
+
+  std::unique_lock<std::shared_mutex> lock(ledger_readers_mu_);
+  auto [it, inserted] = ledger_readers_.try_emplace(key, std::move(reader));
+  return it->second;
+}
+
+Result<std::vector<PinnedLedgerSegment>> ColumnarManager::PinLedgerSegments(
+    uint64_t artifact_id, uint64_t read_ts, const Transaction* txn,
+    std::span<const PushedColumnPredicate> pushed_predicates,
+    std::span<const PushedRuntimeFilter> pushed_rfs,
+    uint64_t* segments_pruned_out) {
+  if (catalog_ == nullptr || catalog_->pax_segment_ledger() == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarManager::PinLedgerSegments: PaxSegmentLedger unavailable");
+  }
+
+  // Collect same-transaction RYOW `REGISTER_SEGMENT` and `RETIRE_SEGMENT` ops
+  // across both `pax_write_buffer()` (committed statements only, preserving
+  // Halloween safety) and `ddl_journal().pax_segment_ops()`.
+  ankerl::unordered_dense::set<uint64_t> ryow_retired_ids;
+  std::vector<const StagedPaxSegmentOp*> ryow_registered_ops;
+  if (txn != nullptr) {
+    auto collect_ops = [&](std::span<const StagedPaxSegmentOp> ops) {
+      for (const StagedPaxSegmentOp& op : ops) {
+        if (op.artifact_id != artifact_id) {
+          continue;
+        }
+        if (op.op == PaxLedgerOpKind::RETIRE_SEGMENT) {
+          ryow_retired_ids.insert(op.segment_id);
+        } else if (op.op == PaxLedgerOpKind::REGISTER_SEGMENT) {
+          ryow_registered_ops.push_back(&op);
+        }
+      }
+    };
+    collect_ops(txn->pax_write_buffer().CommittedOps());
+    collect_ops(txn->ddl_journal().pax_segment_ops());
+  }
+
+  const std::vector<PaxLedgerEntry> committed_entries =
+      catalog_->pax_segment_ledger()->GetActiveSegments(artifact_id, read_ts);
+
+  std::vector<PinnedLedgerSegment> pinned;
+  pinned.reserve(committed_entries.size() + ryow_registered_ops.size());
+
+  // 1. Committed visible segments (pre-open pruned via `PaxLedgerEntry`
+  //    bounds before opening `.pax` readers on disk).
+  for (const PaxLedgerEntry& entry : committed_entries) {
+    if (ryow_retired_ids.contains(entry.segment_id)) {
+      continue;
+    }
+
+    if (PaxSegmentReader::CanPruneSortedSegmentByLedgerBounds(
+            entry, pushed_predicates, pushed_rfs) !=
+        ZoneMapPruneResult::KEEP) {
+      if (segments_pruned_out != nullptr) {
+        ++(*segments_pruned_out);
+      }
+      continue;
+    }
+
+    auto reader_res = OpenOrGetLedgerReader(entry.artifact_id, entry.segment_id,
+                                            entry.pax_filename);
+    if (!reader_res.ok()) {
+      return reader_res.status();
+    }
+    pinned.push_back(PinnedLedgerSegment{
+        .entry = entry,
+        .reader = std::move(reader_res).value(),
+        .is_uncommitted_ryow = false,
+    });
+  }
+
+  // 2. Uncommitted same-transaction RYOW segments (opened uncached directly on
+  //    `staging_file_path` so uncommitted files never pollute `ledger_readers_`).
+  for (const StagedPaxSegmentOp* op : ryow_registered_ops) {
+    if (ryow_retired_ids.contains(op->segment_id)) {
+      continue;
+    }
+
+    PaxLedgerEntry ryow_entry;
+    ryow_entry.artifact_id = op->artifact_id;
+    ryow_entry.segment_id = op->segment_id;
+    ryow_entry.table_id = op->table_id;
+    ryow_entry.storage_id = op->storage_id;
+    ryow_entry.pax_filename = op->pax_filename;
+    ryow_entry.row_count = op->row_count;
+    ryow_entry.file_size_bytes = op->file_size_bytes;
+    ryow_entry.created_commit_ts = read_ts;
+    ryow_entry.retired_commit_ts = 0;
+    ryow_entry.is_sorted = op->is_sorted;
+    ryow_entry.uses_ledger_commit_ts = op->uses_ledger_commit_ts;
+    ryow_entry.order_by_col_id = op->order_by_col_id;
+    ryow_entry.min_order_key = op->min_order_key;
+    ryow_entry.max_order_key = op->max_order_key;
+    ryow_entry.schema_version = op->schema_version;
+
+    if (PaxSegmentReader::CanPruneSortedSegmentByLedgerBounds(
+            ryow_entry, pushed_predicates, pushed_rfs) !=
+        ZoneMapPruneResult::KEEP) {
+      if (segments_pruned_out != nullptr) {
+        ++(*segments_pruned_out);
+      }
+      continue;
+    }
+
+    std::string path = op->staging_file_path;
+    if (path.empty()) {
+      path = (fs::path(ReplicaDirPath(op->artifact_id)) / op->pax_filename)
+                 .string();
+    }
+    auto reader_res = PaxSegmentReader::Open(path, memory_pool_);
+    if (!reader_res.ok()) {
+      return Status::Errorf(
+          SqlState::DATA_CORRUPTED,
+          "ColumnarManager: failed to open RYOW PAX segment {}: {}", path,
+          reader_res.status().message());
+    }
+    pinned.push_back(PinnedLedgerSegment{
+        .entry = std::move(ryow_entry),
+        .reader = std::shared_ptr<PaxSegmentReader>(
+            std::move(reader_res).value()),
+        .is_uncommitted_ryow = true,
+    });
+  }
+
+  return pinned;
+}
+
+void ColumnarManager::EvictLedgerReader(uint64_t artifact_id,
+                                        uint64_t segment_id) noexcept {
+  std::unique_lock<std::shared_mutex> lock(ledger_readers_mu_);
+  ledger_readers_.erase(LedgerReaderKey{artifact_id, segment_id});
+}
+
+// =============================================================================
 // Watermarks & Telemetry
 // =============================================================================
 
@@ -1135,7 +1447,14 @@ std::vector<ColumnarReplicaTelemetryRow> ColumnarManager::GetTelemetryRows()
         latest_table = tbl_res.value();
       }
     }
-    rows.push_back(rep->BuildTelemetryRow(current_ts, latest_table));
+    ColumnarReplicaTelemetryRow row =
+        rep->BuildTelemetryRow(current_ts, latest_table);
+    if (latest_table != nullptr && latest_table->pax_ledger_artifact_id != 0 &&
+        catalog_ != nullptr && catalog_->pax_segment_ledger() != nullptr) {
+      row.ledger_segments = catalog_->pax_segment_ledger()->ActiveSegmentCount(
+          latest_table->pax_ledger_artifact_id);
+    }
+    rows.push_back(std::move(row));
   }
 
   std::sort(rows.begin(), rows.end(),

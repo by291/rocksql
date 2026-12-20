@@ -275,8 +275,8 @@ Status PaxClusteringSorter::Init() {
   }
 
   if (!options_.spill_dir.empty()) {
-    spill_file_.Configure(options_.spill_dir, "pax_sort", options_.spill_engine,
-                          nullptr);
+    spill_file_.Configure(options_.spill_dir, ".tmp_pax_sort",
+                          options_.spill_engine, nullptr);
   }
 
   initialized_ = true;

@@ -75,6 +75,7 @@ struct OperatorTelemetry {
   uint64_t toast_bytes_read = 0;    // Stored cf_blob payload bytes read
 
   // Native PAX columnar scan telemetry (`EXPLAIN (ANALYZE, BUFFERS)`).
+  uint64_t segments_pruned = 0;
   uint64_t row_groups_total = 0;
   uint64_t row_groups_pruned_zonemap = 0;
   uint64_t row_groups_pruned_rf = 0;

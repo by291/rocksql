@@ -14,6 +14,7 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "catalog/pax_segment_ledger.hpp"
 #include "columnar/columnar_manager.hpp"
 #include "common/obs/flight_recorder.hpp"
 #include "common/obs/logging.hpp"
@@ -114,6 +115,8 @@ Database::~Database() {
     txn_manager_->SetPostCommitMutationCallback(nullptr);
     txn_manager_->SetPostCommitSidecarDdlCallback(nullptr);
     txn_manager_->SetPostAbortCallback(nullptr);
+    txn_manager_->SetPaxLedgerCallbacks(nullptr, nullptr);
+    txn_manager_->SetPaxOrphanCleanupCallback(nullptr);
   }
   if (catalog_ != nullptr) {
     LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
@@ -543,10 +546,46 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   txn_manager->SetPostAbortCallback(
       [raw_catalog](uint64_t txn_id) { raw_catalog->OnTxnAborted(txn_id); });
 
+  // Wire Stage 2A transactional `PaxSegmentLedger` staging/publication hooks
+  // (all 3 commit paths) and immediate best-effort orphan `.pax` unlink on
+  // statement rollback, savepoint rollback, or transaction abort.
+  txn_manager->SetPaxLedgerCallbacks(
+      [raw_catalog](std::span<const StagedPaxSegmentOp> ops, uint64_t commit_ts,
+                    StorageWriteBatch* batch) -> Status {
+        if (raw_catalog == nullptr ||
+            raw_catalog->pax_segment_ledger() == nullptr) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "TxnManager PAX stage callback: PaxSegmentLedger unavailable");
+        }
+        return raw_catalog->pax_segment_ledger()->StageOpsIntoBatch(
+            ops, commit_ts, batch);
+      },
+      [raw_catalog](std::span<const StagedPaxSegmentOp> ops,
+                    uint64_t commit_ts) {
+        if (raw_catalog != nullptr &&
+            raw_catalog->pax_segment_ledger() != nullptr) {
+          raw_catalog->pax_segment_ledger()->PublishCommittedOps(ops,
+                                                                 commit_ts);
+        }
+      });
+  txn_manager->SetPaxOrphanCleanupCallback(
+      [](std::span<const std::string> orphan_paths) noexcept {
+        for (const std::string& path : orphan_paths) {
+          if (path.empty()) {
+            continue;
+          }
+          std::error_code ec;
+          std::filesystem::remove(path, ec);
+        }
+      });
+
   if (Status rec_st = sidecars->RecoverAllOnOpen(); !rec_st.ok()) {
     txn_manager->SetPostCommitMutationCallback(nullptr);
     txn_manager->SetPostCommitSidecarDdlCallback(nullptr);
     txn_manager->SetPostAbortCallback(nullptr);
+    txn_manager->SetPaxLedgerCallbacks(nullptr, nullptr);
+    txn_manager->SetPaxOrphanCleanupCallback(nullptr);
     catalog->SetSidecarDropCallback(nullptr);
     catalog->SetOldestActiveReadTsCallback(nullptr);
     sidecars->StopAll();
@@ -1163,6 +1202,33 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
                KV("sqlstate", blob_reclaim_res.status().sql_state()),
                KV("msg", blob_reclaim_res.status().message()));
       res = blob_reclaim_res.status();
+    }
+  }
+  if (res.ok() && catalog_ != nullptr &&
+      catalog_->pax_segment_ledger() != nullptr) {
+    ColumnarManager* col_mgr =
+        (sidecars_ != nullptr) ? sidecars_->columnar_manager() : nullptr;
+    auto pax_reclaim_res = catalog_->pax_segment_ledger()->ReclaimRetiredSegments(
+        safe_gc_ts,
+        [col_mgr](uint64_t artifact_id, uint64_t segment_id,
+                  std::string_view pax_filename) {
+          if (col_mgr == nullptr) {
+            return;
+          }
+          col_mgr->EvictLedgerReader(artifact_id, segment_id);
+          const std::string dir = col_mgr->ReplicaDirPath(artifact_id);
+          if (dir.empty() || pax_filename.empty()) {
+            return;
+          }
+          std::error_code ec;
+          std::filesystem::remove(
+              std::filesystem::path(dir) / std::string(pax_filename), ec);
+        });
+    if (!pax_reclaim_res.ok()) {
+      RSQL_LOG(COLUMNAR, WARN, "pax_ledger_reclaim_failed",
+               KV("trigger", trigger), KV("safe_gc_ts", safe_gc_ts),
+               KV("sqlstate", pax_reclaim_res.status().sql_state()),
+               KV("msg", pax_reclaim_res.status().message()));
     }
   }
   if (res.ok()) {

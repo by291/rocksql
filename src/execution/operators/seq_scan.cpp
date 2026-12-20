@@ -981,7 +981,8 @@ void PublishScanTelemetry(
         plan_node, table_tel.row_groups_total,
         table_tel.row_groups_pruned_zonemap, table_tel.row_groups_pruned_rf,
         table_tel.mini_blocks_skipped_late_mat, table_tel.delta_rows_merged,
-        table_tel.pax_bytes_read, effective_fallback);
+        table_tel.pax_bytes_read, effective_fallback,
+        table_tel.segments_pruned);
   }
 
   if (has_pushed_filter) {

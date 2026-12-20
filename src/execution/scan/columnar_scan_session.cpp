@@ -209,8 +209,13 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   }
 
   // ---------------------------------------------------------------------------
-  // 2. Replica Lookup, Historical Snapshot Safety & Bounded Catch-Up
+  // 2. Authoritative Ledger Dispatch vs. Replica Lookup & Bounded Catch-Up
   // ---------------------------------------------------------------------------
+  if (!table_->HasReadyColumnarReplica() &&
+      table_->pax_ledger_artifact_id != 0) {
+    return OpenLedger(req);
+  }
+
   if (manager_ == nullptr || !table_->HasReadyColumnarReplica() ||
       (table_->min_compatible_read_ts > 0 &&
        read_ts_ < table_->min_compatible_read_ts)) {
@@ -340,6 +345,12 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
     if (seg == nullptr || seg->reader == nullptr) {
       continue;
     }
+    if (seg->reader->CanPruneSegment(pushed_predicates_, pushed_rfs_,
+                                     table_.get()) !=
+        ZoneMapPruneResult::KEEP) {
+      ++closed_telemetry_.segments_pruned;
+      continue;
+    }
     const uint32_t rg_count = seg->reader->RowGroupCount();
     for (uint32_t g = 0; g < rg_count; ++g) {
       morsels_.push_back(Morsel{MorselKind::ROW_GROUP, s, g});
@@ -351,6 +362,52 @@ Status ColumnarScanSession::Open(const TableScanRequest& req) {
   }
   if (!ryow_live_rows_.empty()) {
     morsels_.push_back(Morsel{MorselKind::RYOW_OVERLAY, 0, 0});
+  }
+
+  next_morsel_idx_.store(0, std::memory_order_relaxed);
+  opened_ = true;
+  return Status::Ok();
+}
+
+Status ColumnarScanSession::OpenLedger(const TableScanRequest& /*req*/) {
+  // Authoritative PAX ledger segments have no row-store fallback: any missing
+  // manager or missing/corrupt committed `.pax` file fails closed immediately.
+  if (manager_ == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ColumnarScanSession::OpenLedger: ColumnarManager unavailable");
+  }
+
+  BuildColumnPlans();
+
+  uint64_t pre_open_pruned = 0;
+  auto pin_res = manager_->PinLedgerSegments(
+      table_->pax_ledger_artifact_id, read_ts_, txn_, pushed_predicates_,
+      pushed_rfs_, &pre_open_pruned);
+  if (!pin_res.ok()) {
+    return pin_res.status();
+  }
+
+  ledger_mode_ = true;
+  closed_telemetry_.segments_pruned += pre_open_pruned;
+  pinned_ledger_segments_ = std::move(pin_res).value();
+
+  for (uint32_t s = 0; s < pinned_ledger_segments_.size(); ++s) {
+    const PinnedLedgerSegment& seg = pinned_ledger_segments_[s];
+    if (seg.reader == nullptr) {
+      continue;
+    }
+    // Second-pass segment pruning on the opened footer catches nullability
+    // predicates (`IS NULL` / `IS NOT NULL`) using exact footer `null_count`.
+    if (seg.reader->CanPruneSegment(pushed_predicates_, pushed_rfs_,
+                                    table_.get()) != ZoneMapPruneResult::KEEP) {
+      ++closed_telemetry_.segments_pruned;
+      continue;
+    }
+    const uint32_t rg_count = seg.reader->RowGroupCount();
+    for (uint32_t g = 0; g < rg_count; ++g) {
+      morsels_.push_back(Morsel{MorselKind::ROW_GROUP, s, g});
+    }
   }
 
   next_morsel_idx_.store(0, std::memory_order_relaxed);
@@ -488,9 +545,10 @@ Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
       w->row_cursor = 0;
 
       if (w->active_morsel.kind == MorselKind::ROW_GROUP) {
-        const std::shared_ptr<LiveSegment>& seg =
-            snapshot_->segments[w->active_morsel.seg_idx];
-        const PaxSegmentReader& reader = *seg->reader;
+        const PaxSegmentReader& reader =
+            ledger_mode_
+                ? *pinned_ledger_segments_[w->active_morsel.seg_idx].reader
+                : *snapshot_->segments[w->active_morsel.seg_idx]->reader;
         const uint32_t rg_idx = w->active_morsel.rg_idx;
 
         ++w->telemetry.row_groups_total;
@@ -562,6 +620,7 @@ TableScanTelemetry ColumnarScanSession::Telemetry() const {
     agg.rows_scanned += w->telemetry.rows_scanned;
     agg.rows_filtered_pushed += w->telemetry.rows_filtered_pushed;
     agg.rows_filtered_rf += w->telemetry.rows_filtered_rf;
+    agg.segments_pruned += w->telemetry.segments_pruned;
     agg.row_groups_total += w->telemetry.row_groups_total;
     agg.row_groups_pruned_zonemap += w->telemetry.row_groups_pruned_zonemap;
     agg.row_groups_pruned_rf += w->telemetry.row_groups_pruned_rf;
@@ -588,7 +647,9 @@ void ColumnarScanSession::Close() noexcept {
     workers_.clear();
   }
 
+  ledger_mode_ = false;
   snapshot_.reset();
+  pinned_ledger_segments_.clear();
   delta_snapshot_ = DeltaSnapshot{};
   ryow_overlay_.clear();
   ryow_live_rows_.clear();
@@ -743,15 +804,36 @@ void ColumnarScanSession::BuildColumnPlans() {
 }
 
 Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
-  const std::shared_ptr<LiveSegment>& seg =
-      snapshot_->segments[w->active_morsel.seg_idx];
-  const PaxSegmentReader& reader = *seg->reader;
+  const PaxSegmentReader* reader_ptr = nullptr;
+  const SegmentDeleteMap* delete_map = nullptr;
+  bool all_inserts_visible = false;
+
+  if (ledger_mode_) {
+    const PinnedLedgerSegment& lseg =
+        pinned_ledger_segments_[w->active_morsel.seg_idx];
+    reader_ptr = lseg.reader.get();
+    // Authoritative ledger segments with `uses_ledger_commit_ts == true` (or
+    // uncommitted same-txn RYOW segments) have already proven segment-level
+    // visibility at `OpenLedger()` -> skip per-row `_commit_ts` decode in O(1).
+    all_inserts_visible =
+        lseg.entry.uses_ledger_commit_ts || lseg.is_uncommitted_ryow ||
+        reader_ptr->Footer().uses_ledger_commit_ts ||
+        (reader_ptr->Footer().max_commit_ts <= read_ts_);
+  } else {
+    const std::shared_ptr<LiveSegment>& seg =
+        snapshot_->segments[w->active_morsel.seg_idx];
+    reader_ptr = seg->reader.get();
+    delete_map = seg->delete_map.get();
+    all_inserts_visible = (reader_ptr->Footer().max_commit_ts <= read_ts_);
+  }
+
+  const PaxSegmentReader& reader = *reader_ptr;
   const uint32_t rg_idx = w->active_morsel.rg_idx;
   const RowGroupMeta& rg = reader.RowGroup(rg_idx);
 
   const bool need_pk_suppression =
-      !delta_snapshot_.override_pks.empty() || !ryow_overlay_.empty();
-  const bool all_inserts_visible = (reader.Footer().max_commit_ts <= read_ts_);
+      !ledger_mode_ &&
+      (!delta_snapshot_.override_pks.empty() || !ryow_overlay_.empty());
 
   while (w->next_mb_idx < w->mb_count) {
     if (Status st = CheckCancelled(); !st.ok()) {
@@ -783,8 +865,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     // -------------------------------------------------------------------------
     uint32_t mb_sel_count = 0;
     const uint64_t mb_base_row_id = rg.base_row_id + mb_start_in_rg;
-    const bool has_deletes =
-        (seg->delete_map != nullptr && !seg->delete_map->Empty());
+    const bool has_deletes = (delete_map != nullptr && !delete_map->Empty());
 
     if (all_inserts_visible && !has_deletes) {
       // Every physical row in this segment is committed `<= read_ts_` and no
@@ -794,7 +875,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     } else if (all_inserts_visible && has_deletes) {
       // All inserts are visible (`max_commit_ts <= read_ts_`), so skip
       // `_commit_ts` I/O and check only timestamped deletes.
-      seg->delete_map->FilterVisibleMiniBlockRows(
+      delete_map->FilterVisibleMiniBlockRows(
           mb_base_row_id, mb_rows, /*commit_ts=*/nullptr, read_ts_, &w->mb_sel,
           &mb_sel_count);
       // Preserve empty `w->mb_sel` (identity) when every row survives so
@@ -811,7 +892,7 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
       }
 
       if (has_deletes) {
-        seg->delete_map->FilterVisibleMiniBlockRows(
+        delete_map->FilterVisibleMiniBlockRows(
             mb_base_row_id, mb_rows, w->commit_ts_buf.data(), read_ts_,
             &w->mb_sel, &mb_sel_count);
         if (mb_sel_count == mb_rows) {
@@ -1307,6 +1388,7 @@ void ColumnarScanSession::MergeTelemetryLocked(
   closed_telemetry_.rows_scanned += src.rows_scanned;
   closed_telemetry_.rows_filtered_pushed += src.rows_filtered_pushed;
   closed_telemetry_.rows_filtered_rf += src.rows_filtered_rf;
+  closed_telemetry_.segments_pruned += src.segments_pruned;
   closed_telemetry_.row_groups_total += src.row_groups_total;
   closed_telemetry_.row_groups_pruned_zonemap += src.row_groups_pruned_zonemap;
   closed_telemetry_.row_groups_pruned_rf += src.row_groups_pruned_rf;

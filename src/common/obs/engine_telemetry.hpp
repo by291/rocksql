@@ -113,6 +113,9 @@ struct ColumnarReplicaTelemetryRow {
   uint64_t compressed_bytes = 0;
   uint64_t uncompressed_bytes = 0;
   uint64_t compaction_count = 0;
+  std::string order_by;
+  uint64_t sorted_segments = 0;
+  uint64_t ledger_segments = 0;
 };
 
 // Point-in-time row exposed by `pg_catalog.rocksql_vector_indexes` for each

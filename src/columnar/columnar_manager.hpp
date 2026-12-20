@@ -47,6 +47,7 @@
 #include "common/obs/engine_telemetry.hpp"
 #include "runtime/sidecar_engine.hpp"
 #include "runtime/sidecar_sync_driver.hpp"
+#include "storage/scan_predicate.hpp"
 #include "txn/change_stream.hpp"
 
 namespace rocksql {
@@ -56,7 +57,17 @@ class CooperativeScheduler;
 class RootMemoryPool;
 class SessionActivity;
 class StorageAccess;
+class Transaction;
 class TxnManager;
+
+// One pinned authoritative PAX segment returned by
+// `ColumnarManager::PinLedgerSegments()`, either committed in
+// `PaxSegmentLedger` or uncommitted same-transaction RYOW.
+struct PinnedLedgerSegment {
+  PaxLedgerEntry entry;
+  std::shared_ptr<PaxSegmentReader> reader;
+  bool is_uncommitted_ryow = false;
+};
 
 // Runtime tuning thresholds for `ColumnarManager`.
 struct ColumnarManagerConfig {
@@ -238,6 +249,32 @@ class ColumnarManager final : public SidecarEngine {
       uint32_t table_id, uint64_t safe_gc_ts, bool force = false,
       const std::function<void()>& after_phase2_hook_for_test = nullptr);
 
+  // --- Authoritative PAX Segment Ledger Reader Cache -----------------------
+
+  // Opens (or fetches from the thread-safe reader cache) the immutable
+  // `PaxSegmentReader` for committed ledger segment `(artifact_id,
+  // segment_id)`. File open + footer validation runs strictly OUTSIDE
+  // `ledger_readers_mu_`.
+  [[nodiscard]] Result<std::shared_ptr<PaxSegmentReader>> OpenOrGetLedgerReader(
+      uint64_t artifact_id, uint64_t segment_id, std::string_view pax_filename);
+
+  // Pins all authoritative PAX segments for `artifact_id` visible at `read_ts`
+  // (committed `PaxSegmentLedger` entries + optional same-transaction RYOW
+  // uncommitted `REGISTER_SEGMENT` files, excluding any same-transaction
+  // uncommitted `RETIRE_SEGMENT` IDs). Evaluates pre-open segment-level bounds
+  // pruning via `CanPruneSortedSegmentByLedgerBounds` BEFORE touching disk.
+  // Fails closed with `SqlState::DATA_CORRUPTED` if any visible segment file
+  // is missing or corrupt.
+  [[nodiscard]] Result<std::vector<PinnedLedgerSegment>> PinLedgerSegments(
+      uint64_t artifact_id, uint64_t read_ts, const Transaction* txn = nullptr,
+      std::span<const PushedColumnPredicate> pushed_predicates = {},
+      std::span<const PushedRuntimeFilter> pushed_rfs = {},
+      uint64_t* segments_pruned_out = nullptr);
+
+  // Evicts a retired ledger segment's cached `PaxSegmentReader` from
+  // `ledger_readers_` (invoked during MVCC GC reclamation before unlinking).
+  void EvictLedgerReader(uint64_t artifact_id, uint64_t segment_id) noexcept;
+
   // --- Watermark & Telemetry ------------------------------------------------
 
   // Returns the minimum durable `applied_ts` across all active `READY`
@@ -286,6 +323,30 @@ class ColumnarManager final : public SidecarEngine {
   ankerl::unordered_dense::set<uint64_t> retired_replica_ids_;
   std::deque<uint64_t> retired_replica_order_;
   std::atomic<size_t> active_replica_count_{0};
+
+  struct LedgerReaderKey {
+    uint64_t artifact_id = 0;
+    uint64_t segment_id = 0;
+
+    bool operator==(const LedgerReaderKey&) const = default;
+  };
+
+  struct LedgerReaderKeyHash {
+    using is_avalanching = void;
+
+    [[nodiscard]] size_t operator()(const LedgerReaderKey& k) const noexcept {
+      const uint64_t h1 = ankerl::unordered_dense::hash<uint64_t>{}(k.artifact_id);
+      const uint64_t h2 = ankerl::unordered_dense::hash<uint64_t>{}(k.segment_id);
+      return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) +
+                                       (h1 >> 2)));
+    }
+  };
+
+  mutable std::shared_mutex ledger_readers_mu_;
+  ankerl::unordered_dense::map<LedgerReaderKey,
+                               std::shared_ptr<PaxSegmentReader>,
+                               LedgerReaderKeyHash>
+      ledger_readers_;
 
   // Declared last so background sync/compaction workers always drain before
   // any manager registry or service pointers tear down.

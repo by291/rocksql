@@ -34,6 +34,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "columnar/columnar_manager.hpp"
 #include "columnar/columnar_replica.hpp"
 #include "columnar/delta_store.hpp"
 #include "columnar/pax_codec.hpp"
@@ -162,6 +163,7 @@ class ColumnarScanSession final : public TableScanSession {
     TableScanTelemetry telemetry{};
   };
 
+  [[nodiscard]] Status OpenLedger(const TableScanRequest& req);
   [[nodiscard]] Status CheckCancelled() const;
   void BuildColumnPlans();
   [[nodiscard]] Status AdvanceRowGroupMiniBlock(WorkerState* w);
@@ -201,8 +203,12 @@ class ColumnarScanSession final : public TableScanSession {
   ankerl::unordered_dense::map<uint32_t, uint32_t> col_idx_to_delta_slot_;
   std::vector<uint32_t> output_slot_to_delta_slot_;
 
-  // Pinned immutable replica snapshot, MVCC delta snapshot, and RYOW overlay.
+  // Pinned immutable replica snapshot, MVCC delta snapshot, and RYOW overlay
+  // (used in `REPLICA` mode), or pinned authoritative `PaxSegmentLedger`
+  // segments (used in `ledger_mode_ == true`).
+  bool ledger_mode_ = false;
   std::shared_ptr<const ReplicaSnapshot> snapshot_;
+  std::vector<PinnedLedgerSegment> pinned_ledger_segments_;
   DeltaSnapshot delta_snapshot_;
   ankerl::unordered_dense::map<std::string, RyowEntry, TransparentStringHash,
                                std::equal_to<>>

@@ -224,11 +224,12 @@ class ColumnarReplica {
       const std::atomic<bool>* stop_flag = nullptr);
 
   // Returns true iff this replica meets compaction thresholds (`segment_count >=
-  // min_segments` or reclaimable deleted rows at `<= safe_gc_ts` reach
-  // `delete_ratio_threshold`).
-  [[nodiscard]] bool IsCompactionEligible(uint64_t safe_gc_ts,
-                                          uint32_t min_segments,
-                                          double delete_ratio_threshold) const;
+  // min_segments`, reclaimable deleted rows at `<= safe_gc_ts` reach
+  // `delete_ratio_threshold`, or any active segment is unsorted / sorted by a
+  // stale `columnar_order_by` relative to `live_spec`).
+  [[nodiscard]] bool IsCompactionEligible(
+      uint64_t safe_gc_ts, uint32_t min_segments, double delete_ratio_threshold,
+      const ColumnarReplicaSpec* live_spec = nullptr) const;
 
   // Cooperatively merges current `.pax` segments into one clean segment
   // (physically purging deleted rows strictly where `delete_ts <= safe_gc_ts`

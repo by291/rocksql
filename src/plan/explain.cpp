@@ -2148,8 +2148,8 @@ void AppendPlanLines(
            static_cast<const PhysicalSeqScanNode&>(node).scan_format ==
                StorageFormat::COLUMNAR_PAX);
       const bool has_columnar_stats =
-          (tel->row_groups_total > 0 || tel->row_groups_pruned_zonemap > 0 ||
-           tel->row_groups_pruned_rf > 0 ||
+          (tel->segments_pruned > 0 || tel->row_groups_total > 0 ||
+           tel->row_groups_pruned_zonemap > 0 || tel->row_groups_pruned_rf > 0 ||
            tel->mini_blocks_skipped_late_mat > 0 ||
            tel->delta_rows_merged > 0 || tel->pax_bytes_read > 0 ||
            tel->fell_back_to_row_store);
@@ -2158,18 +2158,21 @@ void AppendPlanLines(
           fmt::format_to(
               out,
               " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
-              "pax_bytes={} delta_rows={} fallback=row_store)",
+              "pax_bytes={} delta_rows={} segments_pruned={} "
+              "fallback=row_store)",
               tel->row_groups_total, tel->row_groups_pruned_zonemap,
               tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
-              tel->pax_bytes_read, tel->delta_rows_merged);
+              tel->pax_bytes_read, tel->delta_rows_merged,
+              tel->segments_pruned);
         } else {
           fmt::format_to(
               out,
               " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
-              "pax_bytes={} delta_rows={})",
+              "pax_bytes={} delta_rows={} segments_pruned={})",
               tel->row_groups_total, tel->row_groups_pruned_zonemap,
               tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
-              tel->pax_bytes_read, tel->delta_rows_merged);
+              tel->pax_bytes_read, tel->delta_rows_merged,
+              tel->segments_pruned);
         }
       }
 
