@@ -290,6 +290,9 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] uint64_t pax_compaction_min_segments() const noexcept {
     return pax_compaction_min_segments_.load(std::memory_order_relaxed);
   }
+  [[nodiscard]] bool pax_enable_ts_codecs() const noexcept {
+    return pax_enable_ts_codecs_.load(std::memory_order_relaxed);
+  }
   void SetPaxStagingFlushRows(uint64_t rows) noexcept {
     pax_staging_flush_rows_.store(rows, std::memory_order_relaxed);
   }
@@ -302,6 +305,7 @@ class Database final : public EngineTelemetryProvider {
   void SetPaxCompactionMinSegments(uint64_t min_segs) noexcept {
     pax_compaction_min_segments_.store(min_segs, std::memory_order_relaxed);
   }
+  void SetPaxEnableTsCodecs(bool enabled) noexcept;
   [[nodiscard]] std::vector<VectorIndexTelemetryRow> GetVectorIndexStats()
       const override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
@@ -350,6 +354,7 @@ class Database final : public EngineTelemetryProvider {
       kDefaultPaxStagingFlushIntervalMs};
   std::atomic<uint64_t> pax_compaction_min_segments_{
       kDefaultPaxCompactionMinSegments};
+  std::atomic<bool> pax_enable_ts_codecs_{kDefaultPaxEnableTsCodecs};
   std::string spill_dir_;
   uint64_t block_cache_min_bytes_ = 0;
   uint64_t block_cache_max_bytes_ = 0;

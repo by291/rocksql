@@ -58,6 +58,7 @@ Database::Database(
       pax_staging_flush_bytes_(config_.pax_staging_flush_bytes),
       pax_staging_flush_interval_ms_(config_.pax_staging_flush_interval_ms),
       pax_compaction_min_segments_(config_.pax_compaction_min_segments),
+      pax_enable_ts_codecs_(config_.pax_enable_ts_codecs),
       spill_dir_(std::move(spill_dir)),
       block_cache_min_bytes_(block_cache_min_bytes),
       block_cache_max_bytes_(block_cache_max_bytes),
@@ -84,6 +85,13 @@ ChangeStream* Database::change_stream() const noexcept {
 
 ColumnarManager* Database::columnar_manager() const noexcept {
   return (sidecars_ != nullptr) ? sidecars_->columnar_manager() : nullptr;
+}
+
+void Database::SetPaxEnableTsCodecs(bool enabled) noexcept {
+  pax_enable_ts_codecs_.store(enabled, std::memory_order_relaxed);
+  if (ColumnarManager* col_mgr = columnar_manager(); col_mgr != nullptr) {
+    col_mgr->SetEnableTsCodecs(enabled);
+  }
 }
 
 VectorIndexManager* Database::vector_index_manager() const noexcept {
@@ -550,6 +558,12 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   auto sidecars = std::make_unique<SidecarCoordinator>(
       engine.get(), txn_manager.get(), catalog.get(), memory_pool.get(),
       resource_scheduler->scheduler());
+  // Apply `DbConfig::pax_enable_ts_codecs` strictly BEFORE `RecoverAllOnOpen()`
+  // so startup replica rebuilds honor the configured codec toggle.
+  if (sidecars->columnar_manager() != nullptr) {
+    sidecars->columnar_manager()->SetEnableTsCodecs(
+        normalized.pax_enable_ts_codecs);
+  }
   SidecarCoordinator* raw_sidecars = sidecars.get();
 
   // Wire post-commit per-table statistics delta tracking and unified sidecar

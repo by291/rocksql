@@ -473,6 +473,11 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
       db_->SetPaxCompactionMinSegments(min_segs);
     }
   };
+  ctx.on_pax_enable_ts_codecs_changed = [this](bool enabled) {
+    if (db_ != nullptr) {
+      db_->SetPaxEnableTsCodecs(enabled);
+    }
+  };
 
   auto tag_res = GucRegistry::Instance().ExecuteSet(stmt, ctx);
   if (!tag_res.ok()) {
@@ -496,6 +501,7 @@ Result<QueryResult> Session::ExecuteShowGuc(
     ctx.live_pax_staging_flush_interval_ms =
         db_->pax_staging_flush_interval_ms();
     ctx.live_pax_compaction_min_segments = db_->pax_compaction_min_segments();
+    ctx.live_pax_enable_ts_codecs = db_->pax_enable_ts_codecs();
     if (db_->scheduler() != nullptr) {
       const CooperativeSchedulerStats sched_stats =
           db_->scheduler()->GetStats();

@@ -1830,6 +1830,37 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   });
 
   d.push_back(GucDescriptor{
+      "rocksql.pax_enable_ts_codecs",
+      GucMutability::GLOBAL_ADMIN,
+      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
+         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
+        bool val = (ctx.db_config != nullptr)
+                       ? ctx.db_config->pax_enable_ts_codecs
+                       : ctx.config->reset_baseline().pax_enable_ts_codecs;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParsePgBoolGuc("rocksql.pax_enable_ts_codecs", stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        ctx.config->mutable_session().pax_enable_ts_codecs = val;
+        ctx.config->mutable_effective().pax_enable_ts_codecs = val;
+        if (ctx.on_pax_enable_ts_codecs_changed) {
+          ctx.on_pax_enable_ts_codecs_changed(val);
+        }
+        return Status::Ok();
+      },
+      [](const GucShowContext& ctx) -> std::string {
+        const bool live = ctx.live_pax_enable_ts_codecs.has_value()
+                              ? *ctx.live_pax_enable_ts_codecs
+                              : ctx.config->effective().pax_enable_ts_codecs;
+        return live ? "on" : "off";
+      },
+  });
+
+  d.push_back(GucDescriptor{
       "rocksql.max_gapfill_buckets",
       GucMutability::USERSET,
       [](const ast::SetGucStmt& stmt, bool persist_session,

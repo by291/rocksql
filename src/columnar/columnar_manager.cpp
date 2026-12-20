@@ -96,6 +96,7 @@ ColumnarManager::ColumnarManager(StorageAccess* storage, TxnManager* txn_mgr,
       memory_pool_(memory_pool),
       scheduler_(scheduler),
       config_(config),
+      enable_ts_codecs_(config.enable_ts_codecs),
       sync_driver_(
           scheduler, (scheduler != nullptr) ? scheduler->NextFairKey() : 0u,
           (scheduler != nullptr) ? scheduler->NextFairKey() : 0u,
@@ -390,7 +391,8 @@ Status ColumnarManager::RecoverOnOpen() {
           table->table_name, replica_dir, spec, std::move(state.segments),
           std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
           recovered_ts, state.manifest.next_segment_id,
-          state.manifest.generation, std::move(sub), memory_pool_);
+          state.manifest.generation, std::move(sub), memory_pool_,
+          &enable_ts_codecs_);
       RegisterReplica(std::move(replica));
       continue;
     }
@@ -410,7 +412,8 @@ Status ColumnarManager::RecoverOnOpen() {
           table->table_name, replica_dir, spec, std::move(state.segments),
           std::make_shared<DeltaStore>(memory_pool_), old_applied_ts,
           old_applied_ts, state.manifest.next_segment_id,
-          state.manifest.generation, std::move(sub), memory_pool_);
+          state.manifest.generation, std::move(sub), memory_pool_,
+          &enable_ts_codecs_);
 
       Status tail_st = ReplayDeltaTailIntoReplica(
           replica, table, old_applied_ts + 1, recovered_ts);
@@ -464,7 +467,8 @@ Status ColumnarManager::RecoverOnOpen() {
     uint64_t next_seg_id = 1;
     auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
         table, storage_, replica_dir, spec.replica_id, rebuild_ts, &next_seg_id,
-        /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag());
+        /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag(),
+        /*scheduler=*/nullptr, /*cancel_check=*/nullptr, enable_ts_codecs());
     if (!segs_res.ok()) {
       RSQL_LOG(COLUMNAR, ERROR, "columnar_recovery_rebuild_failed",
                KV("table_id", table->table_id),
@@ -478,7 +482,8 @@ Status ColumnarManager::RecoverOnOpen() {
         spec.replica_id, table->table_id, sid, table->schema_name,
         table->table_name, replica_dir, spec, std::move(segs_res).value(),
         std::make_shared<DeltaStore>(memory_pool_), rebuild_ts, rebuild_ts,
-        next_seg_id, /*generation=*/1, std::move(sub), memory_pool_);
+        next_seg_id, /*generation=*/1, std::move(sub), memory_pool_,
+        &enable_ts_codecs_);
     RegisterReplica(std::move(replica));
     RSQL_LOG(COLUMNAR, INFO, "columnar_recovery_full_rebuild",
              KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
@@ -538,7 +543,8 @@ Status ColumnarManager::OnReplicaCommitted(
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table, storage_, replica_dir, spec.replica_id, build_ts, &next_seg_id,
-      /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag());
+      /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag(),
+      /*scheduler=*/nullptr, /*cancel_check=*/nullptr, enable_ts_codecs());
   if (!segs_res.ok()) {
     std::error_code ec;
     fs::remove_all(replica_dir, ec);
@@ -551,7 +557,7 @@ Status ColumnarManager::OnReplicaCommitted(
       table->table_name, replica_dir, spec, std::move(segs_res).value(),
       std::make_shared<DeltaStore>(memory_pool_), build_ts, build_ts,
       next_seg_id,
-      /*generation=*/1, std::move(sub), memory_pool_);
+      /*generation=*/1, std::move(sub), memory_pool_, &enable_ts_codecs_);
 
   RegisterReplica(std::move(replica));
   WakeSync();
@@ -598,7 +604,8 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table_with_spec, storage_, replica_dir, replica_id, snapshot_ts,
       &next_seg_id, /*generation=*/1, memory_pool_,
-      &sync_driver_.stopped_flag(), scheduler_, cancel_check);
+      &sync_driver_.stopped_flag(), scheduler_, cancel_check,
+      enable_ts_codecs());
   if (!segs_res.ok()) {
     std::error_code ec;
     fs::remove_all(replica_dir, ec);
@@ -664,7 +671,8 @@ Status ColumnarManager::ActivatePrebuiltReplica(
       table->table_name, replica_dir, spec, std::move(state.segments),
       std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
       backfill_read_ts, state.manifest.next_segment_id,
-      state.manifest.generation, ChangeStream::Subscription{}, memory_pool_);
+      state.manifest.generation, ChangeStream::Subscription{}, memory_pool_,
+      &enable_ts_codecs_);
 
   ChangeStream* cs = txn_mgr_->change_stream();
   if (cs != nullptr && pre_backfill_sub.is_open()) {

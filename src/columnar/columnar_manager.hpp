@@ -126,6 +126,10 @@ struct ColumnarManagerConfig {
   // (`delete_ts <= safe_gc_ts`) reach this fraction of total segment rows
   // (default `20%`).
   double compaction_delete_ratio_threshold = 0.20;
+
+  // Enable Stage 3B lossless time-series PAX codecs (`DELTA_OF_DELTA`, `ALP`,
+  // `CHIMP128`) across all foreground and background PAX writers.
+  bool enable_ts_codecs = true;
 };
 
 // Opaque streaming writer handle for Stage 2C `APPEND_ONLY` Direct-to-PAX
@@ -434,6 +438,15 @@ class ColumnarManager final : public SidecarEngine {
   [[nodiscard]] std::vector<ColumnarReplicaTelemetryRow> GetTelemetryRows()
       const;
 
+  // Updates the live process-wide toggle controlling Stage 3B time-series PAX
+  // codecs (`rocksql.pax_enable_ts_codecs`, `GLOBAL_ADMIN`).
+  void SetEnableTsCodecs(bool enabled) noexcept {
+    enable_ts_codecs_.store(enabled, std::memory_order_relaxed);
+  }
+  [[nodiscard]] bool enable_ts_codecs() const noexcept {
+    return enable_ts_codecs_.load(std::memory_order_relaxed);
+  }
+
  private:
   struct OpenedReplicaState {
     ColumnarManifest manifest;
@@ -459,6 +472,7 @@ class ColumnarManager final : public SidecarEngine {
   RootMemoryPool* memory_pool_ = nullptr;
   CooperativeScheduler* scheduler_ = nullptr;
   ColumnarManagerConfig config_{};
+  std::atomic<bool> enable_ts_codecs_{true};
 
   mutable std::shared_mutex registry_mu_;
   ankerl::unordered_dense::map<uint32_t, std::shared_ptr<ColumnarReplica>>

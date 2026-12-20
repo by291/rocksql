@@ -103,6 +103,7 @@ inline constexpr uint64_t kMaxPaxStagingFlushIntervalMs = 3600000ULL;
 
 inline constexpr uint64_t kMinPaxCompactionMinSegments = 2;
 inline constexpr uint64_t kDefaultPaxCompactionMinSegments = 8;
+inline constexpr bool kDefaultPaxEnableTsCodecs = true;
 inline constexpr uint64_t kMaxPaxCompactionMinSegments = 1024;
 
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
@@ -423,6 +424,7 @@ struct DbConfig {
   uint64_t pax_staging_flush_bytes = kDefaultPaxStagingFlushBytes;
   uint64_t pax_staging_flush_interval_ms = kDefaultPaxStagingFlushIntervalMs;
   uint64_t pax_compaction_min_segments = kDefaultPaxCompactionMinSegments;
+  bool pax_enable_ts_codecs = kDefaultPaxEnableTsCodecs;
 
   // Guardrail capping synthetic bucket generation in `time_bucket_gapfill`.
   uint64_t max_gapfill_buckets = kDefaultMaxGapfillBuckets;

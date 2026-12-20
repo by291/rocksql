@@ -109,7 +109,7 @@ constexpr size_t kTableKeyPrefixBytes = 6;
 // Builds `PaxWriterOptions` for an authoritative cold `.pax` segment
 // (`uses_ledger_commit_ts = true`, `fsync_on_finish = true`, atomic rename).
 [[nodiscard]] PaxWriterOptions BuildColdPaxWriterOptions(
-    const TableCatalogEntry& table) {
+    const TableCatalogEntry& table, bool enable_ts_codecs) {
   PaxWriterOptions opts;
   opts.row_group_target_rows = kDefaultRowGroupRows;
   opts.mini_block_rows = kMiniBlockRows;
@@ -117,6 +117,7 @@ constexpr size_t kTableKeyPrefixBytes = 6;
   opts.fsync_on_finish = true;
   opts.atomic_rename = true;
   opts.uses_ledger_commit_ts = true;
+  opts.enable_ts_codecs = enable_ts_codecs;
 
   if (table.columnar_replica.has_value()) {
     const ColumnarReplicaSpec& spec = *table.columnar_replica;
@@ -627,7 +628,8 @@ ColumnarManager::BuildColdSegmentsFromRowStore(
     all_indices.push_back(static_cast<uint32_t>(i));
   }
 
-  const PaxWriterOptions writer_opts = BuildColdPaxWriterOptions(*table);
+  const PaxWriterOptions writer_opts =
+      BuildColdPaxWriterOptions(*table, enable_ts_codecs());
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
@@ -848,7 +850,8 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
     all_indices.push_back(static_cast<uint32_t>(i));
   }
 
-  const PaxWriterOptions writer_opts = BuildColdPaxWriterOptions(*table);
+  const PaxWriterOptions writer_opts =
+      BuildColdPaxWriterOptions(*table, enable_ts_codecs());
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
@@ -1100,7 +1103,8 @@ ColumnarManager::OpenAppendOnlySegmentStream(
 
   RootMemoryPool* eff_pool =
       (memory_pool != nullptr) ? memory_pool : memory_pool_;
-  const PaxWriterOptions writer_opts = BuildColdPaxWriterOptions(*table);
+  const PaxWriterOptions writer_opts =
+      BuildColdPaxWriterOptions(*table, enable_ts_codecs());
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
@@ -1195,7 +1199,8 @@ ColumnarManager::BuildCompactedSegmentsFromSegmentIds(
         artifact_dir, ec.message());
   }
 
-  const PaxWriterOptions writer_opts = BuildColdPaxWriterOptions(*table);
+  const PaxWriterOptions writer_opts =
+      BuildColdPaxWriterOptions(*table, enable_ts_codecs());
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 

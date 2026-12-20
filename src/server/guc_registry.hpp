@@ -53,6 +53,7 @@ struct GucShowContext {
   uint64_t live_pax_staging_flush_bytes = 0;
   uint64_t live_pax_staging_flush_interval_ms = 0;
   uint64_t live_pax_compaction_min_segments = 0;
+  std::optional<bool> live_pax_enable_ts_codecs;
 };
 
 // Runtime context passed to `GucRegistry::ExecuteSet` (`SET` / `SET LOCAL` /
@@ -77,6 +78,7 @@ struct GucSetContext {
   std::function<void(uint64_t)> on_pax_staging_flush_bytes_changed;
   std::function<void(uint64_t)> on_pax_staging_flush_interval_ms_changed;
   std::function<void(uint64_t)> on_pax_compaction_min_segments_changed;
+  std::function<void(bool)> on_pax_enable_ts_codecs_changed;
 };
 
 // Stateless singleton descriptor registry for all RockSQL GUCs.

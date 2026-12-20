@@ -62,8 +62,8 @@ namespace fs = std::filesystem;
 
 [[nodiscard]] PaxWriterOptions MakeWriterOptions(
     const ColumnarReplicaSpec& spec,
-    const std::shared_ptr<const TableCatalogEntry>& live_table =
-        nullptr) noexcept {
+    const std::shared_ptr<const TableCatalogEntry>& live_table = nullptr,
+    bool enable_ts_codecs = true) noexcept {
   PaxWriterOptions opts;
   opts.row_group_target_rows = spec.row_group_target_rows > 0
                                    ? spec.row_group_target_rows
@@ -72,6 +72,7 @@ namespace fs = std::filesystem;
   opts.compression = spec.compression;
   opts.fsync_on_finish = true;
   opts.atomic_rename = true;
+  opts.enable_ts_codecs = enable_ts_codecs;
 
   const ColumnarReplicaSpec& active_spec =
       (live_table != nullptr && live_table->columnar_replica.has_value())
@@ -241,7 +242,8 @@ ColumnarReplica::ColumnarReplica(
     std::vector<std::shared_ptr<LiveSegment>> initial_segments,
     std::shared_ptr<DeltaStore> initial_delta, uint64_t applied_ts,
     uint64_t visible_ts, uint64_t next_segment_id, uint64_t generation,
-    ChangeStream::Subscription sub, RootMemoryPool* memory_pool)
+    ChangeStream::Subscription sub, RootMemoryPool* memory_pool,
+    const std::atomic<bool>* enable_ts_codecs)
     : replica_id_(replica_id),
       table_id_(table_id),
       storage_id_(storage_id),
@@ -250,6 +252,7 @@ ColumnarReplica::ColumnarReplica(
       replica_dir_(std::move(replica_dir)),
       spec_(spec),
       memory_pool_(memory_pool),
+      enable_ts_codecs_(enable_ts_codecs),
       state_(spec.state),
       visible_ts_(visible_ts),
       applied_ts_(applied_ts),
@@ -625,7 +628,8 @@ Status ColumnarReplica::Compact(
   uint64_t base_structural_epoch = 0;
   uint64_t new_seg_id = 0;
   const uint16_t base_schema_version = table->schema_version;
-  const PaxWriterOptions writer_opts = MakeWriterOptions(spec_, table);
+  const PaxWriterOptions writer_opts =
+      MakeWriterOptions(spec_, table, IsTsCodecsEnabled());
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
@@ -1178,7 +1182,7 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
     uint64_t snapshot_ts, uint64_t* next_segment_id_io, uint64_t generation,
     RootMemoryPool* memory_pool, const std::atomic<bool>* stop_flag,
     CooperativeScheduler* scheduler,
-    const std::function<Status()>& cancel_check) {
+    const std::function<Status()>& cancel_check, bool enable_ts_codecs) {
   if (table == nullptr || storage == nullptr || next_segment_id_io == nullptr) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "BuildSnapshotSegmentsToDir: null argument");
@@ -1223,7 +1227,8 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
     all_indices.push_back(static_cast<uint32_t>(i));
   }
 
-  const PaxWriterOptions writer_opts = MakeWriterOptions(spec, table);
+  const PaxWriterOptions writer_opts =
+      MakeWriterOptions(spec, table, enable_ts_codecs);
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
@@ -1515,8 +1520,9 @@ Status ColumnarReplica::FlushDeltaLocked(
     auto new_del_map = std::make_shared<SegmentDeleteMap>(memory_pool_);
 
     auto flush_res = delta->FlushToPaxSegment(
-        table, new_seg_id, pax_path, MakeWriterOptions(spec_, table),
-        memory_pool_, new_del_map.get(), storage);
+        table, new_seg_id, pax_path,
+        MakeWriterOptions(spec_, table, IsTsCodecsEnabled()), memory_pool_,
+        new_del_map.get(), storage);
     if (!flush_res.ok()) {
       return flush_res.status();
     }
@@ -1656,7 +1662,8 @@ Status ColumnarReplica::RebuildFromStorageLocked(
 
   auto segs_res = BuildSnapshotSegmentsToDir(
       table, storage, replica_dir_, replica_id_, snapshot_ts, &next_seg_id,
-      new_gen, memory_pool_, stop_flag);
+      new_gen, memory_pool_, stop_flag, /*scheduler=*/nullptr,
+      /*cancel_check=*/nullptr, IsTsCodecsEnabled());
   if (!segs_res.ok()) {
     return segs_res.status();
   }

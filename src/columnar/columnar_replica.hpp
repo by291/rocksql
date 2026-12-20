@@ -112,7 +112,8 @@ class ColumnarReplica {
                   std::shared_ptr<DeltaStore> initial_delta,
                   uint64_t applied_ts, uint64_t visible_ts,
                   uint64_t next_segment_id, uint64_t generation,
-                  ChangeStream::Subscription sub, RootMemoryPool* memory_pool);
+                  ChangeStream::Subscription sub, RootMemoryPool* memory_pool,
+                  const std::atomic<bool>* enable_ts_codecs = nullptr);
 
   ~ColumnarReplica() noexcept;
 
@@ -269,7 +270,8 @@ class ColumnarReplica {
       uint64_t generation, RootMemoryPool* memory_pool,
       const std::atomic<bool>* stop_flag = nullptr,
       CooperativeScheduler* scheduler = nullptr,
-      const std::function<Status()>& cancel_check = nullptr);
+      const std::function<Status()>& cancel_check = nullptr,
+      bool enable_ts_codecs = true);
 
  private:
   [[nodiscard]] Status ApplyEventLocked(const ChangeEvent& ev);
@@ -289,6 +291,12 @@ class ColumnarReplica {
                              uint64_t new_generation);
   void AdvanceVisibleTsLocked(uint64_t new_visible_ts);
 
+  [[nodiscard]] bool IsTsCodecsEnabled() const noexcept {
+    return (enable_ts_codecs_ == nullptr)
+               ? true
+               : enable_ts_codecs_->load(std::memory_order_relaxed);
+  }
+
   const uint64_t replica_id_;
   const uint32_t table_id_;
   const uint32_t storage_id_;
@@ -297,6 +305,7 @@ class ColumnarReplica {
   const std::string replica_dir_;
   const ColumnarReplicaSpec spec_;
   RootMemoryPool* memory_pool_ = nullptr;
+  const std::atomic<bool>* enable_ts_codecs_ = nullptr;
 
   std::atomic<ColumnarReplicaState> state_{ColumnarReplicaState::READY};
   std::atomic<bool> resyncing_{false};
