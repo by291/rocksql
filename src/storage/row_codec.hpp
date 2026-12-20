@@ -44,6 +44,7 @@
 //       projection and are skipped in O(1) without touching their payload bytes.
 // =============================================================================
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -89,6 +90,25 @@ struct RowVersionLayout {
 class RowCodec {
  public:
   static constexpr size_t kHeaderFixedBytes = 4;  // ver(2) + col_count(2)
+
+  // 2-byte cold-tombstone sentinel written into a `TIERED` `COLD` partition's
+  // `S_patch` overlay (`cf_data`) to mask a deleted row residing in immutable
+  // cold `.pax` segments. Every live `RowCodec v2` payload is >= 4 bytes with
+  // `(schema_version & 0x7FFF) >= 1`, so `{0x00, 0x00}` is mathematically
+  // disjoint from all live row encodings.
+  static constexpr std::array<uint8_t, 2> kColdPatchTombstoneBytes = {0x00,
+                                                                      0x00};
+
+  [[nodiscard]] static std::string_view ColdPatchTombstoneView() noexcept {
+    return std::string_view(
+        reinterpret_cast<const char*>(kColdPatchTombstoneBytes.data()),
+        kColdPatchTombstoneBytes.size());
+  }
+
+  [[nodiscard]] static bool IsColdPatchTombstone(
+      std::string_view raw_val) noexcept {
+    return raw_val.size() == 2 && raw_val[0] == '\0' && raw_val[1] == '\0';
+  }
 
   // Bit 15 of the 2-byte `schema_version` header word indicates whether a
   // `toast_bitmap` immediately follows `null_bitmap`. Bits 0..14 hold the

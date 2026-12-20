@@ -56,6 +56,7 @@
 namespace rocksql {
 
 class DeferredDropQueue;
+class PaxSegmentLedger;
 class RocksEngine;
 class SequenceManager;
 class SessionActivity;
@@ -312,7 +313,8 @@ class CatalogStore {
   static constexpr uint32_t kFirstUserTypeId = 20000;
 
   CatalogStore(RocksEngine* engine, bool sync_wal, SequenceManager* seq_mgr,
-               StatsManager* stats_mgr, DeferredDropQueue* drop_queue) noexcept;
+               StatsManager* stats_mgr, DeferredDropQueue* drop_queue,
+               PaxSegmentLedger* pax_ledger = nullptr) noexcept;
 
   CatalogStore(const CatalogStore&) = delete;
   CatalogStore& operator=(const CatalogStore&) = delete;
@@ -663,6 +665,7 @@ class CatalogStore {
   SequenceManager* seq_mgr_ = nullptr;
   StatsManager* stats_mgr_ = nullptr;
   DeferredDropQueue* drop_queue_ = nullptr;
+  PaxSegmentLedger* pax_ledger_ = nullptr;
 
   StripedSnapshotLock snapshot_lock_;
   // Sorted strictly ascending by `commit_ts`; always non-empty with `back()`

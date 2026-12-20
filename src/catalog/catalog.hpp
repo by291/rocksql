@@ -109,6 +109,7 @@ class Catalog final : public TxnCommitParticipant {
   static constexpr const char* kNextStatIdKey = "seq:next_stat_id";
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
+  static constexpr const char* kThawStagingKeyPrefix = "thaw_staging:";
   static constexpr const char* kNextColumnarReplicaIdKey =
       "next_columnar_replica_id";
   static constexpr const char* kDefaultSchema = "public";

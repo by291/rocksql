@@ -1085,7 +1085,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   const bool has_surviving_ddl_writes =
       !final_meta_ops.empty() || !merged_drop_ranges.empty() ||
       !merged_retired_sidecars.empty() || !table_effects.empty() ||
-      !surviving_rowid_hwms.empty() || !seq_ops.empty();
+      !surviving_rowid_hwms.empty() || !seq_ops.empty() ||
+      !ddl_journal.sys_deletes().empty();
   *has_surviving_ddl_writes_out = has_surviving_ddl_writes;
 
   if (!has_surviving_ddl_writes) {
@@ -1131,6 +1132,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
     if (eff.clear_stats) {
       StatsManager::StageDeleteStats(tid, batch);
     }
+  }
+
+  // Stage explicit non-UDT `cf_sys` deletions (e.g., clearing a Phase-1 thaw
+  // staging marker `thaw_staging:<S_hot>` atomically with the `cf_meta` swap).
+  for (const std::string& sys_key : ddl_journal.sys_deletes()) {
+    batch->DeleteSys(sys_key);
   }
 
   // Stage deferred physical drop record in `cf_sys["gc_drop:<id>"]` whenever

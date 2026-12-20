@@ -336,5 +336,58 @@ TEST(PaxSegmentLedgerTest,
   env.txn_mgr->Abort(t2.get());
 }
 
+TEST(PaxSegmentLedgerTest, ThawStagingOrphanSweepAndSysDeleteCommit) {
+  LedgerTestEnv env("thaw_staging_sweep");
+
+  // 1. Atomic `TxnDdlJournal::RecordSysDelete` removes a `thaw_staging:` key
+  //    at commit time inside `CatalogStore::ValidateStageAndCommitDdl()`.
+  const std::string committed_key =
+      std::string(Catalog::kThawStagingKeyPrefix) + "777";
+  ASSERT_TRUE(env.engine->PutSys(committed_key, "10", /*sync_wal=*/true).ok());
+  {
+    auto txn = env.txn_mgr->Begin();
+    txn->ddl_journal().RecordSysDelete(committed_key);
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get(), env.catalog.get()).ok());
+  }
+  auto gone = env.engine->GetSys(committed_key);
+  ASSERT_TRUE(gone.ok());
+  EXPECT_FALSE(gone.value().has_value());
+
+  // 2. Orphan `thaw_staging:888` left by a crashed Phase-1 thaw (with rows
+  //    pre-populated in `0x01[888]` and a blob in `0x04[888]`) is swept cleanly
+  //    on `Catalog::Load()`.
+  const uint32_t orphan_sid = 888;
+  const std::string orphan_marker =
+      std::string(Catalog::kThawStagingKeyPrefix) + std::to_string(orphan_sid);
+  const std::string orphan_row_key = KeyCodec::EncodeTableLogicalKey(
+      orphan_sid, std::vector<Value>{Value::MakeInt4(42)});
+  const std::string orphan_blob_key =
+      KeyCodec::EncodeBlobKey(orphan_sid, /*col_id=*/1, /*blob_id=*/99);
+  {
+    StorageWriteBatch b = env.engine->NewWriteBatch();
+    b.PutSys(orphan_marker, "5");
+    b.PutUdt(orphan_row_key, /*ts=*/5, "partial_thaw_row");
+    b.PutUdt(orphan_blob_key, /*ts=*/5, "partial_thaw_blob");
+    ASSERT_TRUE(env.engine->WriteBatch(&b, /*sync_wal=*/true).ok());
+  }
+
+  env.Reopen();
+
+  auto marker_after = env.engine->GetSys(orphan_marker);
+  ASSERT_TRUE(marker_after.ok());
+  EXPECT_FALSE(marker_after.value().has_value());
+
+  std::string val;
+  const uint64_t max_ts = std::numeric_limits<uint64_t>::max();
+  auto row_after = env.engine->GetAtTimestamp(orphan_row_key, max_ts, &val);
+  ASSERT_TRUE(row_after.ok());
+  EXPECT_FALSE(row_after.value());
+
+  auto blob_after = env.engine->GetBlobAtTimestamp(orphan_blob_key, max_ts);
+  ASSERT_TRUE(blob_after.ok());
+  EXPECT_FALSE(blob_after.value().has_value());
+}
+
 }  // namespace
 }  // namespace rocksql

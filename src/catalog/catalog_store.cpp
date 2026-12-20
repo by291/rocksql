@@ -127,12 +127,14 @@ Result<std::string> ComputePrefixUpper(std::string_view prefix,
 
 CatalogStore::CatalogStore(RocksEngine* engine, bool sync_wal,
                            SequenceManager* seq_mgr, StatsManager* stats_mgr,
-                           DeferredDropQueue* drop_queue) noexcept
+                           DeferredDropQueue* drop_queue,
+                           PaxSegmentLedger* pax_ledger) noexcept
     : engine_(engine),
       sync_wal_(sync_wal),
       seq_mgr_(seq_mgr),
       stats_mgr_(stats_mgr),
-      drop_queue_(drop_queue) {
+      drop_queue_(drop_queue),
+      pax_ledger_(pax_ledger) {
   committed_history_.push_back(
       VersionedCatalogSnapshot{0, std::make_shared<CatalogSnapshot>()});
   snapshot_history_size_.store(1, std::memory_order_release);

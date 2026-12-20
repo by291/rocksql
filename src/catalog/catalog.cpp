@@ -15,6 +15,7 @@
 #include "catalog/catalog.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -27,6 +28,9 @@
 #include "catalog/pg_catalog_virtual.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "catalog/stats_manager.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/obs/logging.hpp"
+#include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "txn/txn.hpp"
 
@@ -101,8 +105,8 @@ Catalog::Catalog(RocksEngine* engine, bool sync_wal)
       drop_queue_(std::make_unique<DeferredDropQueue>(engine)),
       pax_ledger_(std::make_unique<PaxSegmentLedger>(engine, sync_wal)),
       store_(std::make_unique<CatalogStore>(engine, sync_wal, seq_mgr_.get(),
-                                            stats_mgr_.get(),
-                                            drop_queue_.get())) {}
+                                            stats_mgr_.get(), drop_queue_.get(),
+                                            pax_ledger_.get())) {}
 
 Catalog::~Catalog() = default;
 
@@ -122,6 +126,87 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
   }
   catalog->seq_mgr_->HarmonizePaxSegmentIdFloor(
       catalog->pax_ledger_->MaxSegmentId());
+
+  // Sweep any orphaned `cf_sys["thaw_staging:<storage_id>"]` markers left by a
+  // Phase-1 `COLD -> HOT` thaw that crashed (`SIGKILL`) before Phase-2 atomic
+  // switchover. Deletes the partial `0x01[S_hot]` + `0x04[S_hot]` ranges and
+  // removes the staging key in one durable WriteBatch.
+  {
+    auto iter = engine->NewSysPrefixIterator(kThawStagingKeyPrefix);
+    if (!iter) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog::Load: failed to open thaw_staging prefix iterator");
+    }
+
+    uint64_t last_commit_ts = 0;
+    auto ts_res = engine->GetSys("meta:last_commit_ts");
+    if (!ts_res.ok()) {
+      return ts_res.status();
+    }
+    if (ts_res.value().has_value() && ts_res.value()->size() == 8) {
+      last_commit_ts = binary_codec::DecodeU64Be(ts_res.value()->data());
+    }
+
+    StorageWriteBatch sweep_batch = engine->NewWriteBatch();
+    size_t swept_count = 0;
+    const std::string_view prefix(kThawStagingKeyPrefix);
+
+    for (iter->SeekToFirst(); iter->Valid(); iter->Next()) {
+      const std::string_view key = iter->Key();
+      const std::string_view val = iter->Value();
+      if (!key.starts_with(prefix)) {
+        continue;
+      }
+
+      const std::string_view sid_text = key.substr(prefix.size());
+      uint32_t sid = 0;
+      const auto [ptr, ec] = std::from_chars(
+          sid_text.data(), sid_text.data() + sid_text.size(), sid);
+      if (ec != std::errc{} || ptr != sid_text.data() + sid_text.size() ||
+          sid == 0) {
+        sweep_batch.DeleteSys(key);
+        ++swept_count;
+        continue;
+      }
+
+      uint64_t staged_t0 = 0;
+      if (!val.empty()) {
+        (void)std::from_chars(val.data(), val.data() + val.size(), staged_t0);
+      }
+      const uint64_t delete_ts =
+          std::max({engine->FullHistoryTsLow(), last_commit_ts, staged_t0,
+                    uint64_t{1}});
+
+      const std::string data_prefix = KeyCodec::EncodeTablePrefix(sid);
+      const std::string data_upper = KeyCodec::PrefixUpperBound(data_prefix);
+      if (!data_upper.empty()) {
+        sweep_batch.DeleteRangeUdt(data_prefix, data_upper, delete_ts);
+      }
+
+      const std::string blob_prefix = KeyCodec::EncodeBlobTablePrefix(sid);
+      const std::string blob_upper = KeyCodec::PrefixUpperBound(blob_prefix);
+      if (!blob_upper.empty()) {
+        sweep_batch.DeleteRangeUdt(blob_prefix, blob_upper, delete_ts);
+      }
+
+      sweep_batch.DeleteSys(key);
+      ++swept_count;
+    }
+    if (Status st = iter->status(); !st.ok()) {
+      return st;
+    }
+
+    if (swept_count > 0) {
+      if (Status st = engine->WriteBatch(&sweep_batch, sync_wal); !st.ok()) {
+        return st;
+      }
+      engine->NotifyDataRangeDeleted();
+      RSQL_LOG(OPS, INFO, "thaw_staging_orphans_swept",
+               KV("count", swept_count));
+    }
+  }
+
   return catalog;
 }
 

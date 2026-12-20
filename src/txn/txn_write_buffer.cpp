@@ -32,14 +32,19 @@ namespace {
 
 // Merges `incoming` statement mutation into `existing` write-set entry while
 // preserving accurate MVCC commit-time conflict semantics:
-//   - DELETE -> INSERT in the same transaction overwrote a pre-existing live
-//     row from the transaction's snapshot, so from RocksDB's perspective at
-//     commit time it is an UPDATE_OR_DELETE replacement (must NOT trip 23505
-//     unique_violation against the prior committed row we deleted).
+//   - DELETE (or `COLD_DELETE`) -> INSERT in the same transaction overwrote a
+//     pre-existing live row from the transaction's snapshot, so from RocksDB's
+//     perspective at commit time it is an UPDATE_OR_DELETE replacement (must
+//     NOT trip 23505 unique_violation against the prior committed row).
+//   - `COLD_DELETE_NEW` -> INSERT in the same transaction still targets a key
+//     that did not exist live at our snapshot, so keep `INSERT` intent to
+//     enforce 23505 uniqueness against concurrent inserters.
 //   - INSERT -> UPDATE in the same transaction still targets a key that did
-//     not exist at our snapshot, so keep `INSERT` intent to enforce 23505
-//     uniqueness against concurrent inserters.
-//   - ANY -> DELETE always produces the tombstone (`is_delete = true`).
+//     not exist at our snapshot, so keep `INSERT` intent.
+//   - INSERT -> `COLD_DELETE` produces `COLD_DELETE_NEW` (preserves `{0x00,
+//     0x00}` in `S_patch` without resurrecting an older cold row, never
+//     promotes to `INSERT`, and yields `net_row_delta == 0`).
+//   - ANY -> hard DELETE always produces the tombstone (`is_delete = true`).
 WriteEntry MergeStatementEntry(const WriteEntry* existing,
                                WriteEntry incoming) {
   if (existing == nullptr) {
@@ -50,9 +55,26 @@ WriteEntry MergeStatementEntry(const WriteEntry* existing,
     return incoming;
   }
 
-  if (existing->is_delete && incoming.intent == WriteIntent::INSERT) {
-    incoming.intent = WriteIntent::UPDATE_OR_DELETE;
-  } else if (!existing->is_delete && existing->intent == WriteIntent::INSERT &&
+  if (IsColdDeleteIntent(incoming.intent)) {
+    if (!existing->is_delete &&
+        (existing->intent == WriteIntent::INSERT ||
+         existing->intent == WriteIntent::COLD_DELETE_NEW)) {
+      incoming.intent = WriteIntent::COLD_DELETE_NEW;
+    } else {
+      incoming.intent = WriteIntent::COLD_DELETE;
+    }
+    return incoming;
+  }
+
+  if (existing->is_delete || existing->intent == WriteIntent::COLD_DELETE) {
+    if (incoming.intent == WriteIntent::INSERT) {
+      incoming.intent = WriteIntent::UPDATE_OR_DELETE;
+    }
+  } else if (existing->intent == WriteIntent::COLD_DELETE_NEW) {
+    if (incoming.intent == WriteIntent::UPDATE_OR_DELETE) {
+      incoming.intent = WriteIntent::INSERT;
+    }
+  } else if (existing->intent == WriteIntent::INSERT &&
              incoming.intent == WriteIntent::UPDATE_OR_DELETE) {
     incoming.intent = WriteIntent::INSERT;
   }
@@ -1233,8 +1255,9 @@ Result<bool> TxnWriteBuffer::HasPendingStatementWrite(
 Result<PendingWriteKind> TxnWriteBuffer::GetPendingStatementWriteState(
     std::string_view logical_key) const {
   if (const auto it = stmt_mem_.find(logical_key); it != stmt_mem_.end()) {
-    return it->second.is_delete ? PendingWriteKind::DELETE
-                                : PendingWriteKind::PUT;
+    return (it->second.is_delete || IsColdDeleteIntent(it->second.intent))
+               ? PendingWriteKind::DELETE
+               : PendingWriteKind::PUT;
   }
 
   if (!stmt_spill_.HasRuns()) {
@@ -1255,7 +1278,9 @@ Result<PendingWriteKind> TxnWriteBuffer::GetPendingStatementWriteState(
       !st.ok()) {
     return st;
   }
-  return decoded.is_delete ? PendingWriteKind::DELETE : PendingWriteKind::PUT;
+  return (decoded.is_delete || IsColdDeleteIntent(decoded.intent))
+             ? PendingWriteKind::DELETE
+             : PendingWriteKind::PUT;
 }
 
 Status TxnWriteBuffer::RecordReadCommittedConflictTs(

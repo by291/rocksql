@@ -100,7 +100,7 @@ std::string TxnWriteBufferCodec::EncodeStmtEntry(const WriteEntry& entry) {
   std::string out;
   out.reserve(2 + entry.value.size());
   out.push_back(static_cast<char>(entry.is_delete ? 1 : 0));
-  out.push_back(static_cast<char>(entry.intent == WriteIntent::INSERT ? 0 : 1));
+  out.push_back(static_cast<char>(static_cast<uint8_t>(entry.intent)));
   out.append(entry.value);
   return out;
 }
@@ -113,13 +113,13 @@ Status TxnWriteBufferCodec::DecodeStmtEntry(std::string_view payload,
   }
   const uint8_t del_flag = static_cast<uint8_t>(payload[0]);
   const uint8_t intent_flag = static_cast<uint8_t>(payload[1]);
-  if (del_flag > 1 || intent_flag > 1) {
+  if (del_flag > 1 ||
+      intent_flag > static_cast<uint8_t>(WriteIntent::COLD_DELETE_NEW)) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "corrupted statement spill record: invalid flags");
   }
   out->is_delete = (del_flag == 1);
-  out->intent =
-      (intent_flag == 0) ? WriteIntent::INSERT : WriteIntent::UPDATE_OR_DELETE;
+  out->intent = static_cast<WriteIntent>(intent_flag);
   out->value.assign(payload.data() + 2, payload.size() - 2);
   return Status::Ok();
 }
@@ -130,8 +130,8 @@ std::string TxnWriteBufferCodec::EncodeCommittedEntry(
   out.reserve(3 + (entry.conflict_ts.has_value() ? sizeof(uint64_t) : 0) +
               entry.write_entry.value.size());
   out.push_back(static_cast<char>(static_cast<uint8_t>(entry.kind)));
-  out.push_back(static_cast<char>(
-      entry.write_entry.intent == WriteIntent::INSERT ? 0 : 1));
+  out.push_back(
+      static_cast<char>(static_cast<uint8_t>(entry.write_entry.intent)));
   out.push_back(static_cast<char>(entry.conflict_ts.has_value() ? 1 : 0));
   if (entry.conflict_ts.has_value()) {
     AppendU64Le(*entry.conflict_ts, &out);
@@ -151,7 +151,9 @@ Status TxnWriteBufferCodec::DecodeCommittedHeader(
   const uint8_t kind_raw = static_cast<uint8_t>(payload[0]);
   const uint8_t intent_raw = static_cast<uint8_t>(payload[1]);
   const uint8_t has_ts_raw = static_cast<uint8_t>(payload[2]);
-  if (kind_raw > 2 || intent_raw > 1 || has_ts_raw > 1) {
+  if (kind_raw > 2 ||
+      intent_raw > static_cast<uint8_t>(WriteIntent::COLD_DELETE_NEW) ||
+      has_ts_raw > 1) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "corrupted committed spill record: invalid header");
   }
@@ -170,8 +172,7 @@ Status TxnWriteBufferCodec::DecodeCommittedHeader(
 
   *out_kind = static_cast<TxnWriteBuffer::CommittedEntryKind>(kind_raw);
   if (out_intent != nullptr) {
-    *out_intent =
-        (intent_raw == 0) ? WriteIntent::INSERT : WriteIntent::UPDATE_OR_DELETE;
+    *out_intent = static_cast<WriteIntent>(intent_raw);
   }
   if (out_conflict_ts != nullptr) {
     *out_conflict_ts = ts;
@@ -226,8 +227,8 @@ Status TxnWriteBufferCodec::EncodeUndoRecord(
                            "undo record value exceeds uint32 length limit");
     }
     dst->push_back(static_cast<char>(static_cast<uint8_t>(prev.kind)));
-    dst->push_back(static_cast<char>(
-        prev.write_entry.intent == WriteIntent::INSERT ? 0 : 1));
+    dst->push_back(
+        static_cast<char>(static_cast<uint8_t>(prev.write_entry.intent)));
     dst->push_back(static_cast<char>(prev.conflict_ts.has_value() ? 1 : 0));
     if (prev.conflict_ts.has_value()) {
       AppendU64Le(*prev.conflict_ts, dst);
@@ -279,7 +280,9 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
   *pos += 3;
   // Undo records capture only pre-existing live PUT/DELETE entries, never
   // ERASED shadow markers.
-  if (kind_raw > 1 || intent_raw > 1 || has_ts_raw > 1) {
+  if (kind_raw > 1 ||
+      intent_raw > static_cast<uint8_t>(WriteIntent::COLD_DELETE_NEW) ||
+      has_ts_raw > 1) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "corrupted undo spill chunk: invalid prev_entry flags");
@@ -289,8 +292,7 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
   prev.kind = static_cast<TxnWriteBuffer::CommittedEntryKind>(kind_raw);
   prev.write_entry.is_delete =
       (prev.kind == TxnWriteBuffer::CommittedEntryKind::DELETE);
-  prev.write_entry.intent =
-      (intent_raw == 0) ? WriteIntent::INSERT : WriteIntent::UPDATE_OR_DELETE;
+  prev.write_entry.intent = static_cast<WriteIntent>(intent_raw);
   if (has_ts_raw == 1) {
     if (*pos + sizeof(uint64_t) > chunk.size()) {
       return Status::Error(

@@ -126,7 +126,7 @@ class TxnDdlJournal {
            table_write_effects_.empty() && table_epoch_mutations_.empty() &&
            truncated_table_ids_.empty() && staged_seq_runtimes_.empty() &&
            sidecar_ops_.empty() && pax_segment_ops_.empty() &&
-           staged_rowid_next_.empty();
+           sys_deletes_.empty() && staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -469,6 +469,19 @@ class TxnDdlJournal {
     return pax_segment_ops_;
   }
 
+  // Records a non-UDT `cf_sys` key deletion to be staged atomically inside
+  // `CatalogStore::ValidateStageAndCommitDdl()` (e.g., clearing a Phase-1 thaw
+  // staging marker `thaw_staging:<S_hot>` in the same batch as `cf_meta`).
+  void RecordSysDelete(std::string key) {
+    if (!key.empty()) {
+      sys_deletes_.push_back(std::move(key));
+    }
+  }
+
+  [[nodiscard]] const std::vector<std::string>& sys_deletes() const noexcept {
+    return sys_deletes_;
+  }
+
   [[nodiscard]] const std::vector<std::pair<uint32_t, int64_t>>&
   staged_rowid_next() const noexcept {
     return staged_rowid_next_;
@@ -486,6 +499,7 @@ class TxnDdlJournal {
         staged_seq_runtimes_.size(),
         sidecar_ops_.size(),
         pax_segment_ops_.size(),
+        sys_deletes_.size(),
     });
   }
 
@@ -515,6 +529,7 @@ class TxnDdlJournal {
     staged_seq_runtimes_.resize(wm.seq_runtimes_len);
     sidecar_ops_.resize(wm.sidecar_ops_len);
     pax_segment_ops_.resize(wm.pax_segment_ops_len);
+    sys_deletes_.resize(wm.sys_deletes_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
     // inner savepoints created after it.
     savepoints_.resize(sp_idx + 1);
@@ -551,6 +566,7 @@ class TxnDdlJournal {
     staged_seq_runtimes_.clear();
     sidecar_ops_.clear();
     pax_segment_ops_.clear();
+    sys_deletes_.clear();
     staged_rowid_next_.clear();
     savepoints_.clear();
   }
@@ -565,6 +581,7 @@ class TxnDdlJournal {
     size_t seq_runtimes_len = 0;
     size_t sidecar_ops_len = 0;
     size_t pax_segment_ops_len = 0;
+    size_t sys_deletes_len = 0;
   };
 
   std::vector<DeferredDropOp> deferred_drops_;
@@ -575,6 +592,7 @@ class TxnDdlJournal {
   std::vector<StagedSeqRuntime> staged_seq_runtimes_;
   std::vector<SidecarDdlOp> sidecar_ops_;
   std::vector<StagedPaxSegmentOp> pax_segment_ops_;
+  std::vector<std::string> sys_deletes_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
   std::vector<Watermark> savepoints_;
 };

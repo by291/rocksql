@@ -68,12 +68,26 @@ enum class PendingWriteKind : uint8_t {
 };
 
 // Distinguishes pure inserts (which enforce uniqueness against concurrent
-// writers, raising 23505) from updates/deletes (which enforce First-Committer-Wins
-// snapshot serialization, raising 40001).
-enum class WriteIntent {
-  INSERT,
-  UPDATE_OR_DELETE,
+// writers, raising 23505), updates/deletes (which enforce First-Committer-Wins
+// snapshot serialization, raising 40001), and `TIERED` `COLD` partition
+// 2-byte cold-tombstone puts (`{0x00, 0x00}` into `S_patch`):
+//   - `COLD_DELETE`: masks a pre-existing live row (from cold `.pax` or
+//     committed `S_patch`); decrements `net_row_delta` by 1 at commit.
+//   - `COLD_DELETE_NEW`: masks a key newly inserted earlier in this same
+//     transaction; persists `{0x00, 0x00}` so any older committed cold
+//     tombstone underneath cannot resurrect a cold `.pax` row, while keeping
+//     `net_row_delta == 0` at commit.
+enum class WriteIntent : uint8_t {
+  INSERT = 0,
+  UPDATE_OR_DELETE = 1,
+  COLD_DELETE = 2,
+  COLD_DELETE_NEW = 3,
 };
+
+[[nodiscard]] constexpr bool IsColdDeleteIntent(WriteIntent intent) noexcept {
+  return intent == WriteIntent::COLD_DELETE ||
+         intent == WriteIntent::COLD_DELETE_NEW;
+}
 
 // Buffered mutation entry exposed by `TxnWriteBuffer` lookups and iterators,
 // keyed by logical key (without the trailing 8-byte MVCC `~commit_ts` suffix).

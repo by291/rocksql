@@ -1008,6 +1008,23 @@ struct TableCatalogEntry {
            columnar_replica->state == ColumnarReplicaState::READY;
   }
 
+  // Returns true iff this concrete partition is currently sealed in the
+  // authoritative `TIERED` `COLD` tier (cold `.pax` segments + `S_patch`).
+  [[nodiscard]] bool IsTieredCold() const noexcept {
+    return !is_partitioned &&
+           EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
+           storage_tier == PartitionStorageTier::COLD;
+  }
+
+  // Returns true iff this concrete table/partition stores its authoritative
+  // base data in PAX Segment Ledger `.pax` segments (`TIERED` `COLD` or
+  // `APPEND_ONLY`).
+  [[nodiscard]] bool IsAuthoritativePax() const noexcept {
+    return IsTieredCold() ||
+           (!is_partitioned &&
+            EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY);
+  }
+
   // Returns true iff at least one column in this table has a TOAST-eligible
   // varlen type (`JSONB`, `TEXT`, or `BYTEA`).
   [[nodiscard]] bool HasToastEligibleColumn() const noexcept {

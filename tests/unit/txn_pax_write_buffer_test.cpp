@@ -17,6 +17,7 @@
 
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/row_codec.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -382,6 +383,120 @@ TEST(TxnPaxWriteBufferTest,
       EXPECT_TRUE(fs::exists(p_sync_fail));
     }
     EXPECT_TRUE(fs::exists(p_sync_fail));
+  }
+}
+
+TEST(TxnPaxWriteBufferTest, ColdPatchTombstoneIntentFcwAndNetRowDeltaParity) {
+  TempTxnEnv env("cold_tombstone_fcw");
+  std::unordered_map<uint32_t, int64_t> net_deltas;
+  env.txn_mgr->SetPostCommitMutationCallback(
+      [&](const std::unordered_map<uint32_t, TableCommitStatsDelta>& muts) {
+        for (const auto& [tid, delta] : muts) {
+          net_deltas[tid] += delta.net_row_delta;
+        }
+      });
+
+  const std::string live_row = RowCodec::EncodeLiveRow(
+      /*schema_version=*/1, std::vector<Value>{Value::MakeInt4(7)});
+  EXPECT_FALSE(RowCodec::IsColdPatchTombstone(live_row));
+  EXPECT_TRUE(RowCodec::IsColdPatchTombstone(RowCodec::ColdPatchTombstoneView()));
+
+  const std::string k1 = KeyCodec::EncodeTableLogicalKey(
+      50, std::vector<Value>{Value::MakeInt4(1)});
+  const std::string k2 = KeyCodec::EncodeTableLogicalKey(
+      50, std::vector<Value>{Value::MakeInt4(2)});
+  const std::string k3 = KeyCodec::EncodeTableLogicalKey(
+      50, std::vector<Value>{Value::MakeInt4(3)});
+
+  // 1. Pre-existing cold row deleted via `COLD_DELETE` (`{0x00, 0x00}`) yields
+  //    `net_row_delta == -1`, and `GetPendingStatementWriteState` reports
+  //    `PendingWriteKind::DELETE`.
+  {
+    auto txn = env.txn_mgr->Begin();
+    ASSERT_TRUE(
+        txn->BufferPut(k1, std::string(RowCodec::ColdPatchTombstoneView()),
+                       WriteIntent::COLD_DELETE)
+            .ok());
+    auto pending = txn->GetPendingStatementWriteState(k1);
+    ASSERT_TRUE(pending.ok());
+    EXPECT_EQ(pending.value(), PendingWriteKind::DELETE);
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+    EXPECT_EQ(net_deltas[50], -1);
+  }
+
+  // 2. Re-`INSERT` on `k1` after committed `{0x00, 0x00}` succeeds cleanly (no
+  //    spurious `23505`), and a subsequent duplicate `INSERT` on live `k1`
+  //    still fails with `23505`.
+  {
+    auto txn = env.txn_mgr->Begin();
+    ASSERT_TRUE(txn->BufferPut(k1, live_row, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+    EXPECT_EQ(net_deltas[50], 0);
+  }
+  {
+    auto dup = env.txn_mgr->Begin();
+    ASSERT_TRUE(dup->BufferPut(k1, live_row, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(dup->CommitStatement().ok());
+    Status st = env.txn_mgr->Commit(dup.get());
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::UNIQUE_VIOLATION);
+    env.txn_mgr->Abort(dup.get());
+  }
+
+  // 3. Same-txn `COLD_DELETE -> INSERT` on committed live `k1` succeeds without
+  //    spurious `23505` (intent demoted to `UPDATE_OR_DELETE`).
+  {
+    auto txn = env.txn_mgr->Begin();
+    ASSERT_TRUE(
+        txn->BufferPut(k1, std::string(RowCodec::ColdPatchTombstoneView()),
+                       WriteIntent::COLD_DELETE)
+            .ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn->BufferPut(k1, live_row, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+  }
+
+  // 4. Same-txn `INSERT -> COLD_DELETE` on `k2` persists `{0x00, 0x00}` with
+  //    `COLD_DELETE_NEW` and exact `net_row_delta == 0`.
+  const int64_t delta_before_k2 = net_deltas[50];
+  {
+    auto txn = env.txn_mgr->Begin();
+    ASSERT_TRUE(txn->BufferPut(k2, live_row, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(
+        txn->BufferPut(k2, std::string(RowCodec::ColdPatchTombstoneView()),
+                       WriteIntent::COLD_DELETE)
+            .ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+    EXPECT_EQ(net_deltas[50], delta_before_k2);
+
+    std::string persisted;
+    auto r = env.engine->GetAtTimestamp(
+        k2, std::numeric_limits<uint64_t>::max(), &persisted);
+    ASSERT_TRUE(r.ok() && r.value());
+    EXPECT_TRUE(RowCodec::IsColdPatchTombstone(persisted));
+  }
+
+  // 5. Same-txn `INSERT -> COLD_DELETE -> INSERT` on `k3` preserves `INSERT`
+  //    uniqueness intent and yields `net_row_delta == +1`.
+  const int64_t delta_before_k3 = net_deltas[50];
+  {
+    auto txn = env.txn_mgr->Begin();
+    ASSERT_TRUE(txn->BufferPut(k3, live_row, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(
+        txn->BufferPut(k3, std::string(RowCodec::ColdPatchTombstoneView()),
+                       WriteIntent::COLD_DELETE)
+            .ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn->BufferPut(k3, live_row, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+    EXPECT_EQ(net_deltas[50], delta_before_k3 + 1);
   }
 }
 

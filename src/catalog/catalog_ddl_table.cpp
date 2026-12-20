@@ -20,6 +20,7 @@
 
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_store_internal.hpp"
+#include "catalog/pax_segment_ledger.hpp"
 #include "catalog/sequence_manager.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
@@ -684,6 +685,23 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
           RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA,
                                  cit->second->columnar_replica->replica_id});
     }
+    if (cit->second->pax_ledger_artifact_id != 0) {
+      if (pax_ledger_ != nullptr) {
+        for (const StagedPaxSegmentOp& retire_op :
+             pax_ledger_->BuildRetireAllOpsForArtifact(
+                 cit->second->pax_ledger_artifact_id)) {
+          txn->ddl_journal().RecordPaxSegmentOp(retire_op);
+        }
+      }
+      const uint64_t hot_rid = cit->second->columnar_replica.has_value()
+                                   ? cit->second->columnar_replica->replica_id
+                                   : 0u;
+      if (cit->second->pax_ledger_artifact_id != hot_rid) {
+        retired_sidecars.push_back(
+            RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA,
+                                   cit->second->pax_ledger_artifact_id});
+      }
+    }
     for (const IndexCatalogEntry& idx : cit->second->indexes) {
       if (idx.sidecar_artifact_id == 0) {
         continue;
@@ -824,21 +842,42 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   }
   updated.RefreshEvolutionLayouts();
 
-  // Rotate `replica_id` alongside the fresh `storage_id` so post-commit
-  // initializes a clean empty replica paired with `new_storage_id`, while the
-  // retired pre-truncate replica directory is reclaimed via `DeferredDropQueue`
-  // once all older snapshots complete.
+  // Rotate `replica_id` alongside the fresh `storage_id` when the table runs
+  // an active async columnar replica (`REPLICA`, or `TIERED` with
+  // `hot_replica == true`). For `TIERED` tables, `TRUNCATE` also retires all
+  // active cold ledger segments and resets `storage_tier` back to `HOT` so
+  // post-truncate writes resume cleanly in the hot tier.
+  if (old_table->EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+    updated.storage_tier = PartitionStorageTier::HOT;
+    if (old_table->pax_ledger_artifact_id != 0 && pax_ledger_ != nullptr) {
+      for (const StagedPaxSegmentOp& retire_op :
+           pax_ledger_->BuildRetireAllOpsForArtifact(
+               old_table->pax_ledger_artifact_id)) {
+        txn->ddl_journal().RecordPaxSegmentOp(retire_op);
+      }
+    }
+  }
+
   uint64_t old_replica_id = 0;
   uint64_t new_replica_id = 0;
   if (old_table->columnar_replica.has_value()) {
     old_replica_id = old_table->columnar_replica->replica_id;
-    auto new_rid_res = AllocateColumnarReplicaId();
-    if (!new_rid_res.ok()) {
-      return new_rid_res.status();
+    const bool needs_hot_replica =
+        (old_table->EffectiveColumnarMode() == ColumnarStorageMode::REPLICA) ||
+        (old_table->EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
+         old_table->columnar_replica->hot_replica);
+    if (needs_hot_replica) {
+      auto new_rid_res = AllocateColumnarReplicaId();
+      if (!new_rid_res.ok()) {
+        return new_rid_res.status();
+      }
+      new_replica_id = new_rid_res.value();
+      updated.columnar_replica->replica_id = new_replica_id;
+      updated.columnar_replica->state = ColumnarReplicaState::READY;
+    } else {
+      updated.columnar_replica->replica_id = 0;
+      updated.columnar_replica->state = ColumnarReplicaState::BACKFILLING;
     }
-    new_replica_id = new_rid_res.value();
-    updated.columnar_replica->replica_id = new_replica_id;
-    updated.columnar_replica->state = ColumnarReplicaState::READY;
   }
 
   // When `old_storage_id` is the committed physical generation on disk:

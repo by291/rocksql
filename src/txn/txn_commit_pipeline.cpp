@@ -33,6 +33,7 @@
 #include "common/obs/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "storage/row_codec.hpp"
 #include "txn/active_txn_registry.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
@@ -315,7 +316,29 @@ Status TxnManager::StageAndValidateTxnWrites(
           item.write_entry.intent == WriteIntent::INSERT) {
         // Concurrent INSERTs enforce uniqueness before timestamp checks so
         // PostgreSQL clients observe SQLSTATE 23505 (unique_violation), while
-        // an INSERT following a tombstone succeeds at a newer commit_ts.
+        // an INSERT following a tombstone (or a `TIERED` `COLD` partition
+        // 2-byte `{0x00, 0x00}` cold patch tombstone on a `0x01` table key)
+        // succeeds at a newer commit_ts.
+        //
+        // Zero-overhead OLTP fast path: only on the rare collision case where
+        // `db_found` is true for a `0x01` table key do we fetch the value to
+        // test `RowCodec::IsColdPatchTombstone`.
+        if (latest_exists && !latest_is_tombstone && !item.from_in_batch &&
+            !item.logical_key.empty() &&
+            static_cast<uint8_t>(item.logical_key[0]) ==
+                KeyCodec::kTablePrefix) {
+          std::string existing_val;
+          auto val_res = engine_->GetAtTimestamp(
+              item.logical_key, kMaxUdtTs, &existing_val,
+              /*commit_ts_out=*/nullptr, validation_read_opts);
+          if (!val_res.ok()) {
+            return val_res.status();
+          }
+          if (val_res.value() && RowCodec::IsColdPatchTombstone(existing_val)) {
+            latest_is_tombstone = true;
+            item.latest_was_live = false;
+          }
+        }
         if (latest_exists && !latest_is_tombstone) {
           return Status::Error(
               SqlState::UNIQUE_VIOLATION,
@@ -504,7 +527,12 @@ Status TxnManager::StageAndValidateTxnWrites(
             ++delta.net_row_delta;
           } else if (item.write_entry.is_delete && item.latest_was_live) {
             --delta.net_row_delta;
+          } else if (!item.write_entry.is_delete &&
+                     item.write_entry.intent == WriteIntent::COLD_DELETE) {
+            --delta.net_row_delta;
           }
+          // `WriteIntent::COLD_DELETE_NEW` deletes a row inserted earlier in
+          // the same transaction -> exact net delta 0.
 
           if (!item.write_entry.is_delete && item.logical_key.size() > 6) {
             const std::string_view pk_suffix(item.logical_key.data() + 6,
@@ -561,8 +589,15 @@ Status TxnManager::StageAndValidateTxnWrites(
       }
 
       if (in_batch_writes != nullptr) {
+        const bool is_logical_tombstone =
+            item.write_entry.is_delete ||
+            IsColdDeleteIntent(item.write_entry.intent) ||
+            (!item.logical_key.empty() &&
+             static_cast<uint8_t>(item.logical_key[0]) ==
+                 KeyCodec::kTablePrefix &&
+             RowCodec::IsColdPatchTombstone(item.write_entry.value));
         out->pending_in_batch_updates.emplace_back(std::move(item.logical_key),
-                                                   item.write_entry.is_delete);
+                                                   is_logical_tombstone);
       }
     }
 
