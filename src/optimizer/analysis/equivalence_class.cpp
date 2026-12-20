@@ -570,6 +570,37 @@ bool SubtreeAlreadySatisfiesPredicate(
                                               cte_producers);
     }
 
+    case LogicalPlanKind::GAPFILL: {
+      // Only predicates referencing strictly `group_key_bindings` survive
+      // unchanged across synthetic gap rows; never assume child predicates on
+      // `bucket_binding` or aggregate columns hold above `LogicalGapfill`.
+      const auto& gf = static_cast<const LogicalGapfill&>(*node);
+      if (gf.children.empty() || gf.group_key_bindings.empty()) {
+        return false;
+      }
+      ankerl::unordered_dense::set<ColumnBinding> key_set(
+          gf.group_key_bindings.begin(), gf.group_key_bindings.end());
+      if (query.kind == SubtreePredicateQuery::Kind::EXPR) {
+        if (query.target_expr == nullptr) {
+          return false;
+        }
+        ankerl::unordered_dense::set<ColumnBinding> refs;
+        CollectReferencedBindings(query.target_expr, &refs);
+        if (refs.empty()) {
+          return false;
+        }
+        for (const ColumnBinding& b : refs) {
+          if (!key_set.contains(b)) {
+            return false;
+          }
+        }
+      } else if (!key_set.contains(query.binding)) {
+        return false;
+      }
+      return SubtreeAlreadySatisfiesPredicate(gf.children[0].get(), query,
+                                              cte_producers);
+    }
+
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::WINDOW:
@@ -1474,6 +1505,7 @@ std::unique_ptr<LogicalPlanNode> ApplyEcRecursive(
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:
     case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::UNION:

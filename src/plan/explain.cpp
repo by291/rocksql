@@ -1772,6 +1772,60 @@ std::string FormatNodeLine(
                  : fmt::format("WorkTableScan on {} {}", wt.cte_name, wt.alias);
     }
 
+    case PhysicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const PhysicalGapfillNode&>(node);
+      const std::vector<ColumnSchema>* child_schema =
+          (!gf.children.empty() && gf.children[0] != nullptr)
+              ? &gf.children[0]->schema
+              : nullptr;
+
+      std::string bucket_name =
+          (child_schema != nullptr && gf.bucket_col_idx < child_schema->size())
+              ? (*child_schema)[gf.bucket_col_idx].name
+              : fmt::format("col_{}", gf.bucket_col_idx);
+
+      std::vector<std::string> parts;
+      parts.push_back(fmt::format("bucket={}", bucket_name));
+      if (gf.width_expr != nullptr) {
+        parts.push_back(fmt::format(
+            "width={}", FormatPhysicalExpr(gf.width_expr.get(), child_schema,
+                                           false, subplan_labels)));
+      }
+      if (!gf.group_key_col_indices.empty()) {
+        std::vector<std::string> grp_names;
+        grp_names.reserve(gf.group_key_col_indices.size());
+        for (uint32_t slot : gf.group_key_col_indices) {
+          grp_names.push_back(
+              (child_schema != nullptr && slot < child_schema->size())
+                  ? (*child_schema)[slot].name
+                  : fmt::format("col_{}", slot));
+        }
+        parts.push_back(fmt::format("groups=[{}]", fmt::join(grp_names, ", ")));
+      }
+
+      std::vector<std::string> locf_names;
+      std::vector<std::string> interp_names;
+      for (const PhysicalGapfillFillSpec& fs : gf.fill_specs) {
+        const std::string expr_str =
+            FormatPhysicalExpr(fs.input_expr.get(), child_schema, false,
+                               subplan_labels);
+        if (fs.func_kind == PhysicalGapfillFuncKind::LOCF) {
+          locf_names.push_back(expr_str);
+        } else {
+          interp_names.push_back(expr_str);
+        }
+      }
+      if (!locf_names.empty()) {
+        parts.push_back(fmt::format("locf=[{}]", fmt::join(locf_names, ", ")));
+      }
+      if (!interp_names.empty()) {
+        parts.push_back(
+            fmt::format("interpolate=[{}]", fmt::join(interp_names, ", ")));
+      }
+
+      return fmt::format("Gapfill ({})", fmt::join(parts, ", "));
+    }
+
     case PhysicalPlanKind::WINDOW: {
       const auto& win = static_cast<const PhysicalWindowNode&>(node);
       const std::vector<ColumnSchema>* child_schema =

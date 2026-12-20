@@ -534,6 +534,7 @@ add_library(rocksql_frontend STATIC
   src/binder/predicate_implication.cpp
   # optimizer
   src/optimizer/logical_planner.cpp
+  src/optimizer/logical_planner_gapfill.cpp
   src/optimizer/optimizer.cpp
   src/optimizer/point_planner.cpp
   src/optimizer/psp_dispatcher.cpp

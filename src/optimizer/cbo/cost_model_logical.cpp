@@ -1105,6 +1105,19 @@ CostEstimate CostModel::EstimateLogicalPlan(const LogicalPlanNode& node,
                           ae.startup_cost};
     }
 
+    case LogicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const LogicalGapfill&>(node);
+      if (gf.children.empty() || gf.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const CostEstimate ce = EstimateLogicalPlan(*gf.children[0], ctx);
+      const double gf_cpu =
+          std::max(ce.rows, 1.0) * 1.1 *
+          static_cast<double>(std::max<size_t>(1, gf.fill_specs.size()));
+      return CostEstimate{std::max(ce.rows, 1.0), ce.cost + gf_cpu,
+                          ce.startup_cost};
+    }
+
     case LogicalPlanKind::WINDOW: {
       const auto& win = static_cast<const LogicalWindow&>(node);
       if (win.children.empty() || win.children[0] == nullptr) {
@@ -2281,6 +2294,7 @@ bool CostModel::LogicalSubtreeHasParallelSource(const LogicalPlanNode& node,
     case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::WORK_TABLE_SCAN:
     case LogicalPlanKind::RECURSIVE_UNION:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::SET_OP:

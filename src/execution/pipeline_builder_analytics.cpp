@@ -45,6 +45,11 @@ namespace {
 Result<LoweredChain> LowerAnalyticsNode(const PhysicalPlanNode& node,
                                         LowerChainContext& ctx) {
   switch (node.kind) {
+    case PhysicalPlanKind::GAPFILL:
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "PhysicalGapfillOperator execution not yet wired");
+
     case PhysicalPlanKind::WINDOW: {
       const auto& win = static_cast<const PhysicalWindowNode&>(node);
       if (win.children.size() != 1 || win.children[0] == nullptr) {

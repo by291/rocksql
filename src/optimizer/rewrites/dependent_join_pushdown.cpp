@@ -93,6 +93,7 @@ namespace rocksql::optimizer_detail::decorr {
     case LogicalPlanKind::WINDOW:
       return !node->children.empty() &&
              CanPushDependentJoin(node->children[0].get(), widened_ctes);
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::PARTITIONED_TOP_N:
       return false;
 

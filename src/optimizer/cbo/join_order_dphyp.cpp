@@ -1182,6 +1182,29 @@ std::unique_ptr<LogicalPlanNode> OptimizeNode(
       return node;
     }
 
+    case LogicalPlanKind::GAPFILL: {
+      auto& gf = static_cast<LogicalGapfill&>(*node);
+      if (!gf.children.empty() && gf.children[0] != nullptr) {
+        gf.children[0] =
+            OptimizeNode(std::move(gf.children[0]), OrderSpec{}, ctx);
+        const size_t fill_count = gf.fill_specs.size();
+        const size_t old_prefix = (gf.schema.size() >= fill_count)
+                                      ? (gf.schema.size() - fill_count)
+                                      : 0;
+        std::vector<ColumnSchema> new_schema = gf.children[0]->schema;
+        std::vector<ColumnBinding> new_bindings = gf.children[0]->bindings;
+        for (size_t i = old_prefix; i < gf.schema.size(); ++i) {
+          new_schema.push_back(std::move(gf.schema[i]));
+        }
+        for (size_t i = old_prefix; i < gf.bindings.size(); ++i) {
+          new_bindings.push_back(gf.bindings[i]);
+        }
+        gf.schema = std::move(new_schema);
+        gf.bindings = std::move(new_bindings);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::WINDOW: {
       auto& win = static_cast<LogicalWindow&>(*node);
       if (!win.children.empty() && win.children[0] != nullptr) {

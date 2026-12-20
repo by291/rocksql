@@ -171,6 +171,7 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept {
       case PhysicalPlanKind::LIMIT:
       case PhysicalPlanKind::LOCK_ROWS:
       case PhysicalPlanKind::STREAM_AGG:
+      case PhysicalPlanKind::GAPFILL:
       case PhysicalPlanKind::SORTED_DISTINCT:
       case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN:
         cur = cur->children.empty() ? nullptr : cur->children[0].get();
@@ -1014,6 +1015,204 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
       const auto& agg = static_cast<const LogicalAggregate&>(logical);
       return OptimizeAggregateNode(agg, required_order, enclosing_limit_rows,
                                    lctx);
+    }
+
+    case LogicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const LogicalGapfill&>(logical);
+      if (gf.children.size() != 1 || gf.children[0] == nullptr) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Planner::CreatePhysicalPlan: LogicalGapfill expected 1 child");
+      }
+
+      // Build synthetic column-ref exprs for `group_key_bindings` and
+      // `bucket_binding` so we reuse `LogicalWindow`'s exact prefix-matching
+      // `OrderSpec` alignment (eliminating redundant outer `ORDER BY` Sorts!).
+      auto make_col_ref = [&](ColumnBinding b) -> std::unique_ptr<BoundExpr> {
+        LogicalType t{TypeId::INVALID};
+        std::string name;
+        const LogicalPlanNode& ch = *gf.children[0];
+        for (size_t i = 0; i < ch.bindings.size() && i < ch.schema.size();
+             ++i) {
+          if (ch.bindings[i] == b) {
+            t = ch.schema[i].type;
+            name = ch.schema[i].name;
+            break;
+          }
+        }
+        return std::make_unique<BoundColumnRefExpr>(b, std::move(t),
+                                                    std::move(name));
+      };
+
+      std::vector<std::unique_ptr<BoundExpr>> group_ref_exprs;
+      group_ref_exprs.reserve(gf.group_key_bindings.size());
+      for (const ColumnBinding& gb : gf.group_key_bindings) {
+        group_ref_exprs.push_back(make_col_ref(gb));
+      }
+      std::vector<BoundOrderByItem> bucket_ord;
+      bucket_ord.push_back(BoundOrderByItem{
+          make_col_ref(gf.bucket_binding),
+          /*is_desc=*/false,
+          /*nulls_first=*/false,
+      });
+
+      const OrderSpec child_req = BuildWindowRequiredOrder(
+          gf.table_index, group_ref_exprs, bucket_ord, required_order);
+
+      auto child = LowerSingleChild(gf, "LogicalGapfill", child_req,
+                                    std::nullopt, lctx);
+      if (!child.ok()) {
+        return child.status();
+      }
+
+      auto slots_res = BuildSlotMap(gf.children[0]->bindings, "LogicalGapfill");
+      if (!slots_res.ok()) {
+        return slots_res.status();
+      }
+      const SlotMap& child_slots = slots_res.value();
+
+      std::unique_ptr<PhysicalPlanNode> input_node =
+          std::move(child.value().node);
+      const PhysicalProperties& child_props = child.value().props;
+
+      if (WindowOrderSatisfied(child_props, group_ref_exprs, bucket_ord)) {
+        // Child already delivers `(group_keys, bucket ASC)` in order: skip
+        // `PhysicalSort` and pin order preservation down through any parallel
+        // scans underneath!
+        MarkSubtreePreserveOrder(input_node.get());
+        out_props = child_props;
+      } else {
+        std::vector<BoundOrderByItem> logical_sort_items;
+        logical_sort_items.reserve(group_ref_exprs.size() + 1);
+
+        std::vector<bool> grp_emitted(gf.group_key_bindings.size(), false);
+        for (const OrderKey& pk : required_order.keys) {
+          size_t match_idx = gf.group_key_bindings.size();
+          for (size_t i = 0; i < gf.group_key_bindings.size(); ++i) {
+            if (!grp_emitted[i] && gf.group_key_bindings[i] == pk.binding) {
+              match_idx = i;
+              break;
+            }
+          }
+          if (match_idx == gf.group_key_bindings.size()) {
+            break;
+          }
+          grp_emitted[match_idx] = true;
+          logical_sort_items.push_back(BoundOrderByItem{
+              group_ref_exprs[match_idx]->Clone(),
+              pk.is_desc,
+              pk.nulls_first,
+          });
+        }
+        for (size_t i = 0; i < gf.group_key_bindings.size(); ++i) {
+          if (!grp_emitted[i]) {
+            logical_sort_items.push_back(BoundOrderByItem{
+                group_ref_exprs[i]->Clone(),
+                /*is_desc=*/false,
+                /*nulls_first=*/false,
+            });
+          }
+        }
+        logical_sort_items.push_back(BoundOrderByItem{
+            bucket_ord[0].expr->Clone(),
+            /*is_desc=*/false,
+            /*nulls_first=*/false,
+        });
+
+        auto phys_sort_items_res =
+            LowerOrderByItems(logical_sort_items, child_slots, lctx);
+        if (!phys_sort_items_res.ok()) {
+          return phys_sort_items_res.status();
+        }
+
+        auto sort_node = std::make_unique<PhysicalSortNode>(
+            std::move(phys_sort_items_res).value(), std::move(input_node));
+        AnnotateNodeCost(sort_node.get(), lctx);
+
+        out_props = DeriveSortProperties(child_props, logical_sort_items);
+        input_node = std::move(sort_node);
+      }
+
+      auto bucket_it = child_slots.find(gf.bucket_binding);
+      if (bucket_it == child_slots.end()) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "LogicalGapfill: bucket_binding missing from child bindings");
+      }
+      const uint32_t bucket_slot = bucket_it->second;
+
+      std::vector<uint32_t> group_slots;
+      group_slots.reserve(gf.group_key_bindings.size());
+      for (const ColumnBinding& gb : gf.group_key_bindings) {
+        auto git = child_slots.find(gb);
+        if (git == child_slots.end()) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "LogicalGapfill: group_key_binding missing from child bindings");
+        }
+        group_slots.push_back(git->second);
+      }
+
+      auto lower_opt =
+          [&](const std::unique_ptr<BoundExpr>& e)
+          -> Result<std::unique_ptr<PhysicalExpr>> {
+        if (e == nullptr) {
+          return std::unique_ptr<PhysicalExpr>{nullptr};
+        }
+        return LowerBoundExprToPhysical(e.get(), child_slots, lctx);
+      };
+
+      auto width_res = lower_opt(gf.width_expr);
+      if (!width_res.ok()) {
+        return width_res.status();
+      }
+      auto start_res = lower_opt(gf.start_expr);
+      if (!start_res.ok()) {
+        return start_res.status();
+      }
+      auto finish_res = lower_opt(gf.finish_expr);
+      if (!finish_res.ok()) {
+        return finish_res.status();
+      }
+      auto origin_res = lower_opt(gf.origin_expr);
+      if (!origin_res.ok()) {
+        return origin_res.status();
+      }
+      auto offset_res = lower_opt(gf.offset_expr);
+      if (!offset_res.ok()) {
+        return offset_res.status();
+      }
+      auto tz_res = lower_opt(gf.timezone_expr);
+      if (!tz_res.ok()) {
+        return tz_res.status();
+      }
+
+      std::vector<PhysicalGapfillFillSpec> phys_fills;
+      phys_fills.reserve(gf.fill_specs.size());
+      for (const LogicalGapfillFillSpec& fs : gf.fill_specs) {
+        auto inp_res = lower_opt(fs.input_expr);
+        if (!inp_res.ok()) {
+          return inp_res.status();
+        }
+        phys_fills.push_back(PhysicalGapfillFillSpec{
+            .func_kind = (fs.func_kind == GapfillFuncKind::LOCF)
+                             ? PhysicalGapfillFuncKind::LOCF
+                             : PhysicalGapfillFuncKind::INTERPOLATE,
+            .treat_null_as_missing = fs.treat_null_as_missing,
+            .input_expr = std::move(inp_res).value(),
+            .return_type = fs.input_expr ? fs.input_expr->return_type
+                                         : LogicalType{TypeId::SQL_NULL},
+            .col_name = fs.col_name,
+        });
+      }
+
+      phys = std::make_unique<PhysicalGapfillNode>(
+          bucket_slot, std::move(group_slots), std::move(width_res).value(),
+          std::move(start_res).value(), std::move(finish_res).value(),
+          std::move(origin_res).value(), std::move(offset_res).value(),
+          std::move(tz_res).value(), gf.start_exclusive, gf.finish_inclusive,
+          std::move(phys_fills), gf.schema, std::move(input_node));
+      break;
     }
 
     case LogicalPlanKind::WINDOW: {

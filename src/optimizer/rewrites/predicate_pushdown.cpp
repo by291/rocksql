@@ -323,6 +323,21 @@ bool HasSubqueryPushdownBarrier(const LogicalPlanNode* node) noexcept {
       return false;
     }
 
+    case LogicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const LogicalGapfill&>(*node);
+      for (const LogicalGapfillFillSpec& fs : gf.fill_specs) {
+        if (optimizer_detail::ExprHasVolatile(fs.input_expr.get())) {
+          return true;
+        }
+      }
+      for (const auto& child : node->children) {
+        if (HasSubqueryPushdownBarrier(child.get())) {
+          return true;
+        }
+      }
+      return false;
+    }
+
     case LogicalPlanKind::WINDOW: {
       const auto& win = static_cast<const LogicalWindow&>(*node);
       for (const auto& p : win.partition_by) {
@@ -1104,6 +1119,67 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoDistinctOrWindow(
                               std::move(push_down), has_above_guard, changed);
         node->schema = node->children[0]->schema;
         node->bindings = node->children[0]->bindings;
+      }
+      return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
+                                      changed);
+    }
+
+    case LogicalPlanKind::GAPFILL: {
+      auto& gf = static_cast<LogicalGapfill&>(*node);
+
+      // Push a conjunct below `LogicalGapfill` ONLY when:
+      //   1. `group_key_bindings` is non-empty (filtering whole device/entity
+      //      groups never alters synthetic gap rows of surviving groups),
+      //   2. the conjunct is non-volatile and contains no subqueries, AND
+      //   3. its referenced columns are non-empty and strictly a subset of
+      //      `group_key_bindings` (blocks pushing bucket predicates, gapfilled
+      //      predicates, aggregate predicates, and constant `HAVING FALSE`
+      //      when ungrouped!).
+      ankerl::unordered_dense::set<ColumnBinding> key_bindings(
+          gf.group_key_bindings.begin(), gf.group_key_bindings.end());
+
+      std::vector<std::unique_ptr<BoundExpr>> push_down;
+      std::vector<std::unique_ptr<BoundExpr>> keep_above;
+
+      for (auto& pred : incoming_preds) {
+        bool can_push = !key_bindings.empty() && pred != nullptr &&
+                        !optimizer_detail::ExprHasVolatile(pred.get()) &&
+                        !optimizer_detail::ExprHasSubquery(pred.get());
+        if (can_push) {
+          ankerl::unordered_dense::set<ColumnBinding> refs;
+          VisitBoundExpr(*pred, [&](const BoundExpr& n) {
+            if (n.kind == BoundExprKind::COLUMN_REF) {
+              refs.insert(static_cast<const BoundColumnRefExpr&>(n).binding);
+            }
+            return true;
+          });
+          if (refs.empty()) {
+            can_push = false;
+          } else {
+            for (const ColumnBinding& b : refs) {
+              if (!key_bindings.contains(b)) {
+                can_push = false;
+                break;
+              }
+            }
+          }
+        }
+        if (can_push) {
+          push_down.push_back(std::move(pred));
+        } else {
+          keep_above.push_back(std::move(pred));
+        }
+      }
+
+      if (!push_down.empty()) {
+        MarkChanged(changed);
+      }
+
+      if (!gf.children.empty() && gf.children[0] != nullptr) {
+        const bool child_guard = has_above_guard || !keep_above.empty();
+        gf.children[0] = PushDownRecursive(std::move(gf.children[0]),
+                                           std::move(push_down), child_guard,
+                                           changed);
       }
       return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
                                       changed);
@@ -1976,6 +2052,7 @@ std::unique_ptr<LogicalPlanNode> PushDownRecursive(
     }
 
     case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
       return PushDownIntoDistinctOrWindow(

@@ -130,6 +130,7 @@ bool SubtreeIsPureAndFaultFreeForJoinElim(const LogicalPlanNode* node,
     case LogicalPlanKind::JSON_TABLE:
     case LogicalPlanKind::VIRTUAL_SCAN:
     case LogicalPlanKind::DEPENDENT_JOIN:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::LOCK_ROWS:
@@ -286,6 +287,19 @@ std::optional<BaseColumnOrigin> TraceBaseColumnOrigin(
       }
       return BaseColumnOrigin{get.table.get(), get.table_index,
                               get.table->columns[target.column_index].col_id};
+    }
+
+    case LogicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const LogicalGapfill&>(*node);
+      if (gf.children.empty()) {
+        return std::nullopt;
+      }
+      for (const ColumnBinding& gb : gf.group_key_bindings) {
+        if (gb == target) {
+          return TraceBaseColumnOrigin(gf.children[0].get(), target);
+        }
+      }
+      return std::nullopt;
     }
 
     case LogicalPlanKind::FILTER:

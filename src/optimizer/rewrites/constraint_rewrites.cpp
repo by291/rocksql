@@ -521,6 +521,51 @@ std::unique_ptr<LogicalPlanNode> RewriteNode(
       return node;
     }
 
+    case LogicalPlanKind::GAPFILL: {
+      auto& gf = static_cast<LogicalGapfill&>(*node);
+      BindingSet child_needed = needed_above;
+      child_needed.insert(gf.bucket_binding);
+      for (const ColumnBinding& gb : gf.group_key_bindings) {
+        child_needed.insert(gb);
+      }
+      bool has_subq = false;
+      ForEachLogicalNodeExpr(gf, [&](const BoundExpr& expr) {
+        CollectReferencedBindings(&expr, &child_needed);
+        if (ExprHasSubquery(&expr)) {
+          has_subq = true;
+        }
+      });
+
+      if (!gf.children.empty() && gf.children[0] != nullptr) {
+        const size_t old_child_cols = gf.children[0]->bindings.size();
+        std::vector<ColumnSchema> fill_schemas;
+        std::vector<ColumnBinding> fill_bindings;
+        if (gf.schema.size() >= old_child_cols &&
+            gf.bindings.size() >= old_child_cols) {
+          fill_schemas.assign(
+              gf.schema.begin() + static_cast<std::ptrdiff_t>(old_child_cols),
+              gf.schema.end());
+          fill_bindings.assign(
+              gf.bindings.begin() + static_cast<std::ptrdiff_t>(old_child_cols),
+              gf.bindings.end());
+        }
+        BindingReplacementMap child_subs;
+        gf.children[0] = RewriteNode(
+            std::move(gf.children[0]), child_needed, non_substitutable,
+            /*block_all_substitutions=*/true, preserve_all || has_subq,
+            /*parent_requires_positional_order=*/false, ctx, cte_props,
+            &child_subs, changed);
+        ApplyBindingReplacementsToNode(&gf, child_subs);
+        gf.schema = gf.children[0]->schema;
+        gf.bindings = gf.children[0]->bindings;
+        gf.schema.insert(gf.schema.end(), fill_schemas.begin(),
+                         fill_schemas.end());
+        gf.bindings.insert(gf.bindings.end(), fill_bindings.begin(),
+                           fill_bindings.end());
+      }
+      return node;
+    }
+
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N: {
       LogicalPlanNode& win = *node;

@@ -132,6 +132,20 @@ void ForEachLogicalNodeExprMut(LogicalPlanNode& node, Fn&& fn) {
       return;
     }
 
+    case LogicalPlanKind::GAPFILL: {
+      auto& gf = static_cast<LogicalGapfill&>(node);
+      visit(gf.width_expr);
+      visit(gf.start_expr);
+      visit(gf.finish_expr);
+      visit(gf.origin_expr);
+      visit(gf.offset_expr);
+      visit(gf.timezone_expr);
+      for (LogicalGapfillFillSpec& fs : gf.fill_specs) {
+        visit(fs.input_expr);
+      }
+      return;
+    }
+
     case LogicalPlanKind::WINDOW: {
       auto& win = static_cast<LogicalWindow&>(node);
       for (auto& p : win.partition_by) {
@@ -324,6 +338,20 @@ void ForEachLogicalNodeExpr(const LogicalPlanNode& node, Fn&& fn) {
         for (const auto& ob : a->order_by) {
           visit(ob.expr);
         }
+      }
+      return;
+    }
+
+    case LogicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const LogicalGapfill&>(node);
+      visit(gf.width_expr);
+      visit(gf.start_expr);
+      visit(gf.finish_expr);
+      visit(gf.origin_expr);
+      visit(gf.offset_expr);
+      visit(gf.timezone_expr);
+      for (const LogicalGapfillFillSpec& fs : gf.fill_specs) {
+        visit(fs.input_expr);
       }
       return;
     }

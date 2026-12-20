@@ -53,6 +53,7 @@ bool SubqueryHasSimplificationBarrier(const LogicalPlanNode* node) noexcept {
   switch (node->kind) {
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::DISTINCT:
@@ -386,6 +387,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
 
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::UNION:

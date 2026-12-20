@@ -171,6 +171,7 @@ LogicalProperties LogicalPropertyDeriver::ComputeNode(
       return ComputeJoinOrInljNode(node);
 
     case LogicalPlanKind::AGGREGATE:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
     case LogicalPlanKind::DISTINCT:
@@ -1011,6 +1012,36 @@ LogicalProperties LogicalPropertyDeriver::ComputeAggregateOrWindowNode(
         }
       }
 
+      return out;
+    }
+
+    case LogicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const LogicalGapfill&>(node);
+      if (gf.children.empty() || gf.children[0] == nullptr) {
+        return LogicalProperties{
+            .estimated_rows = 0.0, .known_empty = true, .max_one_row = true};
+      }
+
+      LogicalProperties child_p = Derive(*gf.children[0]);
+      LogicalProperties out;
+      out.estimated_rows = std::max(child_p.estimated_rows, 1.0);
+      // Ungrouped gapfill synthesizes `[aligned_start, finish)` rows even when
+      // the child produces 0 rows; grouped gapfill emits 0 rows if child is
+      // provably empty.
+      out.known_empty =
+          gf.group_key_bindings.empty() ? false : child_p.known_empty;
+      out.max_one_row = false;
+
+      // Synthetic missing rows carry SQL `NULL` for EVERY non-key passthrough
+      // column (including `COUNT(*)`) and may carry `NULL` for leading gaps of
+      // `locf`/`interpolate`. Therefore ONLY `bucket_binding` and non-null
+      // `group_key_bindings` are provably non-NULL!
+      out.non_null_bindings.insert(gf.bucket_binding);
+      for (const ColumnBinding& gb : gf.group_key_bindings) {
+        if (child_p.non_null_bindings.contains(gb)) {
+          out.non_null_bindings.insert(gb);
+        }
+      }
       return out;
     }
 

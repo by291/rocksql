@@ -462,6 +462,24 @@ bool IsSubtreeSafeForEmptyBuildSkip(const PhysicalPlanNode& node,
       break;
     }
 
+    case PhysicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const PhysicalGapfillNode&>(node);
+      if (!PhysicalExprIsPureAndFaultFree(gf.width_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(gf.start_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(gf.finish_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(gf.origin_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(gf.offset_expr.get()) ||
+          !PhysicalExprIsPureAndFaultFree(gf.timezone_expr.get())) {
+        return false;
+      }
+      for (const PhysicalGapfillFillSpec& fs : gf.fill_specs) {
+        if (!PhysicalExprIsPureAndFaultFree(fs.input_expr.get())) {
+          return false;
+        }
+      }
+      break;
+    }
+
     case PhysicalPlanKind::WINDOW: {
       const auto& w = static_cast<const PhysicalWindowNode&>(node);
       for (const auto& p : w.partition_by) {

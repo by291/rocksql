@@ -557,6 +557,42 @@ TEST(GapfillBinderAndGucTest, GucLifecycleAndBinderValidationRules) {
   ASSERT_FALSE(err_no_bounds.ok());
   EXPECT_EQ(err_no_bounds.status().sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
+
+  // 3. EXPLAIN verifies PhysicalGapfillNode formatting, redundant outer Sort
+  //    elimination (nullable group key + ORDER BY dev, b), and preservation of
+  //    `COALESCE(COUNT(*), 0)` against non-null folding!
+  ASSERT_TRUE(
+      env.session
+          ->Execute(
+              "CREATE TABLE nullable_readings ("
+              "  ts TIMESTAMPTZ NOT NULL,"
+              "  dev INT,"
+              "  temp DOUBLE PRECISION"
+              ")")
+          .ok());
+  auto exp_gf = env.session->Execute(
+      "EXPLAIN SELECT time_bucket_gapfill('5 minutes', ts, "
+      "'2026-06-01 00:00:00+00', '2026-06-01 01:00:00+00') AS b, "
+      "dev, locf(AVG(temp)), interpolate(AVG(temp)), COALESCE(COUNT(*), 0) "
+      "FROM nullable_readings "
+      "GROUP BY b, dev "
+      "HAVING locf(AVG(temp)) > 0 "
+      "ORDER BY dev, b");
+  ASSERT_TRUE(exp_gf.ok()) << exp_gf.status().message();
+  std::string exp_text;
+  for (const auto& r : exp_gf.value()[0].rows) {
+    exp_text += r[0].GetText() + "\n";
+  }
+  EXPECT_NE(exp_text.find("Gapfill ("), std::string::npos) << exp_text;
+  EXPECT_NE(exp_text.find("locf=["), std::string::npos) << exp_text;
+  EXPECT_NE(exp_text.find("interpolate=["), std::string::npos) << exp_text;
+  EXPECT_NE(exp_text.find("COALESCE("), std::string::npos) << exp_text;
+  // Redundant outer Sort above Gapfill MUST be eliminated (only 1 Sort total!).
+  const size_t first_sort = exp_text.find("-> Sort");
+  const size_t top_sort = exp_text.find("Sort (");
+  EXPECT_EQ(top_sort, first_sort + 3) << exp_text;
+  EXPECT_EQ(exp_text.find("Sort (", first_sort + 4), std::string::npos)
+      << exp_text;
 }
 
 }  // namespace

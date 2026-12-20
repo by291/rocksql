@@ -366,6 +366,31 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
       return;
     }
 
+    case PhysicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const PhysicalGapfillNode&>(*node);
+      if (gf.children.size() != 1 || gf.children[0] == nullptr ||
+          col_idx >= gf.children[0]->schema.size()) {
+        return;
+      }
+      // Trace Runtime Filter pushdown ONLY through `group_key_col_indices`
+      // (pruning whole device/entity groups), NEVER `bucket_col_idx` or
+      // gapfilled/aggregate columns!
+      bool is_group_key = false;
+      for (uint32_t g_slot : gf.group_key_col_indices) {
+        if (g_slot == col_idx) {
+          is_group_key = true;
+          break;
+        }
+      }
+      if (!is_group_key) {
+        return;
+      }
+      TraceProbeColumnToScans<NodeT>(gf.children[0].get(), col_idx,
+                                     expected_type, out, loop_scale,
+                                     inside_inlj_inner);
+      return;
+    }
+
     case PhysicalPlanKind::WINDOW: {
       const auto& win = static_cast<const PhysicalWindowNode&>(*node);
       if (win.children.size() != 1 || win.children[0] == nullptr ||

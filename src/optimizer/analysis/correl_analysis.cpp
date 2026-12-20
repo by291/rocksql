@@ -529,6 +529,8 @@ bool IsGuaranteedAtMostOneRowPlan(const LogicalPlanNode* node) noexcept {
     case LogicalPlanKind::SUBQUERY:
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::DISTINCT:
+    case LogicalPlanKind::GAPFILL:
+      return false;
     case LogicalPlanKind::WINDOW:
     case LogicalPlanKind::PARTITIONED_TOP_N:
       return !node->children.empty() &&

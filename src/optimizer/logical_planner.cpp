@@ -31,6 +31,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr_visitor.hpp"
+#include "optimizer/logical_planner_gapfill.hpp"
 #include "optimizer/planner_internal.hpp"
 #include "plan/plan_types.hpp"
 
@@ -829,6 +830,19 @@ void CollectLogicalPlanOuterBindings(const LogicalPlanNode& node,
       }
       break;
     }
+    case LogicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const LogicalGapfill&>(node);
+      visit_e(gf.width_expr.get());
+      visit_e(gf.start_expr.get());
+      visit_e(gf.finish_expr.get());
+      visit_e(gf.origin_expr.get());
+      visit_e(gf.offset_expr.get());
+      visit_e(gf.timezone_expr.get());
+      for (const LogicalGapfillFillSpec& fs : gf.fill_specs) {
+        visit_e(fs.input_expr.get());
+      }
+      break;
+    }
     case LogicalPlanKind::WINDOW: {
       const auto& win = static_cast<const LogicalWindow&>(node);
       for (const auto& p : win.partition_by) {
@@ -996,6 +1010,19 @@ void ShiftRemainingOuterDepthsInPlan(
       }
       for (auto& a : agg.aggregates) {
         shift_e(a.get());
+      }
+      break;
+    }
+    case LogicalPlanKind::GAPFILL: {
+      auto& gf = static_cast<LogicalGapfill&>(node);
+      shift_e(gf.width_expr.get());
+      shift_e(gf.start_expr.get());
+      shift_e(gf.finish_expr.get());
+      shift_e(gf.origin_expr.get());
+      shift_e(gf.offset_expr.get());
+      shift_e(gf.timezone_expr.get());
+      for (LogicalGapfillFillSpec& fs : gf.fill_specs) {
+        shift_e(fs.input_expr.get());
       }
       break;
     }
@@ -1543,6 +1570,14 @@ PostAggStageResult BuildAggregateAndHaving(
       CloneExprList(sel.group_by), CloneAggList(sel.aggregates),
       std::move(agg_schema), std::move(cur), agg_table_index, sel.grouping_sets,
       std::move(grouping_func_args));
+
+  // Wrap `LogicalAggregate` with `LogicalGapfill` strictly BELOW `HAVING`
+  // when the query uses `time_bucket_gapfill(...)`.
+  if (sel.gapfill_spec.has_value()) {
+    optimizer_detail::BuildGapfillStage(sel, &cur, &stage.proj_exprs,
+                                        &rewritten_having, &stage.order_items,
+                                        &stage.windows);
+  }
 
   if (rewritten_having != nullptr) {
     cur = std::make_unique<LogicalFilter>(std::move(rewritten_having),

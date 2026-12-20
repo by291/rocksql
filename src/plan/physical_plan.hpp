@@ -163,6 +163,7 @@ enum class PhysicalPlanKind {
   DEPENDENT_JOIN,
   HASH_AGG,
   STREAM_AGG,
+  GAPFILL,
   WINDOW,
   PARTITIONED_TOP_N,
   SORT,
@@ -1386,6 +1387,71 @@ struct PhysicalWindowNode : PhysicalPlanNode {
   }
 };
 
+// Binder-free fill strategy enum for `PhysicalGapfillNode`.
+enum class PhysicalGapfillFuncKind : uint8_t {
+  LOCF = 0,
+  INTERPOLATE = 1,
+};
+
+// One post-aggregation fill output column evaluated by `PhysicalGapfillNode`.
+struct PhysicalGapfillFillSpec {
+  PhysicalGapfillFuncKind func_kind = PhysicalGapfillFuncKind::LOCF;
+  bool treat_null_as_missing = true;
+  std::unique_ptr<PhysicalExpr> input_expr;
+  LogicalType return_type{TypeId::INVALID};
+  std::string col_name;
+};
+
+// Streaming time-series gapfill operator (`time_bucket_gapfill` + `locf` /
+// `interpolate`). Expects input ordered by `(group_key_col_indices,
+// bucket_col_idx ASC)` and lazily emits synthetic missing buckets in O(1) RAM.
+struct PhysicalGapfillNode : PhysicalPlanNode {
+  uint32_t bucket_col_idx = 0;
+  std::vector<uint32_t> group_key_col_indices;
+
+  std::unique_ptr<PhysicalExpr> width_expr;
+  std::unique_ptr<PhysicalExpr> start_expr;
+  std::unique_ptr<PhysicalExpr> finish_expr;
+  std::unique_ptr<PhysicalExpr> origin_expr;
+  std::unique_ptr<PhysicalExpr> offset_expr;
+  std::unique_ptr<PhysicalExpr> timezone_expr;
+  bool start_exclusive = false;
+  bool finish_inclusive = false;
+
+  std::vector<PhysicalGapfillFillSpec> fill_specs;
+  uint32_t num_passthrough_cols = 0;
+
+  PhysicalGapfillNode(uint32_t bucket_col,
+                      std::vector<uint32_t> group_key_cols,
+                      std::unique_ptr<PhysicalExpr> width,
+                      std::unique_ptr<PhysicalExpr> start,
+                      std::unique_ptr<PhysicalExpr> finish,
+                      std::unique_ptr<PhysicalExpr> origin,
+                      std::unique_ptr<PhysicalExpr> offset,
+                      std::unique_ptr<PhysicalExpr> timezone, bool start_excl,
+                      bool finish_incl,
+                      std::vector<PhysicalGapfillFillSpec> fills,
+                      std::vector<ColumnSchema> out_schema,
+                      std::unique_ptr<PhysicalPlanNode> child)
+      : PhysicalPlanNode(PhysicalPlanKind::GAPFILL, std::move(out_schema)),
+        bucket_col_idx(bucket_col),
+        group_key_col_indices(std::move(group_key_cols)),
+        width_expr(std::move(width)),
+        start_expr(std::move(start)),
+        finish_expr(std::move(finish)),
+        origin_expr(std::move(origin)),
+        offset_expr(std::move(offset)),
+        timezone_expr(std::move(timezone)),
+        start_exclusive(start_excl),
+        finish_inclusive(finish_incl),
+        fill_specs(std::move(fills)),
+        num_passthrough_cols(
+            child != nullptr ? static_cast<uint32_t>(child->schema.size())
+                             : 0u) {
+    children.push_back(std::move(child));
+  }
+};
+
 // Hash-partitioned O(N log K) Top-N ranking physical breaker (`ROW_NUMBER`,
 // `RANK`, `DENSE_RANK` with `rank <= K`), eliminating the global `PhysicalSort`
 // and spilling seamlessly via `SortRun 0` when `work_mem` is exceeded.
@@ -2023,6 +2089,20 @@ void ForEachPhysicalNodeExpr(const PhysicalPlanNode& node, Fn&& fn,
           visit(ob.expr.get());
         }
         visit(a.filter_expr.get());
+      }
+      return;
+    }
+
+    case PhysicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const PhysicalGapfillNode&>(node);
+      visit(gf.width_expr.get());
+      visit(gf.start_expr.get());
+      visit(gf.finish_expr.get());
+      visit(gf.origin_expr.get());
+      visit(gf.offset_expr.get());
+      visit(gf.timezone_expr.get());
+      for (const PhysicalGapfillFillSpec& fs : gf.fill_specs) {
+        visit(fs.input_expr.get());
       }
       return;
     }

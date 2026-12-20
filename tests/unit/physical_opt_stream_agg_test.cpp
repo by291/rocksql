@@ -1097,6 +1097,7 @@ void AssertPureLogicalIr(const LogicalPlanNode* node, int* get_count,
     case LogicalPlanKind::VALUES:
     case LogicalPlanKind::FILTER:
     case LogicalPlanKind::PROJECTION:
+    case LogicalPlanKind::GAPFILL:
     case LogicalPlanKind::SORT:
     case LogicalPlanKind::LIMIT:
     case LogicalPlanKind::DISTINCT:

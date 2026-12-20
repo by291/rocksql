@@ -160,6 +160,9 @@ void CollectPlanFeaturesRecursive(
       break;
     }
 
+    case LogicalPlanKind::GAPFILL:
+      break;
+
     case LogicalPlanKind::WINDOW:
       feat->has_window = true;
       break;

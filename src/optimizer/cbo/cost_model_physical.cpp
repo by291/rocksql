@@ -688,6 +688,7 @@ std::vector<ColumnStatSource> ResolvePhysicalColumnSourcesImpl(
       }
       return std::vector<ColumnStatSource>(node.schema.size());
 
+    case PhysicalPlanKind::GAPFILL:
     case PhysicalPlanKind::WINDOW:
     case PhysicalPlanKind::PARTITIONED_TOP_N: {
       std::vector<ColumnStatSource> srcs;
@@ -1365,6 +1366,22 @@ CostEstimate CostModel::EstimatePhysicalNode(
       return CostEstimate{est_rows,
                           anc.estimated_cost + rec.estimated_cost * 10.0,
                           anc.estimated_startup_cost};
+    }
+
+    case PhysicalPlanKind::GAPFILL: {
+      const auto& gf = static_cast<const PhysicalGapfillNode&>(node);
+      if (gf.children.empty() || gf.children[0] == nullptr) {
+        return CostEstimate{0.0, 0.0, 0.0};
+      }
+      const double child_rows = gf.children[0]->estimated_rows;
+      const double out_rows = (logical_props != nullptr)
+                                  ? logical_props->estimated_rows
+                                  : std::max(child_rows, 1.0);
+      const double gf_cpu =
+          std::max(child_rows, 1.0) * 1.1 *
+          static_cast<double>(std::max<size_t>(1, gf.fill_specs.size()));
+      return CostEstimate{out_rows, gf.children[0]->estimated_cost + gf_cpu,
+                          gf.children[0]->estimated_startup_cost};
     }
 
     case PhysicalPlanKind::WINDOW: {
@@ -2419,6 +2436,7 @@ bool CostModel::PhysicalSubtreeHasParallelSource(const PhysicalPlanNode& node,
     case PhysicalPlanKind::JSON_TABLE:
     case PhysicalPlanKind::WORK_TABLE_SCAN:
     case PhysicalPlanKind::RECURSIVE_UNION:
+    case PhysicalPlanKind::GAPFILL:
     case PhysicalPlanKind::WINDOW:
     case PhysicalPlanKind::PARTITIONED_TOP_N:
     case PhysicalPlanKind::SET_OP:

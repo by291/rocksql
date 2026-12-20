@@ -755,6 +755,15 @@ std::unique_ptr<LogicalPlanNode> RewriteRecursive(
       return node;
     }
 
+    case LogicalPlanKind::GAPFILL: {
+      auto& gf = static_cast<LogicalGapfill&>(*node);
+      if (!gf.children.empty() && gf.children[0] != nullptr) {
+        gf.children[0] =
+            RewriteRecursive(std::move(gf.children[0]), OrderSpec{}, ctx);
+      }
+      return node;
+    }
+
     case LogicalPlanKind::WINDOW: {
       auto& win = static_cast<LogicalWindow&>(*node);
       if (!win.children.empty() && win.children[0] != nullptr) {

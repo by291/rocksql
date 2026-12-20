@@ -415,6 +415,59 @@ class LogicalPlanCloner {
         return out;
       }
 
+      case LogicalPlanKind::GAPFILL: {
+        const auto& gf = static_cast<const LogicalGapfill&>(node);
+        if (gf.children.size() != 1 || gf.children[0] == nullptr) {
+          return nullptr;
+        }
+        auto ch = Clone(*gf.children[0]);
+        if (ch == nullptr) {
+          return nullptr;
+        }
+
+        auto remap_b = [&](ColumnBinding b) -> ColumnBinding {
+          auto it = expr_remap_.find(b);
+          if (it != expr_remap_.end() && it->second != nullptr &&
+              it->second->kind == BoundExprKind::COLUMN_REF) {
+            return static_cast<const BoundColumnRefExpr&>(*it->second).binding;
+          }
+          return b;
+        };
+
+        const uint64_t new_tbl = AllocateTableIndex();
+        ColumnBinding new_bucket = remap_b(gf.bucket_binding);
+        std::vector<ColumnBinding> new_groups;
+        new_groups.reserve(gf.group_key_bindings.size());
+        for (const ColumnBinding& gb : gf.group_key_bindings) {
+          new_groups.push_back(remap_b(gb));
+        }
+
+        std::vector<LogicalGapfillFillSpec> fills;
+        fills.reserve(gf.fill_specs.size());
+        for (size_t i = 0; i < gf.fill_specs.size(); ++i) {
+          const LogicalGapfillFillSpec& src = gf.fill_specs[i];
+          fills.push_back(LogicalGapfillFillSpec{
+              .output_binding = ColumnBinding{new_tbl, static_cast<uint32_t>(i)},
+              .func_kind = src.func_kind,
+              .treat_null_as_missing = src.treat_null_as_missing,
+              .input_expr = CloneAndRemapExpr(src.input_expr.get()),
+              .col_name = src.col_name,
+          });
+        }
+
+        auto out = std::make_unique<LogicalGapfill>(
+            new_bucket, std::move(new_groups),
+            CloneAndRemapExpr(gf.width_expr.get()),
+            CloneAndRemapExpr(gf.start_expr.get()),
+            CloneAndRemapExpr(gf.finish_expr.get()),
+            CloneAndRemapExpr(gf.origin_expr.get()),
+            CloneAndRemapExpr(gf.offset_expr.get()),
+            CloneAndRemapExpr(gf.timezone_expr.get()), gf.start_exclusive,
+            gf.finish_inclusive, std::move(fills), std::move(ch), new_tbl);
+        RecordBindingPairs(gf.bindings, out->bindings, out->schema);
+        return out;
+      }
+
       case LogicalPlanKind::WINDOW: {
         const auto& win = static_cast<const LogicalWindow&>(node);
         if (win.children.size() != 1 || win.children[0] == nullptr) {

@@ -139,6 +139,25 @@ void ShrinkCteScansInConsumer(LogicalPlanNode* node, uint64_t cte_id,
       }
       return;
     }
+    case LogicalPlanKind::GAPFILL: {
+      auto& gf = static_cast<LogicalGapfill&>(*node);
+      if (!gf.children.empty() && gf.children[0] != nullptr) {
+        const size_t num_fills = gf.fill_specs.size();
+        std::vector<ColumnSchema> fill_schemas(
+            gf.schema.end() - static_cast<std::ptrdiff_t>(num_fills),
+            gf.schema.end());
+        std::vector<ColumnBinding> fill_bindings(
+            gf.bindings.end() - static_cast<std::ptrdiff_t>(num_fills),
+            gf.bindings.end());
+        gf.schema = gf.children[0]->schema;
+        gf.bindings = gf.children[0]->bindings;
+        gf.schema.insert(gf.schema.end(), fill_schemas.begin(),
+                         fill_schemas.end());
+        gf.bindings.insert(gf.bindings.end(), fill_bindings.begin(),
+                           fill_bindings.end());
+      }
+      return;
+    }
     case LogicalPlanKind::WINDOW: {
       auto& win = static_cast<LogicalWindow&>(*node);
       if (!win.children.empty() && win.children[0] != nullptr) {
@@ -215,6 +234,7 @@ struct ColumnPruner {
         return;
 
       case LogicalPlanKind::AGGREGATE:
+      case LogicalPlanKind::GAPFILL:
       case LogicalPlanKind::WINDOW:
       case LogicalPlanKind::PARTITIONED_TOP_N:
       case LogicalPlanKind::SORT:
@@ -783,6 +803,54 @@ struct ColumnPruner {
         }
         PruneSubtree(agg.children[0].get(), child_needed,
                      /*preserve_all=*/false);
+        return;
+      }
+
+      case LogicalPlanKind::GAPFILL: {
+        auto& gf = static_cast<LogicalGapfill&>(*node);
+        if (gf.children.empty() || gf.children[0] == nullptr) {
+          return;
+        }
+
+        // Prune unused fill specs unless `preserve_all` is set.
+        if (!preserve_all) {
+          std::vector<LogicalGapfillFillSpec> kept_fills;
+          kept_fills.reserve(gf.fill_specs.size());
+          for (LogicalGapfillFillSpec& fs : gf.fill_specs) {
+            if (needed_bindings.contains(fs.output_binding)) {
+              kept_fills.push_back(std::move(fs));
+            }
+          }
+          gf.fill_specs = std::move(kept_fills);
+        }
+
+        ankerl::unordered_dense::set<ColumnBinding> child_needed =
+            needed_bindings;
+        child_needed.insert(gf.bucket_binding);
+        for (const ColumnBinding& gb : gf.group_key_bindings) {
+          child_needed.insert(gb);
+        }
+        for (const LogicalGapfillFillSpec& fs : gf.fill_specs) {
+          CollectReferencedBindings(fs.input_expr.get(), &child_needed);
+        }
+
+        PruneSubtree(gf.children[0].get(), child_needed, preserve_all);
+
+        // Rebuild `[child_passthrough..., fill_specs...]` schema and bindings.
+        std::vector<ColumnSchema> new_schema = gf.children[0]->schema;
+        std::vector<ColumnBinding> new_bindings = gf.children[0]->bindings;
+        new_schema.reserve(new_schema.size() + gf.fill_specs.size());
+        new_bindings.reserve(new_bindings.size() + gf.fill_specs.size());
+        for (const LogicalGapfillFillSpec& fs : gf.fill_specs) {
+          new_schema.push_back(ColumnSchema{
+              fs.col_name,
+              fs.input_expr ? fs.input_expr->return_type
+                            : LogicalType{TypeId::SQL_NULL},
+          });
+          new_bindings.push_back(fs.output_binding);
+        }
+        gf.schema = std::move(new_schema);
+        gf.bindings = std::move(new_bindings);
         return;
       }
 

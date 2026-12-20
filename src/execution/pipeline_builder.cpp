@@ -631,6 +631,7 @@ Result<LoweredChain> BuildPipelineChain(const PhysicalPlanNode& node,
     case PhysicalPlanKind::INDEX_NESTED_LOOP_JOIN:
       return LowerJoinNode(node, ctx);
 
+    case PhysicalPlanKind::GAPFILL:
     case PhysicalPlanKind::WINDOW:
     case PhysicalPlanKind::STREAM_AGG:
     case PhysicalPlanKind::SORTED_DISTINCT:

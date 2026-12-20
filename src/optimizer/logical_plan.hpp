@@ -70,6 +70,7 @@ enum class LogicalPlanKind {
   JOIN,
   DEPENDENT_JOIN,
   AGGREGATE,
+  GAPFILL,
   WINDOW,
   PARTITIONED_TOP_N,
   SORT,
@@ -683,6 +684,84 @@ struct LogicalWindow : LogicalPlanNode {
     for (size_t i = 0; i < win_schemas.size(); ++i) {
       schema.push_back(std::move(win_schemas[i]));
       bindings.push_back(ColumnBinding{table_index, static_cast<uint32_t>(i)});
+    }
+    children.push_back(std::move(child));
+  }
+};
+
+// One post-aggregation fill column computed by `LogicalGapfill` (`locf(...)` or
+// `interpolate(...)`). Uses `ColumnBinding` provenance so `ColumnPruning` can
+// freely drop unused child columns or unused fill specs without index drift.
+struct LogicalGapfillFillSpec {
+  ColumnBinding output_binding;
+  GapfillFuncKind func_kind = GapfillFuncKind::LOCF;
+  bool treat_null_as_missing = true;
+  std::unique_ptr<BoundExpr> input_expr;
+  std::string col_name;
+};
+
+// Streaming time-series gapfill operator positioned directly above
+// `LogicalAggregate` and strictly below `HAVING`.
+//
+// Pass-Through Invariant (mirrors `LogicalWindow`):
+//   `schema` is `[child->schema..., fill_specs[i].col_name...]` and `bindings`
+//   is `[child->bindings..., fill_specs[i].output_binding...]`, so every
+//   upstream group key, bucket column, and raw aggregate binding passes through
+//   unchanged while gapfill outputs carry stable bindings under `table_index`.
+//   NOTE: On synthetic missing buckets, non-key passthrough columns (including
+//   `COUNT(*)`) emit SQL `NULL`!
+struct LogicalGapfill : LogicalPlanNode {
+  uint64_t table_index = ColumnBinding::kInvalidTableIndex;
+  ColumnBinding bucket_binding;
+  std::vector<ColumnBinding> group_key_bindings;
+
+  std::unique_ptr<BoundExpr> width_expr;
+  std::unique_ptr<BoundExpr> start_expr;
+  std::unique_ptr<BoundExpr> finish_expr;
+  std::unique_ptr<BoundExpr> origin_expr;
+  std::unique_ptr<BoundExpr> offset_expr;
+  std::unique_ptr<BoundExpr> timezone_expr;
+  bool start_exclusive = false;
+  bool finish_inclusive = false;
+
+  std::vector<LogicalGapfillFillSpec> fill_specs;
+
+  LogicalGapfill(ColumnBinding bucket_col,
+                 std::vector<ColumnBinding> group_keys,
+                 std::unique_ptr<BoundExpr> width,
+                 std::unique_ptr<BoundExpr> start,
+                 std::unique_ptr<BoundExpr> finish,
+                 std::unique_ptr<BoundExpr> origin,
+                 std::unique_ptr<BoundExpr> offset,
+                 std::unique_ptr<BoundExpr> timezone, bool start_excl,
+                 bool finish_incl,
+                 std::vector<LogicalGapfillFillSpec> fills,
+                 std::unique_ptr<LogicalPlanNode> child,
+                 uint64_t tbl_idx = AllocateTableIndex())
+      : LogicalPlanNode(LogicalPlanKind::GAPFILL, {}, {}),
+        table_index(tbl_idx),
+        bucket_binding(bucket_col),
+        group_key_bindings(std::move(group_keys)),
+        width_expr(std::move(width)),
+        start_expr(std::move(start)),
+        finish_expr(std::move(finish)),
+        origin_expr(std::move(origin)),
+        offset_expr(std::move(offset)),
+        timezone_expr(std::move(timezone)),
+        start_exclusive(start_excl),
+        finish_inclusive(finish_incl),
+        fill_specs(std::move(fills)) {
+    schema = child->schema;
+    bindings = child->bindings;
+    schema.reserve(schema.size() + fill_specs.size());
+    bindings.reserve(bindings.size() + fill_specs.size());
+    for (const LogicalGapfillFillSpec& fs : fill_specs) {
+      schema.push_back(ColumnSchema{
+          fs.col_name,
+          fs.input_expr ? fs.input_expr->return_type
+                        : LogicalType{TypeId::SQL_NULL},
+      });
+      bindings.push_back(fs.output_binding);
     }
     children.push_back(std::move(child));
   }
