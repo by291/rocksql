@@ -39,7 +39,6 @@
 #include "catalog/partition_directory.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "common/obs/logging.hpp"
-#include "ddl/alter_table_executor.hpp"
 #include "ddl/index_backfill.hpp"
 #include "execution/expression_executor.hpp"
 #include "graph_index/graph_index_manager.hpp"
@@ -240,6 +239,40 @@ void EncodeRowPartitionKeys(
   return base + "_dup";
 }
 
+// Remaps any column-ID-bearing AM spec (such as `GraphIndexSpec::weight_col_id`
+// / `label_col_id`) from `parent`'s column IDs to `child`'s column IDs by
+// column name so attached children with shifted `col_id`s match and clone
+// cleanly.
+[[nodiscard]] std::shared_ptr<const IndexAmSpec> RemapIndexAmSpecForChild(
+    const TableCatalogEntry& parent, const TableCatalogEntry& child,
+    IndexAccessMethod am,
+    const std::shared_ptr<const IndexAmSpec>& parent_spec) {
+  if (am != IndexAccessMethod::GRAPH || parent_spec == nullptr) {
+    return parent_spec;
+  }
+  const auto* gspec = static_cast<const GraphIndexSpec*>(parent_spec.get());
+  GraphIndexSpec mapped = *gspec;
+  if (gspec->weight_col_id.has_value()) {
+    if (auto pidx = parent.FindColumnIndexById(*gspec->weight_col_id);
+        pidx.has_value()) {
+      if (auto cidx = child.FindColumnIndex(parent.columns[*pidx].name);
+          cidx.has_value()) {
+        mapped.weight_col_id = child.columns[*cidx].col_id;
+      }
+    }
+  }
+  if (gspec->label_col_id.has_value()) {
+    if (auto pidx = parent.FindColumnIndexById(*gspec->label_col_id);
+        pidx.has_value()) {
+      if (auto cidx = child.FindColumnIndex(parent.columns[*pidx].name);
+          cidx.has_value()) {
+        mapped.label_col_id = child.columns[*cidx].col_id;
+      }
+    }
+  }
+  return std::make_shared<GraphIndexSpec>(std::move(mapped));
+}
+
 // Translates a parent `IndexCatalogEntry` (or `CreateIndexRequest`) onto
 // concrete child `child`, resolving every plain key column and referenced
 // expression/predicate `col_id` by column name so attached children with
@@ -319,32 +352,8 @@ void EncodeRowPartitionKeys(
 
   // Remap any `col_id`s embedded inside `GraphIndexSpec` (`weight_col_id` /
   // `label_col_id`) when cloning onto an attached child with shifted `col_id`s.
-  if (req.access_method == IndexAccessMethod::GRAPH &&
-      parent_idx.am_spec != nullptr) {
-    const auto* gspec = parent_idx.SpecAs<GraphIndexSpec>();
-    if (gspec != nullptr) {
-      GraphIndexSpec mapped = *gspec;
-      if (gspec->weight_col_id.has_value()) {
-        auto pidx = parent.FindColumnIndexById(*gspec->weight_col_id);
-        if (pidx.has_value()) {
-          if (auto cidx = child.FindColumnIndex(parent.columns[*pidx].name);
-              cidx.has_value()) {
-            mapped.weight_col_id = child.columns[*cidx].col_id;
-          }
-        }
-      }
-      if (gspec->label_col_id.has_value()) {
-        auto pidx = parent.FindColumnIndexById(*gspec->label_col_id);
-        if (pidx.has_value()) {
-          if (auto cidx = child.FindColumnIndex(parent.columns[*pidx].name);
-              cidx.has_value()) {
-            mapped.label_col_id = child.columns[*cidx].col_id;
-          }
-        }
-      }
-      req.am_spec = std::make_shared<GraphIndexSpec>(std::move(mapped));
-    }
-  }
+  req.am_spec = RemapIndexAmSpecForChild(parent, child, req.access_method,
+                                         parent_idx.am_spec);
 
   return req;
 }
@@ -582,8 +591,12 @@ void EncodeRowPartitionKeys(
   if ((pidx.am_spec == nullptr) != (cidx.am_spec == nullptr)) {
     return false;
   }
-  if (pidx.am_spec != nullptr && !pidx.am_spec->Equals(*cidx.am_spec)) {
-    return false;
+  if (pidx.am_spec != nullptr) {
+    auto mapped_spec = RemapIndexAmSpecForChild(
+        parent, child, pidx.access_method, pidx.am_spec);
+    if (!mapped_spec->Equals(*cidx.am_spec)) {
+      return false;
+    }
   }
 
   for (size_t i = 0; i < pidx.key_columns.size(); ++i) {
@@ -761,8 +774,19 @@ Result<DdlResult> ExecuteCreatePartitionChildInTxn(
         "CREATE TABLE PARTITION OF requires a partitioned parent and bound");
   }
 
+  // Honor `CREATE TABLE IF NOT EXISTS child PARTITION OF parent` cleanly as an
+  // idempotent no-op before bound overlap checks, `DEFAULT` scans, or index
+  // cloning.
+  if (req.if_not_exists &&
+      cat_view.GetTable(req.schema_name, req.table_name).ok()) {
+    DdlResult res;
+    res.command_tag = "CREATE TABLE";
+    return res;
+  }
+
   // Re-verify non-overlap against the latest RYOW `PartitionDirectory` (catches
   // same-transaction overlapping sibling creations).
+  uint32_t default_sibling_to_fence = 0;
   auto dir = cat_view.GetPartitionDirectory(parent->table_id);
   if (dir != nullptr) {
     if (Status st = dir->ValidateNewBound(*req.partition_bound); !st.ok()) {
@@ -770,9 +794,12 @@ Result<DdlResult> ExecuteCreatePartitionChildInTxn(
     }
 
     // If a `DEFAULT` partition exists and we are creating a non-default
-    // sibling, verify zero rows in `DEFAULT` match the new bound (`23514`).
+    // sibling, verify zero rows in `DEFAULT` match the new bound (`23514`) and
+    // bump `DEFAULT`'s `schema_epoch` on commit so stale-snapshot `REPEATABLE
+    // READ` writers targeting `DEFAULT` cleanly abort with `40001`.
     if (!req.partition_bound->is_default && dir->default_partition_id() != 0) {
-      auto def_res = cat_view.GetTableById(dir->default_partition_id());
+      default_sibling_to_fence = dir->default_partition_id();
+      auto def_res = cat_view.GetTableById(default_sibling_to_fence);
       if (!def_res.ok()) {
         return def_res.status();
       }
@@ -791,6 +818,13 @@ Result<DdlResult> ExecuteCreatePartitionChildInTxn(
     return child_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> child = std::move(child_res).value();
+
+  if (default_sibling_to_fence != 0) {
+    txn->ddl_journal().RecordTableEpochMutation(
+        default_sibling_to_fence, /*schema_mutated=*/true,
+        /*replica_mutated=*/false, /*topology_mutated=*/false,
+        /*storage_gen_mutated=*/false);
+  }
 
   // Clone every logical parent index onto the brand-new empty child partition.
   std::vector<PrebuiltSidecarBackfill> prebuilts;
@@ -858,9 +892,13 @@ Status ExecuteAttachPartitionInTxn(
   auto dir = cat_view.GetPartitionDirectory(parent.table_id);
 
   // 1. If attaching a non-default partition and a `DEFAULT` sibling already
-  //    exists, verify zero rows in `DEFAULT` match `bound` (`23514`).
+  //    exists, verify zero rows in `DEFAULT` match `bound` (`23514`) and bump
+  //    `DEFAULT`'s `schema_epoch` on commit to fence stale-snapshot `REPEATABLE
+  //    READ` writers targeting `DEFAULT`.
+  uint32_t default_sibling_to_fence = 0;
   if (!bound.is_default && dir != nullptr && dir->default_partition_id() != 0) {
-    auto def_res = cat_view.GetTableById(dir->default_partition_id());
+    default_sibling_to_fence = dir->default_partition_id();
+    auto def_res = cat_view.GetTableById(default_sibling_to_fence);
     if (!def_res.ok()) {
       return def_res.status();
     }
@@ -1049,7 +1087,12 @@ Status ExecuteAttachPartitionInTxn(
 
   // 4. Match existing unlinked child indexes or create+backfill missing parent
   //    indexes onto `child`.
-  std::vector<std::pair<uint32_t, uint32_t>> linked_index_pairs;
+  struct LinkedChildIndex {
+    uint32_t child_index_id = 0;
+    uint32_t parent_index_id = 0;
+    bool parent_is_constraint = false;
+  };
+  std::vector<LinkedChildIndex> linked_index_pairs;
   std::unordered_set<uint32_t> claimed_child_idx_ids;
 
   for (const IndexCatalogEntry& pidx : parent.indexes) {
@@ -1072,7 +1115,8 @@ Status ExecuteAttachPartitionInTxn(
     }
 
     if (matched_cidx_id != 0) {
-      linked_index_pairs.emplace_back(matched_cidx_id, pidx.index_id);
+      linked_index_pairs.push_back(LinkedChildIndex{
+          matched_cidx_id, pidx.index_id, pidx.is_constraint});
       continue;
     }
 
@@ -1100,10 +1144,11 @@ Status ExecuteAttachPartitionInTxn(
   updated_child.parent_table_id = parent.table_id;
   updated_child.partition_bound = bound;
 
-  for (const auto& [cidx_id, pidx_id] : linked_index_pairs) {
+  for (const LinkedChildIndex& link : linked_index_pairs) {
     for (IndexCatalogEntry& cidx : updated_child.indexes) {
-      if (cidx.index_id == cidx_id) {
-        cidx.parent_index_id = pidx_id;
+      if (cidx.index_id == link.child_index_id) {
+        cidx.parent_index_id = link.parent_index_id;
+        cidx.is_constraint = cidx.is_constraint || link.parent_is_constraint;
         break;
       }
     }
@@ -1185,6 +1230,12 @@ Status ExecuteAttachPartitionInTxn(
   txn->ddl_journal().RecordTableEpochMutation(
       parent.table_id, /*schema_mutated=*/false, /*replica_mutated=*/false,
       /*topology_mutated=*/true, /*storage_gen_mutated=*/false);
+  if (default_sibling_to_fence != 0) {
+    txn->ddl_journal().RecordTableEpochMutation(
+        default_sibling_to_fence, /*schema_mutated=*/true,
+        /*replica_mutated=*/false, /*topology_mutated=*/false,
+        /*storage_gen_mutated=*/false);
+  }
   return Status::Ok();
 }
 
@@ -1343,7 +1394,7 @@ Status ExecuteDropIndexOnPartitionedParentInTxn(
 Status ExecuteAlterParentRelOptionsInTxn(
     const TableCatalogEntry& parent, const ast::AlterTableAction& act,
     const DdlContext& ctx, bool pure_reloptions_stmt,
-    std::vector<PrebuiltSidecarBackfill>* out_prebuilts) {
+    const std::function<Status(const TableCatalogEntry&)>& apply_to_child) {
   Catalog* catalog = ctx.services.catalog;
   Transaction* txn = ctx.txn;
   const CatalogView cat_view = ctx.catalog_view();
@@ -1431,35 +1482,17 @@ Status ExecuteAlterParentRelOptionsInTxn(
   }
 
   // 2. Propagate the exact same `SET/RESET (...)` action to every existing
-  //    child partition so concrete children allocate/backfill/drop their own
-  //    columnar replicas atomically.
-  for (uint32_t cid : cat_view.GetChildPartitionIds(parent.table_id)) {
-    auto child_res = cat_view.GetTableById(cid);
-    if (!child_res.ok()) {
-      return child_res.status();
-    }
-    const TableCatalogEntry& child = *child_res.value();
-
-    ast::AlterTableStmt child_stmt;
-    child_stmt.schema_name = child.schema_name;
-    child_stmt.table_name = child.table_name;
-    ast::AlterTableAction child_act;
-    child_act.kind = act.kind;
-    child_act.storage_options = act.storage_options;
-    child_stmt.actions.push_back(std::move(child_act));
-
-    auto child_exec = ExecuteAlterTableStatement(child_stmt, ctx);
-    if (!child_exec.ok()) {
-      return child_exec.status();
-    }
-    if (out_prebuilts != nullptr) {
-      if (child_exec.value().prebuilt_sidecar_backfill.has_value()) {
-        out_prebuilts->push_back(
-            std::move(*child_exec.value().prebuilt_sidecar_backfill));
+  //    child partition via `apply_to_child` so the outer statement's
+  //    `pure_reloptions_stmt` flag is preserved (preventing stale-snapshot
+  //    online prebuilds in mixed schema+reloptions `ALTER TABLE parent`).
+  if (apply_to_child) {
+    for (uint32_t cid : cat_view.GetChildPartitionIds(parent.table_id)) {
+      auto child_res = cat_view.GetTableById(cid);
+      if (!child_res.ok()) {
+        return child_res.status();
       }
-      for (PrebuiltSidecarBackfill& pb :
-           child_exec.value().extra_prebuilt_sidecar_backfills) {
-        out_prebuilts->push_back(std::move(pb));
+      if (Status st = apply_to_child(*child_res.value()); !st.ok()) {
+        return st;
       }
     }
   }

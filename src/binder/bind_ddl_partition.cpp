@@ -638,6 +638,22 @@ Status Binder::ValidateAlterPartitionedTableAction(
     const CatalogView& catalog) {
   if (table.IsPartitionedParent()) {
     switch (action.kind) {
+      case ast::AlterTableActionKind::ADD_COLUMN:
+        if (action.column_spec.is_primary_key) {
+          return Status::Error(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "ALTER TABLE ADD COLUMN ... PRIMARY KEY on a partitioned table "
+              "is not supported in Stage 1A");
+        }
+        if (action.column_spec.is_unique) {
+          return Status::Errorf(
+              SqlState::FEATURE_NOT_SUPPORTED,
+              "unique constraint on partitioned table \"{}\" must include all "
+              "partitioning columns",
+              table.table_name);
+        }
+        return Status::Ok();
+
       case ast::AlterTableActionKind::ADD_PRIMARY_KEY:
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,
@@ -1043,9 +1059,14 @@ Result<std::unique_ptr<BoundStatement>> BindCreatePartitionChildTable(
   }
 
   // Bind and validate the partition bound against the parent's directory.
-  auto bound_res = Binder::BindPartitionBound(parent, *stmt.partition_bound,
-                                              catalog,
-                                              /*check_existing_overlap=*/true);
+  // When `IF NOT EXISTS` is set and the target child table already exists, skip
+  // overlap validation so execution can cleanly short-circuit as a no-op.
+  const bool existing_if_not_exists =
+      stmt.if_not_exists &&
+      catalog.GetTable(child_schema, stmt.table_name).ok();
+  auto bound_res = Binder::BindPartitionBound(
+      parent, *stmt.partition_bound, catalog,
+      /*check_existing_overlap=*/!existing_if_not_exists);
   if (!bound_res.ok()) {
     return bound_res.status();
   }

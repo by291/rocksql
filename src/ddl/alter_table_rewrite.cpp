@@ -322,6 +322,27 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
   }
   new_tbl->RefreshEvolutionLayouts();
 
+  // Logical partitioned parents hold ZERO physical rows, `cf_index` keys,
+  // sidecar index artifacts, or columnar replicas (template metadata only).
+  // Keep parent `index_id`s stable so every concrete child's `parent_index_id`
+  // remains valid across `ALTER TABLE parent ALTER COLUMN ... TYPE ...`, and
+  // keep `sidecar_artifact_id = 0` and `columnar_replica->replica_id = 0`.
+  if (new_tbl->IsPartitionedParent()) {
+    for (IndexCatalogEntry& idx : new_tbl->indexes) {
+      idx.table_id = new_tbl->table_id;
+      idx.schema_name = new_tbl->schema_name;
+      if (idx.IsSidecarIndex()) {
+        idx.SetSidecarArtifactId(0);
+      }
+    }
+    PopulateNewConstraintFlags(old_tbl, new_tbl, flags);
+    if (new_tbl->columnar_replica.has_value()) {
+      new_tbl->columnar_replica->replica_id = 0;
+      new_tbl->columnar_replica->state = ColumnarReplicaState::READY;
+    }
+    return Status::Ok();
+  }
+
   for (const IndexCatalogEntry& old_idx : old_tbl.indexes) {
     const std::optional<SidecarKind> kind = old_idx.SidecarKindOpt();
     if (kind.has_value()) {

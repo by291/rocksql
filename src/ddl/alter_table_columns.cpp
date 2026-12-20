@@ -49,7 +49,15 @@ namespace rocksql::ddl::alter_detail {
 Status HandleAddColumn(const TableCatalogEntry& cur,
                        const ast::AlterTableAction& act, Catalog* catalog,
                        Transaction* txn, const ExecContext* exec_ctx,
-                       AlterTableExecStats* stats) {
+                       AlterTableExecStats* stats,
+                       const ChildAddColumnOverrides* child_overrides) {
+  const bool is_inherited_child =
+      (child_overrides != nullptr && child_overrides->is_inherited_child);
+  const uint32_t inherited_identity_seq_id =
+      is_inherited_child ? child_overrides->inherited_identity_seq_id : 0u;
+  const bool has_inherited_serial =
+      is_inherited_child &&
+      !child_overrides->inherited_serial_default_sql.empty();
   const ast::ColumnSpec& spec = act.column_spec;
   if (spec.name.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "column name cannot be empty");
@@ -121,6 +129,7 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   std::unique_ptr<BoundExpr> bound_generated;
   std::vector<uint32_t> generated_ref_col_ids;
 
+  std::unique_ptr<ast::Expr> parsed_inherited_serial_expr;
   if (spec.generated_kind != GeneratedKind::NONE) {
     if (spec.generated_expr == nullptr) {
       return Status::Error(
@@ -134,6 +143,27 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       return gen_res.status();
     }
     bound_generated = std::move(gen_res).value();
+  } else if (inherited_identity_seq_id != 0) {
+    // Cascaded `IDENTITY` column onto a child partition: PostgreSQL keeps
+    // `IDENTITY` ownership strictly on the partitioned parent (`identity ==
+    // NONE`, `identity_seq_id == 0` on children) while backfilling existing
+    // child rows from the parent's newly created identity sequence.
+  } else if (has_inherited_serial) {
+    // Cascaded `SERIAL` column onto a child partition: share the parent's
+    // newly created sequence via `DEFAULT nextval(...)` rather than allocating
+    // a duplicate per-child sequence.
+    effective_default_sql = child_overrides->inherited_serial_default_sql;
+    auto expr_res = Parser::ParseExpr(effective_default_sql);
+    if (!expr_res.ok()) {
+      return expr_res.status();
+    }
+    parsed_inherited_serial_expr = std::move(expr_res).value();
+    auto bind_res = Binder::BindColumnDefaultExpr(
+        *parsed_inherited_serial_expr, col_type, cat_view);
+    if (!bind_res.ok()) {
+      return bind_res.status();
+    }
+    bound_default = std::move(bind_res).value();
   } else if (spec.is_serial || spec.identity != IdentityKind::NONE) {
     CreateSequenceRequest sreq;
     sreq.schema_name = cur.schema_name;
@@ -196,9 +226,13 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   TableCatalogEntry updated = cur;
   ColumnDef new_col(updated.next_col_id++, spec.name, col_type,
                     spec.nullable && !spec.is_primary_key && !spec.is_serial &&
-                        spec.identity == IdentityKind::NONE);
-  new_col.identity = spec.identity;
-  if (spec.identity != IdentityKind::NONE && created_seq.has_value()) {
+                        spec.identity == IdentityKind::NONE &&
+                        inherited_identity_seq_id == 0 &&
+                        !has_inherited_serial);
+  new_col.identity =
+      (inherited_identity_seq_id != 0) ? IdentityKind::NONE : spec.identity;
+  if (inherited_identity_seq_id == 0 && spec.identity != IdentityKind::NONE &&
+      created_seq.has_value()) {
     new_col.identity_seq_id = created_seq->seq_id;
   } else if (spec.generated_kind != GeneratedKind::NONE) {
     new_col.generated_kind = spec.generated_kind;
@@ -206,7 +240,10 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     new_col.generated_ref_col_ids = generated_ref_col_ids;
   } else if (!effective_default_sql.empty()) {
     new_col.default_expr_sql = effective_default_sql;
-    if (spec.is_serial && created_seq.has_value()) {
+    if (has_inherited_serial && parsed_inherited_serial_expr != nullptr) {
+      new_col.default_seq_refs = Binder::ExtractDefaultSequenceRefs(
+          *parsed_inherited_serial_expr, cat_view);
+    } else if (spec.is_serial && created_seq.has_value()) {
       new_col.default_seq_refs = {DefaultSequenceRef{
           created_seq->seq_id,
           created_seq->schema_name,
@@ -287,9 +324,17 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   // Bind and attach inline `CHECK` constraints on the new column.
   std::vector<std::unique_ptr<BoundExpr>> new_checks_bound;
   std::vector<std::string> new_check_names;
-  for (const ast::CheckConstraintSpec& chk : spec.checks) {
+  for (size_t ci = 0; ci < spec.checks.size(); ++ci) {
+    const ast::CheckConstraintSpec& chk = spec.checks[ci];
     std::string cname = chk.name;
-    if (!cname.empty()) {
+    if (cname.empty() && is_inherited_child &&
+        ci < child_overrides->inherited_check_names.size()) {
+      const std::string& parent_cname =
+          child_overrides->inherited_check_names[ci];
+      cname = PickAutoName(used_names, parent_cname,
+                           /*check_relation_ns=*/false, cat_view,
+                           cur.schema_name);
+    } else if (!cname.empty()) {
       if (used_names.contains(cname)) {
         return Status::Errorf(SqlState::DUPLICATE_OBJECT,
                               "constraint \"{}\" for relation \"{}\" already "
@@ -309,20 +354,29 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
     }
     new_checks_bound.push_back(std::move(bound_c).value());
     new_check_names.push_back(cname);
-    updated.check_constraints.push_back(
-        CheckConstraintDef{std::move(cname), chk.expr_sql});
+    CheckConstraintDef cdef{std::move(cname), chk.expr_sql};
+    cdef.is_inherited = is_inherited_child;
+    updated.check_constraints.push_back(std::move(cdef));
   }
 
   // Validate and attach inline `REFERENCES` FKs on the new column.
   std::vector<ForeignKeyConstraintDef> new_fks;
-  for (const ast::ForeignKeySpec& fk_spec : spec.foreign_keys) {
+  for (size_t fi = 0; fi < spec.foreign_keys.size(); ++fi) {
+    const ast::ForeignKeySpec& fk_spec = spec.foreign_keys[fi];
     auto fk_res =
         Binder::ValidateAndBuildAlterForeignKey(updated, fk_spec, cat_view);
     if (!fk_res.ok()) {
       return fk_res.status();
     }
     ForeignKeyConstraintDef fk = std::move(fk_res).value();
+    if (fk_spec.name.empty() && is_inherited_child &&
+        fi < child_overrides->inherited_fk_names.size() &&
+        !used_names.contains(child_overrides->inherited_fk_names[fi])) {
+      fk.name = child_overrides->inherited_fk_names[fi];
+      used_names.insert(fk.name);
+    }
     fk.fk_id = updated.next_fk_id++;
+    fk.is_inherited = is_inherited_child;
     new_fks.push_back(fk);
     updated.foreign_keys.push_back(std::move(fk));
   }
@@ -375,8 +429,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   // =========================================================================
   const bool instant_eligible_semantics =
       !spec.is_primary_key && !spec.is_serial &&
-      spec.identity == IdentityKind::NONE &&
-      spec.generated_kind == GeneratedKind::NONE &&
+      spec.identity == IdentityKind::NONE && inherited_identity_seq_id == 0 &&
+      !has_inherited_serial && spec.generated_kind == GeneratedKind::NONE &&
       (bound_default == nullptr || !ContainsVolatileExpr(bound_default.get()));
   const bool history_within_bounds =
       cur.schema_version < RowCodec::kMaxSchemaVersion &&
@@ -664,11 +718,18 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
   const bool keep_hidden_rowid = updated.has_hidden_rowid;
   const size_t updated_col_cnt = updated.columns.size();
 
+  const uint32_t backfill_identity_seq_id =
+      (inherited_identity_seq_id != 0)
+          ? inherited_identity_seq_id
+          : ((spec.identity != IdentityKind::NONE && created_seq.has_value())
+                 ? created_seq->seq_id
+                 : 0u);
+
   auto transform =
       [&](std::span<const Value> old_row) -> Result<std::vector<Value>> {
     Value fill_val = Value::Null(col_type);
-    if (spec.identity != IdentityKind::NONE && created_seq.has_value()) {
-      auto nv_res = catalog->NextVal(created_seq->seq_id, txn);
+    if (backfill_identity_seq_id != 0) {
+      auto nv_res = catalog->NextVal(backfill_identity_seq_id, txn);
       if (!nv_res.ok()) {
         return nv_res.status();
       }

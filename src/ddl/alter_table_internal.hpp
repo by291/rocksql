@@ -188,11 +188,23 @@ void AppendHiddenRowIdMetadata(TableCatalogEntry* updated);
 // Column-Evolution Action Handlers (`alter_table_columns.cpp`)
 // -----------------------------------------------------------------------------
 
-[[nodiscard]] Status HandleAddColumn(const TableCatalogEntry& cur,
-                                     const ast::AlterTableAction& act,
-                                     Catalog* catalog, Transaction* txn,
-                                     const ExecContext* exec_ctx,
-                                     AlterTableExecStats* stats);
+// Optional overrides supplied when cascading `ALTER TABLE parent ADD COLUMN`
+// onto concrete child partitions so PostgreSQL-exact parent-only `IDENTITY`
+// ownership, shared `SERIAL` sequences, and `is_inherited = true` inline
+// constraints are enforced without cloning move-only AST subtrees.
+struct ChildAddColumnOverrides {
+  bool is_inherited_child = false;
+  uint32_t inherited_identity_seq_id = 0;
+  std::string inherited_serial_default_sql;
+  std::vector<std::string> inherited_check_names;
+  std::vector<std::string> inherited_fk_names;
+};
+
+[[nodiscard]] Status HandleAddColumn(
+    const TableCatalogEntry& cur, const ast::AlterTableAction& act,
+    Catalog* catalog, Transaction* txn, const ExecContext* exec_ctx,
+    AlterTableExecStats* stats,
+    const ChildAddColumnOverrides* child_overrides = nullptr);
 
 [[nodiscard]] Status HandleDropColumn(const TableCatalogEntry& cur,
                                       const ast::AlterTableAction& act,

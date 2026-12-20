@@ -1365,7 +1365,9 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
 
   auto dispatch_single_action =
       [&](const TableCatalogEntry& target_cur, const ast::AlterTableAction& act,
-          std::string* out_name) -> Status {
+          std::string* out_name,
+          const ChildAddColumnOverrides* child_add_overrides =
+              nullptr) -> Status {
     switch (act.kind) {
       case ast::AlterTableActionKind::RENAME_TABLE:
         return HandleRenameTable(target_cur, act, catalog, txn, &effective_ctx,
@@ -1408,7 +1410,7 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
 
       case ast::AlterTableActionKind::ADD_COLUMN:
         return HandleAddColumn(target_cur, act, catalog, txn, &effective_ctx,
-                               &stats);
+                               &stats, child_add_overrides);
 
       case ast::AlterTableActionKind::DROP_COLUMN:
         return HandleDropColumn(target_cur, act, catalog, txn, &effective_ctx,
@@ -1423,7 +1425,19 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         if (target_cur.IsPartitionedParent()) {
           return ExecuteAlterParentRelOptionsInTxn(
               target_cur, act, ctx, pure_reloptions_stmt,
-              &extra_prebuilt_backfills);
+              [&](const TableCatalogEntry& child) -> Status {
+                std::optional<PrebuiltSidecarBackfill> child_pb;
+                Status st = HandleSetOrResetRelOptions(
+                    child, act, ctx, pure_reloptions_stmt, catalog, txn,
+                    &effective_ctx, &child_pb);
+                if (!st.ok()) {
+                  return st;
+                }
+                if (child_pb.has_value()) {
+                  extra_prebuilt_backfills.push_back(std::move(*child_pb));
+                }
+                return Status::Ok();
+              });
         }
         return HandleSetOrResetRelOptions(target_cur, act, ctx,
                                           pure_reloptions_stmt, catalog, txn,
@@ -1472,7 +1486,18 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         act.kind != ast::AlterTableActionKind::ATTACH_PARTITION &&
         act.kind != ast::AlterTableActionKind::DETACH_PARTITION;
 
+    struct DroppedParentFkSig {
+      uint32_t ref_table_id = 0;
+      std::vector<std::string> col_names;
+      std::vector<uint32_t> ref_col_ids;
+      ForeignKeyAction on_delete = ForeignKeyAction::NO_ACTION;
+      ForeignKeyAction on_update = ForeignKeyAction::NO_ACTION;
+    };
+
     uint32_t dropped_parent_unique_idx_id = 0;
+    std::optional<std::string> dropped_parent_check_expr_sql;
+    std::optional<DroppedParentFkSig> dropped_parent_fk_sig;
+    size_t pre_parent_cols = UserColCount(cur);
     size_t pre_parent_indexes = cur.indexes.size();
     size_t pre_parent_checks = cur.check_constraints.size();
     size_t pre_parent_fks = cur.foreign_keys.size();
@@ -1482,6 +1507,33 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         if (pidx.is_constraint && pidx.index_name == act.constraint_name) {
           dropped_parent_unique_idx_id = pidx.index_id;
           break;
+        }
+      }
+      if (dropped_parent_unique_idx_id == 0) {
+        for (const CheckConstraintDef& pchk : cur.check_constraints) {
+          if (pchk.name == act.constraint_name) {
+            dropped_parent_check_expr_sql = pchk.expr_sql;
+            break;
+          }
+        }
+      }
+      if (dropped_parent_unique_idx_id == 0 &&
+          !dropped_parent_check_expr_sql.has_value()) {
+        for (const ForeignKeyConstraintDef& pfk : cur.foreign_keys) {
+          if (pfk.name == act.constraint_name) {
+            DroppedParentFkSig sig;
+            sig.ref_table_id = pfk.ref_table_id;
+            sig.ref_col_ids = pfk.ref_col_ids;
+            sig.on_delete = pfk.on_delete;
+            sig.on_update = pfk.on_update;
+            for (uint32_t cid : pfk.col_ids) {
+              if (auto idx = cur.FindColumnIndexById(cid); idx.has_value()) {
+                sig.col_names.push_back(cur.columns[*idx].name);
+              }
+            }
+            dropped_parent_fk_sig = std::move(sig);
+            break;
+          }
         }
       }
     }
@@ -1504,6 +1556,39 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         new_parent_unique_idx_id = after_parent.indexes.back().index_id;
       }
 
+      // Prepare child `ADD_COLUMN` overrides when parent added a new column
+      // (preserving PG-exact parent-only `IDENTITY` ownership, sharing
+      // parent-owned `SERIAL` sequences, and propagating inline `CHECK`/`FK`
+      // constraint names + `is_inherited = true`).
+      ChildAddColumnOverrides child_add_overrides;
+      const ChildAddColumnOverrides* child_add_overrides_ptr = nullptr;
+      if (act.kind == ast::AlterTableActionKind::ADD_COLUMN &&
+          UserColCount(after_parent) > pre_parent_cols) {
+        child_add_overrides.is_inherited_child = true;
+        const ColumnDef& added_parent_col =
+            after_parent.columns[pre_parent_cols];
+        if (added_parent_col.identity != IdentityKind::NONE &&
+            added_parent_col.identity_seq_id != 0) {
+          child_add_overrides.inherited_identity_seq_id =
+              added_parent_col.identity_seq_id;
+        } else if (act.column_spec.is_serial &&
+                   added_parent_col.default_expr_sql.has_value()) {
+          child_add_overrides.inherited_serial_default_sql =
+              *added_parent_col.default_expr_sql;
+        }
+        for (size_t i = pre_parent_checks;
+             i < after_parent.check_constraints.size(); ++i) {
+          child_add_overrides.inherited_check_names.push_back(
+              after_parent.check_constraints[i].name);
+        }
+        for (size_t i = pre_parent_fks; i < after_parent.foreign_keys.size();
+             ++i) {
+          child_add_overrides.inherited_fk_names.push_back(
+              after_parent.foreign_keys[i].name);
+        }
+        child_add_overrides_ptr = &child_add_overrides;
+      }
+
       for (uint32_t cid : cat_view.GetChildPartitionIds(target_tid)) {
         auto child_res = cat_view.GetTableById(cid);
         if (!child_res.ok()) {
@@ -1515,21 +1600,71 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         const size_t pre_c_idxs = child_cur.indexes.size();
 
         // Build child-adapted action when `DROP CONSTRAINT` targets a linked
-        // unique index whose auto-generated child name differs from parent's,
-        // or when `ADD UNIQUE` has an explicit parent name that collides in
-        // the schema index namespace.
+        // unique index or an inherited CHECK/FK whose child name differs from
+        // parent's, or when `ADD UNIQUE`/`ADD CHECK`/`ADD FOREIGN KEY` needs
+        // name adaptation/propagation.
         ast::AlterTableAction child_act_copy;
         const ast::AlterTableAction* child_act_ptr = &act;
-        if (act.kind == ast::AlterTableActionKind::DROP_CONSTRAINT &&
-            dropped_parent_unique_idx_id != 0) {
+        if (act.kind == ast::AlterTableActionKind::DROP_CONSTRAINT) {
           child_act_copy.kind = act.kind;
           child_act_copy.if_exists = act.if_exists;
           child_act_copy.cascade = act.cascade;
           child_act_copy.constraint_name = act.constraint_name;
-          for (const IndexCatalogEntry& cidx : child_cur.indexes) {
-            if (cidx.parent_index_id == dropped_parent_unique_idx_id) {
-              child_act_copy.constraint_name = cidx.index_name;
-              break;
+          if (dropped_parent_unique_idx_id != 0) {
+            for (const IndexCatalogEntry& cidx : child_cur.indexes) {
+              if (cidx.parent_index_id == dropped_parent_unique_idx_id) {
+                child_act_copy.constraint_name = cidx.index_name;
+                break;
+              }
+            }
+          } else if (dropped_parent_check_expr_sql.has_value()) {
+            bool exact_found = false;
+            for (const CheckConstraintDef& cchk : child_cur.check_constraints) {
+              if (cchk.name == act.constraint_name) {
+                exact_found = true;
+                break;
+              }
+            }
+            if (!exact_found) {
+              for (const CheckConstraintDef& cchk :
+                   child_cur.check_constraints) {
+                if (cchk.is_inherited &&
+                    cchk.expr_sql == *dropped_parent_check_expr_sql) {
+                  child_act_copy.constraint_name = cchk.name;
+                  break;
+                }
+              }
+            }
+          } else if (dropped_parent_fk_sig.has_value()) {
+            bool exact_found = false;
+            for (const ForeignKeyConstraintDef& cfk : child_cur.foreign_keys) {
+              if (cfk.name == act.constraint_name) {
+                exact_found = true;
+                break;
+              }
+            }
+            if (!exact_found) {
+              std::vector<uint32_t> child_col_ids;
+              child_col_ids.reserve(dropped_parent_fk_sig->col_names.size());
+              for (const std::string& cname :
+                   dropped_parent_fk_sig->col_names) {
+                if (auto cidx = child_cur.FindColumnIndex(cname);
+                    cidx.has_value()) {
+                  child_col_ids.push_back(child_cur.columns[*cidx].col_id);
+                }
+              }
+              for (const ForeignKeyConstraintDef& cfk :
+                   child_cur.foreign_keys) {
+                if (cfk.is_inherited &&
+                    cfk.ref_table_id == dropped_parent_fk_sig->ref_table_id &&
+                    cfk.col_ids == child_col_ids &&
+                    cfk.ref_col_ids == dropped_parent_fk_sig->ref_col_ids &&
+                    cfk.on_delete == dropped_parent_fk_sig->on_delete &&
+                    cfk.on_update == dropped_parent_fk_sig->on_update) {
+                  child_act_copy.constraint_name = cfk.name;
+                  break;
+                }
+              }
             }
           }
           child_act_ptr = &child_act_copy;
@@ -1541,17 +1676,31 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
                 child_cur.table_name + "_" + child_act_copy.unique_spec.name;
           }
           child_act_ptr = &child_act_copy;
+        } else if (act.kind == ast::AlterTableActionKind::ADD_FOREIGN_KEY &&
+                   act.fk_spec.name.empty() &&
+                   after_parent.foreign_keys.size() > pre_parent_fks) {
+          child_act_copy.kind = act.kind;
+          child_act_copy.fk_spec = act.fk_spec;
+          const std::string& p_fk_name = after_parent.foreign_keys.back().name;
+          const auto child_used = CollectTableConstraintNames(child_cur);
+          if (!child_used.contains(p_fk_name)) {
+            child_act_copy.fk_spec.name = p_fk_name;
+          }
+          child_act_ptr = &child_act_copy;
         }
 
         std::string unused_child_name = child_cur.table_name;
-        Status child_st =
-            dispatch_single_action(child_cur, *child_act_ptr, &unused_child_name);
+        Status child_st = dispatch_single_action(
+            child_cur, *child_act_ptr, &unused_child_name,
+            child_add_overrides_ptr);
         if (!child_st.ok()) {
           return child_st;
         }
 
-        // Mark cascaded `CHECK`/`FK` as `is_inherited = true` and link newly
-        // created child `UNIQUE` constraint index to `new_parent_unique_idx_id`.
+        // Mark cascaded `CHECK`/`FK` as `is_inherited = true` (and propagate
+        // unnamed parent `CHECK`'s auto-generated name if non-colliding), and
+        // link newly created child `UNIQUE` constraint index to
+        // `new_parent_unique_idx_id`.
         const bool mark_check =
             (act.kind == ast::AlterTableActionKind::ADD_CHECK &&
              after_parent.check_constraints.size() > pre_parent_checks);
@@ -1567,7 +1716,16 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
           TableCatalogEntry patched = *post_c.value();
           bool dirty = false;
           if (mark_check && patched.check_constraints.size() > pre_c_checks) {
-            patched.check_constraints.back().is_inherited = true;
+            CheckConstraintDef& cchk = patched.check_constraints.back();
+            cchk.is_inherited = true;
+            if (act.check_spec.name.empty()) {
+              const std::string& p_chk_name =
+                  after_parent.check_constraints.back().name;
+              const auto prev_used = CollectTableConstraintNames(child_cur);
+              if (!prev_used.contains(p_chk_name)) {
+                cchk.name = p_chk_name;
+              }
+            }
             dirty = true;
           }
           if (mark_fk && patched.foreign_keys.size() > pre_c_fks) {

@@ -512,11 +512,11 @@ TEST(PartitionDdlTest, PgCatalogIntrospectionAcrossLifecycle) {
     EXPECT_TRUE(cls_qr.rows[4][3].GetBool());
   }
 
-  // `pg_partitioned_table`: strategy `'r'`, 1 key col (attnum 1), `partdefid`
-  // pointing to `sales_def`'s OID!
+  // `pg_partitioned_table`: strategy `'r'`, 1 key col (`partattrs = '1'`),
+  // `partdefid` pointing to `sales_def`'s OID!
   {
     auto pt_qr = t.MustExec(
-        "SELECT c.relname, pt.partstrat, pt.partnatts, d.relname "
+        "SELECT c.relname, pt.partstrat, pt.partnatts, d.relname, pt.partattrs "
         "FROM pg_catalog.pg_partitioned_table pt "
         "JOIN pg_catalog.pg_class c ON c.oid = pt.partrelid "
         "JOIN pg_catalog.pg_class d ON d.oid = pt.partdefid");
@@ -525,6 +525,7 @@ TEST(PartitionDdlTest, PgCatalogIntrospectionAcrossLifecycle) {
     EXPECT_EQ(pt_qr.rows[0][1].GetText(), "r");
     EXPECT_EQ(pt_qr.rows[0][2].GetInt4(), 1);
     EXPECT_EQ(pt_qr.rows[0][3].GetText(), "sales_def");
+    EXPECT_EQ(pt_qr.rows[0][4].GetText(), "1");
   }
 
   // `pg_inherits`: lists both child tables, their PKs, and their linked
@@ -815,6 +816,184 @@ TEST(PartitionDdlTest, ConcurrentTopologyDdlAndRepeatableReadSiblingDml) {
   EXPECT_GT(rr_commits.load(), 0);
   EXPECT_EQ(spurious_40001.load(), 0);
   EXPECT_EQ(other_errors.load(), 0);
+}
+
+TEST(PartitionDdlTest,
+     AlterParentFullRewritePreservesZeroStorageAndIndexLinks) {
+  PartitionTestDb t("alter_parent_rewrite");
+  t.MustExec(
+      "CREATE TABLE metrics ("
+      "ts INT NOT NULL, val INT, body TEXT, PRIMARY KEY (ts)) "
+      "PARTITION BY RANGE (ts) WITH (columnar_replica = on)");
+  t.MustExec(
+      "CREATE TABLE metrics_p1 PARTITION OF metrics "
+      "FOR VALUES FROM (0) TO (100)");
+  t.MustExec("INSERT INTO metrics_p1 VALUES (10, 42, 'hello partition world')");
+  t.MustExec("CREATE INDEX idx_metrics_val ON metrics (val)");
+  t.MustExec("CREATE INDEX idx_metrics_body ON metrics USING bm25 (body)");
+
+  // Full-table rewrite on parent (`ALTER COLUMN val TYPE BIGINT`) AND O(1)
+  // `ADD COLUMN` must BOTH keep parent `replica_id == 0`, parent
+  // `sidecar_artifact_id == 0`, zero physical `ColumnarManager` replica on
+  // parent, AND keep child `parent_index_id` links intact so cascading
+  // `DROP INDEX` succeeds cleanly afterward!
+  t.MustExec("ALTER TABLE metrics ALTER COLUMN val TYPE BIGINT");
+  t.MustExec("ALTER TABLE metrics ADD COLUMN tag TEXT DEFAULT 'v1'");
+
+  auto parent_tbl = t.db->catalog()->GetTable("public", "metrics").value();
+  auto child_tbl = t.db->catalog()->GetTable("public", "metrics_p1").value();
+  ASSERT_TRUE(parent_tbl->columnar_replica.has_value());
+  EXPECT_EQ(parent_tbl->columnar_replica->replica_id, 0u);
+  EXPECT_EQ(t.db->columnar_manager()->GetReplica(parent_tbl->table_id),
+            nullptr);
+  ASSERT_TRUE(child_tbl->columnar_replica.has_value());
+  EXPECT_GT(child_tbl->columnar_replica->replica_id, 0u);
+
+  ASSERT_EQ(parent_tbl->indexes.size(), 2u);
+  ASSERT_EQ(child_tbl->indexes.size(), 2u);
+  for (const IndexCatalogEntry& pidx : parent_tbl->indexes) {
+    EXPECT_EQ(pidx.sidecar_artifact_id, 0u);
+    bool linked = false;
+    for (const IndexCatalogEntry& cidx : child_tbl->indexes) {
+      if (cidx.parent_index_id == pidx.index_id) {
+        linked = true;
+        break;
+      }
+    }
+    EXPECT_TRUE(linked) << "missing linked child index for " << pidx.index_name;
+  }
+
+  // Cascading `DROP INDEX` on parent must drop both parent & child indexes.
+  t.MustExec("DROP INDEX idx_metrics_val");
+  t.MustExec("DROP INDEX idx_metrics_body");
+  child_tbl = t.db->catalog()->GetTable("public", "metrics_p1").value();
+  EXPECT_TRUE(child_tbl->indexes.empty());
+
+  auto qr = t.MustExec("SELECT ts, val, tag FROM metrics_p1");
+  ASSERT_EQ(qr.rows.size(), 1u);
+  EXPECT_EQ(qr.rows[0][1].GetInt8(), 42);
+  EXPECT_EQ(qr.rows[0][2].GetText(), "v1");
+}
+
+TEST(PartitionDdlTest,
+     AlterParentAddColumnIdentitySerialAndConstraintDropCascade) {
+  PartitionTestDb t("alter_parent_add_col_constraints");
+  t.MustExec(
+      "CREATE TABLE orders (ts INT NOT NULL, amt INT, PRIMARY KEY (ts)) "
+      "PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE orders_p1 PARTITION OF orders "
+      "FOR VALUES FROM (0) TO (100)");
+  t.MustExec("INSERT INTO orders_p1 VALUES (10, 50), (20, 60)");
+
+  // Inline `PRIMARY KEY` and `UNIQUE` on `ADD COLUMN` must reject (`0A000`).
+  EXPECT_EQ(
+      t.ExecStatus("ALTER TABLE orders ADD COLUMN bad_pk INT PRIMARY KEY")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      t.ExecStatus("ALTER TABLE orders ADD COLUMN bad_uq INT UNIQUE")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
+
+  // `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY`: parent owns the sequence,
+  // existing child rows are backfilled from parent's sequence, and child
+  // keeps `identity == NONE` & `identity_seq_id == 0` (PG-exact)!
+  t.MustExec(
+      "ALTER TABLE orders ADD COLUMN id INT GENERATED ALWAYS AS IDENTITY");
+  auto parent_tbl = t.db->catalog()->GetTable("public", "orders").value();
+  auto child_tbl = t.db->catalog()->GetTable("public", "orders_p1").value();
+  const auto p_id_idx = parent_tbl->FindColumnIndex("id");
+  const auto c_id_idx = child_tbl->FindColumnIndex("id");
+  ASSERT_TRUE(p_id_idx.has_value());
+  ASSERT_TRUE(c_id_idx.has_value());
+  EXPECT_EQ(parent_tbl->columns[*p_id_idx].identity, IdentityKind::ALWAYS);
+  EXPECT_GT(parent_tbl->columns[*p_id_idx].identity_seq_id, 0u);
+  EXPECT_EQ(child_tbl->columns[*c_id_idx].identity, IdentityKind::NONE);
+  EXPECT_EQ(child_tbl->columns[*c_id_idx].identity_seq_id, 0u);
+  EXPECT_FALSE(child_tbl->columns[*c_id_idx].nullable);
+
+  auto id_qr = t.MustExec("SELECT ts, id FROM orders_p1 ORDER BY ts");
+  ASSERT_EQ(id_qr.rows.size(), 2u);
+  EXPECT_EQ(id_qr.rows[0][1].GetInt4(), 1);
+  EXPECT_EQ(id_qr.rows[1][1].GetInt4(), 2);
+
+  // `ADD COLUMN ... SERIAL`: child shares parent's sequence (no duplicate
+  // per-child sequence created).
+  t.MustExec("ALTER TABLE orders ADD COLUMN seq_no SERIAL");
+  EXPECT_TRUE(
+      t.db->catalog()->ListOwnedSequences(child_tbl->table_id).empty());
+
+  // Unnamed `ADD CHECK` and `ATTACH` with standalone unique index both drop
+  // cleanly via parent `ALTER TABLE ... DROP CONSTRAINT`!
+  t.MustExec("ALTER TABLE orders ADD CHECK (amt > 0)");
+  t.MustExec("ALTER TABLE orders DROP CONSTRAINT orders_check");
+
+  t.MustExec(
+      "ALTER TABLE orders ADD CONSTRAINT uq_orders_ts_amt UNIQUE (ts, amt)");
+  t.MustExec(
+      "CREATE TABLE orders_stage ("
+      "ts INT NOT NULL, amt INT, id INT NOT NULL, seq_no INT NOT NULL, "
+      "PRIMARY KEY (ts))");
+  t.MustExec(
+      "CREATE UNIQUE INDEX idx_stage_ts_amt ON orders_stage (ts, amt)");
+  t.MustExec(
+      "ALTER TABLE orders ATTACH PARTITION orders_stage "
+      "FOR VALUES FROM (100) TO (200)");
+  t.MustExec("ALTER TABLE orders DROP CONSTRAINT uq_orders_ts_amt");
+  auto stage_tbl = t.db->catalog()->GetTable("public", "orders_stage").value();
+  EXPECT_TRUE(stage_tbl->indexes.empty());
+}
+
+TEST(PartitionDdlTest, CreatePartitionIfNotExistsIsIdempotent) {
+  PartitionTestDb t("create_if_not_exists");
+  t.MustExec(
+      "CREATE TABLE logs (ts INT NOT NULL, PRIMARY KEY (ts)) "
+      "PARTITION BY RANGE (ts)");
+  t.MustExec(
+      "CREATE TABLE IF NOT EXISTS logs_p1 PARTITION OF logs "
+      "FOR VALUES FROM (0) TO (100)");
+  // Re-running with `IF NOT EXISTS` must succeed as a no-op (not fail 42P17).
+  t.MustExec(
+      "CREATE TABLE IF NOT EXISTS logs_p1 PARTITION OF logs "
+      "FOR VALUES FROM (0) TO (100)");
+  auto qr = t.MustExec("SELECT COUNT(*) FROM logs_p1");
+  ASSERT_EQ(qr.rows.size(), 1u);
+  EXPECT_EQ(qr.rows[0][0].GetInt8(), 0);
+}
+
+TEST(PartitionDdlTest, DefaultPartitionFencesStaleRepeatableReadWriter) {
+  PartitionTestDb t("default_rr_fence");
+  t.MustExec(
+      "CREATE TABLE ev (ts INT NOT NULL, PRIMARY KEY (ts)) "
+      "PARTITION BY RANGE (ts)");
+  t.MustExec("CREATE TABLE ev_p1 PARTITION OF ev FOR VALUES FROM (0) TO (100)");
+  t.MustExec("CREATE TABLE ev_def PARTITION OF ev DEFAULT");
+
+  auto s_rr = t.db->CreateSession();
+  auto s_ddl = t.db->CreateSession();
+
+  // Pin a `REPEATABLE READ` snapshot before `[100, 200)` exists.
+  ASSERT_TRUE(s_rr->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
+  ASSERT_TRUE(s_rr->Execute("SELECT COUNT(*) FROM ev_def").ok());
+
+  // Concurrent DDL creates `[100, 200)` (bumping `ev_def.schema_epoch`).
+  ASSERT_TRUE(s_ddl
+                  ->Execute("CREATE TABLE ev_p2 PARTITION OF ev "
+                            "FOR VALUES FROM (100) TO (200)")
+                  .ok());
+
+  // Stale RR writer attempting to insert `150` into `ev_def` must abort with
+  // `40001 SERIALIZATION_FAILURE` rather than sneaking a violating row into
+  // `DEFAULT`!
+  auto ins = s_rr->Execute("INSERT INTO ev_def VALUES (150)");
+  ASSERT_FALSE(ins.ok());
+  EXPECT_EQ(ins.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
+  ASSERT_TRUE(s_rr->Execute("ROLLBACK").ok());
+
+  auto qr = t.MustExec("SELECT COUNT(*) FROM ev_def");
+  ASSERT_EQ(qr.rows.size(), 1u);
+  EXPECT_EQ(qr.rows[0][0].GetInt8(), 0);
 }
 
 }  // namespace

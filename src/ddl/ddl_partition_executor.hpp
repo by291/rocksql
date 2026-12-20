@@ -16,6 +16,7 @@
 //   - Parent template reloption propagation (`ALTER TABLE parent SET/RESET (...)`)
 // =============================================================================
 
+#include <functional>
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
@@ -55,11 +56,13 @@ namespace rocksql::ddl {
     const DdlContext& ctx);
 
 // Executes `ALTER TABLE parent SET/RESET (...)` reloption update on a
-// partitioned parent (preserving parent `replica_id = 0`) and propagates the
-// action to every existing child partition.
+// partitioned parent (preserving parent `replica_id = 0`) and invokes
+// `apply_to_child` for every existing child partition so the outer statement's
+// `pure_reloptions_stmt` flag is forwarded faithfully without recursing into
+// `ExecuteAlterTableStatement`.
 [[nodiscard]] Status ExecuteAlterParentRelOptionsInTxn(
     const TableCatalogEntry& parent, const ast::AlterTableAction& act,
     const DdlContext& ctx, bool pure_reloptions_stmt,
-    std::vector<PrebuiltSidecarBackfill>* out_prebuilts);
+    const std::function<Status(const TableCatalogEntry&)>& apply_to_child);
 
 }  // namespace rocksql::ddl
