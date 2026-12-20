@@ -38,6 +38,7 @@
 
 namespace rocksql {
 
+class CaggRefreshProvider;
 class Catalog;
 class GraphQueryProvider;
 class OperatorMemoryPool;
@@ -103,6 +104,15 @@ struct FunctionContext {
   // `ExecContext::QueryState::graph_provider`; non-owning here so
   // `src/function/` stays isolated from `src/graph_index/` & `src/execution/`).
   GraphQueryProvider* graph_provider = nullptr;
+
+  // Database-owned Continuous Aggregate window-refresh provider (non-owning;
+  // powers `rocksql_refresh_continuous_aggregate(...)` without pulling
+  // `server/` or `txn/txn.hpp` into `src/function/`).
+  CaggRefreshProvider* cagg_refresh_provider = nullptr;
+  bool in_explicit_txn = false;
+  bool is_read_only_txn = false;
+  bool is_parallel_worker = false;
+  uint64_t outer_txn_id = 0;
 
   // Non-owning zero-lock per-expression / per-operator compiled JSONPath
   // cache (owned by `ExpressionState::jsonpath_cache` or

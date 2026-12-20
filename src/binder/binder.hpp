@@ -40,7 +40,8 @@ class Binder {
   //   - `0A000` (`FEATURE_NOT_SUPPORTED`): unsupported cast, EXPLAIN target, or
   //     non-constant LIMIT/OFFSET
   [[nodiscard]] static Result<std::unique_ptr<BoundStatement>> Bind(
-      const ast::Statement& stmt, const CatalogView& catalog);
+      const ast::Statement& stmt, const CatalogView& catalog,
+      bool allow_internal_backing = false);
 
   // Binds `stmt` with positional parameter type resolution (`$1..$n`).
   //   - `param_type_hints` provides 0-indexed caller hints (`SQL_NULL` means
@@ -54,7 +55,8 @@ class Binder {
   [[nodiscard]] static Result<std::unique_ptr<BoundStatement>> BindWithParams(
       const ast::Statement& stmt, const CatalogView& catalog,
       const std::vector<LogicalType>& param_type_hints,
-      std::vector<LogicalType>* out_param_types);
+      std::vector<LogicalType>* out_param_types,
+      bool allow_internal_backing = false);
 
   // Resolves an unbound `ast::TypeRef` (built-in scalar/array or user-defined
   // composite type via `Catalog::ResolveCompositeType`), enforcing

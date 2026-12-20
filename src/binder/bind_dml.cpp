@@ -655,8 +655,10 @@ Result<BoundOnConflict> BindOnConflictClause(
 Result<std::unique_ptr<BoundStatement>> BindInsert(
     const ast::InsertStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
-  auto table_res = ResolveDmlTargetTable(catalog, stmt.schema_name,
-                                         stmt.table_name, "insert into");
+  const bool allow_internal =
+      (view_state != nullptr && view_state->allow_internal_backing_access);
+  auto table_res = ResolveDmlTargetTable(
+      catalog, stmt.schema_name, stmt.table_name, "insert into", allow_internal);
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -1021,8 +1023,11 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
                          "UPDATE must specify at least one assignment");
   }
 
+  const bool allow_internal =
+      (view_state != nullptr && view_state->allow_internal_backing_access);
   auto table_res = ResolveDmlTargetTable(catalog, stmt.target.schema_name,
-                                         stmt.target.table_name, "update");
+                                         stmt.target.table_name, "update",
+                                         allow_internal);
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -1148,8 +1153,11 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
 Result<std::unique_ptr<BoundStatement>> BindDelete(
     const ast::DeleteStmt& stmt, const CatalogView& catalog,
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
+  const bool allow_internal =
+      (view_state != nullptr && view_state->allow_internal_backing_access);
   auto table_res = ResolveDmlTargetTable(catalog, stmt.target.schema_name,
-                                         stmt.target.table_name, "delete from");
+                                         stmt.target.table_name, "delete from",
+                                         allow_internal);
   if (!table_res.ok()) {
     return table_res.status();
   }

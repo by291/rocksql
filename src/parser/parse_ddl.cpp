@@ -1190,6 +1190,9 @@ Result<std::unique_ptr<ast::Statement>> ParseCompositeTypeStmt(
 
 Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
     const PgQuery__DropStmt& stmt) {
+  if (stmt.remove_type == PG_QUERY__OBJECT_TYPE__OBJECT_MATVIEW) {
+    return ParseDropMaterializedViewStmt(stmt);
+  }
   if (stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_INDEX &&
       stmt.remove_type != PG_QUERY__OBJECT_TYPE__OBJECT_SEQUENCE &&
@@ -1425,6 +1428,9 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
 // Parses `ALTER TABLE [IF EXISTS] [schema.]table <cmd> [, <cmd> ...]`.
 Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
     const PgQuery__AlterTableStmt& stmt) {
+  if (stmt.objtype == PG_QUERY__OBJECT_TYPE__OBJECT_MATVIEW) {
+    return ParseAlterMaterializedViewStmt(stmt);
+  }
   if (stmt.objtype != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
     return Unsupported(fmt::format(
         "ALTER {}",
@@ -1741,11 +1747,10 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
   return out;
 }
 
-namespace {
-
-// Canonically deparses a `PgQuery__Node` (e.g. `ViewStmt.query`) back into
-// valid PostgreSQL SQL via `libpg_query`'s built-in protobuf deparser so
-// persisted view definitions never depend on fragile raw SQL string slicing.
+// Canonically deparses a `PgQuery__Node` (e.g. `ViewStmt.query` or
+// `CreateTableAsStmt.query`) back into valid PostgreSQL SQL via `libpg_query`'s
+// built-in protobuf deparser so persisted view definitions never depend on
+// fragile raw SQL string slicing.
 Result<std::string> DeparseQueryNode(PgQuery__Node* query_node) {
   if (query_node == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1787,8 +1792,6 @@ Result<std::string> DeparseQueryNode(PgQuery__Node* query_node) {
   }
   return std::string(guard.res.query);
 }
-
-}  // namespace
 
 // Parses `CREATE SCHEMA [IF NOT EXISTS] schema_name`. Rejects `AUTHORIZATION`
 // roles and inline schema element lists with `0A000`.
@@ -1905,6 +1908,10 @@ Result<std::unique_ptr<ast::Statement>> ParseRenameStmt(
     return Unsupported("RENAME statement without table relation");
   }
 
+  if (stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_MATVIEW) {
+    return ParseRenameMaterializedViewStmt(stmt);
+  }
+
   if (stmt.rename_type == PG_QUERY__OBJECT_TYPE__OBJECT_VIEW) {
     auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
     if (!rel.ok())
@@ -1987,6 +1994,9 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateTableAsStmt(
     const PgQuery__CreateTableAsStmt& stmt) {
   if (stmt.is_select_into) {
     return Unsupported("SELECT ... INTO");
+  }
+  if (stmt.objtype == PG_QUERY__OBJECT_TYPE__OBJECT_MATVIEW) {
+    return ParseCreateMaterializedViewStmt(stmt);
   }
   if (stmt.objtype != PG_QUERY__OBJECT_TYPE__OBJECT_TABLE) {
     return Unsupported(fmt::format(

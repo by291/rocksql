@@ -642,6 +642,11 @@ enum class StmtKind {
   CREATE_VIEW,
   DROP_VIEW,
   ALTER_VIEW,
+  CREATE_MATERIALIZED_VIEW,
+  REFRESH_MATERIALIZED_VIEW,
+  ALTER_MATERIALIZED_VIEW,
+  RENAME_MATERIALIZED_VIEW,
+  DROP_MATERIALIZED_VIEW,
   CREATE_TABLE,
   CREATE_TABLE_AS,
   ALTER_TABLE,
@@ -1530,6 +1535,67 @@ struct AlterViewStmt : Statement {
   std::string new_name;
 
   AlterViewStmt() noexcept : Statement(StmtKind::ALTER_VIEW) {}
+};
+
+// `CREATE MATERIALIZED VIEW [IF NOT EXISTS] [schema.]mv_name [(col_names...)]
+//  [WITH (k = v, ...)] AS <SelectStmt> [WITH [NO] DATA]`.
+struct CreateMaterializedViewStmt : Statement {
+  std::string schema_name;
+  std::string mv_name;
+  bool if_not_exists = false;
+  bool skip_data = false;
+  std::vector<std::string> col_names;
+  std::vector<std::pair<std::string, std::string>> with_options;
+  std::unique_ptr<SelectStmt> query;
+  std::string query_sql;
+
+  CreateMaterializedViewStmt() noexcept
+      : Statement(StmtKind::CREATE_MATERIALIZED_VIEW) {}
+};
+
+// `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [schema.]mv_name [WITH [NO] DATA]`.
+struct RefreshMaterializedViewStmt : Statement {
+  std::string schema_name;
+  std::string mv_name;
+  bool concurrent = false;
+  bool skip_data = false;
+
+  RefreshMaterializedViewStmt() noexcept
+      : Statement(StmtKind::REFRESH_MATERIALIZED_VIEW) {}
+};
+
+// `ALTER MATERIALIZED VIEW [IF EXISTS] [schema.]mv_name
+//  { SET (k = v, ...) | RESET (k, ...) } [, ...]`.
+struct AlterMaterializedViewStmt : Statement {
+  std::string schema_name;
+  std::string mv_name;
+  bool if_exists = false;
+  std::vector<std::pair<std::string, std::string>> set_options;
+  std::vector<std::string> reset_options;
+
+  AlterMaterializedViewStmt() noexcept
+      : Statement(StmtKind::ALTER_MATERIALIZED_VIEW) {}
+};
+
+// `ALTER MATERIALIZED VIEW [IF EXISTS] [schema.]mv_name RENAME TO new_name`.
+struct RenameMaterializedViewStmt : Statement {
+  std::string schema_name;
+  std::string mv_name;
+  bool if_exists = false;
+  std::string new_name;
+
+  RenameMaterializedViewStmt() noexcept
+      : Statement(StmtKind::RENAME_MATERIALIZED_VIEW) {}
+};
+
+// `DROP MATERIALIZED VIEW [IF EXISTS] [schema.]mv1 [, ...] [CASCADE|RESTRICT]`.
+struct DropMaterializedViewStmt : Statement {
+  std::vector<TableRef> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  DropMaterializedViewStmt() noexcept
+      : Statement(StmtKind::DROP_MATERIALIZED_VIEW) {}
 };
 
 // `CREATE STATISTICS [IF NOT EXISTS] [[schema.]stat_name] [(kind, ...)]

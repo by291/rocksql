@@ -37,6 +37,11 @@ enum class BoundStmtKind {
   CREATE_VIEW,
   DROP_VIEW,
   ALTER_VIEW,
+  CREATE_MATERIALIZED_VIEW,
+  REFRESH_MATERIALIZED_VIEW,
+  ALTER_MATERIALIZED_VIEW,
+  RENAME_MATERIALIZED_VIEW,
+  DROP_MATERIALIZED_VIEW,
   CREATE_TABLE,
   CREATE_TABLE_AS,
   DROP_TABLE,
@@ -204,6 +209,72 @@ struct BoundAlterView : BoundStatement {
         view_name(std::move(vname)),
         if_exists(ie),
         new_name(std::move(new_n)) {}
+};
+
+// Bound `CREATE MATERIALIZED VIEW ... WITH (continuous = on, ...) AS <SELECT>`.
+struct BoundCreateMaterializedView : BoundStatement {
+  CreateMaterializedViewRequest request;
+  bool skip_data = false;
+
+  BoundCreateMaterializedView(CreateMaterializedViewRequest req, bool skip)
+      : BoundStatement(BoundStmtKind::CREATE_MATERIALIZED_VIEW),
+        request(std::move(req)),
+        skip_data(skip) {}
+};
+
+// Bound `REFRESH MATERIALIZED VIEW [CONCURRENTLY] [schema.]mv [WITH [NO] DATA]`.
+struct BoundRefreshMaterializedView : BoundStatement {
+  std::string schema_name;
+  std::string mv_name;
+  bool concurrent = false;
+  bool skip_data = false;
+
+  BoundRefreshMaterializedView(std::string sch, std::string name, bool conc,
+                               bool skip)
+      : BoundStatement(BoundStmtKind::REFRESH_MATERIALIZED_VIEW),
+        schema_name(std::move(sch)),
+        mv_name(std::move(name)),
+        concurrent(conc),
+        skip_data(skip) {}
+};
+
+// Bound `ALTER MATERIALIZED VIEW ... SET (...) / RESET (...)`.
+struct BoundAlterMaterializedView : BoundStatement {
+  AlterMaterializedViewRequest request;
+
+  explicit BoundAlterMaterializedView(AlterMaterializedViewRequest req)
+      : BoundStatement(BoundStmtKind::ALTER_MATERIALIZED_VIEW),
+        request(std::move(req)) {}
+};
+
+// Bound `ALTER MATERIALIZED VIEW [IF EXISTS] [schema.]mv RENAME TO new_name`.
+struct BoundRenameMaterializedView : BoundStatement {
+  std::string schema_name;
+  std::string mv_name;
+  std::string new_name;
+  bool if_exists = false;
+
+  BoundRenameMaterializedView(std::string sch, std::string name, std::string nn,
+                              bool ie)
+      : BoundStatement(BoundStmtKind::RENAME_MATERIALIZED_VIEW),
+        schema_name(std::move(sch)),
+        mv_name(std::move(name)),
+        new_name(std::move(nn)),
+        if_exists(ie) {}
+};
+
+// Bound `DROP MATERIALIZED VIEW [IF EXISTS] [schema.]mv [, ...] [CASCADE]`.
+struct BoundDropMaterializedView : BoundStatement {
+  std::vector<std::pair<std::string, std::string>> targets;
+  bool if_exists = false;
+  bool cascade = false;
+
+  BoundDropMaterializedView(
+      std::vector<std::pair<std::string, std::string>> tgts, bool ie, bool casc)
+      : BoundStatement(BoundStmtKind::DROP_MATERIALIZED_VIEW),
+        targets(std::move(tgts)),
+        if_exists(ie),
+        cascade(casc) {}
 };
 
 // Bound `CREATE STATISTICS [IF NOT EXISTS] [[schema.]name] [(kinds)] ON c1, c2

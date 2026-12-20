@@ -1142,6 +1142,99 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     return filter;
   }
 
+  // Algebraic empty-branch folding (essential for Continuous Aggregate
+  // `realtime = on` single-watermark fusion where outer `WHERE bucket < W` or
+  // `WHERE bucket >= W` collapses one branch of `LogicalUnion` to an empty
+  // `LogicalValues`):
+  //   1. `LogicalProjection(empty LogicalValues)` -> empty `LogicalValues`
+  //   2. `LogicalAggregate(empty LogicalValues)` (strictly grouped:
+  //      `!group_by.empty() && grouping_sets.empty()`) -> empty `LogicalValues`
+  //   3. `LogicalUnion(ALL)` with 1 or 2 empty `LogicalValues` children ->
+  //      either empty `LogicalValues` or a binding-remapping `LogicalProjection`
+  //      over the surviving live branch.
+  auto is_empty_values = [](const LogicalPlanNode* child) noexcept {
+    return child != nullptr && child->kind == LogicalPlanKind::VALUES &&
+           static_cast<const LogicalValues*>(child)->rows.empty();
+  };
+
+  if (node->kind == LogicalPlanKind::PROJECTION && !node->children.empty() &&
+      is_empty_values(node->children[0].get())) {
+    auto proj = std::unique_ptr<LogicalProjection>(
+        static_cast<LogicalProjection*>(node.release()));
+    if (changed != nullptr) {
+      *changed = true;
+    }
+    return std::make_unique<LogicalValues>(
+        std::move(proj->schema),
+        std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
+        proj->table_index, std::move(proj->bindings));
+  }
+
+  if (node->kind == LogicalPlanKind::AGGREGATE && !node->children.empty() &&
+      is_empty_values(node->children[0].get())) {
+    auto& agg = static_cast<LogicalAggregate&>(*node);
+    // NEVER fold ungrouped aggregates (`SELECT COUNT(*)`) or `GROUPING SETS`
+    // (which may contain an empty grouping set `()` emitting 1 global row).
+    if (!agg.group_by.empty() && agg.grouping_sets.empty()) {
+      auto agg_owner = std::unique_ptr<LogicalAggregate>(
+          static_cast<LogicalAggregate*>(node.release()));
+      if (changed != nullptr) {
+        *changed = true;
+      }
+      return std::make_unique<LogicalValues>(
+          std::move(agg_owner->schema),
+          std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
+          agg_owner->table_index, std::move(agg_owner->bindings));
+    }
+    return node;
+  }
+
+  if (node->kind == LogicalPlanKind::UNION && node->children.size() == 2) {
+    const bool left_empty = is_empty_values(node->children[0].get());
+    const bool right_empty = is_empty_values(node->children[1].get());
+    if (left_empty && right_empty) {
+      auto uni = std::unique_ptr<LogicalUnion>(
+          static_cast<LogicalUnion*>(node.release()));
+      if (changed != nullptr) {
+        *changed = true;
+      }
+      return std::make_unique<LogicalValues>(
+          std::move(uni->schema),
+          std::vector<std::vector<std::unique_ptr<BoundExpr>>>{},
+          uni->table_index, std::move(uni->bindings));
+    }
+    if (left_empty || right_empty) {
+      auto uni = std::unique_ptr<LogicalUnion>(
+          static_cast<LogicalUnion*>(node.release()));
+      std::unique_ptr<LogicalPlanNode> live =
+          left_empty ? std::move(uni->children[1])
+                     : std::move(uni->children[0]);
+      if (live != nullptr && live->bindings.size() == uni->bindings.size() &&
+          live->schema.size() == uni->schema.size()) {
+        std::vector<std::unique_ptr<BoundExpr>> remap;
+        remap.reserve(uni->schema.size());
+        for (size_t i = 0; i < uni->schema.size(); ++i) {
+          std::unique_ptr<BoundExpr> col_ref =
+              std::make_unique<BoundColumnRefExpr>(
+                  live->bindings[i], live->schema[i].type,
+                  live->schema[i].name);
+          if (live->schema[i].type != uni->schema[i].type) {
+            col_ref = std::make_unique<BoundCastExpr>(std::move(col_ref),
+                                                      uni->schema[i].type);
+          }
+          remap.push_back(std::move(col_ref));
+        }
+        if (changed != nullptr) {
+          *changed = true;
+        }
+        return std::make_unique<LogicalProjection>(
+            std::move(remap), std::move(uni->schema), std::move(live),
+            uni->table_index, std::move(uni->bindings));
+      }
+      return uni;
+    }
+  }
+
   return node;
 }
 

@@ -21,6 +21,7 @@
 
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "common/types/timezone.hpp"
 #include "function/function_registry.hpp"
 #include "parser/parser.hpp"
 
@@ -280,6 +281,16 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
 
   if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr) {
     std::shared_ptr<const TableCatalogEntry> table = rel.table;
+    const bool allow_internal =
+        (view_state != nullptr && view_state->allow_internal_backing_access);
+    if (!allow_internal &&
+        (table->is_internal_backing ||
+         table->schema_name == Catalog::kInternalSchemaName)) {
+      return Status::Error(
+          SqlState::INSUFFICIENT_PRIVILEGE,
+          "permission denied for internal relation \"" + table->schema_name +
+              "." + table->table_name + "\"");
+    }
     Status st = AddRelationBinding(
         out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
                               MakeBaseTableColumns(*table), table_index});
@@ -415,6 +426,287 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     const std::string sub_alias = tr.alias.empty() ? view->view_name : tr.alias;
     return std::make_unique<BoundSubqueryTableRef>(
         std::move(bound_sub), sub_alias, std::move(col_names), table_index);
+  }
+
+  if (rel.kind == ResolvedRelationKind::MATVIEW && rel.matview != nullptr) {
+    const std::shared_ptr<const MaterializedViewCatalogEntry>& mv = rel.matview;
+    ViewExpandState fallback_state;
+    ViewExpandState* vs =
+        (view_state != nullptr) ? view_state : &fallback_state;
+
+    if (vs->collect_deps && vs->depth == 0) {
+      vs->direct_dep_matview_ids.push_back(mv->matview_id);
+      vs->nested_view_table_indices.insert(table_index);
+    }
+
+    auto make_watermark_value = [&]() -> Value {
+      if (mv->bucket_spec.ts_type_id == TypeId::TIMESTAMPTZ) {
+        return Value::MakeTimestampTz(mv->materialized_watermark);
+      }
+      if (mv->bucket_spec.ts_type_id == TypeId::INT8) {
+        return Value::MakeInt8(mv->materialized_watermark);
+      }
+      return Value::MakeTimestamp(mv->materialized_watermark);
+    };
+
+    // Case 1: `realtime = off` -> read directly from the materialized backing
+    // table (rejecting unpopulated MVs with SQLSTATE `55000`).
+    if (!mv->policy.realtime) {
+      if (!mv->is_populated) {
+        return Status::Errorf(SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE,
+                              "materialized view \"{}\" has not been populated",
+                              mv->view_name);
+      }
+      auto backing_res = catalog.GetTableById(mv->backing_table_id);
+      if (!backing_res.ok() || backing_res.value() == nullptr) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "backing table {} for materialized view \"{}\" is missing",
+            mv->backing_table_id, mv->view_name);
+      }
+      const std::shared_ptr<const TableCatalogEntry>& backing_tbl =
+          backing_res.value();
+
+      Status st = AddRelationBinding(
+          out_ctx, TableBinding{mv->schema_name, mv->view_name, tr.alias,
+                                MakeBaseTableColumns(*backing_tbl),
+                                table_index});
+      if (!st.ok()) {
+        return st;
+      }
+      if (out_base_tbl != nullptr) {
+        *out_base_tbl = nullptr;
+      }
+      return std::make_unique<BoundBaseTableRef>(
+          backing_tbl, tr.alias.empty() ? mv->view_name : tr.alias,
+          table_index);
+    }
+
+    // Parse and bind the defining `SELECT` query over `source_table` using
+    // `mv->source_schema_name` as the isolated search_path.
+    auto bind_live_defining_query =
+        [&]() -> Result<std::unique_ptr<BoundSelect>> {
+      auto parsed_res = Parser::Parse(mv->query_sql);
+      if (!parsed_res.ok() || parsed_res.value().size() != 1 ||
+          parsed_res.value()[0]->kind != ast::StmtKind::SELECT) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "failed to parse defining query of materialized view \"{}\"",
+            mv->view_name);
+      }
+      const auto& inner_sel =
+          static_cast<const ast::SelectStmt&>(*parsed_res.value()[0]);
+
+      const std::vector<std::string> src_sp = {mv->source_schema_name};
+      const CatalogView src_catalog = catalog.WithSearchPath(src_sp);
+      ViewExpandState inner_vs;
+      inner_vs.depth = vs->depth + 1;
+      auto live_res = BindSelectNode(inner_sel, src_catalog, /*params=*/nullptr,
+                                     /*outer_cte_scope=*/nullptr,
+                                     /*parent_ctx=*/nullptr,
+                                     /*fallback_col_types=*/{}, &inner_vs);
+      if (!live_res.ok()) {
+        return live_res.status();
+      }
+      std::unique_ptr<BoundSelect> live = std::move(live_res).value();
+      if (live->select_list.size() != mv->columns.size()) {
+        return Status::Errorf(
+            SqlState::INTERNAL_ERROR,
+            "defining query of materialized view \"{}\" diverged from catalog "
+            "schema",
+            mv->view_name);
+      }
+      for (size_t i = 0; i < mv->columns.size(); ++i) {
+        if (live->select_list[i].expr->return_type != mv->columns[i].type) {
+          live->select_list[i].expr = EnsureCast(
+              std::move(live->select_list[i].expr), mv->columns[i].type);
+        }
+        live->select_list[i].name = mv->columns[i].name;
+      }
+      return live;
+    };
+
+    std::vector<BoundRelationColumn> rel_cols;
+    std::vector<std::string> col_names;
+    rel_cols.reserve(mv->columns.size());
+    col_names.reserve(mv->columns.size());
+    for (const ViewColumnDef& col : mv->columns) {
+      rel_cols.push_back(BoundRelationColumn{col.name, col.type});
+      col_names.push_back(col.name);
+    }
+
+    // Case 2: `realtime = on` and no materialized watermark yet -> execute
+    // defining query live over `source_table`.
+    if (!mv->has_materialized_watermark) {
+      auto live_res = bind_live_defining_query();
+      if (!live_res.ok()) {
+        return live_res.status();
+      }
+
+      Status st = AddRelationBinding(
+          out_ctx, TableBinding{mv->schema_name, mv->view_name, tr.alias,
+                                std::move(rel_cols), table_index});
+      if (!st.ok()) {
+        return st;
+      }
+      if (out_base_tbl != nullptr) {
+        *out_base_tbl = nullptr;
+      }
+      const std::string sub_alias = tr.alias.empty() ? mv->view_name : tr.alias;
+      return std::make_unique<BoundSubqueryTableRef>(
+          std::move(live_res.value()), sub_alias, std::move(col_names),
+          table_index);
+    }
+
+    // Case 3: `realtime = on` with materialized watermark `W` -> strict
+    // single-watermark fusion:
+    //   `backing_table (bucket < W) UNION ALL live_source (ts >= W)`
+    // (with `-26h` padding + exact `bucket >= W` for DST-capable timezones).
+    auto backing_res = catalog.GetTableById(mv->backing_table_id);
+    if (!backing_res.ok() || backing_res.value() == nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "backing table {} for materialized view \"{}\" is missing",
+          mv->backing_table_id, mv->view_name);
+    }
+    const std::shared_ptr<const TableCatalogEntry>& backing_tbl =
+        backing_res.value();
+
+    const Value w_val = make_watermark_value();
+
+    // Build Left Branch: `SELECT col_0..col_{k-1} FROM backing_table WHERE
+    // bucket < W`.
+    const uint64_t left_tbl_idx = AllocateTableIndex();
+    auto left_sel = std::make_unique<BoundSelect>();
+    left_sel->table = backing_tbl;
+    left_sel->from_ref = std::make_unique<BoundBaseTableRef>(
+        backing_tbl, backing_tbl->table_name, left_tbl_idx);
+    left_sel->select_list.reserve(mv->columns.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(mv->columns.size()); ++i) {
+      left_sel->select_list.push_back(BoundSelectItem{
+          mv->columns[i].name,
+          std::make_unique<BoundColumnRefExpr>(
+              ColumnBinding{left_tbl_idx, i}, mv->columns[i].type,
+              mv->columns[i].name),
+      });
+    }
+    const uint32_t b_idx = mv->bucket_spec.bucket_col_idx;
+    left_sel->where_expr = std::make_unique<BoundBinaryExpr>(
+        BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
+        std::make_unique<BoundColumnRefExpr>(
+            ColumnBinding{left_tbl_idx, b_idx}, mv->columns[b_idx].type,
+            mv->columns[b_idx].name),
+        std::make_unique<BoundConstantExpr>(w_val));
+
+    // Build Right Branch: defining query with `ts_col >= W` (or DST-padded
+    // `ts_col >= W - 26h AND bucket_expr >= W`) conjoined onto `WHERE`.
+    auto live_res = bind_live_defining_query();
+    if (!live_res.ok()) {
+      return live_res.status();
+    }
+    std::unique_ptr<BoundSelect> right_sel = std::move(live_res).value();
+    if (right_sel->from_ref == nullptr ||
+        right_sel->from_ref->kind != BoundTableRefKind::BASE_TABLE ||
+        right_sel->table == nullptr) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "materialized view \"{}\" live branch missing base source table",
+          mv->view_name);
+    }
+    const auto& src_ref =
+        static_cast<const BoundBaseTableRef&>(*right_sel->from_ref);
+    const auto ts_col_opt =
+        right_sel->table->FindColumnIndex(mv->bucket_spec.ts_col_name);
+    if (!ts_col_opt.has_value()) {
+      return Status::Errorf(
+          SqlState::INTERNAL_ERROR,
+          "time column \"{}\" missing from source table of materialized view "
+          "\"{}\"",
+          mv->bucket_spec.ts_col_name, mv->view_name);
+    }
+    const uint32_t ts_col_idx = *ts_col_opt;
+    const LogicalType ts_type = right_sel->table->columns[ts_col_idx].type;
+
+    bool needs_dst_pad = false;
+    if (!mv->bucket_spec.timezone_name.empty() &&
+        mv->bucket_spec.ts_type_id == TypeId::TIMESTAMPTZ) {
+      auto tz_res = ResolveTimeZone(mv->bucket_spec.timezone_name);
+      if (tz_res.ok() && tz_res.value() != nullptr &&
+          !tz_res.value()->is_fixed()) {
+        needs_dst_pad = true;
+      }
+    }
+
+    std::unique_ptr<BoundExpr> tail_pred;
+    if (needs_dst_pad) {
+      constexpr int64_t kDstPadUsecs = 26LL * 3600LL * 1'000'000LL;
+      const int64_t padded_w =
+          (mv->materialized_watermark >
+           std::numeric_limits<int64_t>::min() + kDstPadUsecs)
+              ? (mv->materialized_watermark - kDstPadUsecs)
+              : std::numeric_limits<int64_t>::min();
+      auto ts_ge_pad = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(
+              ColumnBinding{src_ref.table_index, ts_col_idx}, ts_type,
+              mv->bucket_spec.ts_col_name),
+          std::make_unique<BoundConstantExpr>(Value::MakeTimestampTz(padded_w)));
+      auto bucket_ge_w = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+          right_sel->select_list[b_idx].expr->Clone(),
+          std::make_unique<BoundConstantExpr>(w_val));
+      std::vector<std::unique_ptr<BoundExpr>> args;
+      args.push_back(std::move(ts_ge_pad));
+      args.push_back(std::move(bucket_ge_w));
+      tail_pred =
+          std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(args));
+    } else {
+      tail_pred = std::make_unique<BoundBinaryExpr>(
+          BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
+          std::make_unique<BoundColumnRefExpr>(
+              ColumnBinding{src_ref.table_index, ts_col_idx}, ts_type,
+              mv->bucket_spec.ts_col_name),
+          std::make_unique<BoundConstantExpr>(w_val));
+    }
+
+    if (right_sel->where_expr != nullptr) {
+      std::vector<std::unique_ptr<BoundExpr>> conj;
+      conj.push_back(std::move(right_sel->where_expr));
+      conj.push_back(std::move(tail_pred));
+      right_sel->where_expr =
+          std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(conj));
+    } else {
+      right_sel->where_expr = std::move(tail_pred);
+    }
+
+    // Combine Left and Right into `UNION ALL`.
+    const uint64_t union_tbl_idx = AllocateTableIndex();
+    auto union_sel = std::make_unique<BoundSelect>();
+    union_sel->set_op = ast::SetOpKind::UNION_ALL;
+    union_sel->set_left = std::move(left_sel);
+    union_sel->set_right = std::move(right_sel);
+    union_sel->select_list.reserve(mv->columns.size());
+    for (uint32_t i = 0; i < static_cast<uint32_t>(mv->columns.size()); ++i) {
+      union_sel->select_list.push_back(BoundSelectItem{
+          mv->columns[i].name,
+          std::make_unique<BoundColumnRefExpr>(
+              ColumnBinding{union_tbl_idx, i}, mv->columns[i].type,
+              mv->columns[i].name),
+      });
+    }
+
+    Status st = AddRelationBinding(
+        out_ctx, TableBinding{mv->schema_name, mv->view_name, tr.alias,
+                              std::move(rel_cols), table_index});
+    if (!st.ok()) {
+      return st;
+    }
+    if (out_base_tbl != nullptr) {
+      *out_base_tbl = nullptr;
+    }
+    const std::string sub_alias = tr.alias.empty() ? mv->view_name : tr.alias;
+    return std::make_unique<BoundSubqueryTableRef>(
+        std::move(union_sel), sub_alias, std::move(col_names), table_index);
   }
 
   if (rel.kind == ResolvedRelationKind::SEQUENCE) {

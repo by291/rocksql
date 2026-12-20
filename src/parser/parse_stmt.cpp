@@ -892,6 +892,11 @@ Result<std::unique_ptr<ast::Statement>> ParseSingleStatement(
         break;
       return ParseCreateTableAsStmt(*node->create_table_as_stmt);
 
+    case PG_QUERY__NODE__NODE_REFRESH_MAT_VIEW_STMT:
+      if (node->refresh_mat_view_stmt == nullptr)
+        break;
+      return ParseRefreshMatViewStmt(*node->refresh_mat_view_stmt);
+
     case PG_QUERY__NODE__NODE_CREATE_SCHEMA_STMT:
       if (node->create_schema_stmt == nullptr)
         break;

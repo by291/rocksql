@@ -32,6 +32,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
+#include "function/cagg_refresh_provider.hpp"
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/obs/flight_recorder.hpp"
@@ -467,6 +468,90 @@ Result<FunctionBindResult> ResolvePgSizePretty(const ScalarFunction& /*self*/,
   return FunctionBindResult{
       .return_type = LogicalType{TypeId::TEXT},
       .arg_actions = {BoundArgAction::Cast(LogicalType{TypeId::INT8})},
+  };
+}
+
+Result<FunctionBindResult> ResolveRocksqlRefreshCagg(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 3) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function {} expects 3 arguments, got {}",
+                          input.func_name, input.args.size());
+  }
+
+  auto name_act = CheckTextArg(input.func_name, input.args[0]);
+  if (!name_act.ok()) {
+    return name_act.status();
+  }
+
+  auto classify_bound = [&](const BoundArgInfo& arg) -> Result<LogicalType> {
+    const TypeId tid = arg.type.id;
+    if (tid == TypeId::SQL_NULL) {
+      return LogicalType{TypeId::SQL_NULL};
+    }
+    if (tid == TypeId::TIMESTAMP || tid == TypeId::TIMESTAMPTZ ||
+        tid == TypeId::INT8 || tid == TypeId::TEXT) {
+      return arg.type;
+    }
+    if (tid == TypeId::INT4) {
+      return LogicalType{TypeId::INT8};
+    }
+    if (tid == TypeId::DATE) {
+      return LogicalType{TypeId::TIMESTAMP};
+    }
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function {}(text, {}, {}) does not exist", input.func_name,
+        input.args[1].type.Name(), input.args[2].type.Name());
+  };
+
+  auto t1_res = classify_bound(input.args[1]);
+  if (!t1_res.ok()) {
+    return t1_res.status();
+  }
+  auto t2_res = classify_bound(input.args[2]);
+  if (!t2_res.ok()) {
+    return t2_res.status();
+  }
+
+  LogicalType t1 = t1_res.value();
+  LogicalType t2 = t2_res.value();
+  if (t1.id != TypeId::SQL_NULL && t2.id != TypeId::SQL_NULL &&
+      t1.id != t2.id) {
+    // Allow string literal paired with concrete temporal type by casting the
+    // string literal to the peer temporal type; reject incompatible pairs.
+    if (t1.id == TypeId::TEXT &&
+        (t2.id == TypeId::TIMESTAMP || t2.id == TypeId::TIMESTAMPTZ)) {
+      t1 = t2;
+    } else if (t2.id == TypeId::TEXT &&
+               (t1.id == TypeId::TIMESTAMP || t1.id == TypeId::TIMESTAMPTZ)) {
+      t2 = t1;
+    } else {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function {}(text, {}, {}) requires matching window bound types",
+          input.func_name, input.args[1].type.Name(),
+          input.args[2].type.Name());
+    }
+  }
+
+  auto make_bound_action = [](const BoundArgInfo& arg,
+                              const LogicalType& target) -> BoundArgAction {
+    if (target.id == TypeId::SQL_NULL || arg.type == target) {
+      return BoundArgAction{};
+    }
+    return BoundArgAction::CastAndPropagate(target);
+  };
+
+  std::vector<BoundArgAction> actions;
+  actions.reserve(3);
+  actions.push_back(std::move(name_act.value()));
+  actions.push_back(make_bound_action(input.args[1], t1));
+  actions.push_back(make_bound_action(input.args[2], t2));
+
+  return FunctionBindResult{
+      .return_type = LogicalType{TypeId::INT8},
+      .arg_actions = std::move(actions),
   };
 }
 
@@ -994,6 +1079,46 @@ Status EvalPgNotifyRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+Status EvalRocksqlRefreshCaggRow(const LogicalType& /*return_type*/,
+                                 const std::vector<Vector>& arg_vecs,
+                                 size_t in_idx, Vector* dst, size_t out_idx,
+                                 const FunctionContext* ctx) {
+  if (ctx == nullptr || ctx->cagg_refresh_provider == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "rocksql_refresh_continuous_aggregate requires an active database");
+  }
+  if (arg_vecs[0].IsNull(in_idx)) {
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "materialized view name cannot be NULL");
+  }
+
+  const std::string_view mv_name = arg_vecs[0].GetText(in_idx);
+  std::optional<Value> start_val;
+  if (!arg_vecs[1].IsNull(in_idx)) {
+    start_val = arg_vecs[1].GetValue(in_idx);
+  }
+  std::optional<Value> end_val;
+  if (!arg_vecs[2].IsNull(in_idx)) {
+    end_val = arg_vecs[2].GetValue(in_idx);
+  }
+
+  const std::span<const std::string> sp =
+      (ctx->search_path != nullptr)
+          ? std::span<const std::string>(*ctx->search_path)
+          : CatalogReadContext::DefaultSearchPath();
+
+  auto res = ctx->cagg_refresh_provider->RefreshWindow(
+      mv_name, sp, start_val, end_val, ctx->in_explicit_txn,
+      ctx->is_read_only_txn, ctx->is_parallel_worker, ctx->outer_txn_id);
+  if (!res.ok()) {
+    return res.status();
+  }
+
+  dst->SetInt8(out_idx, res.value());
+  return Status::Ok();
+}
+
 Status EvalRocksqlDumpDiagnosticsRow(const LogicalType& /*return_type*/,
                                      const std::vector<Vector>& arg_vecs,
                                      size_t in_idx, Vector* dst, size_t out_idx,
@@ -1400,6 +1525,17 @@ void RegisterPgCatalogBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintAllInt4,
       .resolve = &ResolveRocksqlDumpDiagnostics,
       .eval = &RunVolatileRowLoop<&EvalRocksqlDumpDiagnosticsRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "rocksql_refresh_continuous_aggregate",
+      .explain_name = "rocksql_refresh_continuous_aggregate",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 3,
+      .volatility = FunctionVolatility::VOLATILE,
+      .resolve = &ResolveRocksqlRefreshCagg,
+      .eval = &RunVolatileRowLoop<&EvalRocksqlRefreshCaggRow>,
   });
 }
 

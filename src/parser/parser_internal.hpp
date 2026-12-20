@@ -329,6 +329,26 @@ ParseValuesLists(std::span<PgQuery__Node* const> values_lists);
 [[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
     const PgQuery__IndexStmt& stmt);
 
+// Canonically deparses a `PgQuery__Node` back into valid PostgreSQL SQL via
+// `pg_query_deparse_protobuf` (defined in `parse_ddl.cpp`, shared with
+// `parse_ddl_matview.cpp`).
+[[nodiscard]] Result<std::string> DeparseQueryNode(PgQuery__Node* query_node);
+
+// -----------------------------------------------------------------------------
+// Materialized View DDL Converters (defined in parse_ddl_matview.cpp)
+// -----------------------------------------------------------------------------
+
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>>
+ParseCreateMaterializedViewStmt(const PgQuery__CreateTableAsStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>> ParseRefreshMatViewStmt(
+    const PgQuery__RefreshMatViewStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>>
+ParseAlterMaterializedViewStmt(const PgQuery__AlterTableStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>>
+ParseRenameMaterializedViewStmt(const PgQuery__RenameStmt& stmt);
+[[nodiscard]] Result<std::unique_ptr<ast::Statement>>
+ParseDropMaterializedViewStmt(const PgQuery__DropStmt& stmt);
+
 // -----------------------------------------------------------------------------
 // Partitioning DDL Converters (defined in parse_ddl_partition.cpp)
 // -----------------------------------------------------------------------------

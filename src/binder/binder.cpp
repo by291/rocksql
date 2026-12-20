@@ -354,7 +354,8 @@ Result<std::vector<BoundCheckConstraint>> BindTableCheckConstraints(
 //   - Missing -> `42P01 UNDEFINED_TABLE` (or `3F000` if explicit schema absent)
 Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
     const CatalogView& catalog, std::string_view schema,
-    std::string_view table_name, std::string_view action) {
+    std::string_view table_name, std::string_view action,
+    bool allow_internal_backing) {
   if (Status st =
           RejectVirtualCatalogWrite(catalog, schema, table_name, action);
       !st.ok()) {
@@ -368,11 +369,25 @@ Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
   const ResolvedRelation& rel = rel_res.value();
 
   if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr) {
+    if (!allow_internal_backing &&
+        (rel.table->is_internal_backing ||
+         rel.table->schema_name == Catalog::kInternalSchemaName)) {
+      return Status::Error(
+          SqlState::INSUFFICIENT_PRIVILEGE,
+          "permission denied for internal relation \"" +
+              rel.table->schema_name + "." + rel.table->table_name + "\"");
+    }
     return rel.table;
   }
   if (rel.kind == ResolvedRelationKind::VIEW) {
     return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
                          "cannot " + std::string(action) + " view \"" +
+                             std::string(table_name) + "\"");
+  }
+  if (rel.kind == ResolvedRelationKind::MATVIEW) {
+    return Status::Error(SqlState::WRONG_OBJECT_TYPE,
+                         "cannot " + std::string(action) +
+                             " materialized view \"" +
                              std::string(table_name) + "\"");
   }
   if (rel.kind == ResolvedRelationKind::SEQUENCE) {
@@ -903,6 +918,26 @@ Result<std::unique_ptr<BoundStatement>> BindStatement(
       return BindAlterView(static_cast<const ast::AlterViewStmt&>(stmt),
                            catalog);
 
+    case ast::StmtKind::CREATE_MATERIALIZED_VIEW:
+      return BindCreateMaterializedView(
+          static_cast<const ast::CreateMaterializedViewStmt&>(stmt), catalog);
+
+    case ast::StmtKind::REFRESH_MATERIALIZED_VIEW:
+      return BindRefreshMaterializedView(
+          static_cast<const ast::RefreshMaterializedViewStmt&>(stmt), catalog);
+
+    case ast::StmtKind::ALTER_MATERIALIZED_VIEW:
+      return BindAlterMaterializedView(
+          static_cast<const ast::AlterMaterializedViewStmt&>(stmt), catalog);
+
+    case ast::StmtKind::RENAME_MATERIALIZED_VIEW:
+      return BindRenameMaterializedView(
+          static_cast<const ast::RenameMaterializedViewStmt&>(stmt), catalog);
+
+    case ast::StmtKind::DROP_MATERIALIZED_VIEW:
+      return BindDropMaterializedView(
+          static_cast<const ast::DropMaterializedViewStmt&>(stmt), catalog);
+
     case ast::StmtKind::UPDATE:
       return BindUpdate(static_cast<const ast::UpdateStmt&>(stmt), catalog,
                         params, view_state);
@@ -1002,9 +1037,11 @@ Result<LogicalType> Binder::ResolveTypeRef(const ast::TypeRef& ref,
 }
 
 Result<std::unique_ptr<BoundStatement>> Binder::Bind(
-    const ast::Statement& stmt, const CatalogView& catalog) {
+    const ast::Statement& stmt, const CatalogView& catalog,
+    bool allow_internal_backing) {
   std::vector<LogicalType> inferred_params;
-  auto res = BindWithParams(stmt, catalog, {}, &inferred_params);
+  auto res = BindWithParams(stmt, catalog, {}, &inferred_params,
+                            allow_internal_backing);
   if (!res.ok()) {
     return res.status();
   }
@@ -1018,7 +1055,7 @@ Result<std::unique_ptr<BoundStatement>> Binder::Bind(
 Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
     const ast::Statement& stmt, const CatalogView& catalog,
     const std::vector<LogicalType>& param_type_hints,
-    std::vector<LogicalType>* out_param_types) {
+    std::vector<LogicalType>* out_param_types, bool allow_internal_backing) {
   ParamBindState state;
   state.param_types.reserve(param_type_hints.size());
   state.hinted.reserve(param_type_hints.size());
@@ -1045,6 +1082,7 @@ Result<std::unique_ptr<BoundStatement>> Binder::BindWithParams(
     state.referenced.assign(state.param_types.size(), false);
 
     binder_detail::ViewExpandState view_state;
+    view_state.allow_internal_backing_access = allow_internal_backing;
 
     auto bound_res = BindStatement(stmt, catalog, &state, &view_state);
     if (!bound_res.ok()) {

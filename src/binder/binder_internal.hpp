@@ -263,12 +263,18 @@ struct ViewExpandState {
       direct_base_tables;
   std::vector<uint32_t> direct_dep_table_ids;
   std::vector<uint32_t> direct_dep_view_ids;
+  std::vector<uint32_t> direct_dep_matview_ids;
   std::vector<uint32_t> dep_type_ids;
   std::unordered_set<uint64_t> nested_view_table_indices;
   // Direct base-table `(table_id, col_id)` references collected from `WITH`
   // CTE definitions during `BuildLocalCteScope` (ensuring unreferenced CTEs
   // inside a `CREATE VIEW` query still record exact column dependencies).
   std::vector<std::pair<uint32_t, uint32_t>> cte_dep_table_cols;
+
+  // Permits internal engine SQL (e.g., `ContinuousAggManager` chunked refresh
+  // and `realtime = on/off` expansion) to access hidden `pg_rocksql_internal`
+  // backing tables; always `false` for user SQL statements (`42501` guard).
+  bool allow_internal_backing_access = false;
 };
 
 // -----------------------------------------------------------------------------
@@ -539,7 +545,8 @@ void CollectViewSelectDeps(const BoundSelect& sel,
 [[nodiscard]] bool ExprContainsParam(const BoundExpr& expr) noexcept;
 [[nodiscard]] Result<std::shared_ptr<const TableCatalogEntry>>
 ResolveDmlTargetTable(const CatalogView& catalog, std::string_view schema,
-                      std::string_view table_name, std::string_view action);
+                      std::string_view table_name, std::string_view action,
+                      bool allow_internal_backing = false);
 [[nodiscard]] Result<std::unique_ptr<BoundExpr>> BindColumnDefaultExprInternal(
     const ColumnDef& col, const CatalogView& catalog);
 [[nodiscard]] Result<std::vector<BoundCheckConstraint>>
@@ -591,6 +598,23 @@ BindCreatePartitionChildTable(const ast::CreateTableStmt& stmt,
     const ast::DropStatisticsStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterView(
     const ast::AlterViewStmt& stmt, const CatalogView& catalog);
+
+// Materialized View / Continuous Aggregate DDL Binders (`bind_ddl_matview.cpp`)
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
+BindCreateMaterializedView(const ast::CreateMaterializedViewStmt& stmt,
+                           const CatalogView& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
+BindRefreshMaterializedView(const ast::RefreshMaterializedViewStmt& stmt,
+                            const CatalogView& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
+BindAlterMaterializedView(const ast::AlterMaterializedViewStmt& stmt,
+                          const CatalogView& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
+BindRenameMaterializedView(const ast::RenameMaterializedViewStmt& stmt,
+                           const CatalogView& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
+BindDropMaterializedView(const ast::DropMaterializedViewStmt& stmt,
+                         const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateType(
     const ast::CreateTypeStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropType(

@@ -79,7 +79,7 @@ TEST(ParserTest, EmptySyntaxErrorAndUnsupportedFeature) {
   EXPECT_FALSE(syn.ok());
   EXPECT_EQ(syn.status().sql_state(), SqlState::SYNTAX_ERROR);
 
-  auto unsup = Parser::Parse("CREATE MATERIALIZED VIEW mv AS SELECT 1");
+  auto unsup = Parser::Parse("CREATE RULE r AS ON INSERT TO t DO NOTHING");
   EXPECT_FALSE(unsup.ok());
   EXPECT_EQ(unsup.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 }
@@ -275,7 +275,7 @@ TEST(ParserTest, UnsupportedClausesAndStatementsReturnFeatureNotSupported) {
       "SELECT 'a' LIKE ANY (SELECT 'a')",
       "GRANT SELECT ON t TO PUBLIC",
       "CREATE TABLE t (x INET)",
-      "DROP MATERIALIZED VIEW mv",
+      "DROP TRIGGER tr ON t",
   };
 
   for (const char* sql : unsupported_queries) {
@@ -678,7 +678,7 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
       "CREATE TABLE c (id INT REFERENCES p(id) DEFERRABLE)",
       "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id) NOT "
       "VALID",
-      "CREATE MATERIALIZED VIEW mv AS SELECT 1",
+      "CREATE UNLOGGED MATERIALIZED VIEW mv AS SELECT 1",
       "SELECT 1 INTO new_t",
       "ALTER TABLE t SET LOGGED",
   };

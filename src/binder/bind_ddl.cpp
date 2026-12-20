@@ -705,6 +705,13 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
                                ref.table_name + "\"");
     }
 
+    if (ref.schema_name == Catalog::kInternalSchemaName) {
+      return Status::Error(
+          SqlState::INSUFFICIENT_PRIVILEGE,
+          "permission denied to drop internal relation \"" + ref.schema_name +
+              "." + ref.table_name + "\"");
+    }
+
     auto rel_res = catalog.ResolveRelation(ref.schema_name, ref.table_name);
     if (!rel_res.ok()) {
       if (stmt.if_exists &&
@@ -716,10 +723,18 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
     }
     const ResolvedRelation& rel = rel_res.value();
     if (rel.kind == ResolvedRelationKind::VIEW ||
+        rel.kind == ResolvedRelationKind::MATVIEW ||
         rel.kind == ResolvedRelationKind::SEQUENCE ||
         rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
       return Status::Error(SqlState::WRONG_OBJECT_TYPE,
                            "\"" + ref.table_name + "\" is not a table");
+    }
+    if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr &&
+        rel.table->is_internal_backing) {
+      return Status::Error(
+          SqlState::INSUFFICIENT_PRIVILEGE,
+          "permission denied to drop internal relation \"" +
+              rel.table->schema_name + "." + rel.table->table_name + "\"");
     }
 
     std::string resolved_schema =
@@ -1010,6 +1025,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
   };
   dedup_sort(view_state.direct_dep_table_ids);
   dedup_sort(view_state.direct_dep_view_ids);
+  dedup_sort(view_state.direct_dep_matview_ids);
   dedup_sort(dep_cols);
   dedup_sort(dep_type_ids);
 
@@ -1024,6 +1040,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateView(
                                  catalog.search_path().end());
   req.dep_table_ids = std::move(view_state.direct_dep_table_ids);
   req.dep_view_ids = std::move(view_state.direct_dep_view_ids);
+  req.dep_matview_ids = std::move(view_state.direct_dep_matview_ids);
   req.dep_table_cols = std::move(dep_cols);
 
   return std::make_unique<BoundCreateView>(std::move(req));
@@ -1060,6 +1077,7 @@ Result<std::unique_ptr<BoundStatement>> BindDropView(
 
     const ResolvedRelation& rel = rel_res.value();
     if (rel.kind == ResolvedRelationKind::TABLE ||
+        rel.kind == ResolvedRelationKind::MATVIEW ||
         rel.kind == ResolvedRelationKind::SEQUENCE ||
         rel.kind == ResolvedRelationKind::VIRTUAL_PG_CATALOG) {
       return Status::Error(SqlState::WRONG_OBJECT_TYPE,

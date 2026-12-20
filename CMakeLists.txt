@@ -510,6 +510,7 @@ add_library(rocksql_frontend STATIC
   # parser
   src/parser/ast_format.cpp
   src/parser/parse_ddl.cpp
+  src/parser/parse_ddl_matview.cpp
   src/parser/parse_ddl_partition.cpp
   src/parser/parse_dml.cpp
   src/parser/parse_expr.cpp
@@ -520,6 +521,7 @@ add_library(rocksql_frontend STATIC
   src/binder/binder.cpp
   src/binder/bind_cte.cpp
   src/binder/bind_ddl.cpp
+  src/binder/bind_ddl_matview.cpp
   src/binder/bind_ddl_partition.cpp
   src/binder/bind_ddl_alter.cpp
   src/binder/bind_ddl_index.cpp

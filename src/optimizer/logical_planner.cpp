@@ -2397,6 +2397,11 @@ Result<std::unique_ptr<LogicalPlanNode>> LogicalPlanner::CreateLogicalPlan(
     case BoundStmtKind::CREATE_VIEW:
     case BoundStmtKind::DROP_VIEW:
     case BoundStmtKind::ALTER_VIEW:
+    case BoundStmtKind::CREATE_MATERIALIZED_VIEW:
+    case BoundStmtKind::REFRESH_MATERIALIZED_VIEW:
+    case BoundStmtKind::ALTER_MATERIALIZED_VIEW:
+    case BoundStmtKind::RENAME_MATERIALIZED_VIEW:
+    case BoundStmtKind::DROP_MATERIALIZED_VIEW:
     case BoundStmtKind::CREATE_STATISTICS:
     case BoundStmtKind::DROP_STATISTICS:
     case BoundStmtKind::CREATE_TABLE:

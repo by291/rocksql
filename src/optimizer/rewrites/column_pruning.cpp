@@ -1083,6 +1083,21 @@ struct ColumnPruner {
               }
             }
           }
+          // Preserve the time-bucket timestamp column of every Continuous
+          // Aggregate depending on this table (or its partitioned parent) so
+          // `PhysicalDelete` can record exact dirty-bucket ranges into
+          // `txn->cagg_dirty_tracker()`.
+          for (const auto& mv : catalog.GetDependentCaggsForTable(
+                   del.table->table_id, del.table->parent_table_id)) {
+            if (mv == nullptr) {
+              continue;
+            }
+            if (const auto ts_idx =
+                    del.table->FindColumnIndex(mv->bucket_spec.ts_col_name);
+                ts_idx.has_value()) {
+              child_needed.insert(ColumnBinding{del.table_index, *ts_idx});
+            }
+          }
           if (del.has_returning) {
             for (const ColumnBinding& b : needed_bindings) {
               child_needed.insert(b);
