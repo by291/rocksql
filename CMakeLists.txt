@@ -705,6 +705,7 @@ if(BUILD_TESTING)
     tests/unit/partition_directory_test.cpp
     tests/unit/partition_interval_math_test.cpp
     tests/unit/catalog_partition_epoch_test.cpp
+    tests/unit/txn_pax_write_buffer_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE

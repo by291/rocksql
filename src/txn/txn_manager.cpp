@@ -93,6 +93,7 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
       ssi_manager_(std::make_shared<SsiManager>()),
       table_write_ts_tracker_(std::make_shared<TableWriteTsTracker>()),
       post_abort_cb_(std::make_shared<detail::PostAbortCallbackSlot>()),
+      pax_orphan_cb_(std::make_shared<detail::PaxOrphanCleanupSlot>()),
       change_stream_(std::make_shared<ChangeStream>(change_stream_config)),
       memory_pool_(memory_pool),
       spill_engine_(spill_engine) {
@@ -195,7 +196,8 @@ std::unique_ptr<Transaction> TxnManager::Begin(
   return std::unique_ptr<Transaction>(new Transaction(
       txn_id, read_ts, iso, mode, deferrable, session_pid, engine_, watermark_,
       registry_, lock_manager_, ssi_manager_, table_write_ts_tracker_,
-      post_abort_cb_, txn_buffer_config_, memory_pool_, spill_engine_));
+      post_abort_cb_, pax_orphan_cb_, txn_buffer_config_, memory_pool_,
+      spill_engine_));
 }
 
 Status TxnManager::SetTransactionCharacteristics(
@@ -434,6 +436,7 @@ void TxnManager::UpdateMaxBatchSizeStat(uint64_t batch_size) noexcept {
 void TxnManager::CompleteCommittedTransaction(Transaction* txn) {
   txn->write_buffer_.Clear();
   txn->ddl_journal_.Clear();
+  txn->pax_write_buffer_.Clear();
   txn->state_ = Transaction::State::COMMITTED;
   // Row locks and MDL locks MUST be released strictly AFTER
   // `watermark_->Complete()`, `SsiManager::FinalizeCommit*()`, and catalog
@@ -481,26 +484,30 @@ Status TxnManager::Commit(Transaction* txn, TxnCommitParticipant* participant,
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "TxnManager::Commit called on non-active transaction");
   }
-  if (txn->write_buffer_.HasUncommittedStatementWrites()) {
+  if (txn->write_buffer_.HasUncommittedStatementWrites() ||
+      txn->pax_write_buffer_.HasUncommittedStatementOps()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "TxnManager::Commit called with uncommitted statement writes");
   }
 
   const bool has_ddl = txn->HasMetaWrites() || !txn->ddl_journal_.Empty();
+  const bool has_pax_dml = !txn->pax_write_buffer_.Empty();
 
-  // Defense-in-depth: refuse to persist writes or DDL side effects for a
-  // `READ_ONLY` transaction even if a mutation bypassed Session checks.
-  if (txn->is_read_only() && (!txn->write_buffer_.Empty() || has_ddl)) {
+  // Defense-in-depth: refuse to persist writes, PAX segment ops, or DDL side
+  // effects for a `READ_ONLY` transaction even if a mutation bypassed Session
+  // checks.
+  if (txn->is_read_only() &&
+      (!txn->write_buffer_.Empty() || has_pax_dml || has_ddl)) {
     return Status::Error(SqlState::READ_ONLY_SQL_TRANSACTION,
                          "cannot execute COMMIT with buffered writes in a "
                          "read-only transaction");
   }
 
   // Read-only / net-empty fast path: skip commit pipeline, timestamp
-  // increment, and WAL write when neither buffered writes nor DDL journal
-  // entries exist, while checking SSI read-only Pattern B anomalies.
-  if (txn->write_buffer_.Empty() && !has_ddl) {
+  // increment, and WAL write when no buffered writes, PAX segment ops, or DDL
+  // journal entries exist, while checking SSI read-only Pattern B anomalies.
+  if (txn->write_buffer_.Empty() && !has_pax_dml && !has_ddl) {
     return ExecuteReadOnlyCommitFastPath(txn);
   }
 
@@ -564,6 +571,10 @@ void TxnManager::Abort(Transaction* txn) {
   const uint64_t tid = txn->txn_id_;
   const bool had_meta_writes = txn->HasMetaWrites();
 
+  std::vector<std::string> orphan_pax_paths;
+  txn->pax_write_buffer_.TakeAllUncommittedOrphanPaths(&orphan_pax_paths);
+  txn->ddl_journal_.CollectUncommittedPaxOrphanPaths(&orphan_pax_paths);
+
   txn->write_buffer_.Clear();
   txn->ddl_journal_.Clear();
   txn->state_ = Transaction::State::ABORTED;
@@ -581,6 +592,7 @@ void TxnManager::Abort(Transaction* txn) {
   if (had_meta_writes && post_abort_cb_) {
     post_abort_cb_->Invoke(tid);
   }
+  txn->CleanupOrphanPaxFiles(orphan_pax_paths);
 }
 
 size_t TxnManager::ActiveTxnCount() const {
@@ -718,6 +730,18 @@ void TxnManager::SetPostCommitSidecarDdlCallback(
 void TxnManager::SetPostAbortCallback(PostAbortCallback cb) {
   std::lock_guard<std::mutex> lock(post_abort_cb_->mu);
   post_abort_cb_->cb = std::move(cb);
+}
+
+void TxnManager::SetPaxLedgerCallbacks(StagePaxLedgerOpsCallback stage_cb,
+                                       PublishPaxLedgerOpsCallback publish_cb) {
+  std::lock_guard<std::mutex> lock(test_hook_mu_);
+  stage_pax_ledger_cb_ = std::move(stage_cb);
+  publish_pax_ledger_cb_ = std::move(publish_cb);
+}
+
+void TxnManager::SetPaxOrphanCleanupCallback(PaxOrphanCleanupCallback cb) {
+  std::lock_guard<std::mutex> lock(pax_orphan_cb_->mu);
+  pax_orphan_cb_->cb = std::move(cb);
 }
 
 size_t TxnManager::PendingCommitQueueSizeForTest() const {

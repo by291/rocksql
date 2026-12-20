@@ -1,0 +1,311 @@
+// =============================================================================
+// tests/unit/txn_pax_write_buffer_test.cpp — Stage 2A TxnPaxWriteBuffer &
+//                                            Three-Path Commit Hook Tests
+// =============================================================================
+
+#include <gtest/gtest.h>
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
+#include "txn/txn_manager.hpp"
+
+namespace rocksql {
+namespace {
+
+namespace fs = std::filesystem;
+
+struct TempTxnEnv {
+  fs::path dir;
+  std::unique_ptr<RocksEngine> engine;
+  std::unique_ptr<TxnManager> txn_mgr;
+
+  explicit TempTxnEnv(std::string_view tag, GroupCommitConfig gc_cfg = {},
+                      TxnBufferConfig buf_cfg = {}) {
+    const auto now_ns = std::chrono::steady_clock::now()
+                            .time_since_epoch()
+                            .count();
+    dir = fs::temp_directory_path() /
+          ("rocksql_txn_pax_test_" + std::string(tag) + "_" +
+           std::to_string(now_ns));
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    auto eng_res = RocksEngine::Open(dir.string());
+    EXPECT_TRUE(eng_res.ok()) << eng_res.status().message();
+    engine = std::move(eng_res).value();
+    txn_mgr = std::make_unique<TxnManager>(engine.get(), /*sync_wal=*/false,
+                                           gc_cfg, std::move(buf_cfg));
+    EXPECT_TRUE(txn_mgr->init_status().ok())
+        << txn_mgr->init_status().message();
+  }
+
+  ~TempTxnEnv() {
+    txn_mgr.reset();
+    engine.reset();
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+  }
+
+  std::string CreateDummyPaxFile(std::string_view name) const {
+    const fs::path p = dir / name;
+    std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
+    ofs << "RSPX_TEST_PAYLOAD";
+    return p.string();
+  }
+};
+
+StagedPaxSegmentOp MakeRegisterOp(uint64_t artifact_id, uint64_t seg_id,
+                                  uint32_t table_id, std::string file_path) {
+  StagedPaxSegmentOp op;
+  op.op = PaxLedgerOpKind::REGISTER_SEGMENT;
+  op.artifact_id = artifact_id;
+  op.segment_id = seg_id;
+  op.table_id = table_id;
+  op.storage_id = table_id;
+  op.pax_filename = "seg_" + std::to_string(seg_id) + ".pax";
+  op.staging_file_path = std::move(file_path);
+  op.row_count = 100;
+  op.file_size_bytes = 4096;
+  op.is_sorted = true;
+  op.uses_ledger_commit_ts = true;
+  op.order_by_col_id = 1;
+  return op;
+}
+
+TEST(TxnPaxWriteBufferTest, StatementSavepointAbortAndDtorUnlinkOrphans) {
+  TempTxnEnv env("orphan_cleanup");
+
+  // 1. Statement rollback immediately unlinks uncommitted staging file.
+  {
+    auto txn = env.txn_mgr->Begin();
+    const std::string p1 = env.CreateDummyPaxFile("stmt_rb.pax");
+    ASSERT_TRUE(fs::exists(p1));
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(1, 1, 10, p1)).ok());
+    EXPECT_TRUE(txn->pax_write_buffer().HasUncommittedStatementOps());
+    txn->RollbackStatement();
+    EXPECT_FALSE(fs::exists(p1));
+    EXPECT_TRUE(txn->pax_write_buffer().Empty());
+    env.txn_mgr->Abort(txn.get());
+  }
+
+  // 2. Savepoint rollback unlinks inner files while preserving outer files.
+  {
+    auto txn = env.txn_mgr->Begin();
+    const std::string p_outer = env.CreateDummyPaxFile("sp_outer.pax");
+    const std::string p_inner = env.CreateDummyPaxFile("sp_inner.pax");
+    const std::string p_barrier = env.CreateDummyPaxFile("sp_barrier.pax");
+
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(1, 2, 10, p_outer)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    txn->Savepoint("sp1");
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(1, 3, 10, p_inner)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    txn->ddl_journal().RecordPaxSegmentOp(MakeRegisterOp(1, 4, 10, p_barrier));
+
+    ASSERT_TRUE(txn->RollbackToSavepoint("sp1").ok());
+    EXPECT_TRUE(fs::exists(p_outer));
+    EXPECT_FALSE(fs::exists(p_inner));
+    EXPECT_FALSE(fs::exists(p_barrier));
+    EXPECT_EQ(txn->pax_write_buffer().CommittedCount(), 1u);
+    EXPECT_TRUE(txn->ddl_journal().pax_segment_ops().empty());
+
+    // Explicit Abort unlinks remaining outer file.
+    env.txn_mgr->Abort(txn.get());
+    EXPECT_FALSE(fs::exists(p_outer));
+  }
+
+  // 3. RAII ~Transaction() auto-abort unlinks uncommitted files cleanly.
+  const std::string p_raii = env.CreateDummyPaxFile("raii_abort.pax");
+  {
+    auto txn = env.txn_mgr->Begin();
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(1, 5, 10, p_raii)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(fs::exists(p_raii));
+  }
+  EXPECT_FALSE(fs::exists(p_raii));
+}
+
+TEST(TxnPaxWriteBufferTest, ReadOnlyRejectedAndNonBarrierGroupCommitCoalesces) {
+  GroupCommitConfig gc_cfg;
+  gc_cfg.delay_us = 2000;
+  gc_cfg.max_batch_size = 16;
+  TempTxnEnv env("group_commit", gc_cfg);
+
+  // READ_ONLY transaction must reject StagePaxSegmentOp with 25006.
+  {
+    auto ro_txn =
+        env.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+    Status st = ro_txn->StagePaxSegmentOp(MakeRegisterOp(1, 1, 10, ""));
+    ASSERT_FALSE(st.ok());
+    EXPECT_EQ(st.sql_state(), SqlState::READ_ONLY_SQL_TRANSACTION);
+    env.txn_mgr->Abort(ro_txn.get());
+  }
+
+  std::mutex pub_mu;
+  std::vector<std::pair<uint64_t, uint64_t>> published_seg_ts;
+  env.txn_mgr->SetPaxLedgerCallbacks(
+      [](std::span<const StagedPaxSegmentOp> ops, uint64_t commit_ts,
+         StorageWriteBatch* batch) -> Status {
+        for (const StagedPaxSegmentOp& op : ops) {
+          batch->PutSys("test_pax:" + std::to_string(op.segment_id),
+                        std::to_string(commit_ts));
+        }
+        return Status::Ok();
+      },
+      [&](std::span<const StagedPaxSegmentOp> ops, uint64_t commit_ts) {
+        std::lock_guard<std::mutex> lk(pub_mu);
+        for (const StagedPaxSegmentOp& op : ops) {
+          published_seg_ts.emplace_back(op.segment_id, commit_ts);
+        }
+      });
+
+  // 8 concurrent writers commit non-barrier `TxnPaxWriteBuffer` ops ->
+  // zero barrier batches, positive coalescing, and all 8 persisted in cf_sys.
+  constexpr int kThreads = 8;
+  std::atomic<int> ready{0};
+  std::atomic<bool> go{false};
+  std::vector<std::thread> threads;
+  std::vector<Status> statuses(kThreads);
+  for (int i = 0; i < kThreads; ++i) {
+    threads.emplace_back([&, i]() {
+      auto txn = env.txn_mgr->Begin();
+      const std::string p =
+          env.CreateDummyPaxFile("gc_" + std::to_string(i) + ".pax");
+      Status s = txn->StagePaxSegmentOp(
+          MakeRegisterOp(1, static_cast<uint64_t>(i + 100), 42, p));
+      if (s.ok()) {
+        s = txn->CommitStatement();
+      }
+      ready.fetch_add(1, std::memory_order_release);
+      while (!go.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      if (s.ok()) {
+        s = env.txn_mgr->Commit(txn.get());
+      }
+      statuses[i] = std::move(s);
+    });
+  }
+  while (ready.load(std::memory_order_acquire) < kThreads) {
+    std::this_thread::yield();
+  }
+  go.store(true, std::memory_order_release);
+  for (std::thread& th : threads) {
+    th.join();
+  }
+
+  for (int i = 0; i < kThreads; ++i) {
+    EXPECT_TRUE(statuses[i].ok()) << statuses[i].message();
+    auto v = env.engine->GetSys("test_pax:" + std::to_string(i + 100));
+    ASSERT_TRUE(v.ok());
+    EXPECT_TRUE(v.value().has_value());
+  }
+
+  const CommitPipelineStats stats = env.txn_mgr->GetCommitPipelineStats();
+  EXPECT_EQ(stats.barrier_batches, 0u);
+  EXPECT_EQ(stats.committed_txns, static_cast<uint64_t>(kThreads));
+  EXPECT_GE(stats.coalesced_batches, 1u);
+  EXPECT_EQ(published_seg_ts.size(), static_cast<size_t>(kThreads));
+  EXPECT_TRUE(env.txn_mgr->HasTableWritesAfter(42, 0));
+}
+
+TEST(TxnPaxWriteBufferTest,
+     BarrierMergeDroppedFilterChunkedLargeTxnAndWalFailureGuard) {
+  TxnBufferConfig buf_cfg;
+  buf_cfg.commit_chunk_bytes = 512;  // Tiny threshold to exercise Path 3
+  TempTxnEnv env("barrier_chunked", {}, buf_cfg);
+
+  std::vector<uint64_t> published_ids;
+  env.txn_mgr->SetPaxLedgerCallbacks(
+      [](std::span<const StagedPaxSegmentOp> ops, uint64_t commit_ts,
+         StorageWriteBatch* batch) -> Status {
+        for (const StagedPaxSegmentOp& op : ops) {
+          batch->PutSys("pax_k:" + std::to_string(op.segment_id),
+                        std::to_string(commit_ts));
+        }
+        return Status::Ok();
+      },
+      [&](std::span<const StagedPaxSegmentOp> ops, uint64_t /*commit_ts*/) {
+        for (const StagedPaxSegmentOp& op : ops) {
+          published_ids.push_back(op.segment_id);
+        }
+      });
+
+  // 1. Path 2 (Barrier): mixes pax_write_buffer_ + ddl_journal_.pax_segment_ops
+  //    while filtering out a dropped table's REGISTER_SEGMENT and unlinking it.
+  {
+    auto txn = env.txn_mgr->Begin();
+    const std::string p_keep1 = env.CreateDummyPaxFile("bar_keep1.pax");
+    const std::string p_keep2 = env.CreateDummyPaxFile("bar_keep2.pax");
+    const std::string p_drop = env.CreateDummyPaxFile("bar_drop.pax");
+
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(1, 10, 50, p_keep1)).ok());
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(2, 11, 99, p_drop)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    txn->ddl_journal().RecordPaxSegmentOp(MakeRegisterOp(1, 12, 50, p_keep2));
+    txn->ddl_journal().RecordDeferredDrop({}, /*dropped_committed_table_id=*/99);
+
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+    EXPECT_TRUE(fs::exists(p_keep1));
+    EXPECT_TRUE(fs::exists(p_keep2));
+    EXPECT_FALSE(fs::exists(p_drop));
+    ASSERT_EQ(published_ids.size(), 2u);
+    EXPECT_EQ(published_ids[0], 10u);
+    EXPECT_EQ(published_ids[1], 12u);
+  }
+
+  // 2. Path 3 (Chunked large txn): large cf_data payload + PAX op stages PAX
+  //    atomically into final chunk and publishes before watermark_->Complete().
+  {
+    auto txn = env.txn_mgr->Begin();
+    for (int i = 0; i < 20; ++i) {
+      std::string key = KeyCodec::EncodeTablePrefix(70) + std::to_string(i);
+      ASSERT_TRUE(
+          txn->BufferPut(std::move(key), std::string(100, 'x'),
+                         WriteIntent::INSERT)
+              .ok());
+    }
+    const std::string p_chunk = env.CreateDummyPaxFile("chunked.pax");
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(3, 20, 71, p_chunk)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+
+    ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
+    auto v = env.engine->GetSys("pax_k:20");
+    ASSERT_TRUE(v.ok());
+    EXPECT_TRUE(v.value().has_value());
+    EXPECT_EQ(published_ids.back(), 20u);
+  }
+
+  // 3. Stage 1 WriteBatch failure must NOT invoke publish callback.
+  const size_t before_fail = published_ids.size();
+  env.txn_mgr->SetBeforeWriteBatchHookForTest([](size_t) -> Status {
+    return Status::Error(SqlState::IO_ERROR, "injected write failure");
+  });
+  {
+    auto txn = env.txn_mgr->Begin();
+    const std::string p_fail = env.CreateDummyPaxFile("fail.pax");
+    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(4, 30, 80, p_fail)).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    Status st = env.txn_mgr->Commit(txn.get());
+    EXPECT_FALSE(st.ok());
+    EXPECT_EQ(published_ids.size(), before_fail);
+    env.txn_mgr->Abort(txn.get());
+    EXPECT_FALSE(fs::exists(p_fail));
+  }
+  env.txn_mgr->SetBeforeWriteBatchHookForTest(nullptr);
+}
+
+}  // namespace
+}  // namespace rocksql

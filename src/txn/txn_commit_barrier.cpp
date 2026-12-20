@@ -602,7 +602,40 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     return stage_st;
   }
 
-  if (!staged.has_surviving_data_writes) {
+  const std::span<const StagedPaxSegmentOp> pax_ops =
+      txn->pax_write_buffer_.CommittedOps();
+  StagePaxLedgerOpsCallback stage_pax_cb;
+  PublishPaxLedgerOpsCallback publish_pax_cb;
+  if (!pax_ops.empty()) {
+    std::lock_guard<std::mutex> lock(test_hook_mu_);
+    stage_pax_cb = stage_pax_ledger_cb_;
+    publish_pax_cb = publish_pax_ledger_cb_;
+  }
+
+  StorageWriteBatch pax_final_batch = engine_->NewWriteBatch();
+  if (!pax_ops.empty()) {
+    if (!stage_pax_cb) {
+      ReleaseOrHandoffLeader();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnManager::Commit: PAX ledger stage callback is not installed");
+    }
+    if (Status pax_st = stage_pax_cb(pax_ops, commit_ts, &pax_final_batch);
+        !pax_st.ok()) {
+      ReleaseOrHandoffLeader();
+      return pax_st;
+    }
+    for (const StagedPaxSegmentOp& op : pax_ops) {
+      if (op.table_id != 0) {
+        staged.written_table_ids.insert(op.table_id);
+        if (track_ssi) {
+          staged.escalated_write_tables.insert(op.table_id);
+        }
+      }
+    }
+  }
+
+  if (!staged.has_surviving_data_writes && pax_ops.empty()) {
     ReleaseOrHandoffLeader();
     return ExecuteReadOnlyCommitFastPath(txn);
   }
@@ -645,7 +678,8 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
   size_t flushed_intermediate_chunks = 0;
   Status stream_st = CommitChunkedWriteStream(
       *txn, commit_ts, /*ddl_journal=*/nullptr,
-      /*ddl_final_meta_batch=*/nullptr, &flushed_intermediate_chunks);
+      pax_ops.empty() ? nullptr : &pax_final_batch,
+      &flushed_intermediate_chunks);
 
   if (!stream_st.ok()) {
     stat_failed_batches_.fetch_add(1, std::memory_order_relaxed);
@@ -747,12 +781,15 @@ Status TxnManager::ExecuteLargeTxnChunkedCommit(CommitRequest* leader_req) {
     return rb_st;
   }
 
-  // Final chunk committed durably: publish table write watermarks, reader
-  // visibility, SSI state, and `ChangeStream` deltas.
+  // Final chunk committed durably: publish table write watermarks, PAX ledger
+  // entries, reader visibility, SSI state, and `ChangeStream` deltas.
   if (table_write_ts_tracker_) {
     for (uint32_t tid : staged.written_table_ids) {
       table_write_ts_tracker_->RecordTableWrite(tid, commit_ts);
     }
+  }
+  if (!pax_ops.empty() && publish_pax_cb) {
+    publish_pax_cb(pax_ops, commit_ts);
   }
   watermark_->Complete(commit_ts, 1);
   if (track_ssi) {
@@ -1063,12 +1100,72 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     }
   }
 
+  // Merge surviving PAX ledger ops from both `txn->pax_write_buffer_` (non-
+  // barrier DML registrations combined with DDL in an explicit txn) and
+  // `journal.pax_segment_ops()` (barrier structural seal/thaw/compaction ops).
+  // Filter out any `REGISTER_SEGMENT` targeting a table dropped in this same
+  // transaction and schedule its pre-written file for post-commit unlink.
+  std::vector<StagedPaxSegmentOp> merged_pax_ops;
+  std::vector<std::string> post_commit_orphan_pax_paths;
+  auto append_surviving_pax_ops = [&](std::span<const StagedPaxSegmentOp> ops) {
+    for (const StagedPaxSegmentOp& op : ops) {
+      const bool table_dropped_in_txn =
+          op.table_id != 0 &&
+          (dropped_committed_table_ids.contains(op.table_id) ||
+           deleted_meta_table_ids.contains(op.table_id));
+      if (table_dropped_in_txn &&
+          op.op == PaxLedgerOpKind::REGISTER_SEGMENT) {
+        if (!op.staging_file_path.empty()) {
+          post_commit_orphan_pax_paths.push_back(op.staging_file_path);
+        }
+        continue;
+      }
+      merged_pax_ops.push_back(op);
+      if (op.table_id != 0) {
+        staged.written_table_ids.insert(op.table_id);
+        if (track_ssi) {
+          staged.escalated_write_tables.insert(op.table_id);
+        }
+      }
+    }
+  };
+  append_surviving_pax_ops(txn->pax_write_buffer_.CommittedOps());
+  append_surviving_pax_ops(journal.pax_segment_ops());
+
+  StagePaxLedgerOpsCallback stage_pax_cb;
+  PublishPaxLedgerOpsCallback publish_pax_cb;
+  if (!merged_pax_ops.empty()) {
+    {
+      std::lock_guard<std::mutex> lock(test_hook_mu_);
+      stage_pax_cb = stage_pax_ledger_cb_;
+      publish_pax_cb = publish_pax_ledger_cb_;
+    }
+    if (!stage_pax_cb) {
+      if (!use_chunked_stream) {
+        (void)batch.RollbackToSavePoint();
+      }
+      ReleaseOrHandoffLeader();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "TxnManager::Commit: PAX ledger stage callback is not installed");
+    }
+    if (Status pax_st = stage_pax_cb(merged_pax_ops, commit_ts, &batch);
+        !pax_st.ok()) {
+      if (!use_chunked_stream) {
+        (void)batch.RollbackToSavePoint();
+      }
+      ReleaseOrHandoffLeader();
+      return pax_st;
+    }
+  }
+
   // Helper executed under `[Stage 1 Leader Role]` (and any sorted
   // `SequenceManager` slot locks held by `participant`) once all `cf_meta` and
   // `cf_sys` mutations have been validated and staged into `batch`.
   bool did_durable_write = false;
   auto write_and_publish_fn = [&](bool has_surviving_ddl_writes) -> Status {
-    if (!staged.has_surviving_data_writes && !has_surviving_ddl_writes) {
+    if (!staged.has_surviving_data_writes && !has_surviving_ddl_writes &&
+        merged_pax_ops.empty()) {
       return Status::Ok();
     }
 
@@ -1237,6 +1334,9 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
         table_write_ts_tracker_->RecordTableWrite(tid, commit_ts);
       }
     }
+    if (!merged_pax_ops.empty() && publish_pax_cb) {
+      publish_pax_cb(merged_pax_ops, commit_ts);
+    }
     watermark_->Complete(commit_ts, 1);
     if (track_ssi) {
       ssi_manager_->FinalizeCommit(
@@ -1319,7 +1419,11 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
       (void)batch.RollbackToSavePoint();
     }
     ReleaseOrHandoffLeader();
-    return ExecuteReadOnlyCommitFastPath(txn);
+    Status ro_st = ExecuteReadOnlyCommitFastPath(txn);
+    if (ro_st.ok()) {
+      txn->CleanupOrphanPaxFiles(post_commit_orphan_pax_paths);
+    }
+    return ro_st;
   }
 
   stat_total_batches_.fetch_add(1, std::memory_order_relaxed);
@@ -1351,6 +1455,7 @@ Status TxnManager::ExecuteBarrierDdlCommit(Transaction* txn,
     }
   }
   CompleteCommittedTransaction(txn);
+  txn->CleanupOrphanPaxFiles(post_commit_orphan_pax_paths);
   return Status::Ok();
 }
 

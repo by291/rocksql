@@ -50,6 +50,7 @@
 
 #include "common/base/index_enums.hpp"
 #include "storage/key_codec.hpp"
+#include "txn/txn_pax_write_buffer.hpp"
 
 namespace rocksql {
 
@@ -124,7 +125,8 @@ class TxnDdlJournal {
     return deferred_drops_.empty() && dropped_data_prefixes_.empty() &&
            table_write_effects_.empty() && table_epoch_mutations_.empty() &&
            truncated_table_ids_.empty() && staged_seq_runtimes_.empty() &&
-           sidecar_ops_.empty() && staged_rowid_next_.empty();
+           sidecar_ops_.empty() && pax_segment_ops_.empty() &&
+           staged_rowid_next_.empty();
   }
 
   // --- Recording Mutators --------------------------------------------------
@@ -456,6 +458,17 @@ class TxnDdlJournal {
     return sidecar_ops_;
   }
 
+  // Records a structural barrier PAX ledger op (`HOT <-> COLD` seal/thaw,
+  // `COLD` patch re-compaction, `S_stage` flush, or `L2_OLAP` compaction).
+  void RecordPaxSegmentOp(StagedPaxSegmentOp op) {
+    pax_segment_ops_.push_back(std::move(op));
+  }
+
+  [[nodiscard]] const std::vector<StagedPaxSegmentOp>& pax_segment_ops()
+      const noexcept {
+    return pax_segment_ops_;
+  }
+
   [[nodiscard]] const std::vector<std::pair<uint32_t, int64_t>>&
   staged_rowid_next() const noexcept {
     return staged_rowid_next_;
@@ -472,14 +485,28 @@ class TxnDdlJournal {
         truncated_table_ids_.size(),
         staged_seq_runtimes_.size(),
         sidecar_ops_.size(),
+        pax_segment_ops_.size(),
     });
   }
 
-  void RollbackToSavepoint(size_t sp_idx) noexcept {
+  void RollbackToSavepoint(
+      size_t sp_idx,
+      std::vector<std::string>* orphan_pax_paths_out = nullptr) {
     if (sp_idx >= savepoints_.size()) {
       return;
     }
     const Watermark wm = savepoints_[sp_idx];
+    if (orphan_pax_paths_out != nullptr &&
+        wm.pax_segment_ops_len < pax_segment_ops_.size()) {
+      for (size_t i = wm.pax_segment_ops_len; i < pax_segment_ops_.size();
+           ++i) {
+        if (pax_segment_ops_[i].op == PaxLedgerOpKind::REGISTER_SEGMENT &&
+            !pax_segment_ops_[i].staging_file_path.empty()) {
+          orphan_pax_paths_out->push_back(
+              pax_segment_ops_[i].staging_file_path);
+        }
+      }
+    }
     deferred_drops_.resize(wm.deferred_drops_len);
     dropped_data_prefixes_.resize(wm.dropped_prefixes_len);
     table_write_effects_.resize(wm.table_effects_len);
@@ -487,6 +514,7 @@ class TxnDdlJournal {
     truncated_table_ids_.resize(wm.truncated_tables_len);
     staged_seq_runtimes_.resize(wm.seq_runtimes_len);
     sidecar_ops_.resize(wm.sidecar_ops_len);
+    pax_segment_ops_.resize(wm.pax_segment_ops_len);
     // Keep `savepoints_[sp_idx]` active per PostgreSQL semantics, discarding
     // inner savepoints created after it.
     savepoints_.resize(sp_idx + 1);
@@ -499,6 +527,21 @@ class TxnDdlJournal {
     savepoints_.resize(sp_idx);
   }
 
+  // Collects `staging_file_path` of every uncommitted barrier
+  // `REGISTER_SEGMENT` op before discarding the journal on abort.
+  void CollectUncommittedPaxOrphanPaths(
+      std::vector<std::string>* orphan_pax_paths_out) const {
+    if (orphan_pax_paths_out == nullptr) {
+      return;
+    }
+    for (const StagedPaxSegmentOp& op : pax_segment_ops_) {
+      if (op.op == PaxLedgerOpKind::REGISTER_SEGMENT &&
+          !op.staging_file_path.empty()) {
+        orphan_pax_paths_out->push_back(op.staging_file_path);
+      }
+    }
+  }
+
   void Clear() noexcept {
     deferred_drops_.clear();
     dropped_data_prefixes_.clear();
@@ -507,6 +550,7 @@ class TxnDdlJournal {
     truncated_table_ids_.clear();
     staged_seq_runtimes_.clear();
     sidecar_ops_.clear();
+    pax_segment_ops_.clear();
     staged_rowid_next_.clear();
     savepoints_.clear();
   }
@@ -520,6 +564,7 @@ class TxnDdlJournal {
     size_t truncated_tables_len = 0;
     size_t seq_runtimes_len = 0;
     size_t sidecar_ops_len = 0;
+    size_t pax_segment_ops_len = 0;
   };
 
   std::vector<DeferredDropOp> deferred_drops_;
@@ -529,6 +574,7 @@ class TxnDdlJournal {
   std::vector<uint32_t> truncated_table_ids_;
   std::vector<StagedSeqRuntime> staged_seq_runtimes_;
   std::vector<SidecarDdlOp> sidecar_ops_;
+  std::vector<StagedPaxSegmentOp> pax_segment_ops_;
   std::vector<std::pair<uint32_t, int64_t>> staged_rowid_next_;
   std::vector<Watermark> savepoints_;
 };

@@ -50,6 +50,7 @@
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_mode.hpp"
 #include "txn/txn_ddl_journal.hpp"
+#include "txn/txn_pax_write_buffer.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
@@ -83,6 +84,16 @@ struct PostAbortCallbackSlot {
       local_cb(txn_id);
     }
   }
+};
+
+// Thread-safe holder for best-effort cleanup of uncommitted `.pax` staging
+// files discarded by `RollbackStatement()`, `RollbackToSavepoint()`,
+// `TxnManager::Abort()`, `~Transaction()`, or same-txn table drops.
+struct PaxOrphanCleanupSlot {
+  mutable std::mutex mu;
+  std::function<void(std::span<const std::string>)> cb;
+
+  void Invoke(std::span<const std::string> orphan_paths) const noexcept;
 };
 }  // namespace detail
 
@@ -226,6 +237,20 @@ class Transaction {
   [[nodiscard]] TxnDdlJournal& ddl_journal() noexcept { return ddl_journal_; }
   [[nodiscard]] const TxnDdlJournal& ddl_journal() const noexcept {
     return ddl_journal_;
+  }
+
+  // --- Non-Barrier Authoritative PAX Segment Staging (Stage 2A) ------------
+  // Stages a pre-written, fsync'd `.pax` segment `REGISTER_SEGMENT` op in the
+  // active statement tier so pure DML commits coalesce inside
+  // `ExecuteDmlGroupBatch()` without triggering a global DDL barrier. Rejects
+  // `READ_ONLY` transactions with SQLSTATE 25006.
+  [[nodiscard]] Status StagePaxSegmentOp(StagedPaxSegmentOp op);
+
+  [[nodiscard]] TxnPaxWriteBuffer& pax_write_buffer() noexcept {
+    return pax_write_buffer_;
+  }
+  [[nodiscard]] const TxnPaxWriteBuffer& pax_write_buffer() const noexcept {
+    return pax_write_buffer_;
   }
 
   // --- Adopted Autonomous Auto-Partitions (Stage 1C) -------------------------
@@ -553,9 +578,13 @@ class Transaction {
       std::shared_ptr<SsiManager> ssi_manager,
       std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker = nullptr,
       std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb = nullptr,
+      std::shared_ptr<detail::PaxOrphanCleanupSlot> pax_orphan_cb = nullptr,
       TxnBufferConfig txn_buffer_config = {},
       RootMemoryPool* memory_pool = nullptr,
       SpillEngine* spill_engine = nullptr);
+
+  void CleanupOrphanPaxFiles(
+      std::span<const std::string> orphan_paths) const noexcept;
 
   uint64_t txn_id_ = 0;
   uint64_t read_ts_ = 0;
@@ -573,10 +602,12 @@ class Transaction {
   std::shared_ptr<SsiManager> ssi_manager_;
   std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker_;
   std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb_;
+  std::shared_ptr<detail::PaxOrphanCleanupSlot> pax_orphan_cb_;
   State state_ = State::ACTIVE;
 
   TxnWriteBuffer write_buffer_;
   TxnDdlJournal ddl_journal_;
+  TxnPaxWriteBuffer pax_write_buffer_;
 
   // Thread-safe physical `storage_id` -> logical `table_id` map populated
   // lazily only when this transaction touches a truncated table

@@ -841,6 +841,21 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
   std::unordered_map<uint32_t, TableCommitStatsDelta> batch_table_mutations;
   std::unordered_map<uint32_t, uint64_t> batch_written_table_max_ts;
 
+  // Snapshot optional PAX ledger stage/publish callbacks once strictly outside
+  // `publish_mu_` so Stage 3 never nests `test_hook_mu_` under `publish_mu_`.
+  StagePaxLedgerOpsCallback stage_pax_cb;
+  PublishPaxLedgerOpsCallback publish_pax_cb;
+  {
+    std::lock_guard<std::mutex> lock(test_hook_mu_);
+    stage_pax_cb = stage_pax_ledger_cb_;
+    publish_pax_cb = publish_pax_ledger_cb_;
+  }
+  struct PendingPaxPublish {
+    uint64_t commit_ts = 0;
+    std::vector<StagedPaxSegmentOp> ops;
+  };
+  std::vector<PendingPaxPublish> batch_pax_publish_items;
+
   for (CommitRequest* r : batch) {
     const uint64_t accepted_so_far = accepted_txns.size();
     if (base_ts == std::numeric_limits<uint64_t>::max() ||
@@ -869,6 +884,35 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       continue;
     }
 
+    // Stage any non-barrier DML PAX segment registrations (`TxnPaxWriteBuffer`)
+    // directly into `merged_batch` under the active savepoint, and record
+    // table-level write touches for `TableWriteTsTracker` + `SERIALIZABLE` SSI.
+    const std::span<const StagedPaxSegmentOp> pax_ops =
+        r->txn->pax_write_buffer_.CommittedOps();
+    if (!pax_ops.empty()) {
+      if (!stage_pax_cb) {
+        (void)merged_batch.RollbackToSavePoint();
+        r->status = Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "TxnManager::Commit: PAX ledger stage callback is not installed");
+        continue;
+      }
+      if (Status pax_st = stage_pax_cb(pax_ops, candidate_ts, &merged_batch);
+          !pax_st.ok()) {
+        (void)merged_batch.RollbackToSavePoint();
+        r->status = std::move(pax_st);
+        continue;
+      }
+      for (const StagedPaxSegmentOp& op : pax_ops) {
+        if (op.table_id != 0) {
+          staged.written_table_ids.insert(op.table_id);
+          if (track_ssi) {
+            staged.escalated_write_tables.insert(op.table_id);
+          }
+        }
+      }
+    }
+
     SsiPreparedCommit ssi_prepared;
     if (track_ssi) {
       if (Status ssi_st = ssi_manager_->ValidateCommit(
@@ -885,6 +929,12 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
     // Transaction accepted into the merged WAL batch: commit its savepoint and
     // publish its keys into `in_batch_writes` so later siblings observe them.
     (void)merged_batch.PopSavePoint();
+    if (!pax_ops.empty()) {
+      batch_pax_publish_items.push_back(PendingPaxPublish{
+          candidate_ts,
+          std::vector<StagedPaxSegmentOp>(pax_ops.begin(), pax_ops.end()),
+      });
+    }
     if (track_in_batch) {
       for (auto& [lk, is_del] : staged.pending_in_batch_updates) {
         in_batch_writes.insert_or_assign(std::move(lk),
@@ -1281,11 +1331,18 @@ Status TxnManager::ExecuteDmlGroupBatch(CommitRequest* leader_req) {
       next_publish_ts_ = max_ts + 1;
       publish_cv_.notify_all();
     } else {
-      // 1. Issue ONE deduplicated `RecordTableWrite` per distinct table
-      //    strictly BEFORE `watermark_->Complete()`.
+      // 1. Issue ONE deduplicated `RecordTableWrite` per distinct table and
+      //    publish committed PAX ledger entries strictly BEFORE
+      //    `watermark_->Complete()` so every reader sampling `VisibleTs() >=
+      //    commit_ts` immediately observes the new segments (linearizable).
       if (table_write_ts_tracker_) {
         for (const auto& [tid, max_tid_ts] : batch_written_table_max_ts) {
           table_write_ts_tracker_->RecordTableWrite(tid, max_tid_ts);
+        }
+      }
+      if (publish_pax_cb) {
+        for (const PendingPaxPublish& pax_item : batch_pax_publish_items) {
+          publish_pax_cb(pax_item.ops, pax_item.commit_ts);
         }
       }
 

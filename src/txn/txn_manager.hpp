@@ -257,6 +257,23 @@ class TxnManager {
   using PostAbortCallback = std::function<void(uint64_t)>;
   void SetPostAbortCallback(PostAbortCallback cb);
 
+  // Registers the `cf_sys` PAX Segment Ledger stage & publish callbacks
+  // (Stage 2A) so `TxnManager` coordinates atomic `cf_sys["pax_seg:..."]`
+  // durability and linearizable pre-`watermark_->Complete()` publication across
+  // all three commit paths without `src/txn/` depending on `src/catalog/`.
+  using StagePaxLedgerOpsCallback =
+      std::function<Status(std::span<const StagedPaxSegmentOp> ops,
+                           uint64_t commit_ts, StorageWriteBatch* batch)>;
+  using PublishPaxLedgerOpsCallback =
+      std::function<void(std::span<const StagedPaxSegmentOp> ops,
+                         uint64_t commit_ts)>;
+  using PaxOrphanCleanupCallback =
+      std::function<void(std::span<const std::string> orphan_paths)>;
+
+  void SetPaxLedgerCallbacks(StagePaxLedgerOpsCallback stage_cb,
+                             PublishPaxLedgerOpsCallback publish_cb);
+  void SetPaxOrphanCleanupCallback(PaxOrphanCleanupCallback cb);
+
   // Exposes the shared row-level `LockManager` (e.g. for `Catalog` and live
   // `pg_catalog.pg_locks` snapshots).
   [[nodiscard]] LockManager* lock_manager() const noexcept {
@@ -433,6 +450,8 @@ class TxnManager {
   std::function<Status(size_t chunk_idx)> recovery_chunk_hook_;
   PostCommitMutationCallback post_commit_mutation_cb_;
   PostCommitSidecarDdlCallback post_commit_sidecar_ddl_cb_;
+  StagePaxLedgerOpsCallback stage_pax_ledger_cb_;
+  PublishPaxLedgerOpsCallback publish_pax_ledger_cb_;
 
   // Shared with active `Transaction` objects so RAII destruction cleanly
   // unregisters forgotten transactions and releases row locks without dangling
@@ -442,6 +461,7 @@ class TxnManager {
   std::shared_ptr<SsiManager> ssi_manager_;
   std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker_;
   std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb_;
+  std::shared_ptr<detail::PaxOrphanCleanupSlot> pax_orphan_cb_;
   std::shared_ptr<ChangeStream> change_stream_;
   RootMemoryPool* memory_pool_ = nullptr;
   SpillEngine* spill_engine_ = nullptr;

@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <filesystem>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -27,6 +28,38 @@
 
 namespace rocksql {
 
+namespace detail {
+
+void PaxOrphanCleanupSlot::Invoke(
+    std::span<const std::string> orphan_paths) const noexcept {
+  if (orphan_paths.empty()) {
+    return;
+  }
+
+  std::function<void(std::span<const std::string>)> local_cb;
+  {
+    std::lock_guard<std::mutex> lock(mu);
+    local_cb = cb;
+  }
+  if (local_cb) {
+    local_cb(orphan_paths);
+    return;
+  }
+
+  // Default best-effort cleanup when no custom callback is installed: unlink
+  // every unwound staging `.pax` file immediately so aborted statements never
+  // leak disk space.
+  for (const std::string& path : orphan_paths) {
+    if (path.empty()) {
+      continue;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
+  }
+}
+
+}  // namespace detail
+
 Transaction::Transaction(
     uint64_t txn_id, uint64_t read_ts, IsolationLevel isolation_level,
     AccessMode access_mode, bool deferrable, uint32_t session_pid,
@@ -36,6 +69,7 @@ Transaction::Transaction(
     std::shared_ptr<SsiManager> ssi_manager,
     std::shared_ptr<TableWriteTsTracker> table_write_ts_tracker,
     std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb,
+    std::shared_ptr<detail::PaxOrphanCleanupSlot> pax_orphan_cb,
     TxnBufferConfig txn_buffer_config, RootMemoryPool* memory_pool,
     SpillEngine* spill_engine)
     : txn_id_(txn_id),
@@ -52,12 +86,17 @@ Transaction::Transaction(
       ssi_manager_(std::move(ssi_manager)),
       table_write_ts_tracker_(std::move(table_write_ts_tracker)),
       post_abort_cb_(std::move(post_abort_cb)),
+      pax_orphan_cb_(std::move(pax_orphan_cb)),
       write_buffer_(txn_id, std::move(txn_buffer_config), memory_pool,
                     spill_engine) {}
 
 Transaction::~Transaction() {
   if (state_ == State::ACTIVE) {
     const bool had_meta_writes = write_buffer_.HasMetaWrites();
+
+    std::vector<std::string> orphan_pax_paths;
+    pax_write_buffer_.TakeAllUncommittedOrphanPaths(&orphan_pax_paths);
+    ddl_journal_.CollectUncommittedPaxOrphanPaths(&orphan_pax_paths);
 
     // Clear SSI tracking BEFORE releasing row locks (mirroring Commit()'s
     // FinalizeCommit -> ReleaseAll ordering) so woken row-lock waiters and
@@ -76,6 +115,25 @@ Transaction::~Transaction() {
     if (had_meta_writes && post_abort_cb_) {
       post_abort_cb_->Invoke(txn_id_);
     }
+    CleanupOrphanPaxFiles(orphan_pax_paths);
+  }
+}
+
+void Transaction::CleanupOrphanPaxFiles(
+    std::span<const std::string> orphan_paths) const noexcept {
+  if (orphan_paths.empty()) {
+    return;
+  }
+  if (pax_orphan_cb_) {
+    pax_orphan_cb_->Invoke(orphan_paths);
+    return;
+  }
+  for (const std::string& path : orphan_paths) {
+    if (path.empty()) {
+      continue;
+    }
+    std::error_code ec;
+    std::filesystem::remove(path, ec);
   }
 }
 
@@ -167,11 +225,31 @@ Status Transaction::ApplyMetaDelete(const std::string& logical_key) {
   return write_buffer_.ApplyMetaDelete(logical_key);
 }
 
+Status Transaction::StagePaxSegmentOp(StagedPaxSegmentOp op) {
+  assert(!is_read_only() &&
+         "Transaction::StagePaxSegmentOp called on READ_ONLY txn");
+  if (is_read_only()) {
+    return Status::Error(
+        SqlState::READ_ONLY_SQL_TRANSACTION,
+        "cannot stage PAX segment write in a read-only transaction");
+  }
+  if (op.op != PaxLedgerOpKind::REGISTER_SEGMENT) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Transaction::StagePaxSegmentOp accepts REGISTER_SEGMENT only; "
+        "use ddl_journal().RecordPaxSegmentOp() for barrier retirements");
+  }
+
+  pax_write_buffer_.StageOp(std::move(op));
+  return Status::Ok();
+}
+
 Status Transaction::CommitStatement() {
   if (Status st = write_buffer_.CommitStatement(read_ts_, isolation_level_);
       !st.ok()) {
     return st;
   }
+  pax_write_buffer_.CommitStatement();
   if (lock_manager_) {
     lock_manager_->CommitStatement(txn_id_);
   }
@@ -180,9 +258,12 @@ Status Transaction::CommitStatement() {
 
 void Transaction::RollbackStatement() {
   write_buffer_.RollbackStatement();
+  std::vector<std::string> orphan_pax_paths;
+  pax_write_buffer_.RollbackStatement(&orphan_pax_paths);
   if (lock_manager_) {
     lock_manager_->RollbackStatement(txn_id_);
   }
+  CleanupOrphanPaxFiles(orphan_pax_paths);
   // SIRead predicate locks in `ssi_manager_` are intentionally NOT released on
   // statement rollback per PostgreSQL SSI semantics.
 }
@@ -200,6 +281,7 @@ Result<PendingWriteKind> Transaction::GetPendingStatementWriteState(
 void Transaction::Savepoint(std::string name) {
   write_buffer_.Savepoint(std::move(name));
   ddl_journal_.PushSavepoint();
+  pax_write_buffer_.PushSavepoint();
   if (lock_manager_) {
     lock_manager_->Savepoint(txn_id_);
   }
@@ -211,12 +293,15 @@ Status Transaction::RollbackToSavepoint(std::string_view name) {
   if (!st.ok()) {
     return st;
   }
+  std::vector<std::string> orphan_pax_paths;
   if (sp_idx.has_value()) {
-    ddl_journal_.RollbackToSavepoint(*sp_idx);
+    ddl_journal_.RollbackToSavepoint(*sp_idx, &orphan_pax_paths);
+    pax_write_buffer_.RollbackToSavepoint(*sp_idx, &orphan_pax_paths);
   }
   if (lock_manager_ && sp_idx.has_value()) {
     lock_manager_->RollbackToSavepoint(txn_id_, *sp_idx);
   }
+  CleanupOrphanPaxFiles(orphan_pax_paths);
   // SIRead predicate locks in `ssi_manager_` are intentionally retained across
   // `ROLLBACK TO SAVEPOINT` because the outer transaction already observed the
   // read values.
@@ -231,6 +316,7 @@ Status Transaction::ReleaseSavepoint(std::string_view name) {
   }
   if (sp_idx.has_value()) {
     ddl_journal_.ReleaseSavepoint(*sp_idx);
+    pax_write_buffer_.ReleaseSavepoint(*sp_idx);
   }
   if (lock_manager_ && sp_idx.has_value()) {
     lock_manager_->ReleaseSavepoint(txn_id_, *sp_idx);
