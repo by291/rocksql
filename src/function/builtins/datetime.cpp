@@ -23,6 +23,7 @@
 
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
+#include "common/types/time_bucket_math.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -1022,6 +1023,550 @@ Status EvalAgeRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// -----------------------------------------------------------------------------
+// 6. date_bin(stride INTERVAL, source TIMESTAMP[TZ], origin TIMESTAMP[TZ])
+// -----------------------------------------------------------------------------
+
+bool IsBucketTimestampLike(const BoundArgInfo& arg) noexcept {
+  return arg.type.id == TypeId::TIMESTAMP ||
+         arg.type.id == TypeId::TIMESTAMPTZ || arg.type.id == TypeId::DATE ||
+         arg.type.id == TypeId::SQL_NULL ||
+         (arg.type.id == TypeId::TEXT && arg.is_string_literal);
+}
+
+bool IsBucketIntervalLike(const BoundArgInfo& arg) noexcept {
+  return arg.type.id == TypeId::INTERVAL || arg.type.id == TypeId::SQL_NULL ||
+         (arg.type.id == TypeId::TEXT && arg.is_string_literal);
+}
+
+bool IsBucketIntLike(TypeId id) noexcept {
+  return id == TypeId::INT4 || id == TypeId::INT8;
+}
+
+LogicalType HintDateBinArgs(size_t arg_idx, size_t /*total_args*/,
+                            const std::vector<BoundArgInfo>& bound_so_far,
+                            const LogicalType& /*expected_type*/) {
+  if (arg_idx >= bound_so_far.size()) {
+    return LogicalType{TypeId::INVALID};
+  }
+
+  const std::string_view name = bound_so_far[arg_idx].arg_name;
+  if (name == "stride" || (name.empty() && arg_idx == 0)) {
+    return LogicalType{TypeId::INTERVAL};
+  }
+
+  // If the companion timestamp argument is already bound as TIMESTAMPTZ, hint
+  // TIMESTAMPTZ so untyped string literals preserve timezone offsets.
+  for (size_t i = 0; i < bound_so_far.size(); ++i) {
+    if (i == arg_idx) {
+      continue;
+    }
+    if (bound_so_far[i].type.id == TypeId::TIMESTAMPTZ) {
+      return LogicalType{TypeId::TIMESTAMPTZ};
+    }
+  }
+  return LogicalType{TypeId::INVALID};
+}
+
+Result<FunctionBindResult> ResolveDateBinFunc(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
+  if (input.args.size() != 3) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function date_bin expects 3 arguments, got {}",
+                          input.args.size());
+  }
+
+  constexpr size_t kUnset = std::numeric_limits<size_t>::max();
+  size_t idx_stride = kUnset;
+  size_t idx_source = kUnset;
+  size_t idx_origin = kUnset;
+
+  auto assign_slot = [&](size_t& slot, size_t arg_i,
+                         std::string_view label) -> Status {
+    if (slot != kUnset) {
+      return Status::Errorf(
+          SqlState::SYNTAX_ERROR,
+          "argument \"{}\" specified more than once in date_bin", label);
+    }
+    slot = arg_i;
+    return Status::Ok();
+  };
+
+  for (size_t i = 0; i < input.args.size(); ++i) {
+    const std::string_view name = input.args[i].arg_name;
+    Status st = Status::Ok();
+    if (name.empty()) {
+      if (i == 0) {
+        st = assign_slot(idx_stride, i, "stride");
+      } else if (i == 1) {
+        st = assign_slot(idx_source, i, "source");
+      } else {
+        st = assign_slot(idx_origin, i, "origin");
+      }
+    } else if (name == "stride") {
+      st = assign_slot(idx_stride, i, "stride");
+    } else if (name == "source") {
+      st = assign_slot(idx_source, i, "source");
+    } else if (name == "origin") {
+      st = assign_slot(idx_origin, i, "origin");
+    } else {
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "unknown named argument \"{}\" for function "
+                            "date_bin",
+                            name);
+    }
+    if (!st.ok()) {
+      return st;
+    }
+  }
+
+  if (idx_stride == kUnset || idx_source == kUnset || idx_origin == kUnset) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function date_bin requires stride, source, and origin arguments");
+  }
+
+  const BoundArgInfo& a_stride = input.args[idx_stride];
+  const BoundArgInfo& a_source = input.args[idx_source];
+  const BoundArgInfo& a_origin = input.args[idx_origin];
+
+  if (!IsBucketIntervalLike(a_stride) || !IsBucketTimestampLike(a_source) ||
+      !IsBucketTimestampLike(a_origin)) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function date_bin({}, {}, {}) does not exist", a_stride.type.Name(),
+        a_source.type.Name(), a_origin.type.Name());
+  }
+
+  const LogicalType ts_type =
+      (a_source.type.id == TypeId::TIMESTAMPTZ ||
+       a_origin.type.id == TypeId::TIMESTAMPTZ)
+          ? LogicalType{TypeId::TIMESTAMPTZ}
+          : LogicalType{TypeId::TIMESTAMP};
+
+  std::vector<BoundArgAction> actions(3, BoundArgAction::Keep());
+  actions[idx_stride] =
+      BoundArgAction::CastAndPropagate(LogicalType{TypeId::INTERVAL});
+  actions[idx_source] = BoundArgAction::CastAndPropagate(ts_type);
+  actions[idx_origin] = BoundArgAction::CastAndPropagate(ts_type);
+
+  return FunctionBindResult{
+      .return_type = ts_type,
+      .arg_actions = std::move(actions),
+      .arg_permutation = {idx_stride, idx_source, idx_origin},
+  };
+}
+
+Status EvalDateBinRow(const LogicalType& return_type,
+                      const std::vector<Vector>& arg_vecs, size_t in_idx,
+                      Vector* dst, size_t out_idx,
+                      const FunctionContext* /*ctx*/) {
+  for (const Vector& vec : arg_vecs) {
+    if (vec.IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+  }
+
+  const PgInterval stride_iv = arg_vecs[0].GetInterval(in_idx);
+  auto stride_res = time_bucket_math::ValidateBucketInterval(
+      stride_iv, /*allow_months=*/false, /*has_timezone=*/false);
+  if (!stride_res.ok()) {
+    return stride_res.status();
+  }
+
+  const bool is_tz = (return_type.id == TypeId::TIMESTAMPTZ);
+  const int64_t src_usecs = is_tz ? arg_vecs[1].GetTimestampTz(in_idx)
+                                  : arg_vecs[1].GetTimestamp(in_idx);
+  const int64_t orig_usecs = is_tz ? arg_vecs[2].GetTimestampTz(in_idx)
+                                   : arg_vecs[2].GetTimestamp(in_idx);
+
+  time_bucket_math::BucketGridSpec grid{
+      .stride = stride_res.value(),
+      .origin_usecs = orig_usecs,
+      .offset_usecs = 0,
+      .tz = nullptr,
+  };
+
+  auto floored = time_bucket_math::FloorBucket(src_usecs, grid);
+  if (!floored.ok()) {
+    return floored.status();
+  }
+
+  if (is_tz) {
+    dst->SetTimestampTz(out_idx, floored.value());
+  } else {
+    dst->SetTimestamp(out_idx, floored.value());
+  }
+  return Status::Ok();
+}
+
+// -----------------------------------------------------------------------------
+// 7. time_bucket(bucket_width, ts[, origin | offset | timezone[, offset]])
+// -----------------------------------------------------------------------------
+
+LogicalType HintTimeBucketArgs(size_t arg_idx, size_t /*total_args*/,
+                               const std::vector<BoundArgInfo>& bound_so_far,
+                               const LogicalType& /*expected_type*/) {
+  if (arg_idx >= bound_so_far.size()) {
+    return LogicalType{TypeId::INVALID};
+  }
+
+  const std::string_view name = bound_so_far[arg_idx].arg_name;
+  if (name == "timezone") {
+    return LogicalType{TypeId::TEXT};
+  }
+  if (name == "origin") {
+    for (const BoundArgInfo& prev : bound_so_far) {
+      if (prev.type.id == TypeId::TIMESTAMPTZ ||
+          prev.type.id == TypeId::TIMESTAMP) {
+        return prev.type;
+      }
+    }
+    return LogicalType{TypeId::INVALID};
+  }
+  if (name == "offset" || name == "bucket_offset") {
+    for (const BoundArgInfo& prev : bound_so_far) {
+      if (IsBucketIntLike(prev.type.id)) {
+        return LogicalType{TypeId::INT8};
+      }
+      if (prev.type.id == TypeId::TIMESTAMP ||
+          prev.type.id == TypeId::TIMESTAMPTZ || prev.type.id == TypeId::DATE) {
+        return LogicalType{TypeId::INTERVAL};
+      }
+    }
+    return LogicalType{TypeId::INVALID};
+  }
+
+  // Leave positional arguments unhinted so untyped string literals stay TEXT
+  // until `ResolveTimeBucketFunc` disambiguates `origin` vs `offset` vs `tz`.
+  return LogicalType{TypeId::INVALID};
+}
+
+Result<FunctionBindResult> ResolveTimeBucketFunc(
+    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+  const size_t nargs = input.args.size();
+  if (nargs < 2 || nargs > 4) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function time_bucket expects 2 to 4 arguments, "
+                          "got {}",
+                          nargs);
+  }
+
+  constexpr size_t kUnset = std::numeric_limits<size_t>::max();
+  size_t idx_width = kUnset;
+  size_t idx_ts = kUnset;
+  size_t idx_origin = kUnset;
+  size_t idx_offset = kUnset;
+  size_t idx_tz = kUnset;
+  std::vector<size_t> extra_pos;
+
+  auto assign_slot = [&](size_t& slot, size_t arg_i,
+                         std::string_view label) -> Status {
+    if (slot != kUnset) {
+      return Status::Errorf(
+          SqlState::SYNTAX_ERROR,
+          "argument \"{}\" specified more than once in time_bucket", label);
+    }
+    slot = arg_i;
+    return Status::Ok();
+  };
+
+  for (size_t i = 0; i < nargs; ++i) {
+    const std::string_view name = input.args[i].arg_name;
+    Status st = Status::Ok();
+    if (name.empty()) {
+      if (i == 0) {
+        st = assign_slot(idx_width, i, "bucket_width");
+      } else if (i == 1) {
+        st = assign_slot(idx_ts, i, "ts");
+      } else {
+        extra_pos.push_back(i);
+      }
+    } else if (name == "bucket_width") {
+      st = assign_slot(idx_width, i, "bucket_width");
+    } else if (name == "ts") {
+      st = assign_slot(idx_ts, i, "ts");
+    } else if (name == "origin") {
+      st = assign_slot(idx_origin, i, "origin");
+    } else if (name == "offset" || name == "bucket_offset") {
+      st = assign_slot(idx_offset, i, "offset");
+    } else if (name == "timezone") {
+      st = assign_slot(idx_tz, i, "timezone");
+    } else {
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "unknown named argument \"{}\" for function "
+                            "time_bucket",
+                            name);
+    }
+    if (!st.ok()) {
+      return st;
+    }
+  }
+
+  if (idx_width == kUnset || idx_ts == kUnset) {
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "function time_bucket requires bucket_width and ts arguments");
+  }
+
+  const BoundArgInfo& a_width = input.args[idx_width];
+  const BoundArgInfo& a_ts = input.args[idx_ts];
+
+  const bool is_int_family =
+      IsBucketIntLike(a_width.type.id) || IsBucketIntLike(a_ts.type.id);
+
+  // Integer-domain `time_bucket(INT8, INT8[, offset INT8])`.
+  if (is_int_family) {
+    if (idx_origin != kUnset || idx_tz != kUnset || nargs > 3) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "integer time_bucket only accepts (bucket_width, ts[, offset])");
+    }
+    if (extra_pos.size() == 1) {
+      if (Status st = assign_slot(idx_offset, extra_pos[0], "offset");
+          !st.ok()) {
+        return st;
+      }
+    }
+
+    auto valid_int_arg = [](const BoundArgInfo& a) noexcept {
+      return IsBucketIntLike(a.type.id) || a.type.id == TypeId::SQL_NULL;
+    };
+    if (!valid_int_arg(a_width) || !valid_int_arg(a_ts) ||
+        (idx_offset != kUnset && !valid_int_arg(input.args[idx_offset]))) {
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "function time_bucket({}, {}) does not exist",
+                            a_width.type.Name(), a_ts.type.Name());
+    }
+
+    std::vector<BoundArgAction> actions(
+        nargs, BoundArgAction::CastAndPropagate(LogicalType{TypeId::INT8}));
+    std::vector<size_t> perm = {idx_width, idx_ts};
+    if (idx_offset != kUnset) {
+      perm.push_back(idx_offset);
+    }
+
+    return FunctionBindResult{
+        .return_type = LogicalType{TypeId::INT8},
+        .arg_actions = std::move(actions),
+        .arg_permutation = std::move(perm),
+    };
+  }
+
+  // Temporal-domain `time_bucket`: assign any remaining positional optional
+  // arguments (3rd/4th args).
+  if (extra_pos.size() == 2) {
+    if (Status st = assign_slot(idx_origin, extra_pos[0], "origin"); !st.ok()) {
+      return st;
+    }
+    if (Status st = assign_slot(idx_offset, extra_pos[1], "offset"); !st.ok()) {
+      return st;
+    }
+  } else if (extra_pos.size() == 1) {
+    const size_t pos_i = extra_pos[0];
+    const BoundArgInfo& opt = input.args[pos_i];
+    if (idx_offset != kUnset) {
+      if (Status st = assign_slot(idx_origin, pos_i, "origin"); !st.ok()) {
+        return st;
+      }
+    } else if (idx_origin != kUnset) {
+      if (Status st = assign_slot(idx_offset, pos_i, "offset"); !st.ok()) {
+        return st;
+      }
+    } else if (opt.type.id == TypeId::INTERVAL) {
+      idx_offset = pos_i;
+    } else if (opt.type.id == TypeId::TIMESTAMP ||
+               opt.type.id == TypeId::TIMESTAMPTZ ||
+               opt.type.id == TypeId::DATE) {
+      idx_origin = pos_i;
+    } else if (opt.type.id == TypeId::TEXT) {
+      // Unnamed TEXT / untyped string literal in 3rd position resolves to
+      // `timezone` (matching TimescaleDB `time_bucket('1 day', ts, 'UTC')`).
+      idx_tz = pos_i;
+    } else if (opt.type.id == TypeId::SQL_NULL) {
+      idx_offset = pos_i;
+    } else {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "function time_bucket({}, {}, {}) does not exist",
+          a_width.type.Name(), a_ts.type.Name(), opt.type.Name());
+    }
+  }
+
+  if (idx_tz != kUnset && (idx_origin != kUnset || idx_offset != kUnset)) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "time_bucket cannot combine timezone with origin or offset");
+  }
+
+  if (!IsBucketIntervalLike(a_width) || !IsBucketTimestampLike(a_ts)) {
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function time_bucket({}, {}) does not exist",
+                          a_width.type.Name(), a_ts.type.Name());
+  }
+
+  if (idx_tz != kUnset) {
+    if (a_ts.type.id == TypeId::TIMESTAMP || a_ts.type.id == TypeId::DATE) {
+      return Status::Error(
+          SqlState::UNDEFINED_FUNCTION,
+          "time_bucket with timezone requires TIMESTAMPTZ input");
+    }
+    const TypeId tz_tid = input.args[idx_tz].type.id;
+    if (tz_tid != TypeId::TEXT && tz_tid != TypeId::SQL_NULL) {
+      return Status::Errorf(
+          SqlState::UNDEFINED_FUNCTION,
+          "time_bucket timezone argument must be TEXT, got {}",
+          input.args[idx_tz].type.Name());
+    }
+  }
+
+  if (idx_origin != kUnset && !IsBucketTimestampLike(input.args[idx_origin])) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "time_bucket origin argument must be TIMESTAMP or TIMESTAMPTZ, got {}",
+        input.args[idx_origin].type.Name());
+  }
+
+  if (idx_offset != kUnset && !IsBucketIntervalLike(input.args[idx_offset])) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "time_bucket offset argument must be INTERVAL, got {}",
+        input.args[idx_offset].type.Name());
+  }
+
+  const bool is_tz =
+      (a_ts.type.id == TypeId::TIMESTAMPTZ || idx_tz != kUnset ||
+       (idx_origin != kUnset &&
+        input.args[idx_origin].type.id == TypeId::TIMESTAMPTZ));
+  const LogicalType ts_type =
+      is_tz ? LogicalType{TypeId::TIMESTAMPTZ} : LogicalType{TypeId::TIMESTAMP};
+
+  std::vector<BoundArgAction> actions(nargs, BoundArgAction::Keep());
+  actions[idx_width] =
+      BoundArgAction::CastAndPropagate(LogicalType{TypeId::INTERVAL});
+  actions[idx_ts] = BoundArgAction::CastAndPropagate(ts_type);
+
+  // Canonical evaluation layout:
+  //   2 args: [width, ts]
+  //   3 args: [width, ts, origin | offset | timezone] (disambiguated by type)
+  //   4 args: [width, ts, origin, offset]
+  std::vector<size_t> perm = {idx_width, idx_ts};
+  if (idx_tz != kUnset) {
+    actions[idx_tz] =
+        BoundArgAction::CastAndPropagate(LogicalType{TypeId::TEXT});
+    perm.push_back(idx_tz);
+  } else {
+    if (idx_origin != kUnset) {
+      actions[idx_origin] = BoundArgAction::CastAndPropagate(ts_type);
+      perm.push_back(idx_origin);
+    }
+    if (idx_offset != kUnset) {
+      actions[idx_offset] =
+          BoundArgAction::CastAndPropagate(LogicalType{TypeId::INTERVAL});
+      perm.push_back(idx_offset);
+    }
+  }
+
+  return FunctionBindResult{
+      .return_type = ts_type,
+      .arg_actions = std::move(actions),
+      .arg_permutation = std::move(perm),
+  };
+}
+
+Status EvalTimeBucketRow(const LogicalType& return_type,
+                         const std::vector<Vector>& arg_vecs, size_t in_idx,
+                         Vector* dst, size_t out_idx,
+                         const FunctionContext* /*ctx*/) {
+  for (const Vector& vec : arg_vecs) {
+    if (vec.IsNull(in_idx)) {
+      dst->SetNull(out_idx);
+      return Status::Ok();
+    }
+  }
+
+  // Integer-domain `time_bucket(INT8, INT8[, offset INT8])`.
+  if (return_type.id == TypeId::INT8) {
+    const int64_t width = arg_vecs[0].GetInt8(in_idx);
+    const int64_t ts = arg_vecs[1].GetInt8(in_idx);
+    const int64_t offset =
+        (arg_vecs.size() >= 3) ? arg_vecs[2].GetInt8(in_idx) : 0;
+    auto floored = time_bucket_math::FloorIntBucket(ts, width, offset);
+    if (!floored.ok()) {
+      return floored.status();
+    }
+    dst->SetInt8(out_idx, floored.value());
+    return Status::Ok();
+  }
+
+  const bool is_tz = (return_type.id == TypeId::TIMESTAMPTZ);
+  const bool has_explicit_tz =
+      (arg_vecs.size() == 3 && arg_vecs[2].type().id == TypeId::TEXT);
+
+  std::shared_ptr<const TimeZoneSpec> tz_holder;
+  const TimeZoneSpec* tz_ptr = nullptr;
+  if (has_explicit_tz) {
+    auto tz_res = ResolveTimeZone(arg_vecs[2].GetText(in_idx));
+    if (!tz_res.ok()) {
+      return tz_res.status();
+    }
+    tz_holder = std::move(tz_res).value();
+    tz_ptr = tz_holder.get();
+  }
+
+  auto stride_res = time_bucket_math::ValidateBucketInterval(
+      arg_vecs[0].GetInterval(in_idx), /*allow_months=*/true, has_explicit_tz);
+  if (!stride_res.ok()) {
+    return stride_res.status();
+  }
+
+  time_bucket_math::BucketGridSpec grid{
+      .stride = stride_res.value(),
+      .origin_usecs = time_bucket_math::DefaultBucketOrigin(stride_res.value()),
+      .offset_usecs = 0,
+      .tz = tz_ptr,
+  };
+
+  if (arg_vecs.size() == 3 && !has_explicit_tz) {
+    const TypeId opt_id = arg_vecs[2].type().id;
+    if (opt_id == TypeId::INTERVAL) {
+      auto off_res =
+          time_bucket_math::ValidateBucketOffset(arg_vecs[2].GetInterval(in_idx));
+      if (!off_res.ok()) {
+        return off_res.status();
+      }
+      grid.offset_usecs = off_res.value();
+    } else {
+      grid.origin_usecs = is_tz ? arg_vecs[2].GetTimestampTz(in_idx)
+                                : arg_vecs[2].GetTimestamp(in_idx);
+    }
+  } else if (arg_vecs.size() == 4) {
+    grid.origin_usecs = is_tz ? arg_vecs[2].GetTimestampTz(in_idx)
+                              : arg_vecs[2].GetTimestamp(in_idx);
+    auto off_res =
+        time_bucket_math::ValidateBucketOffset(arg_vecs[3].GetInterval(in_idx));
+    if (!off_res.ok()) {
+      return off_res.status();
+    }
+    grid.offset_usecs = off_res.value();
+  }
+
+  const int64_t ts_usecs = is_tz ? arg_vecs[1].GetTimestampTz(in_idx)
+                                 : arg_vecs[1].GetTimestamp(in_idx);
+  auto floored = time_bucket_math::FloorBucket(ts_usecs, grid);
+  if (!floored.ok()) {
+    return floored.status();
+  }
+
+  if (is_tz) {
+    dst->SetTimestampTz(out_idx, floored.value());
+  } else {
+    dst->SetTimestamp(out_idx, floored.value());
+  }
+  return Status::Ok();
+}
+
 }  // namespace
 
 void RegisterDateTimeBuiltins(FunctionRegistry& registry) {
@@ -1129,6 +1674,34 @@ void RegisterDateTimeBuiltins(FunctionRegistry& registry) {
       .volatility = FunctionVolatility::STABLE,
       .resolve = &ResolveAgeFunc,
       .eval = &RunScalarRowLoop<&EvalAgeRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "date_bin",
+      .explain_name = "date_bin",
+      .aliases = {},
+      .min_args = 3,
+      .max_args = 3,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintDateBinArgs,
+      .resolve = &ResolveDateBinFunc,
+      .eval = &RunScalarRowLoop<&EvalDateBinRow>,
+      .is_strict = true,
+      .accepts_named_args = true,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "time_bucket",
+      .explain_name = "time_bucket",
+      .aliases = {},
+      .min_args = 2,
+      .max_args = 4,
+      .volatility = FunctionVolatility::IMMUTABLE,
+      .arg_hint = &HintTimeBucketArgs,
+      .resolve = &ResolveTimeBucketFunc,
+      .eval = &RunScalarRowLoop<&EvalTimeBucketRow>,
+      .is_strict = true,
+      .accepts_named_args = true,
   });
 }
 

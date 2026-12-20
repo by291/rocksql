@@ -909,6 +909,7 @@ if(BUILD_TESTING)
     tests/unit/copy_codecs_test.cpp
     tests/unit/jieba_tokenizer_test.cpp
     tests/unit/trigram_query_test.cpp
+    tests/unit/timeseries_functions_test.cpp
   )
   target_link_libraries(rocksql_engine_unit_tests
     PRIVATE

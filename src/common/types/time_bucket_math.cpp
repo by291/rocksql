@@ -19,9 +19,9 @@ constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
 // Euclidean floor division for signed 128-bit numerator and strictly positive
 // 128-bit denominator (`den > 0`), satisfying `num == q * den + r` with
 // `0 <= r < den`.
-[[nodiscard]] __int128 FloorDiv128(__int128 num, __int128 den) noexcept {
-  __int128 q = num / den;
-  const __int128 r = num % den;
+[[nodiscard]] Int128 FloorDiv128(Int128 num, Int128 den) noexcept {
+  Int128 q = num / den;
+  const Int128 r = num % den;
   if (r < 0) {
     --q;
   }
@@ -30,10 +30,10 @@ constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
 
 // Converts a 128-bit intermediate into `int64_t`, returning `22003` on range
 // overflow.
-[[nodiscard]] Result<int64_t> CheckedI128ToI64(__int128 v,
+[[nodiscard]] Result<int64_t> CheckedI128ToI64(Int128 v,
                                                const char* err_msg) {
-  if (v < static_cast<__int128>(kI64Min) ||
-      v > static_cast<__int128>(kI64Max)) {
+  if (v < static_cast<Int128>(kI64Min) ||
+      v > static_cast<Int128>(kI64Max)) {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE, err_msg);
   }
   return static_cast<int64_t>(v);
@@ -45,10 +45,10 @@ constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
 [[nodiscard]] Result<int64_t> CalendarAnchorAt(int64_t origin_usecs,
                                                int32_t stride_months,
                                                int64_t k) {
-  const __int128 total_months_128 =
-      static_cast<__int128>(k) * static_cast<__int128>(stride_months);
-  if (total_months_128 < static_cast<__int128>(kI32Min) ||
-      total_months_128 > static_cast<__int128>(kI32Max)) {
+  const Int128 total_months_128 =
+      static_cast<Int128>(k) * static_cast<Int128>(stride_months);
+  if (total_months_128 < static_cast<Int128>(kI32Min) ||
+      total_months_128 > static_cast<Int128>(kI32Max)) {
     return Status::Error(SqlState::NUMERIC_OUT_OF_RANGE,
                          "timestamp out of range");
   }
@@ -70,21 +70,21 @@ constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
 
     // Compute `k = floor((val - offset - origin) / stride)` in 128-bit space
     // so extreme negative/positive timestamps never trigger signed overflow UB.
-    const __int128 diff = static_cast<__int128>(local_val) -
-                          static_cast<__int128>(grid.offset_usecs) -
-                          static_cast<__int128>(grid.origin_usecs);
-    const __int128 k_128 =
-        FloorDiv128(diff, static_cast<__int128>(grid.stride.fixed_usecs));
+    const Int128 diff = static_cast<Int128>(local_val) -
+                          static_cast<Int128>(grid.offset_usecs) -
+                          static_cast<Int128>(grid.origin_usecs);
+    const Int128 k_128 =
+        FloorDiv128(diff, static_cast<Int128>(grid.stride.fixed_usecs));
 
     auto k_res = CheckedI128ToI64(k_128, "timestamp out of range");
     if (!k_res.ok()) {
       return k_res.status();
     }
 
-    const __int128 start_128 =
-        static_cast<__int128>(grid.origin_usecs) +
-        k_128 * static_cast<__int128>(grid.stride.fixed_usecs) +
-        static_cast<__int128>(grid.offset_usecs);
+    const Int128 start_128 =
+        static_cast<Int128>(grid.origin_usecs) +
+        k_128 * static_cast<Int128>(grid.stride.fixed_usecs) +
+        static_cast<Int128>(grid.offset_usecs);
     auto start_res = CheckedI128ToI64(start_128, "timestamp out of range");
     if (!start_res.ok()) {
       return start_res.status();
@@ -105,8 +105,8 @@ constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
   }
 
   auto unoffset_res = CheckedI128ToI64(
-      static_cast<__int128>(local_val) -
-          static_cast<__int128>(grid.offset_usecs),
+      static_cast<Int128>(local_val) -
+          static_cast<Int128>(grid.offset_usecs),
       "timestamp out of range");
   if (!unoffset_res.ok()) {
     return unoffset_res.status();
@@ -130,11 +130,11 @@ constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
   unsigned orig_d = 0;
   datetime_utils::CivilFromPgDays(orig_days, &orig_y, &orig_m, &orig_d);
 
-  const __int128 delta_months =
-      (static_cast<__int128>(val_y) - static_cast<__int128>(orig_y)) * 12 +
-      (static_cast<__int128>(val_m) - static_cast<__int128>(orig_m));
+  const Int128 delta_months =
+      (static_cast<Int128>(val_y) - static_cast<Int128>(orig_y)) * 12 +
+      (static_cast<Int128>(val_m) - static_cast<Int128>(orig_m));
   auto k_res = CheckedI128ToI64(
-      FloorDiv128(delta_months, static_cast<__int128>(grid.stride.months)),
+      FloorDiv128(delta_months, static_cast<Int128>(grid.stride.months)),
       "timestamp out of range");
   if (!k_res.ok()) {
     return k_res.status();
@@ -179,7 +179,7 @@ constexpr int32_t kI32Max = std::numeric_limits<int32_t>::max();
   }
 
   auto start_res = CheckedI128ToI64(
-      static_cast<__int128>(anchor) + static_cast<__int128>(grid.offset_usecs),
+      static_cast<Int128>(anchor) + static_cast<Int128>(grid.offset_usecs),
       "timestamp out of range");
   if (!start_res.ok()) {
     return start_res.status();
@@ -219,10 +219,10 @@ Result<BucketStride> ValidateBucketInterval(const PgInterval& width,
     };
   }
 
-  const __int128 total_usecs =
-      static_cast<__int128>(width.days) *
-          static_cast<__int128>(rocksql::kUsecsPerDay) +
-      static_cast<__int128>(width.usecs);
+  const Int128 total_usecs =
+      static_cast<Int128>(width.days) *
+          static_cast<Int128>(rocksql::kUsecsPerDay) +
+      static_cast<Int128>(width.usecs);
   if (total_usecs <= 0) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "bucket width must be greater than zero");
@@ -252,10 +252,10 @@ Result<int64_t> ValidateBucketOffset(const PgInterval& offset) {
                          "bucket offset cannot contain months or years");
   }
 
-  const __int128 total_usecs =
-      static_cast<__int128>(offset.days) *
-          static_cast<__int128>(rocksql::kUsecsPerDay) +
-      static_cast<__int128>(offset.usecs);
+  const Int128 total_usecs =
+      static_cast<Int128>(offset.days) *
+          static_cast<Int128>(rocksql::kUsecsPerDay) +
+      static_cast<Int128>(offset.usecs);
   return CheckedI128ToI64(total_usecs, "bucket offset out of range");
 }
 
@@ -301,8 +301,8 @@ Result<int64_t> BucketStartAtIndex(int64_t bucket_index,
     }
 
     auto start_res = CheckedI128ToI64(
-        static_cast<__int128>(anchor_res.value()) +
-            static_cast<__int128>(grid.offset_usecs),
+        static_cast<Int128>(anchor_res.value()) +
+            static_cast<Int128>(grid.offset_usecs),
         "timestamp out of range");
     if (!start_res.ok()) {
       return start_res.status();
@@ -314,11 +314,11 @@ Result<int64_t> BucketStartAtIndex(int64_t bucket_index,
                            "bucket width must be greater than zero");
     }
 
-    const __int128 start_128 =
-        static_cast<__int128>(grid.origin_usecs) +
-        static_cast<__int128>(bucket_index) *
-            static_cast<__int128>(grid.stride.fixed_usecs) +
-        static_cast<__int128>(grid.offset_usecs);
+    const Int128 start_128 =
+        static_cast<Int128>(grid.origin_usecs) +
+        static_cast<Int128>(bucket_index) *
+            static_cast<Int128>(grid.stride.fixed_usecs) +
+        static_cast<Int128>(grid.offset_usecs);
     auto start_res = CheckedI128ToI64(start_128, "timestamp out of range");
     if (!start_res.ok()) {
       return start_res.status();
@@ -340,8 +340,8 @@ Result<int64_t> AdvanceBucket(int64_t bucket_start, const BucketGridSpec& grid,
   }
 
   auto next_idx = CheckedI128ToI64(
-      static_cast<__int128>(pos.value().bucket_index) +
-          static_cast<__int128>(delta),
+      static_cast<Int128>(pos.value().bucket_index) +
+          static_cast<Int128>(delta),
       "timestamp out of range");
   if (!next_idx.ok()) {
     return next_idx.status();
@@ -360,7 +360,7 @@ Result<int64_t> CeilToBucketGrid(int64_t val, const BucketGridSpec& grid) {
   }
 
   auto next_idx = CheckedI128ToI64(
-      static_cast<__int128>(pos.value().bucket_index) + 1,
+      static_cast<Int128>(pos.value().bucket_index) + 1,
       "timestamp out of range");
   if (!next_idx.ok()) {
     return next_idx.status();
@@ -376,16 +376,16 @@ Result<BucketPosition> LocateIntBucket(int64_t val, int64_t stride,
                          "bucket width must be greater than zero");
   }
 
-  const __int128 diff =
-      static_cast<__int128>(val) - static_cast<__int128>(offset);
-  const __int128 k_128 = FloorDiv128(diff, static_cast<__int128>(stride));
+  const Int128 diff =
+      static_cast<Int128>(val) - static_cast<Int128>(offset);
+  const Int128 k_128 = FloorDiv128(diff, static_cast<Int128>(stride));
   auto k_res = CheckedI128ToI64(k_128, "bigint out of range");
   if (!k_res.ok()) {
     return k_res.status();
   }
 
-  const __int128 start_128 =
-      k_128 * static_cast<__int128>(stride) + static_cast<__int128>(offset);
+  const Int128 start_128 =
+      k_128 * static_cast<Int128>(stride) + static_cast<Int128>(offset);
   auto start_res = CheckedI128ToI64(start_128, "bigint out of range");
   if (!start_res.ok()) {
     return start_res.status();
@@ -412,9 +412,9 @@ Result<int64_t> IntBucketStartAtIndex(int64_t bucket_index, int64_t stride,
                          "bucket width must be greater than zero");
   }
 
-  const __int128 start_128 =
-      static_cast<__int128>(bucket_index) * static_cast<__int128>(stride) +
-      static_cast<__int128>(offset);
+  const Int128 start_128 =
+      static_cast<Int128>(bucket_index) * static_cast<Int128>(stride) +
+      static_cast<Int128>(offset);
   return CheckedI128ToI64(start_128, "bigint out of range");
 }
 
