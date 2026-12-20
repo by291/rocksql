@@ -980,10 +980,11 @@ Status HandleSetOrResetRelOptions(
         "valid on partitioned parent tables");
   }
 
-  const bool touches_columnar = opts.columnar_replica.has_value() ||
-                                opts.columnar_mode.has_value() ||
-                                opts.columnar_compression.has_value() ||
-                                opts.columnar_row_group_rows.has_value();
+  const bool touches_heavy_columnar =
+      opts.columnar_replica.has_value() || opts.columnar_mode.has_value() ||
+      opts.columnar_compression.has_value() ||
+      opts.columnar_row_group_rows.has_value();
+  const bool touches_order_by = opts.columnar_order_by.has_value();
 
   ToastStorageOptions target_toast = cur.toast_options;
   if (opts.toast_threshold.has_value()) {
@@ -994,16 +995,47 @@ Status HandleSetOrResetRelOptions(
   }
   const bool toast_changed = (target_toast != cur.toast_options);
 
-  // Pure `toast_*` reloptions (`toast_threshold`, `toast_compression`) are O(1)
-  // metadata-only updates valid both outside and inside explicit transactions,
-  // and must never short-circuit when `columnar_replica` is disabled.
-  if (!touches_columnar) {
-    if (!toast_changed) {
-      return Status::Ok();
-    }
-
+  // Pure `toast_*` and/or `columnar_order_by` reloptions are O(1) metadata-only
+  // updates valid both outside and inside explicit `BEGIN ... COMMIT`
+  // transactions (`replica_epoch` only, preserving existing `replica_id`).
+  if (!touches_heavy_columnar) {
     TableCatalogEntry updated = cur;
     updated.toast_options = target_toast;
+    bool order_by_changed = false;
+
+    if (touches_order_by) {
+      if (!cur.columnar_replica.has_value()) {
+        if (!is_reset) {
+          return Status::Error(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "columnar_order_by requires columnar_mode != 'none' (or "
+              "columnar_replica = on)");
+        }
+      } else {
+        std::vector<uint32_t> target_col_ids;
+        std::vector<bool> target_desc;
+        if (!is_reset) {
+          auto ob_res = Binder::ResolveColumnarOrderBySpec(
+              *opts.columnar_order_by, cur.columns);
+          if (!ob_res.ok()) {
+            return ob_res.status();
+          }
+          target_col_ids = std::move(ob_res.value().first);
+          target_desc = std::move(ob_res.value().second);
+        }
+        if (updated.columnar_replica->order_by_col_ids != target_col_ids ||
+            updated.columnar_replica->order_by_desc != target_desc) {
+          updated.columnar_replica->order_by_col_ids =
+              std::move(target_col_ids);
+          updated.columnar_replica->order_by_desc = std::move(target_desc);
+          order_by_changed = true;
+        }
+      }
+    }
+
+    if (!toast_changed && !order_by_changed) {
+      return Status::Ok();
+    }
 
     TableOverlayMutationFlags flags;
     flags.replica_only = pure_reloptions_stmt;
@@ -1036,7 +1068,13 @@ Status HandleSetOrResetRelOptions(
   // or configuring columnar parameters on a disabled table without enabling it.
   if (!is_reset && !target_enabled &&
       (opts.columnar_compression.has_value() ||
-       opts.columnar_row_group_rows.has_value())) {
+       opts.columnar_row_group_rows.has_value() || touches_order_by)) {
+    if (touches_order_by) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_order_by requires columnar_mode != 'none' (or "
+          "columnar_replica = on)");
+    }
     if (opts.columnar_replica.has_value() && !*opts.columnar_replica) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
@@ -1113,14 +1151,39 @@ Status HandleSetOrResetRelOptions(
   const uint32_t target_rg_rows = opts.columnar_row_group_rows.value_or(
       currently_enabled ? cur.columnar_replica->row_group_target_rows : 65536u);
 
+  std::vector<uint32_t> target_order_by_col_ids;
+  std::vector<bool> target_order_by_desc;
+  if (touches_order_by) {
+    if (!is_reset) {
+      auto ob_res = Binder::ResolveColumnarOrderBySpec(*opts.columnar_order_by,
+                                                       cur.columns);
+      if (!ob_res.ok()) {
+        return ob_res.status();
+      }
+      target_order_by_col_ids = std::move(ob_res.value().first);
+      target_order_by_desc = std::move(ob_res.value().second);
+    }
+  } else if (currently_enabled) {
+    target_order_by_col_ids = cur.columnar_replica->order_by_col_ids;
+    target_order_by_desc = cur.columnar_replica->order_by_desc;
+  }
+
+  const bool order_by_changed =
+      currently_enabled &&
+      (cur.columnar_replica->order_by_col_ids != target_order_by_col_ids ||
+       cur.columnar_replica->order_by_desc != target_order_by_desc);
+
   if (currently_enabled &&
       cur.columnar_replica->compression == target_compression &&
       cur.columnar_replica->row_group_target_rows == target_rg_rows) {
-    if (!toast_changed) {
+    if (!toast_changed && !order_by_changed) {
       return Status::Ok();
     }
     TableCatalogEntry updated = cur;
     updated.toast_options = target_toast;
+    updated.columnar_replica->order_by_col_ids =
+        std::move(target_order_by_col_ids);
+    updated.columnar_replica->order_by_desc = std::move(target_order_by_desc);
     TableOverlayMutationFlags flags;
     flags.replica_only = pure_reloptions_stmt;
     if (Status st = catalog->StageTableMutationInTxn(
@@ -1145,6 +1208,8 @@ Status HandleSetOrResetRelOptions(
   new_spec.state = ColumnarReplicaState::READY;
   new_spec.row_group_target_rows = target_rg_rows;
   new_spec.compression = target_compression;
+  new_spec.order_by_col_ids = std::move(target_order_by_col_ids);
+  new_spec.order_by_desc = std::move(target_order_by_desc);
   new_spec.auto_managed = false;
 
   TableCatalogEntry updated = cur;

@@ -1418,12 +1418,13 @@ Status ExecuteAlterParentRelOptionsInTxn(
   }
   const BoundTableStorageOptions& opts = opts_res.value();
 
-  const bool touches_columnar = opts.columnar_replica.has_value() ||
-                                opts.columnar_mode.has_value() ||
-                                opts.columnar_compression.has_value() ||
-                                opts.columnar_row_group_rows.has_value();
+  const bool touches_heavy_columnar =
+      opts.columnar_replica.has_value() || opts.columnar_mode.has_value() ||
+      opts.columnar_compression.has_value() ||
+      opts.columnar_row_group_rows.has_value();
+  const bool touches_order_by = opts.columnar_order_by.has_value();
 
-  if (touches_columnar && ctx.in_explicit_txn) {
+  if (touches_heavy_columnar && ctx.in_explicit_txn) {
     return Status::Error(
         SqlState::ACTIVE_SQL_TRANSACTION,
         "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
@@ -1459,7 +1460,7 @@ Status ExecuteAlterParentRelOptionsInTxn(
     updated.toast_options.compression = *opts.toast_compression;
   }
 
-  if (touches_columnar) {
+  if (touches_heavy_columnar || touches_order_by) {
     const bool currently_enabled = parent.columnar_replica.has_value();
     bool target_enabled = currently_enabled;
     if (opts.columnar_mode.has_value()) {
@@ -1470,7 +1471,13 @@ Status ExecuteAlterParentRelOptionsInTxn(
 
     if (!is_reset && !target_enabled &&
         (opts.columnar_compression.has_value() ||
-         opts.columnar_row_group_rows.has_value())) {
+         opts.columnar_row_group_rows.has_value() || touches_order_by)) {
+      if (touches_order_by) {
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "columnar_order_by requires columnar_mode != 'none' (or "
+            "columnar_replica = on)");
+      }
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "cannot configure columnar_compression or columnar_row_group_rows "
@@ -1495,6 +1502,20 @@ Status ExecuteAlterParentRelOptionsInTxn(
         spec.row_group_target_rows = *opts.columnar_row_group_rows;
       } else if (!currently_enabled) {
         spec.row_group_target_rows = 65536u;
+      }
+      if (touches_order_by) {
+        if (is_reset) {
+          spec.order_by_col_ids.clear();
+          spec.order_by_desc.clear();
+        } else {
+          auto ob_res = Binder::ResolveColumnarOrderBySpec(
+              *opts.columnar_order_by, parent.columns);
+          if (!ob_res.ok()) {
+            return ob_res.status();
+          }
+          spec.order_by_col_ids = std::move(ob_res.value().first);
+          spec.order_by_desc = std::move(ob_res.value().second);
+        }
       }
       spec.auto_managed = false;
       updated.columnar_replica = std::move(spec);
@@ -1536,7 +1557,34 @@ Status ExecuteAlterParentRelOptionsInTxn(
       if (!child_res.ok()) {
         return child_res.status();
       }
-      if (Status st = apply_to_child(*child_res.value(), child_act); !st.ok()) {
+      const TableCatalogEntry& child = *child_res.value();
+
+      // When propagating pure `columnar_order_by` (not enabling columnar on
+      // children), skip any child whose effective columnar mode is `NONE`
+      // without failing, while still propagating any sibling `toast_*` options.
+      const ast::AlterTableAction* act_for_child = &child_act;
+      ast::AlterTableAction filtered_child_act;
+      if (!touches_heavy_columnar && touches_order_by &&
+          child.EffectiveColumnarMode() == ColumnarStorageMode::NONE) {
+        filtered_child_act.kind = child_act.kind;
+        for (const ast::TableStorageOption& opt : child_act.storage_options) {
+          std::string key;
+          key.reserve(opt.key.size());
+          for (char ch : opt.key) {
+            key.push_back(text_utils::ToLowerAscii(ch));
+          }
+          if (key == "columnar_order_by") {
+            continue;
+          }
+          filtered_child_act.storage_options.push_back(opt);
+        }
+        if (filtered_child_act.storage_options.empty()) {
+          continue;
+        }
+        act_for_child = &filtered_child_act;
+      }
+
+      if (Status st = apply_to_child(child, *act_for_child); !st.ok()) {
         return st;
       }
       ran_child_callback = true;

@@ -70,6 +70,16 @@ class Binder {
   [[nodiscard]] static Result<BoundTableStorageOptions> BindTableStorageOptions(
       const ast::TableStorageOptions& options, bool is_reset);
 
+  // Parses and validates a `columnar_order_by = '<col> [ASC|DESC], ...'`
+  // specification against `columns`, enforcing identifier quoting, duplicate
+  // rejection (`22023`), `<= 32` column cap (`22023`), orderable scalar type
+  // checks (`22023`), and column existence (`42703`). Returns parallel
+  // `(order_by_col_ids, order_by_desc)` vectors.
+  [[nodiscard]] static Result<
+      std::pair<std::vector<uint32_t>, std::vector<bool>>>
+  ResolveColumnarOrderBySpec(std::string_view raw_spec,
+                             std::span<const ColumnDef> columns);
+
   // Validates an unbound `ast::ForeignKeySpec` against an existing child table
   // `child_table` (used by `ALTER TABLE ADD FOREIGN KEY`) and returns a ready-
   // to-persist `ForeignKeyConstraintDef` with resolved `col_ids`,

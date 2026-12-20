@@ -995,6 +995,12 @@ Status ValidateCreateTableAccessMethodAndOptions(
   }
 
   if (!enable_replica) {
+    if (opts.columnar_order_by.has_value()) {
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_order_by requires columnar_mode != 'none' (or "
+          "columnar_replica = on)");
+    }
     if (opts.columnar_compression.has_value() ||
         opts.columnar_row_group_rows.has_value()) {
       return Status::Error(
@@ -1019,6 +1025,15 @@ Status ValidateCreateTableAccessMethodAndOptions(
       spec.compression = *opts.columnar_compression;
     } else if (!req->columnar_replica.has_value()) {
       spec.compression = ColumnarCompression::ZSTD;
+    }
+    if (opts.columnar_order_by.has_value()) {
+      auto order_res = Binder::ResolveColumnarOrderBySpec(
+          *opts.columnar_order_by, req->columns);
+      if (!order_res.ok()) {
+        return order_res.status();
+      }
+      spec.order_by_col_ids = std::move(order_res.value().first);
+      spec.order_by_desc = std::move(order_res.value().second);
     }
     spec.auto_managed = false;
     req->columnar_replica = std::move(spec);

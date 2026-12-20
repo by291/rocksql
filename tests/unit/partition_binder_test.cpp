@@ -169,12 +169,19 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
                 .sql_state(),
             SqlState::UNDEFINED_OBJECT);
 
-  // Stage 2A / 2B / 2C activation gates -> 0A000 (Stage 1C options are live).
-  EXPECT_EQ(BindSql("CREATE TABLE t_2a (ts INT) "
-                    "WITH (columnar_replica = on, columnar_order_by = 'ts')")
-                .status()
-                .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  // Stage 2A `columnar_order_by` is live; Stages 2B / 2C remain gated (0A000).
+  {
+    auto res = BindSql(
+        "CREATE TABLE t_2a (ts INT) "
+        "WITH (columnar_replica = on, columnar_order_by = 'ts')");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    ASSERT_TRUE(ct.request.columnar_replica.has_value());
+    EXPECT_EQ(ct.request.columnar_replica->order_by_col_ids,
+              (std::vector<uint32_t>{ct.request.columns[0].col_id}));
+    EXPECT_EQ(ct.request.columnar_replica->order_by_desc,
+              (std::vector<bool>{false}));
+  }
   EXPECT_EQ(BindSql("CREATE TABLE t_2b (ts INT) "
                     "WITH (columnar_mode = 'tiered')")
                 .status()
@@ -184,6 +191,112 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
                 .status()
                 .sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
+}
+
+TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
+  // Valid multi-column spec with unquoted, quoted mixed-case, ASC, DESC.
+  {
+    auto res = BindSql(
+        "CREATE TABLE t_ob (id INT, \"DeviceId\" TEXT, ts BIGINT, val DOUBLE "
+        "PRECISION) WITH (columnar_replica = on, "
+        "columnar_order_by = '\"DeviceId\" ASC, TS desc, id')");
+    ASSERT_TRUE(res.ok()) << res.status().message();
+    const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
+    ASSERT_TRUE(ct.request.columnar_replica.has_value());
+    const auto& spec = *ct.request.columnar_replica;
+    ASSERT_EQ(spec.order_by_col_ids.size(), 3u);
+    EXPECT_EQ(spec.order_by_col_ids[0], ct.request.columns[1].col_id);
+    EXPECT_EQ(spec.order_by_col_ids[1], ct.request.columns[2].col_id);
+    EXPECT_EQ(spec.order_by_col_ids[2], ct.request.columns[0].col_id);
+    EXPECT_EQ(spec.order_by_desc, (std::vector<bool>{false, true, false}));
+  }
+
+  // `columnar_order_by` without columnar mode -> 22023.
+  EXPECT_EQ(BindSql("CREATE TABLE t_none (a INT) "
+                    "WITH (columnar_order_by = 'a')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Unknown column -> 42703 (`UNDEFINED_COLUMN`).
+  EXPECT_EQ(BindSql("CREATE TABLE t_unk (a INT) "
+                    "WITH (columnar_replica = on, columnar_order_by = 'nope')")
+                .status()
+                .sql_state(),
+            SqlState::UNDEFINED_COLUMN);
+
+  // Duplicate column -> 22023.
+  EXPECT_EQ(BindSql("CREATE TABLE t_dup (a INT, b INT) "
+                    "WITH (columnar_replica = on, "
+                    "columnar_order_by = 'a, A DESC')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Empty / whitespace / trailing comma / NULLS FIRST -> 22023.
+  EXPECT_EQ(BindSql("CREATE TABLE t_e1 (a INT) "
+                    "WITH (columnar_replica = on, columnar_order_by = '')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_e2 (a INT) "
+                    "WITH (columnar_replica = on, columnar_order_by = '   ')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_e3 (a INT) "
+                    "WITH (columnar_replica = on, columnar_order_by = 'a, ')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_e4 (a INT) "
+                    "WITH (columnar_replica = on, "
+                    "columnar_order_by = 'a DESC NULLS FIRST')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // Non-orderable types (`JSONB`, `GEOMETRY`, `VECTOR`, `INT[]`) -> 22023.
+  EXPECT_EQ(BindSql("CREATE TABLE t_j (j JSONB) "
+                    "WITH (columnar_replica = on, columnar_order_by = 'j')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_g (g GEOMETRY) "
+                    "WITH (columnar_replica = on, columnar_order_by = 'g')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_v (v VECTOR(4)) "
+                    "WITH (columnar_replica = on, columnar_order_by = 'v')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(BindSql("CREATE TABLE t_a (a INT[]) "
+                    "WITH (columnar_replica = on, columnar_order_by = 'a')")
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
+
+  // > 32 columns in `columnar_order_by` -> 22023.
+  {
+    std::string cols_sql;
+    std::string ob_sql;
+    for (int i = 0; i < 33; ++i) {
+      if (i > 0) {
+        cols_sql += ", ";
+        ob_sql += ", ";
+      }
+      cols_sql += "c" + std::to_string(i) + " INT";
+      ob_sql += "c" + std::to_string(i);
+    }
+    EXPECT_EQ(BindSql("CREATE TABLE t_33 (" + cols_sql +
+                      ") WITH (columnar_replica = on, columnar_order_by = '" +
+                      ob_sql + "')")
+                  .status()
+                  .sql_state(),
+              SqlState::INVALID_PARAMETER_VALUE);
+  }
 }
 
 TEST_F(PartitionBinderTest, ValidatesPartitionByKeyRulesAndConstraints) {

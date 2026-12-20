@@ -807,6 +807,9 @@ const VirtualColumnDef kRocksqlColumnarReplicasCols[] = {
     {"compressed_bytes", LogicalType{TypeId::INT8}},
     {"uncompressed_bytes", LogicalType{TypeId::INT8}},
     {"compaction_count", LogicalType{TypeId::INT8}},
+    {"order_by", LogicalType{TypeId::TEXT}},
+    {"sorted_segments", LogicalType{TypeId::INT8}},
+    {"ledger_segments", LogicalType{TypeId::INT8}},
 };
 
 double EstimateRocksqlColumnarReplicasRows(
@@ -854,6 +857,9 @@ std::vector<std::vector<Value>> MaterializeRocksqlColumnarReplicas(
         Value::MakeInt8(ClampUint64ToInt8(r.compressed_bytes)),
         Value::MakeInt8(ClampUint64ToInt8(r.uncompressed_bytes)),
         Value::MakeInt8(ClampUint64ToInt8(r.compaction_count)),
+        Value::MakeText(r.order_by),
+        Value::MakeInt8(ClampUint64ToInt8(r.sorted_segments)),
+        Value::MakeInt8(ClampUint64ToInt8(r.ledger_segments)),
     };
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }

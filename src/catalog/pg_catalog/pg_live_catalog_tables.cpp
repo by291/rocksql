@@ -329,6 +329,49 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
     elems.push_back(Value::MakeText(
         "columnar_row_group_rows=" +
         std::to_string(spec.row_group_target_rows)));
+    if (!spec.order_by_col_ids.empty() &&
+        spec.order_by_col_ids.size() == spec.order_by_desc.size()) {
+      std::string ob = "columnar_order_by=";
+      for (size_t i = 0; i < spec.order_by_col_ids.size(); ++i) {
+        if (i > 0) {
+          ob += ", ";
+        }
+        const uint32_t cid = spec.order_by_col_ids[i];
+        std::string col_name = "col#" + std::to_string(cid);
+        for (const ColumnDef& col : tbl.columns) {
+          if (col.col_id == cid) {
+            bool needs_quote = col.name.empty();
+            for (size_t k = 0; !needs_quote && k < col.name.size(); ++k) {
+              const unsigned char ch = static_cast<unsigned char>(col.name[k]);
+              const bool ok_first = (ch >= 'a' && ch <= 'z') || ch == '_';
+              const bool ok_rest = ok_first || (ch >= '0' && ch <= '9');
+              if ((k == 0 && !ok_first) || (k > 0 && !ok_rest)) {
+                needs_quote = true;
+              }
+            }
+            if (!needs_quote) {
+              col_name = col.name;
+            } else {
+              col_name.clear();
+              col_name.push_back('"');
+              for (char ch : col.name) {
+                if (ch == '"') {
+                  col_name.push_back('"');
+                }
+                col_name.push_back(ch);
+              }
+              col_name.push_back('"');
+            }
+            break;
+          }
+        }
+        ob += col_name;
+        if (spec.order_by_desc[i]) {
+          ob += " DESC";
+        }
+      }
+      elems.push_back(Value::MakeText(std::move(ob)));
+    }
   }
 
   if (tbl.toast_options.toast_threshold !=

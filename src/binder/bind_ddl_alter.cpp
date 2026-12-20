@@ -1251,8 +1251,25 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
         out.columnar_order_by = std::string{};
         continue;
       }
-      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING ||
-          opt.str_val.empty()) {
+      if (opt.value_kind != ast::TableStorageOption::ValueKind::STRING) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid value for parameter \"{}\": expected non-empty column "
+            "list string",
+            key);
+      }
+      std::string_view trimmed(opt.str_val);
+      while (!trimmed.empty() &&
+             (trimmed.front() == ' ' || trimmed.front() == '\t' ||
+              trimmed.front() == '\n' || trimmed.front() == '\r')) {
+        trimmed.remove_prefix(1);
+      }
+      while (!trimmed.empty() &&
+             (trimmed.back() == ' ' || trimmed.back() == '\t' ||
+              trimmed.back() == '\n' || trimmed.back() == '\r')) {
+        trimmed.remove_suffix(1);
+      }
+      if (trimmed.empty()) {
         return Status::Errorf(
             SqlState::INVALID_PARAMETER_VALUE,
             "invalid value for parameter \"{}\": expected non-empty column "
@@ -1478,12 +1495,8 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
   }
 
   // Explicit runtime activation gates (`SQLSTATE 0A000`) for future stages
-  // whose wire schema and syntax are already locked.
-  if (out.columnar_order_by.has_value()) {
-    return Status::Error(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "columnar_order_by clustering requires Stage 2A");
-  }
+  // whose wire schema and syntax are already locked (`columnar_order_by` is
+  // active in Stage 2A; `TIERED` and `APPEND_ONLY` activate in Stages 2B/2C).
   if ((out.columnar_mode.has_value() &&
        *out.columnar_mode == ColumnarStorageMode::TIERED) ||
       out.columnar_tier_after.has_value() ||
@@ -1500,6 +1513,173 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
   }
 
   return out;
+}
+
+Result<std::pair<std::vector<uint32_t>, std::vector<bool>>>
+Binder::ResolveColumnarOrderBySpec(std::string_view raw_spec,
+                                   std::span<const ColumnDef> columns) {
+  auto is_ws = [](char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r';
+  };
+  auto skip_ws = [&](size_t& pos) noexcept {
+    while (pos < raw_spec.size() && is_ws(raw_spec[pos])) {
+      ++pos;
+    }
+  };
+  auto is_unquoted_ident_start = [](unsigned char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' ||
+           c >= 0x80u;
+  };
+  auto is_unquoted_ident_cont = [](unsigned char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_' || c == '$' || c >= 0x80u;
+  };
+
+  size_t pos = 0;
+  skip_ws(pos);
+  if (pos >= raw_spec.size()) {
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "invalid columnar_order_by specification: empty column list");
+  }
+
+  std::vector<uint32_t> col_ids;
+  std::vector<bool> desc_flags;
+  ankerl::unordered_dense::set<uint32_t> seen_col_ids;
+
+  for (;;) {
+    skip_ws(pos);
+    if (pos >= raw_spec.size() || raw_spec[pos] == ',') {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "invalid columnar_order_by specification \"{}\": empty item",
+          raw_spec);
+    }
+
+    // Parse `<identifier>` (either double-quoted or PG unquoted lowercase).
+    std::string ident;
+    if (raw_spec[pos] == '"') {
+      ++pos;
+      bool closed = false;
+      while (pos < raw_spec.size()) {
+        if (raw_spec[pos] == '"') {
+          if (pos + 1 < raw_spec.size() && raw_spec[pos + 1] == '"') {
+            ident.push_back('"');
+            pos += 2;
+            continue;
+          }
+          ++pos;
+          closed = true;
+          break;
+        }
+        ident.push_back(raw_spec[pos++]);
+      }
+      if (!closed || ident.empty()) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid columnar_order_by specification \"{}\": malformed quoted "
+            "identifier",
+            raw_spec);
+      }
+    } else {
+      const unsigned char first = static_cast<unsigned char>(raw_spec[pos]);
+      if (!is_unquoted_ident_start(first)) {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid columnar_order_by specification \"{}\": invalid "
+            "identifier",
+            raw_spec);
+      }
+      while (pos < raw_spec.size()) {
+        const unsigned char c = static_cast<unsigned char>(raw_spec[pos]);
+        if (!is_unquoted_ident_cont(c)) {
+          break;
+        }
+        ident.push_back(text_utils::ToLowerAscii(raw_spec[pos++]));
+      }
+    }
+
+    // Parse optional direction token (`ASC` | `DESC`), rejecting any trailing
+    // tokens such as `NULLS FIRST` or extra words.
+    skip_ws(pos);
+    bool is_desc = false;
+    if (pos < raw_spec.size() && raw_spec[pos] != ',') {
+      const size_t dir_start = pos;
+      while (pos < raw_spec.size() && !is_ws(raw_spec[pos]) &&
+             raw_spec[pos] != ',') {
+        ++pos;
+      }
+      std::string dir_lower;
+      dir_lower.reserve(pos - dir_start);
+      for (size_t k = dir_start; k < pos; ++k) {
+        dir_lower.push_back(text_utils::ToLowerAscii(raw_spec[k]));
+      }
+      if (dir_lower == "asc") {
+        is_desc = false;
+      } else if (dir_lower == "desc") {
+        is_desc = true;
+      } else {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid columnar_order_by specification \"{}\": expected ASC or "
+            "DESC, got \"{}\"",
+            raw_spec, raw_spec.substr(dir_start, pos - dir_start));
+      }
+
+      skip_ws(pos);
+      if (pos < raw_spec.size() && raw_spec[pos] != ',') {
+        return Status::Errorf(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "invalid columnar_order_by specification \"{}\": unexpected "
+            "trailing token",
+            raw_spec);
+      }
+    }
+
+    // Resolve column against table schema and validate uniqueness + type.
+    const ColumnDef* matched_col = nullptr;
+    for (const ColumnDef& col : columns) {
+      if (col.name == ident) {
+        matched_col = &col;
+        break;
+      }
+    }
+    if (matched_col == nullptr) {
+      return Status::Errorf(SqlState::UNDEFINED_COLUMN,
+                            "column \"{}\" does not exist", ident);
+    }
+
+    if (!seen_col_ids.insert(matched_col->col_id).second) {
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "duplicate column \"{}\" in columnar_order_by",
+                            matched_col->name);
+    }
+
+    if (!IsColumnarOrderByType(matched_col->type)) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "column \"{}\" of type {} cannot be used in columnar_order_by",
+          matched_col->name, matched_col->type.Name());
+    }
+
+    if (col_ids.size() >= kMaxColumnarOrderByColumns) {
+      return Status::Errorf(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_order_by supports at most {} columns",
+          kMaxColumnarOrderByColumns);
+    }
+
+    col_ids.push_back(matched_col->col_id);
+    desc_flags.push_back(is_desc);
+
+    if (pos >= raw_spec.size()) {
+      break;
+    }
+    // Consume separating comma and continue to next item.
+    ++pos;
+  }
+
+  return std::make_pair(std::move(col_ids), std::move(desc_flags));
 }
 
 }  // namespace rocksql

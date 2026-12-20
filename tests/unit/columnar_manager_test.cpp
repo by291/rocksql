@@ -1316,6 +1316,9 @@ TEST(ColumnarManagerTest, PgCatalogRocksqlColumnarReplicasView) {
       "compressed_bytes",
       "uncompressed_bytes",
       "compaction_count",
+      "order_by",
+      "sorted_segments",
+      "ledger_segments",
   };
   std::vector<std::string> actual_cols;
   actual_cols.reserve(qr.columns.size());

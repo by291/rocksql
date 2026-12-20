@@ -893,6 +893,40 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   const uint32_t drop_col_id = cur.columns[drop_idx].col_id;
 
   const CatalogView cat_view = exec_ctx->CatalogView();
+
+  // Stage 2A `columnar_order_by` dependency guard: reject dropping any column
+  // referenced by `order_by_col_ids` on this table (or on any child partition
+  // when dropping from a partitioned parent) with `2BP01`.
+  auto check_order_by_dep = [&](const TableCatalogEntry& tbl) -> Status {
+    if (!tbl.columnar_replica.has_value()) {
+      return Status::Ok();
+    }
+    const auto& ob_cols = tbl.columnar_replica->order_by_col_ids;
+    if (std::find(ob_cols.begin(), ob_cols.end(), drop_col_id) !=
+        ob_cols.end()) {
+      return Status::Errorf(
+          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+          "cannot drop column \"{}\" of table \"{}\" because columnar_order_by "
+          "depends on it; run ALTER TABLE ... RESET (columnar_order_by) first",
+          act.col_name, tbl.table_name);
+    }
+    return Status::Ok();
+  };
+  if (Status ob_st = check_order_by_dep(cur); !ob_st.ok()) {
+    return ob_st;
+  }
+  if (cur.IsPartitionedParent()) {
+    for (uint32_t child_id : cat_view.GetChildPartitionIds(cur.table_id)) {
+      auto child_res = cat_view.GetTableById(child_id);
+      if (!child_res.ok()) {
+        return child_res.status();
+      }
+      if (Status ob_st = check_order_by_dep(*child_res.value()); !ob_st.ok()) {
+        return ob_st;
+      }
+    }
+  }
+
   const auto direct_dep_views =
       cat_view.ListDependentViewsOfTableColumn(cur.table_id, drop_col_id);
   if (!direct_dep_views.empty() && !act.cascade) {
