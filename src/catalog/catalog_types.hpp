@@ -155,6 +155,10 @@ struct CheckConstraintDef {
   // constraint for optimizer contradiction pruning.
   uint64_t created_commit_ts = 0;
   bool pending_commit_ts_stamp = false;
+  // True iff this CHECK constraint was inherited from a partitioned parent
+  // table (blocks direct `ALTER TABLE child DROP CONSTRAINT`; cleared on
+  // `DETACH PARTITION`).
+  bool is_inherited = false;
 
   bool operator==(const CheckConstraintDef&) const = default;
 };
@@ -183,6 +187,9 @@ struct ForeignKeyConstraintDef {
   // FK for optimizer join elimination.
   uint64_t created_commit_ts = 0;
   bool pending_commit_ts_stamp = false;
+  // True iff this outgoing FK was inherited from a partitioned parent table
+  // (blocks direct `ALTER TABLE child DROP CONSTRAINT`; cleared on `DETACH`).
+  bool is_inherited = false;
 
   bool operator==(const ForeignKeyConstraintDef&) const = default;
 };
@@ -363,6 +370,11 @@ struct IndexCatalogEntry {
   std::optional<std::string> predicate_sql;
   std::vector<uint32_t> predicate_ref_col_ids;
 
+  // Non-zero on concrete child partition indexes cloned or linked from a
+  // partitioned parent table's logical index (`parent_idx.index_id`). Blocks
+  // direct `DROP INDEX` (`2BP01`) and drives cascading `DROP INDEX` / `DETACH`.
+  uint32_t parent_index_id = 0;
+
   IndexCatalogEntry() = default;
   IndexCatalogEntry(uint32_t iid, uint32_t tid, std::string schema,
                     std::string name, bool unique,
@@ -501,7 +513,8 @@ struct IndexCatalogEntry {
            access_method == other.access_method &&
            sidecar_artifact_id == other.sidecar_artifact_id &&
            predicate_sql == other.predicate_sql &&
-           predicate_ref_col_ids == other.predicate_ref_col_ids && specs_equal;
+           predicate_ref_col_ids == other.predicate_ref_col_ids &&
+           parent_index_id == other.parent_index_id && specs_equal;
   }
 };
 
@@ -683,7 +696,94 @@ struct ColumnarReplicaSpec {
   ColumnarCompression compression = ColumnarCompression::ZSTD;
   bool auto_managed = false;
 
+  // Optional clustering sort key (`columnar_order_by`, Stage 2A) expressed as
+  // persistent `ColumnDef::col_id`s with parallel `DESC` flags.
+  std::vector<uint32_t> order_by_col_ids;
+  std::vector<bool> order_by_desc;
+
+  // For `TIERED` tables (Stage 2B): when true, `HOT` partitions also maintain
+  // a live asynchronous PAX replica alongside RocksDB `cf_data`.
+  bool hot_replica = false;
+
   bool operator==(const ColumnarReplicaSpec&) const = default;
+};
+
+// One endpoint datum inside a `RANGE` or `LIST` partition bound.
+// Stores canonical ascending MemComparable bytes (`KeyCodec::EncodeValueAsc`)
+// for fast O(log P)/O(1) comparison alongside the optional typed `Value` used
+// for `pg_catalog` rendering and Stage 1C interval arithmetic.
+struct PartitionBoundDatum {
+  PartitionBoundKind kind = PartitionBoundKind::VALUE;
+  std::string encoded_asc_key;
+  std::optional<Value> typed_value;
+
+  [[nodiscard]] bool operator==(const PartitionBoundDatum& o) const {
+    if (kind != o.kind || encoded_asc_key != o.encoded_asc_key) {
+      return false;
+    }
+    if (typed_value.has_value() != o.typed_value.has_value()) {
+      return false;
+    }
+    if (!typed_value.has_value()) {
+      return true;
+    }
+    return typed_value->Type() == o.typed_value->Type() &&
+           *typed_value == *o.typed_value;
+  }
+};
+
+// Partitioning strategy and persistent partition key `col_id` list persisted on
+// a partitioned parent table (`TableCatalogEntry::is_partitioned == true`).
+struct PartitionSpec {
+  PartitionStrategy strategy = PartitionStrategy::NONE;
+  std::vector<uint32_t> key_col_ids;
+
+  bool operator==(const PartitionSpec&) const = default;
+};
+
+// Complete persistent bound specification for one child partition
+// (`TableCatalogEntry::parent_table_id != 0`).
+struct PartitionBoundSpec {
+  bool is_default = false;
+
+  // `RANGE`: inclusive lower bounds and exclusive upper bounds (same arity as
+  // parent's `partition_spec.key_col_ids`).
+  std::vector<PartitionBoundDatum> range_lower;
+  std::vector<PartitionBoundDatum> range_upper;
+
+  // `LIST`: distinct non-NULL values sorted ascending by `encoded_asc_key`,
+  // plus explicit `NULL` membership flag.
+  std::vector<PartitionBoundDatum> list_values;
+  bool list_has_null = false;
+
+  // `HASH`: `modulus > 0` and `0 <= remainder < modulus`.
+  uint32_t hash_modulus = 0;
+  uint32_t hash_remainder = 0;
+
+  bool operator==(const PartitionBoundSpec&) const = default;
+};
+
+// Time-interval or integer-step configuration value used by automatic `RANGE`
+// partitioning (`partition_interval`), TTL drop (`retention`), and hot-to-cold
+// tiering (`columnar_tier_after`).
+struct PartitionIntervalValue {
+  bool is_set = false;
+  bool is_time_interval = false;
+  PgInterval time_interval{};
+  int64_t int64_step = 0;
+
+  bool operator==(const PartitionIntervalValue&) const = default;
+};
+
+// Declarative automated partition lifecycle policy persisted on a partitioned
+// parent table (populated in Stage 1C / 2B; proto wire format locked in 1A).
+struct PartitionLifecyclePolicy {
+  PartitionIntervalValue partition_interval;
+  PartitionIntervalValue retention;
+  PartitionIntervalValue tier_after;
+  uint32_t auto_create_lookahead = 2;
+
+  bool operator==(const PartitionLifecyclePolicy&) const = default;
 };
 
 // Persisted physical storage generation superseded by an O(1) `TRUNCATE TABLE`
@@ -759,6 +859,24 @@ struct TableCatalogEntry {
   // out-of-line `cf_blob` externalization for `JSONB`, `TEXT`, and `BYTEA`.
   ToastStorageOptions toast_options;
 
+  // Declarative partitioning & three-mode columnar storage metadata (Stage 1A).
+  bool is_partitioned = false;
+  uint32_t parent_table_id = 0;
+  std::optional<PartitionSpec> partition_spec = std::nullopt;
+  std::optional<PartitionBoundSpec> partition_bound = std::nullopt;
+  std::optional<PartitionLifecyclePolicy> partition_policy = std::nullopt;
+  ColumnarStorageMode columnar_mode = ColumnarStorageMode::NONE;
+  PartitionStorageTier storage_tier = PartitionStorageTier::HOT;
+  uint64_t pax_ledger_artifact_id = 0;
+  bool auto_created_partition = false;
+
+  // Derived, non-persisted partition check descriptors populated on child
+  // partitions during `CatalogSnapshot::RebuildDerivedIndexes()` so direct
+  // child `INSERT`/`UPDATE`/`COPY` enforces `partition_bound` in O(1) without
+  // re-querying the parent table.
+  PartitionStrategy self_partition_strategy = PartitionStrategy::NONE;
+  std::vector<uint32_t> self_partition_key_col_indices;
+
   // Current active physical storage prefix (`relfilenode`) for `cf_data`
   // (`0x01`) and `cf_index` (`0x02`) KV keys. Zero denotes the legacy/initial
   // identity mapping (`effective_storage_id() == table_id`). Replaced atomically
@@ -799,10 +917,35 @@ struct TableCatalogEntry {
     return effective_storage_id();
   }
 
+  // Returns true iff this table is a logical partitioned parent table
+  // (`PARTITION BY ...`) carrying zero physical `cf_data` rows of its own.
+  [[nodiscard]] bool IsPartitionedParent() const noexcept {
+    return is_partitioned;
+  }
+
+  // Returns true iff this table is a concrete child partition attached to a
+  // partitioned parent table.
+  [[nodiscard]] bool IsPartitionChild() const noexcept {
+    return parent_table_id != 0;
+  }
+
+  // Returns the effective columnar storage mode, normalizing legacy tables
+  // persisted before `columnar_mode` existed (`columnar_replica` set ->
+  // `REPLICA`).
+  [[nodiscard]] ColumnarStorageMode EffectiveColumnarMode() const noexcept {
+    if (columnar_mode != ColumnarStorageMode::NONE) {
+      return columnar_mode;
+    }
+    return columnar_replica.has_value() ? ColumnarStorageMode::REPLICA
+                                        : ColumnarStorageMode::NONE;
+  }
+
   // Returns true iff this table has an active, query-eligible native PAX
-  // columnar replica (`state == ColumnarReplicaState::READY`).
+  // columnar replica (`state == ColumnarReplicaState::READY`). Logical
+  // partitioned parents never host a physical replica.
   [[nodiscard]] bool HasReadyColumnarReplica() const noexcept {
-    return columnar_replica.has_value() &&
+    return !is_partitioned && columnar_replica.has_value() &&
+           columnar_replica->replica_id != 0 &&
            columnar_replica->state == ColumnarReplicaState::READY;
   }
 
@@ -835,7 +978,15 @@ struct TableCatalogEntry {
            schema_history == o.schema_history &&
            columnar_replica == o.columnar_replica &&
            toast_options == o.toast_options && storage_id == o.storage_id &&
-           storage_history == o.storage_history;
+           storage_history == o.storage_history &&
+           is_partitioned == o.is_partitioned &&
+           parent_table_id == o.parent_table_id &&
+           partition_spec == o.partition_spec &&
+           partition_bound == o.partition_bound &&
+           partition_policy == o.partition_policy &&
+           columnar_mode == o.columnar_mode && storage_tier == o.storage_tier &&
+           pax_ledger_artifact_id == o.pax_ledger_artifact_id &&
+           auto_created_partition == o.auto_created_partition;
   }
 
   // Deterministically rebuilds `evolution_layouts` from `(columns,

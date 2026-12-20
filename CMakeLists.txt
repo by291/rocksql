@@ -248,6 +248,7 @@ add_library(rocksql_storage STATIC
   "${CATALOG_PROTO_PB_CC}"
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
+  src/catalog/catalog_codec_partition.cpp
   src/catalog/catalog_ddl_commit.cpp
   src/catalog/catalog_ddl_index_seq.cpp
   src/catalog/catalog_ddl_schema_view_type.cpp
@@ -256,6 +257,7 @@ add_library(rocksql_storage STATIC
   src/catalog/catalog_store.cpp
   src/catalog/deferred_drop_queue.cpp
   src/catalog/index_am.cpp
+  src/catalog/partition_directory.cpp
   src/catalog/sequence_manager.cpp
   src/catalog/stats_manager.cpp
   src/catalog/pg_catalog/registry.cpp
@@ -690,6 +692,7 @@ if(BUILD_TESTING)
     tests/unit/geometry_ops_test.cpp
     tests/unit/str_tree_test.cpp
     tests/unit/toast_storage_test.cpp
+    tests/unit/partition_directory_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE

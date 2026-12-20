@@ -152,6 +152,7 @@ message CheckConstraintDefPb {
   string expr_sql = 2;
   uint64 created_commit_ts = 3;
   bool pending_commit_ts_stamp = 4;
+  bool is_inherited = 5;
 }
 
 // One `FOREIGN KEY (...) REFERENCES parent(...)` constraint stored on the child
@@ -166,6 +167,7 @@ message ForeignKeyConstraintDefPb {
   uint32 on_update = 7;
   uint64 created_commit_ts = 8;
   bool pending_commit_ts_stamp = 9;
+  bool is_inherited = 10;
 }
 
 // One key element inside a secondary or unique index: either a plain base
@@ -301,6 +303,7 @@ message IndexCatalogEntryPb {
   string predicate_sql = 17;
   repeated uint32 predicate_ref_col_ids = 18;
   SpatialIndexSpecPb spatial_spec = 19;
+  uint32 parent_index_id = 20;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).
@@ -353,6 +356,87 @@ message ColumnarReplicaSpecPb {
   uint32 row_group_target_rows = 3;
   ColumnarCompressionPb compression = 4;
   bool auto_managed = 5;
+  repeated uint32 order_by_col_ids = 6;
+  repeated bool order_by_desc = 7;
+  bool hot_replica = 8;
+}
+
+// Per-table columnar storage mode (proto3 default 0 = NONE; legacy tables with
+// `columnar_replica` set and `columnar_mode == 0` normalize to REPLICA).
+enum ColumnarStorageModePb {
+  COLUMNAR_MODE_NONE = 0;
+  COLUMNAR_MODE_REPLICA = 1;
+  COLUMNAR_MODE_TIERED = 2;
+  COLUMNAR_MODE_APPEND_ONLY = 3;
+}
+
+// Storage tier of a child partition belonging to a `TIERED` parent.
+enum PartitionStorageTierPb {
+  PARTITION_TIER_HOT = 0;
+  PARTITION_TIER_SEALING = 1;
+  PARTITION_TIER_COLD = 2;
+  PARTITION_TIER_THAWING = 3;
+}
+
+// Declarative partitioning strategy persisted on a partitioned parent table.
+enum PartitionStrategyPb {
+  PARTITION_STRATEGY_NONE = 0;
+  PARTITION_STRATEGY_RANGE = 1;
+  PARTITION_STRATEGY_LIST = 2;
+  PARTITION_STRATEGY_HASH = 3;
+}
+
+// Endpoint kind for one column of a `RANGE` or `LIST` partition bound.
+enum PartitionBoundKindPb {
+  BOUND_VALUE = 0;
+  BOUND_MINVALUE = 1;
+  BOUND_MAXVALUE = 2;
+}
+
+// Self-contained persistent partition bound datum (carries canonical
+// `KeyCodec::EncodeValueAsc` bytes plus typed value + type for rendering and
+// interval arithmetic independent of parent table load order).
+message PartitionBoundDatumPb {
+  PartitionBoundKindPb kind = 1;
+  bytes encoded_asc_key = 2;
+  StatValuePb typed_value = 3;
+  LogicalTypePb value_type = 4;
+}
+
+// Partitioning strategy and persistent partition key `col_id` list on a parent.
+message PartitionSpecPb {
+  PartitionStrategyPb strategy = 1;
+  repeated uint32 key_col_ids = 2;
+}
+
+// Complete persistent bound descriptor for one child partition.
+message PartitionBoundSpecPb {
+  bool is_default = 1;
+  repeated PartitionBoundDatumPb range_lower = 2;
+  repeated PartitionBoundDatumPb range_upper = 3;
+  repeated PartitionBoundDatumPb list_values = 4;
+  bool list_has_null = 5;
+  uint32 hash_modulus = 6;
+  uint32 hash_remainder = 7;
+}
+
+// Persistent time-interval or integer-step parameter for auto-partitioning,
+// TTL retention, and automatic hot-to-cold tiering policies.
+message PartitionIntervalValuePb {
+  bool is_set = 1;
+  bool is_time_interval = 2;
+  int32 months = 3;
+  int32 days = 4;
+  int64 usecs = 5;
+  int64 int64_step = 6;
+}
+
+// Declarative lifecycle policy persisted on a partitioned parent table.
+message PartitionLifecyclePolicyPb {
+  PartitionIntervalValuePb partition_interval = 1;
+  PartitionIntervalValuePb retention = 2;
+  PartitionIntervalValuePb tier_after = 3;
+  uint32 auto_create_lookahead = 4;
 }
 
 // Per-table TOAST compression algorithm persisted in `TableCatalogEntryPb`.
@@ -396,6 +480,15 @@ message TableCatalogEntryPb {
   repeated StorageGenerationEntryPb storage_history = 20;
   ColumnarReplicaSpecPb columnar_replica = 21;
   ToastStorageOptionsPb toast_options = 22;
+  bool is_partitioned = 23;
+  uint32 parent_table_id = 24;
+  PartitionSpecPb partition_spec = 25;
+  PartitionBoundSpecPb partition_bound = 26;
+  PartitionLifecyclePolicyPb partition_policy = 27;
+  ColumnarStorageModePb columnar_mode = 28;
+  PartitionStorageTierPb storage_tier = 29;
+  uint64 pax_ledger_artifact_id = 30;
+  bool auto_created_partition = 31;
 }
 
 // =============================================================================

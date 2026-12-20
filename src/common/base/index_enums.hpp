@@ -525,4 +525,97 @@ inline constexpr std::array<SpatialPredSpec, 12> kSpatialPredTable = {{
   return "unknown";
 }
 
+// -----------------------------------------------------------------------------
+// Declarative Partitioning & Three-Mode Columnar Storage Enums
+// -----------------------------------------------------------------------------
+
+// Per-table columnar storage mode (general-purpose HTAP / tiered / append-only).
+enum class ColumnarStorageMode : uint8_t {
+  NONE = 0,         // Pure RocksDB row store (`cf_data` / `cf_index`)
+  REPLICA = 1,      // RocksDB authoritative + async PAX replica (existing mode)
+  TIERED = 2,       // Partitioned hot/cold lifecycle (Stage 2B)
+  APPEND_ONLY = 3,  // Pure PAX authoritative storage (`USING pax`, Stage 2C)
+};
+
+// Lifecycle storage tier of a child partition belonging to a `TIERED` parent.
+enum class PartitionStorageTier : uint8_t {
+  HOT = 0,      // Authoritative in `cf_data` (optional async PAX replica)
+  SEALING = 1,  // Online prebuild in progress (`HOT -> COLD`)
+  COLD = 2,     // Authoritative in PAX Segment Ledger + lightweight `S_patch`
+  THAWING = 3,  // Online decompression in progress (`COLD -> HOT`)
+};
+
+// Declarative partitioning strategy persisted on a partitioned parent table.
+enum class PartitionStrategy : uint8_t {
+  NONE = 0,
+  RANGE = 1,
+  LIST = 2,
+  HASH = 3,
+};
+
+// Endpoint kind for a single column in a `RANGE` or `LIST` partition bound.
+enum class PartitionBoundKind : uint8_t {
+  VALUE = 0,
+  MINVALUE = 1,
+  MAXVALUE = 2,
+};
+
+// Canonical PostgreSQL `pg_catalog.pg_am.oid` values for Table Access Methods
+// (`amtype = 't'`). `heap` matches PostgreSQL's built-in OID `2`; `pax` uses a
+// dedicated RockSQL table-AM OID.
+inline constexpr int64_t kPgHeapTableAmOid = 2;
+inline constexpr int64_t kPgPaxTableAmOid = 3301;
+
+// Returns the canonical lowercase string name for `mode`.
+[[nodiscard]] inline constexpr std::string_view ColumnarStorageModeName(
+    ColumnarStorageMode mode) noexcept {
+  switch (mode) {
+    case ColumnarStorageMode::NONE:
+      return "none";
+    case ColumnarStorageMode::REPLICA:
+      return "replica";
+    case ColumnarStorageMode::TIERED:
+      return "tiered";
+    case ColumnarStorageMode::APPEND_ONLY:
+      return "append_only";
+  }
+
+  return "none";
+}
+
+// Returns the canonical lowercase string name for `tier`.
+[[nodiscard]] inline constexpr std::string_view PartitionStorageTierName(
+    PartitionStorageTier tier) noexcept {
+  switch (tier) {
+    case PartitionStorageTier::HOT:
+      return "hot";
+    case PartitionStorageTier::SEALING:
+      return "sealing";
+    case PartitionStorageTier::COLD:
+      return "cold";
+    case PartitionStorageTier::THAWING:
+      return "thawing";
+  }
+
+  return "hot";
+}
+
+// Returns the PostgreSQL `pg_partitioned_table.partstrat` single-char code
+// (`"r"`, `"l"`, `"h"`) for `strategy`.
+[[nodiscard]] inline constexpr std::string_view PartitionStrategyPgCode(
+    PartitionStrategy strategy) noexcept {
+  switch (strategy) {
+    case PartitionStrategy::RANGE:
+      return "r";
+    case PartitionStrategy::LIST:
+      return "l";
+    case PartitionStrategy::HASH:
+      return "h";
+    case PartitionStrategy::NONE:
+      return "";
+  }
+
+  return "";
+}
+
 }  // namespace rocksql

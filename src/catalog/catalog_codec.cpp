@@ -36,6 +36,7 @@
 #include <utility>
 #include <vector>
 
+#include "catalog/catalog_codec_internal.hpp"
 #include "catalog/index_am.hpp"
 #include "catalog/proto/catalog.pb.h"
 #include "common/types/composite_codec.hpp"
@@ -442,6 +443,29 @@ Result<Value> ReadStatValuePb(const pb::StatValuePb& in, const ColumnDef& col,
 
 }  // namespace
 
+void WriteLogicalTypePbShared(const LogicalType& type,
+                              pb::LogicalTypePb* out) {
+  WriteLogicalTypePb(type, out);
+}
+
+Result<LogicalType> ReadLogicalTypePbShared(const pb::LogicalTypePb& in) {
+  return ReadLogicalTypePb(in);
+}
+
+void WriteStatValuePbShared(const Value& val, pb::StatValuePb* out) {
+  WriteStatValuePb(val, out);
+}
+
+Result<Value> ReadStatValuePbWithType(const pb::StatValuePb& in,
+                                      const LogicalType& type,
+                                      std::string_view field_name,
+                                      bool allow_null) {
+  ColumnDef dummy_col;
+  dummy_col.name = std::string(field_name);
+  dummy_col.type = type;
+  return ReadStatValuePb(in, dummy_col, field_name, allow_null);
+}
+
 // =============================================================================
 // TableCatalogEntry Protobuf Serialization & Validation
 // =============================================================================
@@ -671,6 +695,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         i_pb->add_predicate_ref_col_ids(ref_cid);
       }
     }
+    if (idx.parent_index_id != 0) {
+      i_pb->set_parent_index_id(idx.parent_index_id);
+    }
   }
 
   for (const CheckConstraintDef& chk : entry.check_constraints) {
@@ -679,6 +706,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     ch_pb->set_expr_sql(chk.expr_sql);
     ch_pb->set_created_commit_ts(chk.created_commit_ts);
     ch_pb->set_pending_commit_ts_stamp(chk.pending_commit_ts_stamp);
+    if (chk.is_inherited) {
+      ch_pb->set_is_inherited(true);
+    }
   }
 
   for (const ForeignKeyConstraintDef& fk : entry.foreign_keys) {
@@ -696,6 +726,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     fk_pb->set_on_update(static_cast<uint32_t>(fk.on_update));
     fk_pb->set_created_commit_ts(fk.created_commit_ts);
     fk_pb->set_pending_commit_ts_stamp(fk.pending_commit_ts_stamp);
+    if (fk.is_inherited) {
+      fk_pb->set_is_inherited(true);
+    }
   }
 
   for (const ExtendedStatDef& ext : entry.extended_stats) {
@@ -728,9 +761,12 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
   }
 
   // Persist optional native PAX columnar replica configuration (tag 21).
+  // Partitioned parents carry template options with `replica_id == 0`; concrete
+  // tables require a non-zero monotonic `replica_id`.
   if (entry.columnar_replica.has_value()) {
     const ColumnarReplicaSpec& spec = *entry.columnar_replica;
-    if (spec.replica_id == 0 || spec.row_group_target_rows == 0) {
+    if ((!entry.is_partitioned && spec.replica_id == 0) ||
+        spec.row_group_target_rows == 0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Catalog: invalid columnar_replica spec for Protobuf serialization");
@@ -750,6 +786,12 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     t_pb->set_toast_threshold(entry.toast_options.toast_threshold);
     t_pb->set_compression(
         static_cast<pb::ToastCompressionPb>(entry.toast_options.compression));
+  }
+
+  // Persist declarative partitioning, lifecycle policy, and 3-mode columnar
+  // storage metadata (tags 23..31 and ColumnarReplicaSpecPb tags 6..8).
+  if (Status st = WritePartitionMetadataToPb(entry, &doc); !st.ok()) {
+    return st;
   }
 
   return SerializeProtoStrict(doc, "TableCatalogEntry");
@@ -804,7 +846,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
 
   if (doc.has_columnar_replica()) {
     const pb::ColumnarReplicaSpecPb& r_pb = doc.columnar_replica();
-    if (r_pb.replica_id() == 0) {
+    if (!doc.is_partitioned() && r_pb.replica_id() == 0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Catalog: columnar_replica has zero replica_id in Protobuf table "
@@ -1029,6 +1071,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     idx.created_commit_ts = i_pb.created_commit_ts();
     idx.is_constraint = i_pb.is_constraint();
     idx.pending_commit_ts_stamp = i_pb.pending_commit_ts_stamp();
+    idx.parent_index_id = i_pb.parent_index_id();
     switch (i_pb.access_method()) {
       case pb::INDEX_ACCESS_METHOD_BTREE:
         idx.access_method = IndexAccessMethod::BTREE;
@@ -1353,6 +1396,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     chk.expr_sql = ch_pb.expr_sql();
     chk.created_commit_ts = ch_pb.created_commit_ts();
     chk.pending_commit_ts_stamp = ch_pb.pending_commit_ts_stamp();
+    chk.is_inherited = ch_pb.is_inherited();
     entry.check_constraints.push_back(std::move(chk));
   }
 
@@ -1389,6 +1433,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     fk.on_update = static_cast<ForeignKeyAction>(fk_pb.on_update());
     fk.created_commit_ts = fk_pb.created_commit_ts();
     fk.pending_commit_ts_stamp = fk_pb.pending_commit_ts_stamp();
+    fk.is_inherited = fk_pb.is_inherited();
 
     fk.col_ids.reserve(static_cast<size_t>(fk_pb.col_ids_size()));
     for (uint32_t cid : fk_pb.col_ids()) {
@@ -1510,6 +1555,12 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     gen.replaced_commit_ts = g_pb.replaced_commit_ts();
     gen.pending_commit_ts_stamp = g_pb.pending_commit_ts_stamp();
     entry.storage_history.push_back(gen);
+  }
+
+  // Deserialize declarative partitioning, lifecycle policy, and 3-mode
+  // columnar storage metadata (tags 23..31 and ColumnarReplicaSpecPb 6..8).
+  if (Status st = ReadPartitionMetadataFromPb(doc, &entry); !st.ok()) {
+    return st;
   }
 
   // Pre-build the zero-allocation `evolution_layouts` cache deterministically
