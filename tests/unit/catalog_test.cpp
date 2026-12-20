@@ -2076,6 +2076,7 @@ TEST(CatalogTest, ColumnarReplicaSpecProtobufRoundTripAndValidation) {
 
   for (const ColumnarReplicaSpec& spec : specs) {
     TableCatalogEntry col_tbl = row_tbl;
+    col_tbl.columnar_mode = ColumnarStorageMode::REPLICA;
     col_tbl.columnar_replica = spec;
     EXPECT_FALSE(col_tbl == row_tbl);
     EXPECT_EQ(col_tbl.HasReadyColumnarReplica(),

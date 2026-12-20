@@ -42,6 +42,13 @@ namespace {
 [[nodiscard]] bool TableDiffersOnlyInOnlineReloptions(
     const TableCatalogEntry& old_tbl,
     const TableCatalogEntry& new_tbl) noexcept {
+  const auto is_heap_family_mode = [](ColumnarStorageMode m) noexcept {
+    return m == ColumnarStorageMode::NONE || m == ColumnarStorageMode::REPLICA;
+  };
+  const bool mode_ok = (old_tbl.columnar_mode == new_tbl.columnar_mode) ||
+                       (is_heap_family_mode(old_tbl.columnar_mode) &&
+                        is_heap_family_mode(new_tbl.columnar_mode));
+
   return old_tbl.table_id == new_tbl.table_id &&
          old_tbl.schema_name == new_tbl.schema_name &&
          old_tbl.table_name == new_tbl.table_name &&
@@ -65,8 +72,7 @@ namespace {
          old_tbl.is_partitioned == new_tbl.is_partitioned &&
          old_tbl.parent_table_id == new_tbl.parent_table_id &&
          old_tbl.partition_spec == new_tbl.partition_spec &&
-         old_tbl.partition_bound == new_tbl.partition_bound &&
-         old_tbl.columnar_mode == new_tbl.columnar_mode &&
+         old_tbl.partition_bound == new_tbl.partition_bound && mode_ok &&
          old_tbl.storage_tier == new_tbl.storage_tier &&
          old_tbl.pax_ledger_artifact_id == new_tbl.pax_ledger_artifact_id &&
          old_tbl.auto_created_partition == new_tbl.auto_created_partition;
