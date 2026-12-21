@@ -2228,9 +2228,4 @@ std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
                            changed);
 }
 
-std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan) {
-  return PushDownPredicatesInPlan(std::move(plan), nullptr);
-}
-
 }  // namespace rocksql

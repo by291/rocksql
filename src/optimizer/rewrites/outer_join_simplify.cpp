@@ -562,11 +562,6 @@ bool RejectsNulls(const BoundExpr& expr,
 }
 
 std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan) {
-  return SimplifyOuterJoinsInPlan(std::move(plan), nullptr);
-}
-
-std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, bool* changed) {
   if (plan == nullptr) {
     return nullptr;

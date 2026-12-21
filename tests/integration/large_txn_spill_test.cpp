@@ -242,9 +242,11 @@ Status RunDmlSqlOnTxn(Database* db, Transaction* txn, std::string_view sql) {
   if (!log.ok()) {
     return log.status();
   }
-  auto opt = Planner::OptimizeLogicalPlan(
-      std::move(log).value(), db->catalog()->View(), txn->read_ts());
-  auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
+  opt_ctx.snapshot_read_ts = txn->read_ts();
+  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
   if (!phys.ok()) {
     return phys.status();
   }
@@ -285,9 +287,11 @@ PreparedUpdateRun RunUpdateConsumePhaseOnly(Database* db, Transaction* txn,
     out.consume_status = log.status();
     return out;
   }
-  auto opt = Planner::OptimizeLogicalPlan(
-      std::move(log).value(), db->catalog()->View(), txn->read_ts());
-  auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
+  opt_ctx.snapshot_read_ts = txn->read_ts();
+  auto opt = Planner::OptimizeLogicalPlan(std::move(log).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
   if (!phys.ok()) {
     out.consume_status = phys.status();
     return out;
@@ -458,11 +462,12 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
     auto cnt_pipe_res = [&]() -> Result<size_t> {
       auto stmts = Parser::Parse("SELECT COUNT(*) FROM t");
       auto bound = Binder::Bind(*stmts.value()[0], db->catalog()->View());
+      OptimizerContext opt_ctx;
+      opt_ctx.catalog = db->catalog()->View();
+      opt_ctx.snapshot_read_ts = txn->read_ts();
       auto log = Planner::OptimizeLogicalPlan(
-          Planner::CreateLogicalPlan(*bound.value()).value(),
-          db->catalog()->View(), txn->read_ts());
-      auto phys =
-          Planner::CreatePhysicalPlan(*log.get(), db->catalog()->View());
+          Planner::CreateLogicalPlan(*bound.value()).value(), opt_ctx);
+      auto phys = Planner::CreatePhysicalPlan(*log.get(), opt_ctx);
       auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(),
                                                  db->catalog());
       if (!exec.ok()) {

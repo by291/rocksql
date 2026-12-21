@@ -99,10 +99,12 @@ class StreamingPipelineTest : public ::testing::Test {
       ASSERT_NE(txn, nullptr);
       auto logical = Planner::CreateLogicalPlan(*bound.value());
       ASSERT_TRUE(logical.ok()) << logical.status().message();
-      auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                              catalog_->View(), txn->read_ts());
-      auto phys =
-          Planner::CreatePhysicalPlan(*opt, catalog_->View(), txn->read_ts());
+      OptimizerContext opt_ctx;
+      opt_ctx.catalog = catalog_->View();
+      opt_ctx.snapshot_read_ts = txn->read_ts();
+      auto opt =
+          Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+      auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
       ASSERT_TRUE(phys.ok()) << phys.status().message();
       auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn.get(),
                                                  catalog_.get());
@@ -130,10 +132,12 @@ class StreamingPipelineTest : public ::testing::Test {
     EXPECT_TRUE(bound.ok()) << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << logical.status().message();
-    auto opt = Planner::OptimizeLogicalPlan(
-        std::move(logical).value(), catalog_->View(), out.txn->read_ts());
-    auto phys =
-        Planner::CreatePhysicalPlan(*opt, catalog_->View(), out.txn->read_ts());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = catalog_->View();
+    opt_ctx.snapshot_read_ts = out.txn->read_ts();
+    auto opt =
+        Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     EXPECT_TRUE(phys.ok()) << phys.status().message();
     out.plan = std::move(phys).value();
 

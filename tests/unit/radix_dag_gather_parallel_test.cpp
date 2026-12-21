@@ -1984,10 +1984,12 @@ TEST(RadixDagGatherParallelTest,
     ASSERT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(logical.ok());
-    auto opt = Planner::OptimizeLogicalPlan(
-        std::move(logical).value(), db->catalog()->View(), txn->read_ts());
-    auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View(),
-                                            txn->read_ts());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
+    opt_ctx.snapshot_read_ts = txn->read_ts();
+    auto opt =
+        Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;
@@ -2079,10 +2081,12 @@ TEST(RadixDagGatherParallelTest,
     ASSERT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     ASSERT_TRUE(logical.ok());
-    auto opt = Planner::OptimizeLogicalPlan(
-        std::move(logical).value(), db->catalog()->View(), txn->read_ts());
-    auto phys = Planner::CreatePhysicalPlan(*opt, db->catalog()->View(),
-                                            txn->read_ts());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
+    opt_ctx.snapshot_read_ts = txn->read_ts();
+    auto opt =
+        Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     ASSERT_TRUE(phys.ok());
 
     ExecContext inspect_ctx;

@@ -112,9 +112,10 @@ Result<std::vector<std::vector<Value>>> RunParameterizedSql(
   if (!logical.ok()) {
     return logical.status();
   }
-  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                          env.catalog->View());
-  auto phys = Planner::CreatePhysicalPlan(*opt, env.catalog->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = env.catalog->View();
+  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
   if (!phys.ok()) {
     return phys.status();
   }
@@ -450,9 +451,10 @@ TEST(ParamsBindingTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
 
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   ASSERT_TRUE(logical.ok());
-  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                          env.catalog->View());
-  auto phys = Planner::CreatePhysicalPlan(*opt, env.catalog->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = env.catalog->View();
+  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
   ASSERT_TRUE(phys.ok());
 
   const std::string plan_text = Planner::FormatExplain(*phys.value());
@@ -473,11 +475,11 @@ TEST(ParamsBindingTest, OptimizerDoesNotFoldAndExplainFormatsParams) {
     auto seq_bound = Binder::BindWithParams(
         *seq_stmts.value()[0], env.catalog->View(), {}, &seq_types);
     ASSERT_TRUE(seq_bound.ok()) << seq_bound.status().message();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.catalog->View();
     auto seq_opt = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*seq_bound.value()).value(),
-        env.catalog->View());
-    auto seq_phys =
-        Planner::CreatePhysicalPlan(*seq_opt, env.catalog->View()).value();
+        Planner::CreateLogicalPlan(*seq_bound.value()).value(), opt_ctx);
+    auto seq_phys = Planner::CreatePhysicalPlan(*seq_opt, opt_ctx).value();
     const std::string seq_text = Planner::FormatExplain(*seq_phys);
     EXPECT_NE(seq_text.find("SeqScan on items"), std::string::npos) << seq_text;
     EXPECT_NE(seq_text.find("Filter (cond=name = $1)"), std::string::npos)
@@ -756,8 +758,9 @@ TEST(ParamsBindingTest,
                                         {LogicalType{TypeId::INT4}}, &ptypes);
     ASSERT_TRUE(bound.ok());
     auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
-    auto phys =
-        Planner::CreatePhysicalPlan(*logical, env.catalog->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.catalog->View();
+    auto phys = Planner::CreatePhysicalPlan(*logical, opt_ctx).value();
     auto txn = env.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ);
 
     // Null ExecContext -> INTERNAL_ERROR.

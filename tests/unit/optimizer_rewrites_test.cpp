@@ -258,8 +258,9 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
 
   // 1. Plain `GROUP BY a HAVING a = 1` pushes `a = 1` below `LogicalAggregate`.
   {
-    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db, "SELECT a, SUM(v) FROM t GROUP BY a HAVING a = 1"));
+    auto pushed = PushDownPredicatesInPlan(
+        BuildLogicalSql(*db, "SELECT a, SUM(v) FROM t GROUP BY a HAVING a = 1"),
+        nullptr);
     const auto* agg = FindFirstNode(pushed.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg, nullptr);
     ASSERT_FALSE(agg->children.empty());
@@ -275,10 +276,12 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   // 2. Derived table with `GROUP BY`: outer `sub.a = 1` pushes below
   //    `LogicalAggregate`, while aggregate predicate `sub.s > 10` stays above.
   {
-    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT * FROM (SELECT a, SUM(v) AS s FROM t GROUP BY a) sub "
-        "WHERE sub.a = 1 AND sub.s > 10"));
+    auto pushed = PushDownPredicatesInPlan(
+        BuildLogicalSql(
+            *db,
+            "SELECT * FROM (SELECT a, SUM(v) AS s FROM t GROUP BY a) sub "
+            "WHERE sub.a = 1 AND sub.s > 10"),
+        nullptr);
     const auto* agg = FindFirstNode(pushed.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg, nullptr);
     EXPECT_NE(FindFirstNode(agg->children[0].get(), LogicalPlanKind::FILTER),
@@ -295,20 +298,23 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   // 3. `GROUPING SETS ((a, b), (a, c))`: `a` is in every grouping set (pushes),
   //    while `b` and `c` are NOT in every set (must stay above `Aggregate`).
   {
-    auto pushed_a = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT a, b, c, SUM(v) FROM t "
-        "GROUP BY GROUPING SETS ((a, b), (a, c)) HAVING a = 1"));
+    auto pushed_a = PushDownPredicatesInPlan(
+        BuildLogicalSql(*db,
+                        "SELECT a, b, c, SUM(v) FROM t "
+                        "GROUP BY GROUPING SETS ((a, b), (a, c)) HAVING a = 1"),
+        nullptr);
     const auto* agg_a =
         FindFirstNode(pushed_a.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg_a, nullptr);
     EXPECT_NE(FindFirstNode(agg_a->children[0].get(), LogicalPlanKind::FILTER),
               nullptr);
 
-    auto pushed_b = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT a, b, c, SUM(v) FROM t "
-        "GROUP BY GROUPING SETS ((a, b), (a, c)) HAVING b = 10"));
+    auto pushed_b = PushDownPredicatesInPlan(
+        BuildLogicalSql(
+            *db,
+            "SELECT a, b, c, SUM(v) FROM t "
+            "GROUP BY GROUPING SETS ((a, b), (a, c)) HAVING b = 10"),
+        nullptr);
     const auto* agg_b =
         FindFirstNode(pushed_b.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg_b, nullptr);
@@ -319,8 +325,11 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   // 4. `ROLLUP(a, b)`: empty grand-total set `()` omits `a` -> `a = 1` MUST NOT
   //    push below `LogicalAggregate`!
   {
-    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db, "SELECT a, b, SUM(v) FROM t GROUP BY ROLLUP(a, b) HAVING a = 1"));
+    auto pushed = PushDownPredicatesInPlan(
+        BuildLogicalSql(
+            *db,
+            "SELECT a, b, SUM(v) FROM t GROUP BY ROLLUP(a, b) HAVING a = 1"),
+        nullptr);
     const auto* agg = FindFirstNode(pushed.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg, nullptr);
     EXPECT_EQ(FindFirstNode(agg->children[0].get(), LogicalPlanKind::FILTER),
@@ -347,8 +356,10 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   //    - `HAVING f::TEXT = '-0'` is representation-sensitive -> stays above.
   //    - `HAVING f > 0.0` is SQL-equality congruent -> pushes below!
   {
-    auto pushed_txt = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db, "SELECT f, SUM(v) FROM fp GROUP BY f HAVING f::TEXT = '-0'"));
+    auto pushed_txt = PushDownPredicatesInPlan(
+        BuildLogicalSql(
+            *db, "SELECT f, SUM(v) FROM fp GROUP BY f HAVING f::TEXT = '-0'"),
+        nullptr);
     const auto* agg_txt =
         FindFirstNode(pushed_txt.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg_txt, nullptr);
@@ -356,8 +367,10 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
         FindFirstNode(agg_txt->children[0].get(), LogicalPlanKind::FILTER),
         nullptr);
 
-    auto pushed_gt = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db, "SELECT f, SUM(v) FROM fp GROUP BY f HAVING f > 0.0"));
+    auto pushed_gt = PushDownPredicatesInPlan(
+        BuildLogicalSql(*db,
+                        "SELECT f, SUM(v) FROM fp GROUP BY f HAVING f > 0.0"),
+        nullptr);
     const auto* agg_gt =
         FindFirstNode(pushed_gt.get(), LogicalPlanKind::AGGREGATE);
     ASSERT_NE(agg_gt, nullptr);
@@ -368,18 +381,22 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
   // 8. `LogicalDistinct` keeps `VOLATILE` (`random()`) and representation-
   //    sensitive `f::TEXT = '-0'` above `LogicalDistinct`.
   {
-    auto pushed_vol = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT * FROM (SELECT DISTINCT a FROM t) d WHERE random() < 2.0"));
+    auto pushed_vol = PushDownPredicatesInPlan(
+        BuildLogicalSql(
+            *db,
+            "SELECT * FROM (SELECT DISTINCT a FROM t) d WHERE random() < 2.0"),
+        nullptr);
     const auto* dist_v =
         FindFirstNode(pushed_vol.get(), LogicalPlanKind::DISTINCT);
     ASSERT_NE(dist_v, nullptr);
     EXPECT_EQ(FindFirstNode(dist_v->children[0].get(), LogicalPlanKind::FILTER),
               nullptr);
 
-    auto pushed_fp = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT * FROM (SELECT DISTINCT f FROM fp) d WHERE d.f::TEXT = '-0'"));
+    auto pushed_fp = PushDownPredicatesInPlan(
+        BuildLogicalSql(*db,
+                        "SELECT * FROM (SELECT DISTINCT f FROM fp) d WHERE "
+                        "d.f::TEXT = '-0'"),
+        nullptr);
     const auto* dist_f =
         FindFirstNode(pushed_fp.get(), LogicalPlanKind::DISTINCT);
     ASSERT_NE(dist_f, nullptr);
@@ -406,10 +423,12 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
 
   // 1. `UNION ALL` derived table pushes `id = 2` into BOTH branches.
   {
-    auto pushed = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT * FROM (SELECT id, v FROM t1 UNION ALL SELECT id, v FROM t2) u "
-        "WHERE u.id = 2"));
+    auto pushed = PushDownPredicatesInPlan(
+        BuildLogicalSql(*db,
+                        "SELECT * FROM (SELECT id, v FROM t1 UNION ALL SELECT "
+                        "id, v FROM t2) u "
+                        "WHERE u.id = 2"),
+        nullptr);
     const auto* un = FindFirstNode(pushed.get(), LogicalPlanKind::UNION);
     ASSERT_NE(un, nullptr);
     ASSERT_EQ(un->children.size(), 2u);
@@ -442,10 +461,12 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
   //      not throw `22012`).
   //    - Representation-sensitive `f::TEXT = '-0'` stays above `EXCEPT`.
   {
-    auto pushed_inter = PushDownPredicatesInPlan(BuildLogicalSql(
-        *db,
-        "SELECT * FROM (SELECT id FROM t1 INTERSECT SELECT id FROM t2) s "
-        "WHERE s.id = 2"));
+    auto pushed_inter = PushDownPredicatesInPlan(
+        BuildLogicalSql(
+            *db,
+            "SELECT * FROM (SELECT id FROM t1 INTERSECT SELECT id FROM t2) s "
+            "WHERE s.id = 2"),
+        nullptr);
     const auto* so = FindFirstNode(pushed_inter.get(), LogicalPlanKind::SET_OP);
     ASSERT_NE(so, nullptr);
     ASSERT_EQ(so->children.size(), 2u);

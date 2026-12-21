@@ -14,7 +14,6 @@
 // =============================================================================
 
 #include <cstdint>
-#include <limits>
 #include <memory>
 #include <span>
 #include <vector>
@@ -93,11 +92,6 @@ class Optimizer {
   [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
       std::unique_ptr<LogicalPlanNode> plan, const OptimizerContext& ctx);
 
-  // Legacy convenience overload forwarding to `Optimize(plan, OptimizerContext)`.
-  [[nodiscard]] static std::unique_ptr<LogicalPlanNode> Optimize(
-      std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
-      uint64_t snapshot_read_ts = std::numeric_limits<uint64_t>::max());
-
   // Rewrites eligible top-level `LogicalFilter` subquery conjuncts into
   // `JoinType::SEMI` and `JoinType::ANTI` `LogicalJoin` nodes while preserving
   // `NOT IN` and complex correlated forms on `SubqueryExecutor`.
@@ -116,12 +110,8 @@ class Optimizer {
     std::unique_ptr<LogicalPlanNode> node, bool* changed);
 
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan);
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
-    std::unique_ptr<LogicalPlanNode> plan);
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> PushDownPredicatesInPlan(
     std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 

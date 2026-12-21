@@ -75,10 +75,11 @@ Result<ExecutedJoinQuery> RunJoinQuery(Database* db, const char* sql,
   if (!bound.ok())
     return bound.status();
 
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
   auto log = Planner::OptimizeLogicalPlan(
-      Planner::CreateLogicalPlan(*bound.value()).value(),
-      db->catalog()->View());
-  auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View());
+      Planner::CreateLogicalPlan(*bound.value()).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx);
   if (!phys.ok())
     return phys.status();
 

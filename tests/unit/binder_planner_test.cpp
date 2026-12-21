@@ -82,8 +82,9 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
   EXPECT_EQ(add_expr->left->return_type, LogicalType{TypeId::FLOAT8});
 
   auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
-  logical = Planner::OptimizeLogicalPlan(std::move(logical));
-  auto physical = Planner::CreatePhysicalPlan(*logical);
+  logical =
+      Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+  auto physical = Planner::CreatePhysicalPlan(*logical, OptimizerContext{});
   ASSERT_TRUE(physical.ok()) << physical.status().message();
 
   // Verify constant folding (1 + 2 -> 3) AND PK point-lookup IndexScan
@@ -118,8 +119,10 @@ TEST(BinderPlannerTest, BindsCoercesAndPrunesColumns) {
     auto seq_bound = Binder::Bind(*seq_stmts[0], env.catalog->View());
     ASSERT_TRUE(seq_bound.ok()) << seq_bound.status().message();
     auto seq_logical = Planner::CreateLogicalPlan(*seq_bound.value()).value();
-    seq_logical = Planner::OptimizeLogicalPlan(std::move(seq_logical));
-    auto seq_phys = Planner::CreatePhysicalPlan(*seq_logical);
+    seq_logical = Planner::OptimizeLogicalPlan(std::move(seq_logical),
+                                               OptimizerContext{});
+    auto seq_phys =
+        Planner::CreatePhysicalPlan(*seq_logical, OptimizerContext{});
     ASSERT_TRUE(seq_phys.ok()) << seq_phys.status().message();
 
     ASSERT_EQ(seq_phys.value()->kind, PhysicalPlanKind::PROJECTION);
@@ -306,8 +309,9 @@ TEST(BinderPlannerTest, InsertCoercionColumnAlignmentAndValidation) {
   ASSERT_EQ(bound.value()->kind, BoundStmtKind::INSERT);
 
   auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
-  logical = Planner::OptimizeLogicalPlan(std::move(logical));
-  auto physical = Planner::CreatePhysicalPlan(*logical);
+  logical =
+      Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+  auto physical = Planner::CreatePhysicalPlan(*logical, OptimizerContext{});
   ASSERT_TRUE(physical.ok()) << physical.status().message();
 
   ASSERT_EQ(physical.value()->kind, PhysicalPlanKind::INSERT);
@@ -391,8 +395,10 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
         Parser::Parse("SELECT note FROM items WHERE price > 10.0").value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
 
     ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
@@ -429,8 +435,10 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
     auto stmts = Parser::Parse("SELECT 1 + 2 FROM items").value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
 
     const PhysicalPlanNode* cur = physical.get();
     while (!cur->children.empty()) {
@@ -449,8 +457,10 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
             .value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
 
     ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
@@ -489,8 +499,10 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
             .value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
 
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions.size(), 9u);
@@ -517,9 +529,12 @@ TEST(BinderPlannerTest, ConstantFoldingSafetyAndColumnPruningRemapping) {
     auto stmts = Parser::Parse("SELECT note, note FROM items").value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
 
     auto* proj = static_cast<const PhysicalProjectionNode*>(physical.get());
     ASSERT_EQ(proj->expressions.size(), 2u);
@@ -679,8 +694,10 @@ TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
 
     // Ensure constant folding preserves the failing cast as PhysicalCastExpr.
     auto logical = Planner::CreateLogicalPlan(*b_ins.value()).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
     ASSERT_EQ(physical->kind, PhysicalPlanKind::INSERT);
     ASSERT_EQ(physical->children[0]->kind, PhysicalPlanKind::VALUES);
     auto* vals =
@@ -725,8 +742,10 @@ TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
     EXPECT_EQ(proj->expressions[2]->kind, BoundExprKind::CAST);
     EXPECT_EQ(proj->expressions[2]->return_type, geom_pt4326);
 
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
     ASSERT_EQ(physical->kind, PhysicalPlanKind::INSERT);
     ASSERT_EQ(physical->children.size(), 1u);
     ASSERT_EQ(physical->children[0]->kind, PhysicalPlanKind::PROJECTION);
@@ -760,8 +779,10 @@ TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
         Binder::Bind(*upd_fail_stmt.value()[0], env.catalog->View());
     ASSERT_TRUE(b_upd_fail.ok()) << b_upd_fail.status().message();
     auto logical_upd = Planner::CreateLogicalPlan(*b_upd_fail.value()).value();
-    logical_upd = Planner::OptimizeLogicalPlan(std::move(logical_upd));
-    auto physical_upd = Planner::CreatePhysicalPlan(*logical_upd).value();
+    logical_upd = Planner::OptimizeLogicalPlan(std::move(logical_upd),
+                                               OptimizerContext{});
+    auto physical_upd =
+        Planner::CreatePhysicalPlan(*logical_upd, OptimizerContext{}).value();
     ASSERT_EQ(physical_upd->kind, PhysicalPlanKind::UPDATE);
     auto* phys_upd = static_cast<const PhysicalUpdateNode*>(physical_upd.get());
     ASSERT_EQ(phys_upd->assignments.size(), 1u);
@@ -1117,10 +1138,10 @@ TEST(BinderPlannerTest, SpatialAndArrayOverlapAndDistanceBinding) {
         bind_select("SELECT id FROM op_tbl WHERE g && 'POINT(1 1)'");
     ASSERT_TRUE(exp_bound.ok()) << exp_bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*exp_bound.value()).value();
-    logical =
-        Planner::OptimizeLogicalPlan(std::move(logical), env.catalog->View());
-    auto physical =
-        Planner::CreatePhysicalPlan(*logical, env.catalog->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.catalog->View();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
+    auto physical = Planner::CreatePhysicalPlan(*logical, opt_ctx).value();
     const std::string explain_txt = FormatExplainTree(*physical);
     EXPECT_NE(explain_txt.find("&&("), std::string::npos) << explain_txt;
   }

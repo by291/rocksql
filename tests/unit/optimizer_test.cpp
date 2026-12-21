@@ -125,10 +125,11 @@ TEST(OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering) {
   auto plan_str = [&](const char* sql) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
     return Planner::FormatExplain(*phys);
   };
 
@@ -175,9 +176,11 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
   auto plan_phys = [&](const char* sql) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    return Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    return Planner::CreatePhysicalPlan(*log, opt_ctx).value();
   };
 
   // 1. Comma / CROSS JOIN + equi predicate upgrades to HashJoin [INNER] with
@@ -336,10 +339,11 @@ TEST(OptimizerTest,
                      "WHERE big.k = med.bk AND med.k = small.mk")
                      .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION);
     const auto* proj = static_cast<const PhysicalProjectionNode*>(phys.get());
@@ -399,10 +403,11 @@ TEST(OptimizerTest,
                      "big.k = small.mk")
                      .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
 
     const auto* hj = static_cast<const PhysicalHashJoinNode*>(
         FindNodeKind(phys.get(), PhysicalPlanKind::HASH_JOIN));
@@ -452,10 +457,11 @@ TEST(OptimizerTest,
             "LEFT JOIN (med JOIN small ON med.k = small.mk) ON big.k = med.bk")
             .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::HASH_JOIN);
@@ -489,10 +495,11 @@ TEST(OptimizerTest,
        }) {
     auto stmts = Parser::Parse(mix_sql).value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION) << mix_sql;
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::NESTED_LOOP_JOIN)
@@ -545,10 +552,11 @@ TEST(OptimizerTest,
             "  AND t6.nxt = t7.id AND t7.nxt = t8.id AND t8.nxt = t9.id")
             .value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
 
     std::vector<const PhysicalPlanNode*> joins;
     CollectNodesKind(phys.get(), PhysicalPlanKind::HASH_JOIN, &joins);
@@ -588,9 +596,11 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
   auto plan_phys = [&](const char* sql) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    return Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    return Planner::CreatePhysicalPlan(*log, opt_ctx).value();
   };
 
   // 1. Wide 80% non-covering range (`score >= 1 AND score <= 800`, projecting
@@ -646,8 +656,8 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
         Parser::Parse("SELECT tag FROM events WHERE score = 5").value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), CatalogView{});
-    auto phys = Planner::CreatePhysicalPlan(*log, CatalogView{}).value();
+        Planner::CreateLogicalPlan(*bound).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{}).value();
     EXPECT_NE(FindNodeKind(phys.get(), PhysicalPlanKind::INDEX_SCAN), nullptr);
   }
 
@@ -698,9 +708,11 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
           "LIMIT 10 OFFSET 2")
           .value();
   auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
   auto log = Planner::OptimizeLogicalPlan(
-      Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-  auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+      Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
 
   // Exact pipeline topology (fuses `Limit + Sort` into `TopN`):
   //   TopN -> Distinct -> Projection -> Filter (HAVING) -> HashAgg ->
@@ -795,10 +807,11 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
     auto ob_stmts =
         Parser::Parse("SELECT sal FROM emp ORDER BY age DESC").value();
     auto ob_bound = Binder::Bind(*ob_stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto ob_log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*ob_bound).value(), db->catalog()->View());
-    auto ob_phys =
-        Planner::CreatePhysicalPlan(*ob_log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*ob_bound).value(), opt_ctx);
+    auto ob_phys = Planner::CreatePhysicalPlan(*ob_log, opt_ctx).value();
     ASSERT_EQ(ob_phys->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(ob_phys->schema.size(), 1u);
     EXPECT_EQ(ob_phys->schema[0].name, "sal");

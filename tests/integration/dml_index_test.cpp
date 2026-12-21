@@ -89,8 +89,8 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
     if (!bound.ok())
       return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value());
-    auto phys = Planner::CreatePhysicalPlan(*log);
+        Planner::CreateLogicalPlan(*bound.value()).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{});
     if (!phys.ok())
       return phys.status();
     auto txn = mgr.Begin();
@@ -119,8 +119,8 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], cat->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value());
-    auto phys = Planner::CreatePhysicalPlan(*log).value();
+        Planner::CreateLogicalPlan(*bound).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{}).value();
     auto txn = mgr.Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), cat.get()).value();
@@ -209,8 +209,8 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
     if (!bound.ok())
       return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value());
-    auto phys = Planner::CreatePhysicalPlan(*log);
+        Planner::CreateLogicalPlan(*bound.value()).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{});
     if (!phys.ok())
       return phys.status();
     auto txn = mgr.Begin();
@@ -239,8 +239,8 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], cat->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value());
-    auto phys = Planner::CreatePhysicalPlan(*log).value();
+        Planner::CreateLogicalPlan(*bound).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{}).value();
     auto txn = mgr.Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), cat.get()).value();
@@ -375,8 +375,8 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
     if (!bound.ok())
       return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value());
-    auto phys = Planner::CreatePhysicalPlan(*log);
+        Planner::CreateLogicalPlan(*bound.value()).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{});
     if (!phys.ok())
       return phys.status();
     auto txn = mgr.Begin();
@@ -405,8 +405,8 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], cat->View()).value();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value());
-    auto phys = Planner::CreatePhysicalPlan(*log).value();
+        Planner::CreateLogicalPlan(*bound).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{}).value();
     auto txn = mgr.Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), cat.get()).value();
@@ -565,8 +565,8 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
     if (!bound.ok())
       return bound.status();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value());
-    auto phys = Planner::CreatePhysicalPlan(*log);
+        Planner::CreateLogicalPlan(*bound.value()).value(), OptimizerContext{});
+    auto phys = Planner::CreatePhysicalPlan(*log, OptimizerContext{});
     if (!phys.ok())
       return phys.status();
     auto exec = PipelineBuilder::BuildExecutor(*phys.value(), txn, cat.get());

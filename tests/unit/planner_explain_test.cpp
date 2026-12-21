@@ -80,8 +80,10 @@ struct TempPlanEnv {
     EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
-    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value());
-    auto physical = Planner::CreatePhysicalPlan(*optimized);
+    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value(),
+                                                  OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*optimized, OptimizerContext{});
     EXPECT_TRUE(physical.ok()) << sql << ": " << physical.status().message();
     return std::move(physical).value();
   }
@@ -527,9 +529,12 @@ TEST(PlannerExplainTest,
             .value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto phys = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto phys =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::FILTER);
     auto* scan = static_cast<const PhysicalIndexScanNode*>(
         phys->children[0]->children[0].get());
@@ -762,10 +767,10 @@ TEST(PlannerExplainTest,
                      .value();
     auto bound = Binder::Bind(*stmts[0], env.catalog->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical =
-        Planner::OptimizeLogicalPlan(std::move(logical), env.catalog->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*logical, env.catalog->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.catalog->View();
+    logical = Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*logical, opt_ctx).value();
 
     ASSERT_EQ(phys->kind, PhysicalPlanKind::PROJECTION);
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::LOCK_ROWS);
@@ -831,10 +836,11 @@ TEST(PlannerExplainTest, CostDrivenRightSemiRightAntiAndExplainResidual) {
     EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
-    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                                  env.catalog->View());
-    auto physical =
-        Planner::CreatePhysicalPlan(*optimized, env.catalog->View());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.catalog->View();
+    auto optimized =
+        Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+    auto physical = Planner::CreatePhysicalPlan(*optimized, opt_ctx);
     EXPECT_TRUE(physical.ok()) << sql << ": " << physical.status().message();
     return std::move(physical).value();
   };

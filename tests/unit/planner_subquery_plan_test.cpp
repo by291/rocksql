@@ -84,9 +84,10 @@ std::unique_ptr<PhysicalPlanNode> BuildPhysPlan(Database& db,
   EXPECT_TRUE(bound.ok()) << bound.status().message();
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   EXPECT_TRUE(logical.ok()) << logical.status().message();
-  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                          db.catalog()->View());
-  auto phys = Planner::CreatePhysicalPlan(*opt, db.catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db.catalog()->View();
+  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
   EXPECT_TRUE(phys.ok()) << phys.status().message();
   return std::move(phys).value();
 }
@@ -695,9 +696,10 @@ TEST(PlannerSubqueryPlanTest,
   ASSERT_TRUE(bound.ok());
   auto logical = Planner::CreateLogicalPlan(*bound.value());
   ASSERT_TRUE(logical.ok());
-  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                          env.db->catalog()->View());
-  auto phys_live = Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = env.db->catalog()->View();
+  auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+  auto phys_live = Planner::CreatePhysicalPlan(*opt, opt_ctx);
   ASSERT_TRUE(phys_live.ok());
   std::vector<const PhysicalSubqueryExpr*> live_subs;
   CollectPlanSubqueries(*phys_live.value(), &live_subs);

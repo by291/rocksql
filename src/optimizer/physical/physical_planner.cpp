@@ -229,28 +229,10 @@ std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
   return Optimizer::Optimize(std::move(plan), ctx);
 }
 
-std::unique_ptr<LogicalPlanNode> Planner::OptimizeLogicalPlan(
-    std::unique_ptr<LogicalPlanNode> plan, CatalogView catalog,
-    uint64_t snapshot_read_ts) {
-  OptimizerContext ctx;
-  ctx.catalog = catalog;
-  ctx.snapshot_read_ts = snapshot_read_ts;
-  return OptimizeLogicalPlan(std::move(plan), ctx);
-}
-
 Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
     const LogicalPlanNode& logical, const OptimizerContext& ctx) {
   return PhysicalOptimizer::Optimize(
       logical, ctx, &planner_detail::CompileSubqueryPhysicalPlan);
-}
-
-Result<std::unique_ptr<PhysicalPlanNode>> Planner::CreatePhysicalPlan(
-    const LogicalPlanNode& logical, CatalogView catalog,
-    uint64_t snapshot_read_ts) {
-  OptimizerContext ctx;
-  ctx.catalog = catalog;
-  ctx.snapshot_read_ts = snapshot_read_ts;
-  return CreatePhysicalPlan(logical, ctx);
 }
 
 std::string Planner::FormatExplain(

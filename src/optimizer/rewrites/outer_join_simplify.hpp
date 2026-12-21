@@ -17,7 +17,7 @@
 //     SQL `NULL` guarantees `expr` evaluates to SQL `NULL` or `FALSE` (NEVER
 //     `TRUE`), making it sound to eliminate NULL-padded outer-join rows.
 //
-//   - `SimplifyOuterJoinsInPlan(plan)`:
+//   - `SimplifyOuterJoinsInPlan(plan, changed)`:
 //     Runs right after `subquery_decorrelation` and right BEFORE
 //     `predicate_pushdown`, downgrading:
 //       * `LEFT JOIN`  + rejects right          -> `INNER JOIN`
@@ -54,8 +54,6 @@ namespace rocksql {
 // Pass 3 of the logical optimizer pipeline: simplifies `LEFT`, `RIGHT`, and
 // `FULL` outer joins whose nullable side(s) are rejected by enclosing `WHERE`
 // or outer `ON` predicates.
-[[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
-    std::unique_ptr<LogicalPlanNode> plan);
 [[nodiscard]] std::unique_ptr<LogicalPlanNode> SimplifyOuterJoinsInPlan(
     std::unique_ptr<LogicalPlanNode> plan, bool* changed);
 

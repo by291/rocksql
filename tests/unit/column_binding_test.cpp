@@ -624,7 +624,9 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnUnresolvedBinding) {
   auto filter =
       std::make_unique<LogicalFilter>(std::move(dangling_pred), std::move(get));
 
-  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = env.catalog->View();
+  auto phys_res = Planner::CreatePhysicalPlan(*filter, opt_ctx);
   EXPECT_FALSE(phys_res.ok());
   EXPECT_EQ(phys_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
@@ -647,7 +649,9 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnDuplicateOutputBinding) {
   auto filter =
       std::make_unique<LogicalFilter>(std::move(pred), std::move(vals));
 
-  auto phys_res = Planner::CreatePhysicalPlan(*filter, env.catalog->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = env.catalog->View();
+  auto phys_res = Planner::CreatePhysicalPlan(*filter, opt_ctx);
   EXPECT_FALSE(phys_res.ok());
   EXPECT_EQ(phys_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 }
@@ -677,8 +681,10 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto optimized =
-        Planner::OptimizeLogicalPlan(std::move(logical), db->catalog()->View());
+        Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
 
     AssertLogicalPlanBindingsInvariant(*optimized);
 
@@ -704,7 +710,7 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
     EXPECT_TRUE(found_empty_values) << sql;
     EXPECT_FALSE(found_get) << sql;
 
-    auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
+    auto phys = Planner::CreatePhysicalPlan(*optimized, opt_ctx);
     ASSERT_TRUE(phys.ok()) << sql << ": " << phys.status().message();
 
     auto exec_res = s->Execute(sql);
@@ -833,12 +839,13 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
   auto stmts = Parser::Parse(kSql).value();
   auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
   auto logical = Planner::CreateLogicalPlan(*bound).value();
-  auto optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
+  auto optimized = Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
 
   AssertLogicalPlanBindingsInvariant(*optimized);
 
-  auto phys = Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
+  auto phys = Planner::CreatePhysicalPlan(*optimized, opt_ctx);
   ASSERT_TRUE(phys.ok()) << phys.status().message();
 
   // Verify join reordering actually placed `big` above `(small JOIN med)` and
@@ -930,8 +937,9 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   auto stmts = Parser::Parse(kSql).value();
   auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
   auto logical = Planner::CreateLogicalPlan(*bound).value();
-  auto optimized =
-      Planner::OptimizeLogicalPlan(std::move(logical), db->catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
+  auto optimized = Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
 
   AssertLogicalPlanBindingsInvariant(*optimized);
 
@@ -964,8 +972,7 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
   // `_rowid(2)`.
   EXPECT_EQ(scan->projected_col_indices, (std::vector<uint32_t>{1, 2}));
 
-  auto phys_res =
-      Planner::CreatePhysicalPlan(*optimized, db->catalog()->View());
+  auto phys_res = Planner::CreatePhysicalPlan(*optimized, opt_ctx);
   ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
 
   const PhysicalLockRowsNode* phys_lock = nullptr;
@@ -1226,11 +1233,13 @@ TEST(ColumnBindingTest, LogicalIrStrictlyLeavesPhysicalSlotsUnset) {
         << sql << ": " << logical_res.status().message();
     AssertLogicalPlanSlotsUnset(*logical_res.value());
 
-    auto opt_plan = Planner::OptimizeLogicalPlan(std::move(logical_res.value()),
-                                                 env.catalog->View());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.catalog->View();
+    auto opt_plan =
+        Planner::OptimizeLogicalPlan(std::move(logical_res.value()), opt_ctx);
     AssertLogicalPlanSlotsUnset(*opt_plan);
 
-    auto phys_res = Planner::CreatePhysicalPlan(*opt_plan, env.catalog->View());
+    auto phys_res = Planner::CreatePhysicalPlan(*opt_plan, opt_ctx);
     ASSERT_TRUE(phys_res.ok()) << sql << ": " << phys_res.status().message();
     AssertPhysicalPlanSlotsResolved(*phys_res.value());
   }
@@ -1312,11 +1321,13 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   auto q17_stmts = Parser::Parse(kQ17Sql).value();
   auto q17_bound = Binder::Bind(*q17_stmts[0], db->catalog()->View()).value();
   auto q17_logical = Planner::CreateLogicalPlan(*q17_bound).value();
-  auto q17_opt = Planner::OptimizeLogicalPlan(std::move(q17_logical),
-                                              db->catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
+  auto q17_opt =
+      Planner::OptimizeLogicalPlan(std::move(q17_logical), opt_ctx);
   AssertLogicalPlanBindingsInvariant(*q17_opt);
 
-  auto q17_phys = Planner::CreatePhysicalPlan(*q17_opt, db->catalog()->View());
+  auto q17_phys = Planner::CreatePhysicalPlan(*q17_opt, opt_ctx);
   ASSERT_TRUE(q17_phys.ok()) << q17_phys.status().message();
 
   std::vector<std::vector<uint32_t>> lineitem_scans;
@@ -1514,8 +1525,7 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   EXPECT_TRUE(zero_proj_ptr->bindings.empty());
   EXPECT_TRUE(get2_ptr->projected_col_indices.empty());
 
-  auto phys_zero =
-      Planner::CreatePhysicalPlan(*count_root_proj, db->catalog()->View());
+  auto phys_zero = Planner::CreatePhysicalPlan(*count_root_proj, opt_ctx);
   ASSERT_TRUE(phys_zero.ok()) << phys_zero.status().message();
 
   s.reset();

@@ -97,8 +97,9 @@ struct JsonTableTestEnv {
     if (!logical.ok()) {
       return logical.status();
     }
-    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value());
-    return Planner::CreatePhysicalPlan(*optimized);
+    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value(),
+                                                  OptimizerContext{});
+    return Planner::CreatePhysicalPlan(*optimized, OptimizerContext{});
   }
 };
 

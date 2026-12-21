@@ -1348,11 +1348,11 @@ TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
       auto parsed = Parser::Parse("SELECT id FROM items WHERE v = 42").value();
       auto bound = Binder::Bind(*parsed[0], cat->View()).value();
       auto logical = Planner::CreateLogicalPlan(*bound).value();
-      auto opt = Optimizer::Optimize(std::move(logical), cat->View(),
-                                     snapshot_read_ts);
-      auto phys =
-          Planner::CreatePhysicalPlan(*opt, cat->View(), snapshot_read_ts)
-              .value();
+      OptimizerContext opt_ctx;
+      opt_ctx.catalog = cat->View();
+      opt_ctx.snapshot_read_ts = snapshot_read_ts;
+      auto opt = Optimizer::Optimize(std::move(logical), opt_ctx);
+      auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx).value();
       return Planner::FormatExplain(*phys);
     };
 

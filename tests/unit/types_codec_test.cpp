@@ -600,7 +600,8 @@ TEST(TypesCodecTest, NumericUnaryPlusAndMinusExecutionAndFolding) {
 
   auto lplan = Planner::CreateLogicalPlan(sel);
   ASSERT_TRUE(lplan.ok()) << lplan.status().message();
-  auto opt = Planner::OptimizeLogicalPlan(std::move(lplan).value());
+  auto opt = Planner::OptimizeLogicalPlan(std::move(lplan).value(),
+                                          OptimizerContext{});
   ASSERT_EQ(opt->kind, LogicalPlanKind::PROJECTION);
   const auto& proj = static_cast<const LogicalProjection&>(*opt);
   ASSERT_EQ(proj.expressions.size(), 2u);

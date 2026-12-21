@@ -365,9 +365,11 @@ TEST(ExprBoundsLimitTest, ParameterizedPkAndSecondaryIndexSelection) {
     EXPECT_TRUE(bound.ok()) << sql << ": " << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value());
     EXPECT_TRUE(logical.ok()) << sql;
-    auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                            env.db->catalog()->View());
-    auto phys = Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.db->catalog()->View();
+    auto opt =
+        Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     EXPECT_TRUE(phys.ok()) << sql << ": " << phys.status().message();
     std::string exp = Planner::FormatExplain(*phys.value());
     return {std::move(phys).value(), std::move(exp)};
@@ -485,10 +487,10 @@ TEST(ExprBoundsLimitTest,
     auto bound = Binder::Bind(*parsed.value()[0], env.db->catalog()->View());
     ASSERT_TRUE(bound.ok()) << bound.status().message();
     auto logical = Planner::CreateLogicalPlan(*bound.value()).value();
-    auto opt = Planner::OptimizeLogicalPlan(std::move(logical),
-                                            env.db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.db->catalog()->View();
+    auto opt = Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx).value();
     EXPECT_EQ(FindPlanLeaf(phys.get())->kind, PhysicalPlanKind::SEQ_SCAN)
         << Planner::FormatExplain(*phys);
     ASSERT_EQ(phys->children[0]->kind, PhysicalPlanKind::FILTER)
@@ -507,11 +509,11 @@ TEST(ExprBoundsLimitTest,
     auto bound = Binder::BindWithParams(*parsed.value()[0],
                                         env.db->catalog()->View(), {}, &pt);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.db->catalog()->View();
     auto opt = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value(),
-        env.db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound.value()).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx).value();
     const std::string exp = Planner::FormatExplain(*phys);
     EXPECT_EQ(FindPlanLeaf(phys.get())->kind, PhysicalPlanKind::INDEX_SCAN)
         << exp;
@@ -583,11 +585,11 @@ TEST(ExprBoundsLimitTest, CorrelatedSubqueryUsesInnerIndexLookup) {
     ASSERT_NE(sub_expr.subquery, nullptr);
 
     auto inner_logical = Planner::CreateLogicalPlan(*sub_expr.subquery).value();
-    auto inner_opt = Planner::OptimizeLogicalPlan(std::move(inner_logical),
-                                                  env.db->catalog()->View());
-    auto inner_phys =
-        Planner::CreatePhysicalPlan(*inner_opt, env.db->catalog()->View())
-            .value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.db->catalog()->View();
+    auto inner_opt =
+        Planner::OptimizeLogicalPlan(std::move(inner_logical), opt_ctx);
+    auto inner_phys = Planner::CreatePhysicalPlan(*inner_opt, opt_ctx).value();
     const std::string inner_exp = Planner::FormatExplain(*inner_phys);
 
     ASSERT_EQ(inner_phys->children.size(), 1u);
@@ -682,11 +684,11 @@ TEST(ExprBoundsLimitTest, CompositeDescAndUniquePartialPrefixDynamicRange) {
     auto bound = Binder::BindWithParams(*parsed.value()[0],
                                         env.db->catalog()->View(), {}, &pt);
     ASSERT_TRUE(bound.ok()) << bound.status().message();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = env.db->catalog()->View();
     auto opt = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound.value()).value(),
-        env.db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*opt, env.db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound.value()).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx).value();
     const auto* leaf = FindPlanLeaf(phys.get());
     ASSERT_EQ(leaf->kind, PhysicalPlanKind::INDEX_SCAN)
         << Planner::FormatExplain(*phys);

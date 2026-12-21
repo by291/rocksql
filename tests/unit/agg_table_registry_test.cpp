@@ -864,11 +864,12 @@ TEST(AggTableRegistryTest,
 
   auto log_res = Planner::CreateLogicalPlan(*bound_sel);
   ASSERT_TRUE(log_res.ok()) << log_res.status().message();
-  auto opt_plan = Planner::OptimizeLogicalPlan(std::move(log_res.value()),
-                                               env.db->catalog()->View());
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = env.db->catalog()->View();
+  auto opt_plan =
+      Planner::OptimizeLogicalPlan(std::move(log_res.value()), opt_ctx);
   ASSERT_NE(opt_plan, nullptr);
-  auto phys_res =
-      Planner::CreatePhysicalPlan(*opt_plan, env.db->catalog()->View());
+  auto phys_res = Planner::CreatePhysicalPlan(*opt_plan, opt_ctx);
   ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
 
   const std::string plan_text = Planner::FormatExplain(*phys_res.value());

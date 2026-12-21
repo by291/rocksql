@@ -73,10 +73,11 @@ Result<ExecutedQuery> RunSqlViaExecutor(Database* db, const char* sql,
   if (!bound.ok())
     return bound.status();
 
+  OptimizerContext opt_ctx;
+  opt_ctx.catalog = db->catalog()->View();
   auto log = Planner::OptimizeLogicalPlan(
-      Planner::CreateLogicalPlan(*bound.value()).value(),
-      db->catalog()->View());
-  auto phys = Planner::CreatePhysicalPlan(*log, db->catalog()->View());
+      Planner::CreateLogicalPlan(*bound.value()).value(), opt_ctx);
+  auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx);
   if (!phys.ok())
     return phys.status();
 
@@ -211,10 +212,11 @@ TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
   auto run_query = [&](const char* sql) {
     auto stmts = Parser::Parse(sql).value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
     auto txn = db->txn_manager()->Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), db->catalog(), true)
@@ -573,10 +575,11 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
   {
     auto stmts = Parser::Parse("INSERT INTO a VALUES (1), (2), (3)").value();
     auto bound = Binder::Bind(*stmts[0], db->catalog()->View()).value();
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = db->catalog()->View();
     auto log = Planner::OptimizeLogicalPlan(
-        Planner::CreateLogicalPlan(*bound).value(), db->catalog()->View());
-    auto phys =
-        Planner::CreatePhysicalPlan(*log, db->catalog()->View()).value();
+        Planner::CreateLogicalPlan(*bound).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*log, opt_ctx).value();
     auto txn = db->txn_manager()->Begin();
     auto exec =
         PipelineBuilder::BuildExecutor(*phys, txn.get(), db->catalog(), true)

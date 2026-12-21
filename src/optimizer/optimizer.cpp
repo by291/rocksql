@@ -537,13 +537,4 @@ std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
   return plan;
 }
 
-std::unique_ptr<LogicalPlanNode> Optimizer::Optimize(
-    std::unique_ptr<LogicalPlanNode> plan, const CatalogView& catalog,
-    uint64_t snapshot_read_ts) {
-  OptimizerContext ctx;
-  ctx.catalog = catalog;
-  ctx.snapshot_read_ts = snapshot_read_ts;
-  return Optimize(std::move(plan), ctx);
-}
-
 }  // namespace rocksql

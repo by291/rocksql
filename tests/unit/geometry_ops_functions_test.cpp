@@ -133,9 +133,11 @@ struct GeomOpsTestEnv {
     if (!logical.ok()) {
       return logical.status();
     }
-    auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                            catalog->View());
-    auto phys = Planner::CreatePhysicalPlan(*opt, catalog->View());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = catalog->View();
+    auto opt =
+        Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     if (!phys.ok()) {
       return phys.status();
     }
@@ -193,9 +195,11 @@ struct GeomOpsTestEnv {
     if (!logical.ok()) {
       return logical.status();
     }
-    auto opt = Planner::OptimizeLogicalPlan(std::move(logical).value(),
-                                            catalog->View());
-    auto phys = Planner::CreatePhysicalPlan(*opt, catalog->View());
+    OptimizerContext opt_ctx;
+    opt_ctx.catalog = catalog->View();
+    auto opt =
+        Planner::OptimizeLogicalPlan(std::move(logical).value(), opt_ctx);
+    auto phys = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     if (!phys.ok()) {
       return phys.status();
     }

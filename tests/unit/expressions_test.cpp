@@ -525,8 +525,10 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
                       .value();
     auto bound = Binder::Bind(*parsed[0], cat->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
 
     ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
     const auto& proj = static_cast<const PhysicalProjectionNode&>(*physical);
@@ -567,8 +569,10 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
                       .value();
     auto bound = Binder::Bind(*parsed[0], cat->View()).value();
     auto logical = Planner::CreateLogicalPlan(*bound).value();
-    logical = Planner::OptimizeLogicalPlan(std::move(logical));
-    auto physical = Planner::CreatePhysicalPlan(*logical).value();
+    logical =
+        Planner::OptimizeLogicalPlan(std::move(logical), OptimizerContext{});
+    auto physical =
+        Planner::CreatePhysicalPlan(*logical, OptimizerContext{}).value();
 
     ASSERT_EQ(physical->kind, PhysicalPlanKind::PROJECTION);
     const auto* filter =
