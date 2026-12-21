@@ -242,8 +242,9 @@ TEST(PgWireTest, MalformedAndOversizedStartupPacketsRejectedCleanly) {
 TEST(PgWireTest, SendStartupOkEmitsAuthParametersBackendKeyAndReady) {
   SocketPairGuard sp;
 
+  constexpr uint32_t kTestSecretKey = 0x13572468u;
   ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [](auto& s) {
-                return wire_async::SendStartupOk(s, 4242);
+                return wire_async::SendStartupOk(s, 4242, kTestSecretKey);
               }).ok());
 
   // 1. AuthenticationOk ('R', len=8, auth_type=0)
@@ -275,7 +276,7 @@ TEST(PgWireTest, SendStartupOkEmitsAuthParametersBackendKeyAndReady) {
   EXPECT_EQ(key_data.type, 'K');
   ASSERT_EQ(key_data.body.size(), 8u);
   EXPECT_EQ(ReadBeU32(key_data.body.data()), 4242u);
-  EXPECT_EQ(ReadBeU32(key_data.body.data() + 4), 4242u ^ 0x524f434bU);
+  EXPECT_EQ(ReadBeU32(key_data.body.data() + 4), kTestSecretKey);
 
   // 4. ReadyForQuery ('Z', len=5, 'I')
   BackendPacket rfq = ReadBackendPacket(sp.fds[0]);

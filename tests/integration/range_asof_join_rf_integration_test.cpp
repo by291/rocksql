@@ -372,14 +372,14 @@ TEST(RangeAsOfJoinRfIntegrationTest,
   EXPECT_NE(lim_buf.find("(storage: cache_hit="), std::string::npos) << lim_buf;
   EXPECT_EQ(lim_buf.find("read=0B"), std::string::npos) << lim_buf;
 
-  // 2. Spilled Sort `raw=` + ` (ratio=X.Xx)` under `work_mem = '64KB'`.
+  // 2. Spilled Sort `raw=` + ` ratio=X.Xx` under `work_mem = '64KB'`.
   ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
   const std::string spill_buf =
       ExplainText(sess.get(), "SELECT id, body FROM b_t ORDER BY body DESC, id",
                   true, true);
   EXPECT_NE(spill_buf.find("spill="), std::string::npos) << spill_buf;
   EXPECT_NE(spill_buf.find("raw="), std::string::npos) << spill_buf;
-  EXPECT_NE(spill_buf.find(" (ratio="), std::string::npos) << spill_buf;
+  EXPECT_NE(spill_buf.find(" ratio="), std::string::npos) << spill_buf;
   ASSERT_TRUE(sess->Execute("RESET work_mem").ok());
 
   // 3. Concurrent `SELECT ... FOR UPDATE` row-lock wait profiling.

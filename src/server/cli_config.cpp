@@ -213,7 +213,6 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->envname("ROCKSQL_HEALTH_LOG_INTERVAL_MS")
           ->check(CLI::Range(uint64_t{0}, kMaxHealthLogIntervalMs))
           ->capture_default_str();
-  (void)opt_health_log_interval;
 
   app.add_option("--worker-threads", cfg.worker_threads,
                  "Query execution worker pool threads (0 = auto)")
@@ -420,7 +419,23 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
           ->envname("ROCKSQL_PARTITION_MAINTENANCE_INTERVAL_MS")
           ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
           ->capture_default_str();
-  (void)opt_partition_maint_interval;
+
+  CLI::Option* opt_append_only_maint_interval =
+      app.add_option("--append-only-maintenance-interval-ms",
+                     cfg.append_only_maintenance_interval_ms,
+                     "Background APPEND_ONLY (PAX) maintenance polling "
+                     "interval in ms (0 disables)")
+          ->envname("ROCKSQL_APPEND_ONLY_MAINTENANCE_INTERVAL_MS")
+          ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
+          ->capture_default_str();
+
+  CLI::Option* opt_cagg_refresh_interval =
+      app.add_option("--cagg-refresh-interval-ms", cfg.cagg_refresh_interval_ms,
+                     "Background continuous aggregate refresh polling "
+                     "interval in ms (0 disables)")
+          ->envname("ROCKSQL_CAGG_REFRESH_INTERVAL_MS")
+          ->check(CLI::Range(int64_t{0}, kMaxCaggRefreshIntervalMs))
+          ->capture_default_str();
 
   CLI::Option* opt_auto_analyze_threshold =
       app.add_option("--auto-analyze-threshold", cfg.auto_analyze_threshold,
@@ -569,6 +584,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                                  opt_io_threads,
                                  opt_log_level,
                                  opt_log_format,
+                                 opt_health_log_interval,
                                  opt_max_worker_threads,
                                  opt_statement_timeout,
                                  opt_idle_in_txn_timeout,
@@ -586,6 +602,9 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                                  opt_graph_index_memory_limit,
                                  opt_spatial_index_memory_limit,
                                  opt_auto_analyze_interval,
+                                 opt_partition_maint_interval,
+                                 opt_append_only_maint_interval,
+                                 opt_cagg_refresh_interval,
                                  opt_auto_analyze_threshold,
                                  opt_auto_analyze_scale,
                                  opt_block_cache_bytes,

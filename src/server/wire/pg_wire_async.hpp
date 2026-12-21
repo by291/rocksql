@@ -179,8 +179,7 @@ class BufferedAsyncStream {
 // -----------------------------------------------------------------------------
 
 void AppendStartupOk(BufferedAsyncStream& stream, uint32_t backend_pid,
-                     uint32_t secret_key = 0,
-                     std::string_view timezone = "UTC");
+                     uint32_t secret_key, std::string_view timezone = "UTC");
 
 void AppendParameterStatus(BufferedAsyncStream& stream, std::string_view key,
                            std::string_view val);
@@ -223,7 +222,7 @@ void AppendReadyForQuery(BufferedAsyncStream& stream, char txn_status = 'I');
 // Appends `StartupOk` frames and flushes immediately so the client receives
 // `ReadyForQuery` ('Z') before sending its first SQL statement.
 [[nodiscard]] asio::awaitable<Status> SendStartupOk(
-    BufferedAsyncStream& stream, uint32_t backend_pid, uint32_t secret_key = 0,
+    BufferedAsyncStream& stream, uint32_t backend_pid, uint32_t secret_key,
     std::string_view timezone = "UTC");
 
 [[nodiscard]] asio::awaitable<Status> SendParameterStatus(

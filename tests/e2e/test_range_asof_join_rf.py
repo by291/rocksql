@@ -208,7 +208,7 @@ def test_range_asof_rf_and_buffers_profiling(
             )
             assert "spill=" in spill_plan, spill_plan
             assert "raw=" in spill_plan, spill_plan
-            assert " (ratio=" in spill_plan, spill_plan
+            assert " ratio=" in spill_plan, spill_plan
             cur.execute("RESET work_mem")
 
     # 5. Live 2-connection `FOR UPDATE` row-lock wait profiling over PG Wire.

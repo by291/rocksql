@@ -1067,7 +1067,7 @@ TEST(RangeAsOfJoinRfTest,
   }
 
   // 4. Spill compression ratio: `EXPLAIN ANALYZE` on a spilled sort with
-  //    compressible payloads must preserve `raw=` AND append ` (ratio=X.Xx)`.
+  //    compressible payloads must emit `raw=` and ` ratio=X.Xx`.
   {
     ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
     ASSERT_TRUE(sess->Execute("SET enable_spill_compression = on").ok());
@@ -1076,7 +1076,7 @@ TEST(RangeAsOfJoinRfTest,
         /*analyze=*/true);
     EXPECT_NE(exp_spill.find("spill="), std::string::npos) << exp_spill;
     EXPECT_NE(exp_spill.find("raw="), std::string::npos) << exp_spill;
-    EXPECT_NE(exp_spill.find(" (ratio="), std::string::npos) << exp_spill;
+    EXPECT_NE(exp_spill.find(" ratio="), std::string::npos) << exp_spill;
     ASSERT_TRUE(sess->Execute("RESET work_mem").ok());
   }
 

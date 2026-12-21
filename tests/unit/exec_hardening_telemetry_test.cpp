@@ -121,9 +121,9 @@ TEST(ExecHardeningTelemetryTest, SpillCompressionTelemetryFormatting) {
       std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
 
   // 1. When compressed on-disk spill bytes are strictly smaller than logical
-  //    uncompressed bytes, `FormatExplainTree` appends `raw=...` right after
-  //    `runs=...` while preserving the existing `(memory=... spill=... runs=...)`
-  //    prefix intact.
+  //    uncompressed bytes, `FormatExplainTree` emits `raw=... ratio=X.Xx`
+  //    inside the single `(memory=... spill=... runs=... raw=... ratio=X.Xx)`
+  //    parenthesized block.
   OperatorTelemetry compressed_tel;
   compressed_tel.plan_node = plan.get();
   compressed_tel.actual_rows = 1000;
@@ -137,8 +137,9 @@ TEST(ExecHardeningTelemetryTest, SpillCompressionTelemetryFormatting) {
   const std::vector<OperatorTelemetry> compressed_stats{compressed_tel};
   const std::string compressed_out =
       FormatExplainTree(*plan, &compressed_stats, 2.5);
-  EXPECT_NE(compressed_out.find("(memory=64kB spill=4kB runs=2 raw=32kB)"),
-            std::string::npos)
+  EXPECT_NE(
+      compressed_out.find("(memory=64kB spill=4kB runs=2 raw=32kB ratio=8.00x)"),
+      std::string::npos)
       << compressed_out;
 
   // 2. When `spilled_uncompressed_bytes <= spilled_bytes` (raw fallback or

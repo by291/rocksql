@@ -111,6 +111,7 @@ class ScopedClearRocksqlEnv {
         log_format_("ROCKSQL_LOG_FORMAT", nullptr),
         log_components_("ROCKSQL_LOG_COMPONENTS", nullptr),
         slow_("ROCKSQL_SLOW_QUERY_MS", nullptr),
+        health_log_interval_("ROCKSQL_HEALTH_LOG_INTERVAL_MS", nullptr),
         workers_("ROCKSQL_WORKER_THREADS", nullptr),
         max_workers_("ROCKSQL_MAX_WORKER_THREADS", nullptr),
         io_threads_("ROCKSQL_IO_THREADS", nullptr),
@@ -134,6 +135,11 @@ class ScopedClearRocksqlEnv {
         spatial_index_memory_limit_("ROCKSQL_SPATIAL_INDEX_MEMORY_LIMIT",
                                     nullptr),
         auto_analyze_interval_("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS", nullptr),
+        partition_maint_interval_("ROCKSQL_PARTITION_MAINTENANCE_INTERVAL_MS",
+                                  nullptr),
+        append_only_maint_interval_(
+            "ROCKSQL_APPEND_ONLY_MAINTENANCE_INTERVAL_MS", nullptr),
+        cagg_refresh_interval_("ROCKSQL_CAGG_REFRESH_INTERVAL_MS", nullptr),
         auto_analyze_threshold_("ROCKSQL_AUTO_ANALYZE_THRESHOLD", nullptr),
         auto_analyze_scale_("ROCKSQL_AUTO_ANALYZE_SCALE_FACTOR", nullptr),
         block_cache_bytes_("ROCKSQL_BLOCK_CACHE_BYTES", nullptr),
@@ -159,6 +165,7 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar log_format_;
   ScopedEnvVar log_components_;
   ScopedEnvVar slow_;
+  ScopedEnvVar health_log_interval_;
   ScopedEnvVar workers_;
   ScopedEnvVar max_workers_;
   ScopedEnvVar io_threads_;
@@ -180,6 +187,9 @@ class ScopedClearRocksqlEnv {
   ScopedEnvVar graph_index_memory_limit_;
   ScopedEnvVar spatial_index_memory_limit_;
   ScopedEnvVar auto_analyze_interval_;
+  ScopedEnvVar partition_maint_interval_;
+  ScopedEnvVar append_only_maint_interval_;
+  ScopedEnvVar cagg_refresh_interval_;
   ScopedEnvVar auto_analyze_threshold_;
   ScopedEnvVar auto_analyze_scale_;
   ScopedEnvVar block_cache_bytes_;
@@ -486,6 +496,126 @@ TEST(CliConfigTest, ParsesSpatialIndexMemoryLimitCliAndEnv) {
     DbConfig cfg;
     const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
     EXPECT_EQ(res.status, CliParseStatus::ERROR);
+  }
+}
+
+TEST(CliConfigTest, RejectsInvalidHealthAndPartitionMaintenanceEnvVars) {
+  ScopedClearRocksqlEnv clear_env;
+  {
+    ScopedEnvVar env("ROCKSQL_HEALTH_LOG_INTERVAL_MS", "bogus");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
+  }
+  {
+    ScopedEnvVar env("ROCKSQL_HEALTH_LOG_INTERVAL_MS", "86400001");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
+  }
+  {
+    ScopedEnvVar env("ROCKSQL_PARTITION_MAINTENANCE_INTERVAL_MS", "99999999");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
+  }
+  {
+    ScopedEnvVar env("ROCKSQL_PARTITION_MAINTENANCE_INTERVAL_MS", "bogus");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
+  }
+}
+
+TEST(CliConfigTest, ParsesAppendOnlyAndCaggRefreshIntervalsCliAndEnv) {
+  ScopedClearRocksqlEnv clear_env;
+  // Valid CLI flags (boundary values and explicit override).
+  {
+    DbConfig cfg;
+    const CliParseResult res = RunCli(
+        {"rocksql-server", "--append-only-maintenance-interval-ms", "2500",
+         "--cagg-refresh-interval-ms", "15000"},
+        &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.append_only_maintenance_interval_ms, 2500u);
+    EXPECT_EQ(cfg.cagg_refresh_interval_ms, 15000);
+  }
+  {
+    DbConfig cfg;
+    const CliParseResult res = RunCli(
+        {"rocksql-server", "--append-only-maintenance-interval-ms", "0",
+         "--cagg-refresh-interval-ms", "0"},
+        &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.append_only_maintenance_interval_ms, 0u);
+    EXPECT_EQ(cfg.cagg_refresh_interval_ms, 0);
+  }
+  {
+    DbConfig cfg;
+    const CliParseResult res = RunCli(
+        {"rocksql-server", "--append-only-maintenance-interval-ms", "3600000",
+         "--cagg-refresh-interval-ms", "3600000"},
+        &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.append_only_maintenance_interval_ms, 3600000u);
+    EXPECT_EQ(cfg.cagg_refresh_interval_ms, kMaxCaggRefreshIntervalMs);
+  }
+  // Valid env vars.
+  {
+    ScopedEnvVar env_ao("ROCKSQL_APPEND_ONLY_MAINTENANCE_INTERVAL_MS", "4000");
+    ScopedEnvVar env_cagg("ROCKSQL_CAGG_REFRESH_INTERVAL_MS", "12000");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
+    EXPECT_EQ(cfg.append_only_maintenance_interval_ms, 4000u);
+    EXPECT_EQ(cfg.cagg_refresh_interval_ms, 12000);
+  }
+  // Out-of-range CLI flags.
+  {
+    DbConfig cfg;
+    EXPECT_EQ(RunCli({"rocksql-server", "--append-only-maintenance-interval-ms",
+                      "3600001"},
+                     &cfg)
+                  .status,
+              CliParseStatus::ERROR);
+    EXPECT_EQ(
+        RunCli({"rocksql-server", "--append-only-maintenance-interval-ms", "-1"},
+               &cfg)
+            .status,
+        CliParseStatus::ERROR);
+    EXPECT_EQ(
+        RunCli({"rocksql-server", "--cagg-refresh-interval-ms", "3600001"}, &cfg)
+            .status,
+        CliParseStatus::ERROR);
+    EXPECT_EQ(
+        RunCli({"rocksql-server", "--cagg-refresh-interval-ms", "-1"}, &cfg)
+            .status,
+        CliParseStatus::ERROR);
+  }
+  // Invalid / out-of-range env vars.
+  {
+    ScopedEnvVar env("ROCKSQL_APPEND_ONLY_MAINTENANCE_INTERVAL_MS", "3600001");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
+  }
+  {
+    ScopedEnvVar env("ROCKSQL_APPEND_ONLY_MAINTENANCE_INTERVAL_MS", "bogus");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
+  }
+  {
+    ScopedEnvVar env("ROCKSQL_CAGG_REFRESH_INTERVAL_MS", "3600001");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
+  }
+  {
+    ScopedEnvVar env("ROCKSQL_CAGG_REFRESH_INTERVAL_MS", "-1");
+    DbConfig cfg;
+    const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
+    EXPECT_EQ(res.status, CliParseStatus::ERROR) << res.message;
   }
 }
 

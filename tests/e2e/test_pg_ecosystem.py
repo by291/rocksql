@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import datetime as dt
 from decimal import Decimal
+from pathlib import Path
 
 import psycopg
 import pytest
@@ -1748,7 +1749,6 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
     import sys
     import xml.etree.ElementTree as ET
     import zipfile
-    from pathlib import Path
 
     with server.connect(autocommit=True) as conn:
         conn.execute("DROP TABLE IF EXISTS e2e_copy_items")

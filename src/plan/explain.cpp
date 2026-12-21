@@ -2104,10 +2104,10 @@ void AppendPlanLines(
           const double ratio =
               static_cast<double>(tel->spilled_uncompressed_bytes) /
               static_cast<double>(tel->spilled_bytes);
-          // Preserve exact `(memory=... spill=... runs=... raw=...)` token for
-          // backward compatibility and emit ` (ratio=X.Xx)` immediately after.
+          // Emit memory, spill, run count, raw size, and compression ratio
+          // inside a single parenthesized block.
           fmt::format_to(
-              out, " (memory={} spill={} runs={} raw={}) (ratio={:.2f}x)",
+              out, " (memory={} spill={} runs={} raw={} ratio={:.2f}x)",
               FormatTelemetryBytes(tel->peak_memory_bytes),
               FormatTelemetryBytes(tel->spilled_bytes), tel->spill_runs,
               FormatTelemetryBytes(tel->spilled_uncompressed_bytes), ratio);

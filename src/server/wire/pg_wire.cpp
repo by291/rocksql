@@ -153,14 +153,10 @@ void AppendStartupOkToBuffer(PacketBuffer* buf, uint32_t backend_pid,
   }
 
   // 3. BackendKeyData ('K'): [type='K'][len=12][int32 pid][int32 secret_key]
-  // Preserve the deterministic fallback when legacy callers omit `secret_key`
-  // (`0`), while `PgServer` supplies a non-zero per-connection random key.
-  const uint32_t effective_secret =
-      (secret_key != 0) ? secret_key : (backend_pid ^ 0x524f434bU);  // "ROCK"
   {
     const size_t f = buf->BeginFrame('K');
     buf->AppendUInt32(backend_pid);
-    buf->AppendUInt32(effective_secret);
+    buf->AppendUInt32(secret_key);
     buf->FinishFrame(f);
   }
 
