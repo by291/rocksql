@@ -15,8 +15,6 @@
 #include <string>
 #include <vector>
 
-#include <rocksdb/write_batch.h>
-
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"

@@ -74,7 +74,7 @@ set_source_files_properties("${CATALOG_PROTO_PB_CC}" PROPERTIES
 
 # Generate Protobuf binary columnar bindings into build-tree directory so
 # `protobuf::libprotobuf` and `columnar.pb.h` remain strictly `PRIVATE` to
-# `rocksql_execution` (`pax_encoder.cpp` and `columnar_manifest.cpp`).
+# `rocksql_sidecars` (`pax_encoder.cpp` and `columnar_manifest.cpp`).
 set(COLUMNAR_PROTO_FILE "${CMAKE_CURRENT_SOURCE_DIR}/src/columnar/proto/columnar.proto")
 set(COLUMNAR_PROTO_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
 file(MAKE_DIRECTORY "${COLUMNAR_PROTO_GEN_DIR}/columnar/proto")
@@ -106,26 +106,30 @@ add_custom_target(rocksql_protos DEPENDS
 )
 
 # =============================================================================
-# Coarse 6-Library Acyclic Static Build DAG (0 SCCs)
+# Coarse 7-Library Acyclic Static Build DAG (0 SCCs)
 # =============================================================================
-# Fine-grained 18-module `#include` and third-party isolation boundaries are
+# Fine-grained 23-module `#include` and third-party isolation boundaries are
 # enforced by `scripts/check_layer_deps.py`; CMake static libraries align with
 # real link, test, and third-party isolation boundaries:
 #
-#   rocksql_common        (src/common/{base,types,obs,vector}/ + src/text/ +
-#                          src/notify/ + src/runtime/;
-#                          PUBLIC: fmt, xxHash, unordered_dense;
-#                          PRIVATE: spdlog, simdjson, re2, geos, lz4, zstd)
-#     └── rocksql_storage (src/storage/ + src/txn/ + src/catalog/;
-#                          PRIVATE: RocksDB, protobuf)
-#           └── rocksql_core (src/function/ + src/plan/)
-#                 ├── rocksql_execution (src/columnar/ + src/vector_index/ +
-#                 │                      src/text_index/ + src/execution/;
-#                 │                      PRIVATE: protobuf, lz4, zstd)
+#   rocksql_common          (src/common/{base,types,obs,vector}/ + src/text/ +
+#                            src/notify/ + src/runtime/;
+#                            PUBLIC: fmt, xxHash, unordered_dense;
+#                            PRIVATE: spdlog, simdjson, re2, geos, lz4, zstd)
+#     └── rocksql_storage   (src/storage/ + src/txn/ + src/catalog/;
+#                            PRIVATE: RocksDB, protobuf, lz4, zstd)
+#           ├── rocksql_sidecars  (src/columnar/ + src/vector_index/ +
+#           │                      src/text_index/ + src/graph_index/ +
+#           │                      src/spatial_index/;
+#           │                      PRIVATE: protobuf, lz4, zstd)
+#           └── rocksql_core      (src/function/ + src/plan/)
+#                 ├── rocksql_execution (src/execution/;
+#                 │                      PUBLIC: rocksql_core, rocksql_sidecars)
 #                 └── rocksql_frontend  (src/parser/ + src/binder/ + src/optimizer/;
 #                                        PRIVATE: libpg-query)
 #                       └── rocksql_server (src/ddl/ + src/server/;
-#                                           PRIVATE: CLI11, asio)
+#                                           PUBLIC: rocksql_frontend, rocksql_execution;
+#                                           PRIVATE: CLI11, asio, libzip, expat, ZLIB)
 
 # 1. `rocksql_common`: Shared engine foundation — zero-root `src/common/`
 #    (`base/`, `types/`, `obs/`, `vector/`), standalone `src/text/` and
@@ -347,11 +351,11 @@ target_link_libraries(rocksql_core
     rocksql_storage
 )
 
-# 4. `rocksql_execution`: Native PAX columnar replica engine (`src/columnar/`)
-#    and vectorized physical execution engine, pipelines, unified scans, FK
-#    enforcer, and stats analyzer (`src/execution/`). Zero `parser/`,
-#    `binder/`, or `optimizer/` dependencies.
-add_library(rocksql_execution STATIC
+# 4. `rocksql_sidecars`: Native PAX columnar replica engine (`src/columnar/`)
+#    and auxiliary index sidecars (`src/vector_index/`, `src/text_index/`,
+#    `src/graph_index/`, `src/spatial_index/`). Zero `function/`, `plan/`,
+#    `parser/`, `binder/`, `optimizer/`, or `execution/` dependencies.
+add_library(rocksql_sidecars STATIC
   # columnar
   "${COLUMNAR_PROTO_PB_CC}"
   src/columnar/columnar_manager.cpp
@@ -398,6 +402,30 @@ add_library(rocksql_execution STATIC
   src/spatial_index/spatial_index.cpp
   src/spatial_index/spatial_index_manager.cpp
   src/spatial_index/spatial_segment.cpp
+)
+target_include_directories(rocksql_sidecars
+  SYSTEM PRIVATE "${COLUMNAR_PROTO_GEN_DIR}"
+)
+# Keep `columnar.pb.cc` and columnar protobuf codecs ABI-compatible with
+# prebuilt vcpkg `libprotobuf.a` under `-fsanitize=address`.
+target_compile_definitions(rocksql_sidecars
+  PRIVATE
+    PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
+)
+target_compile_options(rocksql_sidecars PRIVATE -Wall -Wextra -Wpedantic)
+target_link_libraries(rocksql_sidecars
+  PUBLIC
+    rocksql_storage
+  PRIVATE
+    protobuf::libprotobuf
+    lz4::lz4
+    zstd::libzstd
+)
+
+# 5. `rocksql_execution`: Vectorized physical execution engine, pipelines,
+#    unified scans, FK enforcer, and stats analyzer (`src/execution/`). Zero
+#    `parser/`, `binder/`, or `optimizer/` dependencies.
+add_library(rocksql_execution STATIC
   # execution
   src/execution/graph_query_adapter.cpp
   src/execution/expression_executor.cpp
@@ -486,26 +514,14 @@ add_library(rocksql_execution STATIC
   src/execution/stats/partition_stats_aggregator.cpp
   src/execution/stats/stats_analyzer.cpp
 )
-target_include_directories(rocksql_execution
-  SYSTEM PRIVATE "${COLUMNAR_PROTO_GEN_DIR}"
-)
-# Keep `columnar.pb.cc` and columnar protobuf codecs ABI-compatible with
-# prebuilt vcpkg `libprotobuf.a` under `-fsanitize=address`.
-target_compile_definitions(rocksql_execution
-  PRIVATE
-    PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT
-)
 target_compile_options(rocksql_execution PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_execution
   PUBLIC
     rocksql_core
-  PRIVATE
-    protobuf::libprotobuf
-    lz4::lz4
-    zstd::libzstd
+    rocksql_sidecars
 )
 
-# 5. `rocksql_frontend`: SQL parser (`libpg-query`), binder, logical planner,
+# 6. `rocksql_frontend`: SQL parser (`libpg-query`), binder, logical planner,
 #    RBO/CBO rewrites, selectivity/cost models, and physical lowering (`src/parser/`,
 #    `src/binder/`, `src/optimizer/`). Zero `execution/` dependencies.
 add_library(rocksql_frontend STATIC
@@ -604,7 +620,7 @@ target_link_libraries(rocksql_frontend
     unofficial::libpg-query::libpg-query
 )
 
-# 6. `rocksql_server`: Transactional DDL/ALTER engine (`src/ddl/`), embedded
+# 7. `rocksql_server`: Transactional DDL/ALTER engine (`src/ddl/`), embedded
 #    `Database`/`Session`, plan cache, MDL, GUC, resource scheduling, CLI
 #    config, and PostgreSQL v3 wire server (`src/server/`).
 add_library(rocksql_server STATIC
@@ -673,8 +689,9 @@ if(BUILD_TESTING)
   #                        (`rocksql_storage_txn_tests`, `rocksql_execution_tests`,
   #                        `rocksql_frontend_opt_tests`, `rocksql_server_wire_tests`,
   #                        `rocksql_engine_unit_tests`) — sandbox-safe (no TCP bind).
-  # Tier 1b (integration): `rocksql_integration_tests` (65 sources) — sandbox-safe
-  #                        embedded Database/Session end-to-end tests.
+  # Tier 1b (integration): `rocksql_integration_tests` (109 test files + shared
+  #                        `test_env_init.cpp`) — sandbox-safe embedded
+  #                        Database/Session end-to-end tests.
   # Tier 2  (slt):         `sqllogictest_suite` — zero-recompile `.test` runner
   #                        auto-discovering `tests/sqllogictest/suites/*.test`.
   # Tier 3  (e2e):         `e2e_pytest` — live TCP `rocksql-server` tests via
@@ -751,7 +768,7 @@ if(BUILD_TESTING)
   #            (links strictly `rocksql_execution` — zero binder/optimizer/server)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_execution_tests
-    tests/unit/execution_test_env_init.cpp
+    tests/unit/test_env_init.cpp
     tests/unit/compact_agg_join_test.cpp
     tests/unit/composite_type_codec_test.cpp
     tests/unit/geometry_type_test.cpp
@@ -833,9 +850,6 @@ if(BUILD_TESTING)
       rocksql_frontend
       rocksql_execution
       GTest::gtest_main
-  )
-  target_include_directories(rocksql_frontend_opt_tests SYSTEM PRIVATE
-    $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
   target_compile_options(rocksql_frontend_opt_tests PRIVATE -Wall -Wextra -Wpedantic)
 
@@ -1241,7 +1255,7 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   )
   target_link_libraries(rocksql_bench_pax_ts_codecs
     PRIVATE
-      rocksql_execution
+      rocksql_sidecars
       benchmark::benchmark_main
   )
   target_compile_options(rocksql_bench_pax_ts_codecs PRIVATE -Wall -Wextra -Wpedantic)
@@ -1326,6 +1340,7 @@ if(ROCKSQL_CLANG_FORMAT)
     "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/*.hpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/benchmarks/*.cpp"
   )
+  list(FILTER ROCKSQL_FORMAT_SOURCES EXCLUDE REGEX ".*/jieba_dict_data\\.cpp$")
   add_custom_target(format
     COMMAND "${ROCKSQL_CLANG_FORMAT}" -i ${ROCKSQL_FORMAT_SOURCES}
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
