@@ -547,23 +547,12 @@ std::string FormatExpr(const Expr& expr) {
 
     case ExprKind::COLUMN_REF: {
       const auto& e = static_cast<const ColumnRefExpr&>(expr);
-      if (!e.parts.empty()) {
-        std::string out;
-        for (size_t i = 0; i < e.parts.size(); ++i) {
-          if (i > 0)
-            out.push_back('.');
-          out += FormatSqlIdentifier(e.parts[i]);
-        }
-        return out;
-      }
       std::string out;
-      if (!e.schema_name.empty()) {
-        out += FormatSqlIdentifier(e.schema_name) + ".";
+      for (size_t i = 0; i < e.parts.size(); ++i) {
+        if (i > 0)
+          out.push_back('.');
+        out += FormatSqlIdentifier(e.parts[i]);
       }
-      if (!e.table_name.empty()) {
-        out += FormatSqlIdentifier(e.table_name) + ".";
-      }
-      out += FormatSqlIdentifier(e.column_name);
       return out;
     }
 

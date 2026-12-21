@@ -684,10 +684,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
 
 Result<std::unique_ptr<BoundStatement>> BindDropTable(
     const ast::DropTableStmt& stmt, const CatalogView& catalog) {
-  std::vector<ast::TableRef> refs = stmt.targets;
-  if (refs.empty() && !stmt.table_name.empty()) {
-    refs.push_back(ast::TableRef{stmt.schema_name, stmt.table_name, {}});
-  }
+  const std::vector<ast::TableRef>& refs = stmt.targets;
   if (refs.empty()) {
     return Status::Error(SqlState::SYNTAX_ERROR, "table name cannot be empty");
   }

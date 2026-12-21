@@ -1381,9 +1381,6 @@ Result<std::unique_ptr<ast::Statement>> ParseDropStmt(
       });
     }
 
-    // Mirror the first target into legacy single-table fields for callers.
-    out->schema_name = out->targets[0].schema_name;
-    out->table_name = out->targets[0].table_name;
     return out;
   }
 
@@ -2249,9 +2246,8 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
       // key so `(col)` and `col` produce identical plain B-Tree metadata.
       if (key_expr != nullptr && key_expr->kind == ast::ExprKind::COLUMN_REF) {
         const auto& cref = static_cast<const ast::ColumnRefExpr&>(*key_expr);
-        if (cref.schema_name.empty() && cref.table_name.empty() &&
-            !cref.column_name.empty()) {
-          col_name = cref.column_name;
+        if (cref.is_unqualified() && !cref.column_name().empty()) {
+          col_name = std::string(cref.column_name());
           key_expr.reset();
         }
       }

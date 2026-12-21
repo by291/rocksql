@@ -663,12 +663,8 @@ class MdlCollector {
           }
         };
 
-        if (!s.targets.empty()) {
-          for (const ast::TableRef& ref : s.targets) {
-            add_drop_target(ref.schema_name, ref.table_name);
-          }
-        } else {
-          add_drop_target(s.schema_name, s.table_name);
+        for (const ast::TableRef& ref : s.targets) {
+          add_drop_target(ref.schema_name, ref.table_name);
         }
         return;
       }

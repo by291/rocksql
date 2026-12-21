@@ -171,9 +171,8 @@ Result<ast::OnConflictClause> ParseOnConflictClause(
             target.expr->kind == ast::ExprKind::COLUMN_REF) {
           const auto& cref =
               static_cast<const ast::ColumnRefExpr&>(*target.expr);
-          if (cref.schema_name.empty() && cref.table_name.empty() &&
-              !cref.column_name.empty()) {
-            target.col_name = cref.column_name;
+          if (cref.is_unqualified() && !cref.column_name().empty()) {
+            target.col_name = std::string(cref.column_name());
             target.expr.reset();
           }
         }

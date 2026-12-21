@@ -63,6 +63,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -238,45 +239,78 @@ struct TypeRef {
 };
 
 // Column identifier with up to 4 dotted parts (`col`, `t.col`, `col.field`,
-// `s.t.col`, `t.col.field`, `s.t.col.field`). For 1..3 parts, `schema_name`,
-// `table_name`, and `column_name` mirror `parts` for legacy callers.
+// `s.t.col`, `t.col.field`, `s.t.col.field`). `parts` is the single source of
+// truth; the read-only accessors below derive qualified components with
+// bounds-safe checks for empty and 1..4+-part references without duplicate
+// mirror fields.
 struct ColumnRefExpr : Expr {
-  std::string schema_name;
-  std::string table_name;
-  std::string column_name;
   std::vector<std::string> parts;
 
   explicit ColumnRefExpr(std::string col, std::string tbl = {},
                          std::string sch = {})
-      : Expr(ExprKind::COLUMN_REF),
-        schema_name(std::move(sch)),
-        table_name(std::move(tbl)),
-        column_name(std::move(col)) {
-    if (!schema_name.empty()) {
-      parts.push_back(schema_name);
+      : Expr(ExprKind::COLUMN_REF) {
+    if (!sch.empty()) {
+      parts.push_back(std::move(sch));
     }
-    if (!table_name.empty()) {
-      parts.push_back(table_name);
+    if (!tbl.empty()) {
+      parts.push_back(std::move(tbl));
     }
-    parts.push_back(column_name);
+    parts.push_back(std::move(col));
   }
 
   explicit ColumnRefExpr(std::vector<std::string> all_parts)
-      : Expr(ExprKind::COLUMN_REF), parts(std::move(all_parts)) {
-    if (parts.size() == 1) {
-      column_name = parts[0];
-    } else if (parts.size() == 2) {
-      table_name = parts[0];
-      column_name = parts[1];
-    } else if (parts.size() == 3) {
-      schema_name = parts[0];
-      table_name = parts[1];
-      column_name = parts[2];
-    } else if (parts.size() >= 4) {
-      schema_name = parts[0];
-      table_name = parts[1];
-      column_name = parts[2];
+      : Expr(ExprKind::COLUMN_REF), parts(std::move(all_parts)) {}
+
+  // Returns true iff this reference has exactly one segment (`col`).
+  // Returns false for empty refs (defensive) and multi-part refs
+  // (`parts.size() >= 2`).
+  [[nodiscard]] bool is_unqualified() const noexcept {
+    return parts.size() == 1;
+  }
+
+  // Returns the schema segment from `parts`.
+  // Mapping by `parts.size()`:
+  //   - 0, 1, 2: ""
+  //   - 3:       parts[0]  (`schema.table.col`)
+  //   - >= 4:    parts[0]  (`schema.table.col.field[...]`, chain at parts[3..])
+  [[nodiscard]] std::string_view schema_name() const noexcept {
+    return parts.size() >= 3 ? std::string_view{parts[0]} : std::string_view{};
+  }
+
+  // Returns the table segment from `parts`.
+  // Mapping by `parts.size()`:
+  //   - 0, 1: ""
+  //   - 2:    parts[0]  (`table.col`)
+  //   - 3:    parts[1]  (`schema.table.col`)
+  //   - >= 4: parts[1]  (`schema.table.col.field[...]`, chain at parts[3..])
+  [[nodiscard]] std::string_view table_name() const noexcept {
+    if (parts.size() == 2) {
+      return parts[0];
     }
+    if (parts.size() >= 3) {
+      return parts[1];
+    }
+    return {};
+  }
+
+  // Returns the column segment from `parts`.
+  // Mapping by `parts.size()`:
+  //   - 0:    ""
+  //   - 1:    parts[0]  (`col`)
+  //   - 2:    parts[1]  (`table.col`)
+  //   - 3:    parts[2]  (`schema.table.col`)
+  //   - >= 4: parts[2]  (`schema.table.col.field[...]`, chain at parts[3..])
+  [[nodiscard]] std::string_view column_name() const noexcept {
+    if (parts.size() == 1) {
+      return parts[0];
+    }
+    if (parts.size() == 2) {
+      return parts[1];
+    }
+    if (parts.size() >= 3) {
+      return parts[2];
+    }
+    return {};
   }
 };
 
@@ -905,10 +939,7 @@ struct DropTypeStmt : Statement {
 };
 
 // `DROP TABLE [IF EXISTS] [schema.]t1 [, t2 ...] [RESTRICT | CASCADE]`.
-// `schema_name` and `table_name` mirror `targets[0]` for single-table callers.
 struct DropTableStmt : Statement {
-  std::string schema_name;
-  std::string table_name;
   std::vector<TableRef> targets;
   bool if_exists = false;
   bool cascade = false;

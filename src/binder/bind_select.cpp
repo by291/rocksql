@@ -712,9 +712,9 @@ Result<std::unique_ptr<BoundExpr>> BindSingleGroupByExpr(
       gb_res.status().sql_state() == SqlState::UNDEFINED_COLUMN &&
       gb_ast.kind == ast::ExprKind::COLUMN_REF) {
     const auto& cr = static_cast<const ast::ColumnRefExpr&>(gb_ast);
-    if (cr.schema_name.empty() && cr.table_name.empty()) {
-      auto alias_res = FindUniqueSelectAliasExpr(bound.select_list,
-                                                 cr.column_name, "GROUP BY");
+    if (cr.is_unqualified()) {
+      auto alias_res = FindUniqueSelectAliasExpr(
+          bound.select_list, std::string(cr.column_name()), "GROUP BY");
       if (!alias_res.ok()) {
         return alias_res.status();
       }
@@ -1466,9 +1466,10 @@ Status BindOrderByClause(const std::vector<ast::OrderByItem>& order_by,
 
     if (ob.expr->kind == ast::ExprKind::COLUMN_REF) {
       const auto& cr = static_cast<const ast::ColumnRefExpr&>(*ob.expr);
-      if (cr.schema_name.empty() && cr.table_name.empty()) {
-        auto alias_res = FindUniqueSelectAliasExpr(bound->select_list,
-                                                   cr.column_name, "ORDER BY");
+      if (cr.is_unqualified()) {
+        const std::string col_name(cr.column_name());
+        auto alias_res =
+            FindUniqueSelectAliasExpr(bound->select_list, col_name, "ORDER BY");
         if (alias_res.ok()) {
           if (alias_res.value() != nullptr) {
             bound->order_by.push_back(BoundOrderByItem{
@@ -1484,7 +1485,7 @@ Status BindOrderByClause(const std::vector<ast::OrderByItem>& order_by,
           // allow unambiguous `FROM`-scope column resolution to disambiguate.
           bool any_explicit_alias = false;
           for (size_t i = 0; i < bound->select_list.size(); ++i) {
-            if (bound->select_list[i].name == cr.column_name &&
+            if (bound->select_list[i].name == col_name &&
                 select_has_explicit_alias[i]) {
               any_explicit_alias = true;
               break;
@@ -1609,22 +1610,22 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
 
     if (ob.expr->kind == ast::ExprKind::COLUMN_REF) {
       const auto& cr = static_cast<const ast::ColumnRefExpr&>(*ob.expr);
-      if (cr.schema_name.empty() && cr.table_name.empty()) {
+      if (cr.is_unqualified()) {
+        const std::string col_name(cr.column_name());
         std::optional<uint32_t> matched;
         for (uint32_t i = 0; i < bound->select_list.size(); ++i) {
-          if (bound->select_list[i].name == cr.column_name) {
+          if (bound->select_list[i].name == col_name) {
             if (matched.has_value()) {
-              return Status::Error(
-                  SqlState::AMBIGUOUS_COLUMN,
-                  "ORDER BY \"" + cr.column_name + "\" is ambiguous");
+              return Status::Error(SqlState::AMBIGUOUS_COLUMN,
+                                   "ORDER BY \"" + col_name +
+                                       "\" is ambiguous");
             }
             matched = i;
           }
         }
         if (!matched.has_value()) {
-          return Status::Error(
-              SqlState::UNDEFINED_COLUMN,
-              "column \"" + cr.column_name + "\" does not exist");
+          return Status::Error(SqlState::UNDEFINED_COLUMN,
+                               "column \"" + col_name + "\" does not exist");
         }
         const auto& col = bound->select_list[*matched];
         bound->order_by.push_back(BoundOrderByItem{
@@ -1874,7 +1875,8 @@ std::string InferOutputColumnName(const ast::TargetEntry& target) {
     cur = static_cast<const ast::TypeCastExpr*>(cur)->arg.get();
   }
   if (cur != nullptr && cur->kind == ast::ExprKind::COLUMN_REF) {
-    return static_cast<const ast::ColumnRefExpr*>(cur)->column_name;
+    return std::string(
+        static_cast<const ast::ColumnRefExpr*>(cur)->column_name());
   }
   if (cur != nullptr && cur->kind == ast::ExprKind::CASE) {
     return "case";

@@ -2133,11 +2133,7 @@ std::unique_ptr<ast::Expr> CloneExpr(const ast::Expr& expr) {
     }
     case ast::ExprKind::COLUMN_REF: {
       const auto& e = static_cast<const ast::ColumnRefExpr&>(expr);
-      if (!e.parts.empty()) {
-        return std::make_unique<ast::ColumnRefExpr>(e.parts);
-      }
-      return std::make_unique<ast::ColumnRefExpr>(e.column_name, e.table_name,
-                                                  e.schema_name);
+      return std::make_unique<ast::ColumnRefExpr>(e.parts);
     }
     case ast::ExprKind::UNARY_OP: {
       const auto& e = static_cast<const ast::UnaryOpExpr&>(expr);

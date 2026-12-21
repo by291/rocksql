@@ -186,13 +186,15 @@ TEST(ParserTest, CreateAndDropTableVariantsAndTypeAliases) {
   EXPECT_EQ(create->table_pk_cols, (std::vector<std::string>{"a", "b"}));
 
   auto* drop1 = static_cast<ast::DropTableStmt*>(r.value()[1].get());
-  EXPECT_EQ(drop1->schema_name, "analytics");
-  EXPECT_EQ(drop1->table_name, "events");
+  ASSERT_EQ(drop1->targets.size(), 1u);
+  EXPECT_EQ(drop1->targets[0].schema_name, "analytics");
+  EXPECT_EQ(drop1->targets[0].table_name, "events");
   EXPECT_TRUE(drop1->if_exists);
 
   auto* drop2 = static_cast<ast::DropTableStmt*>(r.value()[2].get());
-  EXPECT_TRUE(drop2->schema_name.empty());
-  EXPECT_EQ(drop2->table_name, "simple_tbl");
+  ASSERT_EQ(drop2->targets.size(), 1u);
+  EXPECT_TRUE(drop2->targets[0].schema_name.empty());
+  EXPECT_EQ(drop2->targets[0].table_name, "simple_tbl");
   EXPECT_FALSE(drop2->if_exists);
 }
 
@@ -232,8 +234,10 @@ TEST(ParserTest, InsertAndSelectExpressionsAndOperators) {
   // u.id
   ASSERT_EQ(sel->targets[2].expr->kind, ast::ExprKind::COLUMN_REF);
   auto* cref = static_cast<ast::ColumnRefExpr*>(sel->targets[2].expr.get());
-  EXPECT_EQ(cref->table_name, "u");
-  EXPECT_EQ(cref->column_name, "id");
+  EXPECT_FALSE(cref->is_unqualified());
+  EXPECT_EQ(cref->schema_name(), "");
+  EXPECT_EQ(cref->table_name(), "u");
+  EXPECT_EQ(cref->column_name(), "id");
 
   // -u.id and +u.id
   ASSERT_EQ(sel->targets[3].expr->kind, ast::ExprKind::UNARY_OP);
@@ -313,9 +317,10 @@ TEST(ParserTest, ExhaustiveOperatorsQualifiedRefsTypeCastsAndErrorCases) {
   // 3-part ColumnRef: s.t.col
   ASSERT_EQ(sel->targets[0].expr->kind, ast::ExprKind::COLUMN_REF);
   auto* cref3 = static_cast<ast::ColumnRefExpr*>(sel->targets[0].expr.get());
-  EXPECT_EQ(cref3->schema_name, "s");
-  EXPECT_EQ(cref3->table_name, "t");
-  EXPECT_EQ(cref3->column_name, "col");
+  EXPECT_FALSE(cref3->is_unqualified());
+  EXPECT_EQ(cref3->schema_name(), "s");
+  EXPECT_EQ(cref3->table_name(), "t");
+  EXPECT_EQ(cref3->column_name(), "col");
 
   // 3-part Star: s.t.*
   ASSERT_EQ(sel->targets[1].expr->kind, ast::ExprKind::STAR);
@@ -1001,4 +1006,80 @@ TEST(ParserTest, OverlapAndDistanceOperatorParsing) {
   EXPECT_EQ(rt_gen.value()->kind, ast::ExprKind::BINARY_OP);
   EXPECT_EQ(ast::FormatExpr(*rt_gen.value()),
             ct.columns[2].generated_expr_sql);
+}
+
+TEST(ParserTest, ColumnRefExprPartsAccessorsAndEmptySafety) {
+  // Empty `parts` must never read out of bounds and must not appear unqualified.
+  ast::ColumnRefExpr empty_ref(std::vector<std::string>{});
+  EXPECT_TRUE(empty_ref.parts.empty());
+  EXPECT_FALSE(empty_ref.is_unqualified());
+  EXPECT_EQ(empty_ref.schema_name(), "");
+  EXPECT_EQ(empty_ref.table_name(), "");
+  EXPECT_EQ(empty_ref.column_name(), "");
+  EXPECT_EQ(ast::FormatExpr(empty_ref), "");
+
+  // 1-part: `col`
+  auto p1 = Parser::ParseExpr("col");
+  ASSERT_TRUE(p1.ok()) << p1.status().message();
+  ASSERT_EQ(p1.value()->kind, ast::ExprKind::COLUMN_REF);
+  const auto& c1 = static_cast<const ast::ColumnRefExpr&>(*p1.value());
+  EXPECT_EQ(c1.parts, (std::vector<std::string>{"col"}));
+  EXPECT_TRUE(c1.is_unqualified());
+  EXPECT_EQ(c1.schema_name(), "");
+  EXPECT_EQ(c1.table_name(), "");
+  EXPECT_EQ(c1.column_name(), "col");
+  EXPECT_EQ(ast::FormatExpr(c1), "col");
+
+  // 2-part: `tbl.col`
+  auto p2 = Parser::ParseExpr("tbl.col");
+  ASSERT_TRUE(p2.ok()) << p2.status().message();
+  ASSERT_EQ(p2.value()->kind, ast::ExprKind::COLUMN_REF);
+  const auto& c2 = static_cast<const ast::ColumnRefExpr&>(*p2.value());
+  EXPECT_EQ(c2.parts, (std::vector<std::string>{"tbl", "col"}));
+  EXPECT_FALSE(c2.is_unqualified());
+  EXPECT_EQ(c2.schema_name(), "");
+  EXPECT_EQ(c2.table_name(), "tbl");
+  EXPECT_EQ(c2.column_name(), "col");
+  EXPECT_EQ(ast::FormatExpr(c2), "tbl.col");
+
+  // 3-part: `sch.tbl.col`
+  auto p3 = Parser::ParseExpr("sch.tbl.col");
+  ASSERT_TRUE(p3.ok()) << p3.status().message();
+  ASSERT_EQ(p3.value()->kind, ast::ExprKind::COLUMN_REF);
+  const auto& c3 = static_cast<const ast::ColumnRefExpr&>(*p3.value());
+  EXPECT_EQ(c3.parts, (std::vector<std::string>{"sch", "tbl", "col"}));
+  EXPECT_FALSE(c3.is_unqualified());
+  EXPECT_EQ(c3.schema_name(), "sch");
+  EXPECT_EQ(c3.table_name(), "tbl");
+  EXPECT_EQ(c3.column_name(), "col");
+  EXPECT_EQ(ast::FormatExpr(c3), "sch.tbl.col");
+
+  // 4-part: `sch.tbl.col.field` (field chain starts at `parts[3]`)
+  auto p4 = Parser::ParseExpr("sch.tbl.col.field");
+  ASSERT_TRUE(p4.ok()) << p4.status().message();
+  ASSERT_EQ(p4.value()->kind, ast::ExprKind::COLUMN_REF);
+  const auto& c4 = static_cast<const ast::ColumnRefExpr&>(*p4.value());
+  EXPECT_EQ(c4.parts, (std::vector<std::string>{"sch", "tbl", "col", "field"}));
+  EXPECT_FALSE(c4.is_unqualified());
+  EXPECT_EQ(c4.schema_name(), "sch");
+  EXPECT_EQ(c4.table_name(), "tbl");
+  EXPECT_EQ(c4.column_name(), "col");
+  EXPECT_EQ(ast::FormatExpr(c4), "sch.tbl.col.field");
+
+  // 5-part constructed ref: accessors stay bounded to `parts[0..2]`.
+  ast::ColumnRefExpr c5(
+      std::vector<std::string>{"sch", "tbl", "col", "f1", "f2"});
+  EXPECT_FALSE(c5.is_unqualified());
+  EXPECT_EQ(c5.schema_name(), "sch");
+  EXPECT_EQ(c5.table_name(), "tbl");
+  EXPECT_EQ(c5.column_name(), "col");
+  EXPECT_EQ(ast::FormatExpr(c5), "sch.tbl.col.f1.f2");
+
+  // Convenience constructor builds `parts` in `(schema, table, column)` order.
+  ast::ColumnRefExpr ctor_ref("col", "tbl", "sch");
+  EXPECT_EQ(ctor_ref.parts, (std::vector<std::string>{"sch", "tbl", "col"}));
+  EXPECT_FALSE(ctor_ref.is_unqualified());
+  EXPECT_EQ(ctor_ref.schema_name(), "sch");
+  EXPECT_EQ(ctor_ref.table_name(), "tbl");
+  EXPECT_EQ(ctor_ref.column_name(), "col");
 }

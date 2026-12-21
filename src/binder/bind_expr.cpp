@@ -918,13 +918,10 @@ Result<std::unique_ptr<BoundExpr>> ResolveTableQualifiedColumn(
 
 Result<std::unique_ptr<BoundExpr>> ResolveColumnRef(
     const ast::ColumnRefExpr& col_ref, const BindContext& ctx) {
-  std::vector<std::string> parts = col_ref.parts;
+  const std::vector<std::string>& parts = col_ref.parts;
   if (parts.empty()) {
-    if (!col_ref.schema_name.empty())
-      parts.push_back(col_ref.schema_name);
-    if (!col_ref.table_name.empty())
-      parts.push_back(col_ref.table_name);
-    parts.push_back(col_ref.column_name);
+    return Status::Error(SqlState::UNDEFINED_COLUMN,
+                         "column \"\" does not exist");
   }
 
   if (parts.size() == 1) {

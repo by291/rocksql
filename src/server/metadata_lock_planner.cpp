@@ -653,10 +653,7 @@ Status MetadataLockPlanner::AcquireDropIndexMdl(
 Status MetadataLockPlanner::AcquireDropTableMdl(
     uint64_t owner_id, const ast::DropTableStmt& stmt,
     const MdlExecContext& ctx, uint64_t* out_verified_ddl_epoch) const {
-  std::vector<ast::TableRef> refs = stmt.targets;
-  if (refs.empty() && !stmt.table_name.empty()) {
-    refs.push_back(ast::TableRef{stmt.schema_name, stmt.table_name, {}});
-  }
+  const std::vector<ast::TableRef>& refs = stmt.targets;
   if (refs.empty()) {
     if (out_verified_ddl_epoch != nullptr) {
       const CatalogView cat_view =
