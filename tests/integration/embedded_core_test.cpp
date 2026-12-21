@@ -16,7 +16,8 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
-#include "execution/operator.hpp"
+#include "execution/operator_base.hpp"
+#include "execution/operators/scan_operators.hpp"
 #include "execution/pipeline.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"

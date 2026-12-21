@@ -11,8 +11,7 @@
 //
 // Concrete operator construction lives in four domain-specific TUs
 // (`pipeline_builder_{scans,joins,analytics,setops_dml}.cpp`); this file
-// intentionally includes zero `execution/operator.hpp` or concrete operator
-// headers.
+// intentionally includes zero concrete `execution/operators/*` headers.
 // =============================================================================
 
 #include "execution/pipeline.hpp"

@@ -1113,14 +1113,17 @@ TEST(NativeParallelExecTest,
   {
     auto ustate = std::make_shared<UnionState>();
     ustate->output_types = two_int4;
+    ustate->InitBranches(2);
 
     Pipeline u1(std::make_unique<PairSource>(input_pairs), {},
-                std::make_unique<UnionSink>(ustate, /*mark_finalized=*/false));
+                std::make_unique<UnionSink>(ustate, /*branch_idx=*/0,
+                                            /*total_branches=*/2));
     u1.SetExecContext(&ctx);
     ASSERT_TRUE(u1.Execute().ok());
 
     Pipeline u2(std::make_unique<PairSource>(input_pairs), {},
-                std::make_unique<UnionSink>(ustate, /*mark_finalized=*/true));
+                std::make_unique<UnionSink>(ustate, /*branch_idx=*/1,
+                                            /*total_branches=*/2));
     u2.SetExecContext(&ctx);
     ASSERT_TRUE(u2.Execute().ok());
     EXPECT_EQ(ustate->ActualOutputRows().value_or(0u), 8192u);

@@ -11,8 +11,8 @@
 //
 // Header isolation contract (Rule 2r):
 //   This header intentionally depends ONLY on `execution/pipeline.hpp` and
-//   `execution/operator_base.hpp` — NEVER on `execution/operator.hpp` or any
-//   `execution/operators/*` concrete operator header.
+//   `execution/operator_base.hpp` — NEVER on any `execution/operators/*`
+//   concrete operator header.
 // =============================================================================
 
 #include <cstddef>

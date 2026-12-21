@@ -376,7 +376,6 @@ UnionState::~UnionState() noexcept {
 
 void UnionState::InitBranches(uint32_t num_branches) {
   total_branches = (num_branches > 0) ? num_branches : 1u;
-  use_branch_slots = true;
   branches.clear();
   branches.reserve(total_branches);
   for (uint32_t i = 0; i < total_branches; ++i) {
@@ -385,14 +384,6 @@ void UnionState::InitBranches(uint32_t num_branches) {
   }
   completed_branches.store(0, std::memory_order_relaxed);
   finalized.store(false, std::memory_order_relaxed);
-}
-
-UnionState::BranchBuffer* UnionState::EnsureLegacyBranch() {
-  if (legacy_branch == nullptr) {
-    legacy_branch =
-        std::make_unique<BranchBuffer>(output_types, exec_ctx, stage_group);
-  }
-  return legacy_branch.get();
 }
 
 bool UnionState::CanSpill() const noexcept {
@@ -549,9 +540,6 @@ void UnionState::ReportBranchTelemetry(BranchBuffer* buf) noexcept {
 }
 
 void UnionState::Cleanup() noexcept {
-  if (legacy_branch != nullptr) {
-    legacy_branch->Cleanup();
-  }
   for (auto& br : branches) {
     if (br != nullptr) {
       br->Cleanup();
@@ -561,9 +549,6 @@ void UnionState::Cleanup() noexcept {
 }
 
 bool UnionState::AnyBranchSpilled() const noexcept {
-  if (!use_branch_slots) {
-    return legacy_branch != nullptr && legacy_branch->spilled;
-  }
   for (const auto& br : branches) {
     if (br != nullptr && br->spilled) {
       return true;
@@ -576,33 +561,24 @@ bool UnionState::AnyBranchSpilled() const noexcept {
 // UnionSink & UnionSource
 // -----------------------------------------------------------------------------
 
-UnionSink::UnionSink(std::shared_ptr<UnionState> state, bool mark_finalized)
-    : state_(std::move(state)),
-      mark_finalized_(mark_finalized),
-      use_branch_slot_(false) {}
-
 UnionSink::UnionSink(std::shared_ptr<UnionState> state, uint32_t branch_idx,
                      uint32_t total_branches)
     : state_(std::move(state)),
       branch_idx_(branch_idx),
-      total_branches_(total_branches),
-      use_branch_slot_(true) {}
+      total_branches_(total_branches) {}
 
 Result<UnionState::BranchBuffer*> UnionSink::TargetBranch() {
   if (state_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "UnionSink called with null UnionState");
   }
-  if (use_branch_slot_) {
-    if (branch_idx_ >= state_->branches.size() ||
-        state_->branches[branch_idx_] == nullptr) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "UnionSink: branch_idx out of bounds for UnionState");
-    }
-    return state_->branches[branch_idx_].get();
+  if (branch_idx_ >= state_->branches.size() ||
+      state_->branches[branch_idx_] == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "UnionSink: branch_idx out of bounds for UnionState");
   }
-  return state_->EnsureLegacyBranch();
+  return state_->branches[branch_idx_].get();
 }
 
 Result<SinkResult> UnionSink::Consume(const DataChunk& chunk) {
@@ -641,15 +617,11 @@ Status UnionSink::Finalize() {
     return st;
   }
 
-  if (use_branch_slot_) {
-    const uint32_t done =
-        state_->completed_branches.fetch_add(1, std::memory_order_acq_rel) + 1;
-    const uint32_t expected =
-        (total_branches_ > 0) ? total_branches_ : state_->total_branches;
-    if (done >= expected) {
-      state_->finalized.store(true, std::memory_order_release);
-    }
-  } else if (mark_finalized_) {
+  const uint32_t done =
+      state_->completed_branches.fetch_add(1, std::memory_order_acq_rel) + 1;
+  const uint32_t expected =
+      (total_branches_ > 0) ? total_branches_ : state_->total_branches;
+  if (done >= expected) {
     state_->finalized.store(true, std::memory_order_release);
   }
 
@@ -665,8 +637,9 @@ std::unique_ptr<PhysicalSink> UnionSink::CreateWorkerSink() const {
   } else {
     local = std::make_shared<UnionState>();
   }
-  return std::make_unique<UnionSink>(std::move(local),
-                                     /*mark_finalized=*/false);
+  local->InitBranches(1);
+  return std::make_unique<UnionSink>(std::move(local), /*branch_idx=*/0,
+                                     /*total_branches=*/1);
 }
 
 Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
@@ -696,18 +669,26 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
     }
   }
 
+  auto worker_branch = [](const UnionSink* w) noexcept
+      -> UnionState::BranchBuffer* {
+    if (w->state_ == nullptr || w->branch_idx_ >= w->state_->branches.size()) {
+      return nullptr;
+    }
+    return w->state_->branches[w->branch_idx_].get();
+  };
+
   bool any_spilled = target->spilled;
   for (UnionSink* w : worker_sinks) {
-    if (w->state_ != nullptr && w->state_->legacy_branch != nullptr) {
-      if (w->state_->legacy_branch->spilled) {
+    UnionState::BranchBuffer* wbuf = worker_branch(w);
+    if (wbuf != nullptr) {
+      if (wbuf->spilled) {
         any_spilled = true;
       }
       if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
-          w->state_->legacy_branch->tracker.PeakBytes() > 0) {
+          wbuf->tracker.PeakBytes() > 0) {
         std::lock_guard<std::mutex> lk(state_->tel_mu);
         state_->telemetry->RecordMemoryStats(
-            state_->plan_node, w->state_->legacy_branch->tracker.PeakBytes(), 0,
-            0);
+            state_->plan_node, wbuf->tracker.PeakBytes(), 0, 0);
       }
     }
   }
@@ -788,8 +769,7 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
       }
     }
     for (UnionSink* w : worker_sinks) {
-      UnionState::BranchBuffer* src =
-          (w->state_ != nullptr) ? w->state_->legacy_branch.get() : nullptr;
+      UnionState::BranchBuffer* src = worker_branch(w);
       if (Status st = absorb_into_spill(src); !st.ok()) {
         cleanup_workers();
         target->Cleanup();
@@ -803,8 +783,7 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
   // `worker_id` order (`0 .. W-1`), transitioning seamlessly to spill if the
   // combined branch exceeds `work_mem`.
   for (UnionSink* w : worker_sinks) {
-    UnionState::BranchBuffer* src =
-        (w->state_ != nullptr) ? w->state_->legacy_branch.get() : nullptr;
+    UnionState::BranchBuffer* src = worker_branch(w);
     if (src == nullptr || src->row_count == 0) {
       continue;
     }
@@ -931,14 +910,11 @@ Result<SourceResult> UnionSource::GetData(DataChunk* chunk) {
         SqlState::INTERNAL_ERROR,
         "UnionSource::GetData called with zero-capacity chunk");
   }
-  const size_t num_branches =
-      state_->use_branch_slots ? state_->branches.size() : size_t{1};
+  const size_t num_branches = state_->branches.size();
   size_t out_idx = 0;
 
   while (branch_cursor_ < num_branches && out_idx < batch_cap) {
-    UnionState::BranchBuffer* cur = state_->use_branch_slots
-                                        ? state_->branches[branch_cursor_].get()
-                                        : state_->legacy_branch.get();
+    UnionState::BranchBuffer* cur = state_->branches[branch_cursor_].get();
 
     if (cur == nullptr || cur->row_count == 0) {
       spill_reader_.reset();
@@ -1034,9 +1010,8 @@ struct UnionGlobalState final : public GlobalSourceState {
   std::shared_ptr<UnionState> state;
   std::vector<LogicalType> output_types;
 
-  // Prefix sums of per-branch sizes when `state->use_branch_slots == true`.
-  // `branch_offsets.size() == branches.size() + 1`, with
-  // `branch_offsets.back() == total_rows`.
+  // Prefix sums of per-branch sizes. `branch_offsets.size() == branches.size()
+  // + 1`, with `branch_offsets.back() == total_rows`.
   std::vector<uint64_t> branch_offsets;
   uint64_t total_rows = 0;
   std::atomic<uint64_t> next_row{0};
@@ -1079,36 +1054,31 @@ class UnionWorkerSource final : public PhysicalSource {
     const size_t ncols = global_->output_types.size();
 
     chunk->Reset();
-    if (!global_->state->use_branch_slots) {
-      const auto& tuples = *global_->state->legacy_branch->in_mem_tuples;
-      GatherContiguousRows(tuples, start, count, ncols, chunk, 0);
-    } else {
-      // Locate starting branch via prefix offsets and gather linearly across
-      // branch boundaries in deterministic `0 .. B-1` order.
-      const auto& offsets = global_->branch_offsets;
-      size_t bi = static_cast<size_t>(
-          std::upper_bound(offsets.begin(), offsets.end(), start) -
-          offsets.begin() - 1);
-      uint64_t local_pos = start - offsets[bi];
-      size_t copied = 0;
+    // Locate starting branch via prefix offsets and gather linearly across
+    // branch boundaries in deterministic `0 .. B-1` order.
+    const auto& offsets = global_->branch_offsets;
+    size_t bi = static_cast<size_t>(
+        std::upper_bound(offsets.begin(), offsets.end(), start) -
+        offsets.begin() - 1);
+    uint64_t local_pos = start - offsets[bi];
+    size_t copied = 0;
 
-      while (copied < count && bi < global_->state->branches.size()) {
-        const UnionState::BranchBuffer* br = global_->state->branches[bi].get();
-        const uint64_t bcount = (br != nullptr && br->in_mem_tuples != nullptr)
-                                    ? br->in_mem_tuples->RowCount()
-                                    : 0;
-        if (local_pos >= bcount) {
-          ++bi;
-          local_pos = 0;
-          continue;
-        }
-        const size_t take = static_cast<size_t>(
-            std::min<uint64_t>(count - copied, bcount - local_pos));
-        GatherContiguousRows(*br->in_mem_tuples, local_pos, take, ncols, chunk,
-                             copied);
-        copied += take;
-        local_pos += static_cast<uint64_t>(take);
+    while (copied < count && bi < global_->state->branches.size()) {
+      const UnionState::BranchBuffer* br = global_->state->branches[bi].get();
+      const uint64_t bcount = (br != nullptr && br->in_mem_tuples != nullptr)
+                                  ? br->in_mem_tuples->RowCount()
+                                  : 0;
+      if (local_pos >= bcount) {
+        ++bi;
+        local_pos = 0;
+        continue;
       }
+      const size_t take = static_cast<size_t>(
+          std::min<uint64_t>(count - copied, bcount - local_pos));
+      GatherContiguousRows(*br->in_mem_tuples, local_pos, take, ncols, chunk,
+                           copied);
+      copied += take;
+      local_pos += static_cast<uint64_t>(take);
     }
 
     chunk->SetCardinality(count);
@@ -1139,20 +1109,14 @@ Result<std::shared_ptr<GlobalSourceState>> UnionSource::CreateGlobalSourceState(
   gs->state = state_;
   gs->output_types = output_types_;
 
-  if (state_->use_branch_slots) {
-    gs->branch_offsets.reserve(state_->branches.size() + 1);
-    uint64_t acc = 0;
-    gs->branch_offsets.push_back(0);
-    for (const auto& br : state_->branches) {
-      acc += (br != nullptr) ? br->row_count : 0;
-      gs->branch_offsets.push_back(acc);
-    }
-    gs->total_rows = acc;
-  } else {
-    gs->total_rows = (state_->legacy_branch != nullptr)
-                         ? state_->legacy_branch->row_count
-                         : 0;
+  gs->branch_offsets.reserve(state_->branches.size() + 1);
+  uint64_t acc = 0;
+  gs->branch_offsets.push_back(0);
+  for (const auto& br : state_->branches) {
+    acc += (br != nullptr) ? br->row_count : 0;
+    gs->branch_offsets.push_back(acc);
   }
+  gs->total_rows = acc;
 
   return gs;
 }

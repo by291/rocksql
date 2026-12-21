@@ -942,18 +942,14 @@ class PhysicalTableFuncSource final : public PhysicalSource {
 // Shared memory-tracked and spillable materialization buffer owned jointly by
 // upstream `UnionSink`s and the downstream `UnionSource` for `PhysicalUnionNode`.
 //
-// Supports two modes:
-//   - Lock-free per-branch slots (`InitBranches(num_branches)`): each branch
-//     `bi` writes exclusively into `branches[bi]` (compact `TupleDataCollection`
-//     + `SpillStream` spill when `work_mem` is exceeded) so independent DAG
-//     `UNION` branches run concurrently with zero mutex contention while
-//     preserving exact deterministic branch order `0 .. total_branches - 1`.
-//   - Legacy single-slot buffer (`legacy_branch`): preserved for direct unit
-//     tests constructing `UnionSink(state, bool mark_finalized)`.
+// Each branch `bi` writes exclusively into `branches[bi]` (compact
+// `TupleDataCollection` + `SpillStream` spill when `work_mem` is exceeded) so
+// independent DAG `UNION` branches run concurrently with zero mutex contention
+// while preserving exact deterministic branch order `0 .. total_branches - 1`.
 struct UnionState {
-  // Independent memory-tracked + spillable buffer for one UNION branch (or the
-  // legacy single-slot buffer). Pointer-stable via `std::unique_ptr` because
-  // `OperatorMemoryPool` is non-movable.
+  // Independent memory-tracked + spillable buffer for one UNION branch.
+  // Pointer-stable via `std::unique_ptr` because `OperatorMemoryPool` is
+  // non-movable.
   struct BranchBuffer {
     // Declared FIRST so C++ reverse member destruction frees `in_mem_tuples`
     // and `spill_file` strictly before `~OperatorMemoryPool()`.
@@ -982,12 +978,10 @@ struct UnionState {
   const PhysicalPlanNode* plan_node = nullptr;
   std::shared_ptr<SpillableStageGroup> stage_group;
 
-  std::unique_ptr<BranchBuffer> legacy_branch;
   std::vector<std::unique_ptr<BranchBuffer>> branches;
 
   std::atomic<uint32_t> completed_branches{0};
   uint32_t total_branches = 0;
-  bool use_branch_slots = false;
   std::atomic<bool> finalized{false};
   bool closed = false;
 
@@ -1006,7 +1000,6 @@ struct UnionState {
 
   void InitBranches(uint32_t num_branches);
 
-  [[nodiscard]] BranchBuffer* EnsureLegacyBranch();
   [[nodiscard]] bool CanSpill() const noexcept;
   [[nodiscard]] Status AppendChunkToBranch(BranchBuffer* buf,
                                            const DataChunk& chunk);
@@ -1020,10 +1013,6 @@ struct UnionState {
   [[nodiscard]] std::optional<uint64_t> ActualOutputRows() const noexcept {
     if (!finalized.load(std::memory_order_acquire)) {
       return std::nullopt;
-    }
-    if (!use_branch_slots) {
-      return (legacy_branch != nullptr) ? legacy_branch->row_count
-                                        : uint64_t{0};
     }
     uint64_t total = 0;
     for (const auto& br : branches) {
@@ -1041,7 +1030,6 @@ struct UnionState {
 // atomically flips `finalized = true` once all `total_branches` complete.
 class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
  public:
-  UnionSink(std::shared_ptr<UnionState> state, bool mark_finalized);
   UnionSink(std::shared_ptr<UnionState> state, uint32_t branch_idx,
             uint32_t total_branches);
 
@@ -1062,8 +1050,6 @@ class UnionSink final : public ParallelSinkBase<UnionSink, SinkKind::UNION> {
   std::shared_ptr<UnionState> state_;
   uint32_t branch_idx_ = 0;
   uint32_t total_branches_ = 0;
-  bool mark_finalized_ = false;
-  bool use_branch_slot_ = false;
 };
 
 // Streaming source emitting concatenated rows from `UnionState` (either
