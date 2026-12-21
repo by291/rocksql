@@ -105,4 +105,15 @@ struct TransparentStringHash {
   }
 };
 
+// Transparent equality functor for heterogeneous string lookups (`std::string`,
+// `std::string_view`, `const char*`) without allocating temporary strings.
+struct TransparentStringEqual {
+  using is_transparent = void;
+
+  [[nodiscard]] bool operator()(std::string_view a,
+                                std::string_view b) const noexcept {
+    return a == b;
+  }
+};
+
 }  // namespace rocksql

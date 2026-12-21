@@ -38,6 +38,35 @@ namespace rocksql::text_utils {
   return (ch >= 'a' && ch <= 'z') ? static_cast<char>(ch - 'a' + 'A') : ch;
 }
 
+// Returns a copy of `sv` with ASCII uppercase characters (`'A'..'Z'`) folded to
+// lowercase, leaving all other bytes untouched.
+[[nodiscard]] inline std::string ToLowerAscii(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char ch : sv) {
+    out.push_back(ToLowerAscii(ch));
+  }
+  return out;
+}
+
+// Strips leading and trailing ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`,
+// `'\v'`, `'\f'`).
+[[nodiscard]] constexpr std::string_view TrimAscii(
+    std::string_view sv) noexcept {
+  constexpr auto is_ws = [](char ch) constexpr noexcept {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' ||
+           ch == '\f';
+  };
+
+  while (!sv.empty() && is_ws(sv.front())) {
+    sv.remove_prefix(1);
+  }
+  while (!sv.empty() && is_ws(sv.back())) {
+    sv.remove_suffix(1);
+  }
+  return sv;
+}
+
 // Returns the byte length (1..4) of the UTF-8 character starting at `pos`,
 // returning 0 when `pos >= sv.size()` and falling back safely to 1 byte on
 // malformed or truncated multi-byte sequences.
