@@ -4,7 +4,6 @@
 
 #include "server/database.hpp"
 
-#include "server/kv_provider_adapter.hpp"
 #include "storage/kv_store.hpp"
 
 #include <ankerl/unordered_dense.h>
@@ -75,7 +74,6 @@ Database::Database(
               .max_key_bytes = config_.kv_max_key_bytes,
               .max_value_bytes = config_.kv_max_value_bytes,
           })),
-      kv_provider_(std::make_unique<KvProviderAdapter>(kv_store_.get())),
       memory_pool_(std::move(memory_pool)),
       spill_engine_(std::move(spill_engine)),
       txn_manager_(std::move(txn_manager)),

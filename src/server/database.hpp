@@ -48,7 +48,6 @@ class ColumnarManager;
 class CooperativeScheduler;
 class GraphIndexManager;
 class KvStore;
-class KvStoreProvider;
 class PartitionLifecycleManager;
 class ResourceScheduler;
 class RocksEngine;
@@ -194,9 +193,6 @@ class Database final : public EngineTelemetryProvider {
 
   [[nodiscard]] RocksEngine* engine() const noexcept { return engine_.get(); }
   [[nodiscard]] KvStore* kv() const noexcept { return kv_store_.get(); }
-  [[nodiscard]] KvStoreProvider* kv_provider() const noexcept {
-    return kv_provider_.get();
-  }
   [[nodiscard]] StorageAccess* storage_access() const noexcept;
   [[nodiscard]] TxnManager* txn_manager() const noexcept {
     return txn_manager_.get();
@@ -397,7 +393,6 @@ class Database final : public EngineTelemetryProvider {
   // destructs.
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<KvStore> kv_store_;
-  std::unique_ptr<KvStoreProvider> kv_provider_;
   std::unique_ptr<RootMemoryPool> memory_pool_;
   std::unique_ptr<SpillEngine> spill_engine_;
   std::unique_ptr<TxnManager> txn_manager_;

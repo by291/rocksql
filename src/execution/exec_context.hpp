@@ -47,7 +47,7 @@ class Catalog;
 class ColumnarManager;
 class CooperativeScheduler;
 class GraphIndexManager;
-class KvStoreProvider;
+class KvStore;
 class GraphQueryProvider;
 class SpatialIndexManager;
 class TextIndexManager;
@@ -129,7 +129,7 @@ struct EngineServices {
   SessionSequenceState* seq_state = nullptr;
   SessionNotifyState* notify_state = nullptr;
   CaggRefreshProvider* cagg_refresh_provider = nullptr;
-  KvStoreProvider* kv_provider = nullptr;
+  KvStore* kv_store = nullptr;
 };
 
 // Immutable per-statement configuration and session snapshots.
@@ -341,7 +341,7 @@ struct ExecContext {
     fctx.stmt_start_pg_usecs = config.stmt_start_pg_usecs;
     fctx.graph_provider = state.graph_provider.get();
     fctx.cagg_refresh_provider = services.cagg_refresh_provider;
-    fctx.kv_provider = services.kv_provider;
+    fctx.kv_store = services.kv_store;
     fctx.kv_sync_wal = config.kv_sync_wal;
     fctx.in_explicit_txn = config.in_explicit_txn;
     fctx.is_read_only_txn = config.is_read_only_txn;

@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Registers RockSQL's unified PostgreSQL-protocol KV built-ins backed by
-// `FunctionContext::kv_provider` (`cf_kv`):
+// `FunctionContext::kv_store` (`cf_kv`):
 //
 //   Scalar data functions (16):
 //     - `rocksql_kv_get(ns, key)` -> `TEXT`
@@ -53,9 +53,9 @@
 #include "function/function_bind.hpp"
 #include "function/function_context.hpp"
 #include "function/function_registry.hpp"
-#include "function/kv_store_provider.hpp"
 #include "function/scalar_function.hpp"
 #include "function/table_function.hpp"
+#include "storage/kv_store.hpp"
 
 namespace rocksql::function_detail {
 namespace {
@@ -151,9 +151,10 @@ namespace {
                         target.Name(), arg.type.Name());
 }
 
-[[nodiscard]] Result<KvStoreProvider*> RequireKvProvider(
-    const FunctionContext* ctx, std::string_view fn_name, bool mutating) {
-  if (ctx == nullptr || ctx->kv_provider == nullptr) {
+[[nodiscard]] Result<KvStore*> RequireKvStore(const FunctionContext* ctx,
+                                              std::string_view fn_name,
+                                              bool mutating) {
+  if (ctx == nullptr || ctx->kv_store == nullptr) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "{} requires an active KV store", fn_name);
   }
@@ -169,23 +170,23 @@ namespace {
           "cannot execute {} inside a parallel worker", fn_name);
     }
   }
-  return ctx->kv_provider;
+  return ctx->kv_store;
 }
 
-[[nodiscard]] Result<KvProviderPutMode> ParsePutMode(std::string_view mode) {
+[[nodiscard]] Result<KvPutCondition> ParsePutMode(std::string_view mode) {
   std::string upper;
   upper.reserve(mode.size());
   for (unsigned char ch : mode) {
     upper.push_back(static_cast<char>(std::toupper(ch)));
   }
   if (upper.empty() || upper == "UPSERT") {
-    return KvProviderPutMode::UPSERT;
+    return KvPutCondition::NONE;
   }
   if (upper == "NX") {
-    return KvProviderPutMode::IF_NOT_EXISTS;
+    return KvPutCondition::IF_NOT_EXISTS;
   }
   if (upper == "XX") {
-    return KvProviderPutMode::IF_EXISTS;
+    return KvPutCondition::IF_EXISTS;
   }
   return Status::Errorf(
       SqlState::INVALID_PARAMETER_VALUE,
@@ -524,7 +525,7 @@ Status EvalGetRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  auto kv_res = RequireKvProvider(
+  auto kv_res = RequireKvStore(
       ctx, kAsBytes ? "rocksql_kv_get_bytes" : "rocksql_kv_get",
       /*mutating=*/false);
   if (!kv_res.ok()) {
@@ -553,7 +554,7 @@ template <bool kAsBytes>
 Status EvalPutRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvProvider(
+  auto kv_res = RequireKvStore(
       ctx, kAsBytes ? "rocksql_kv_put_bytes" : "rocksql_kv_put",
       /*mutating=*/true);
   if (!kv_res.ok()) {
@@ -576,17 +577,22 @@ Status EvalPutRow(const LogicalType& /*return_type*/,
     ttl_ms = arg_vecs[3].GetInt8(in_idx);
   }
 
-  KvProviderPutMode mode = KvProviderPutMode::UPSERT;
+  KvPutCondition condition = KvPutCondition::NONE;
   if (arg_vecs.size() >= 5u && !arg_vecs[4].IsNull(in_idx)) {
     auto mode_res = ParsePutMode(arg_vecs[4].GetText(in_idx));
     if (!mode_res.ok()) {
       return mode_res.status();
     }
-    mode = mode_res.value();
+    condition = mode_res.value();
   }
 
-  auto res =
-      kv_res.value()->Put(ns, key, val, ttl_ms, mode, ctx->kv_sync_wal);
+  auto res = kv_res.value()->Put(
+      ns, key, val,
+      KvWriteOptions{
+          .ttl_ms = ttl_ms,
+          .condition = condition,
+          .sync_wal = ctx->kv_sync_wal,
+      });
   if (!res.ok()) {
     return res.status();
   }
@@ -598,7 +604,7 @@ Status EvalPutRow(const LogicalType& /*return_type*/,
 Status EvalDelRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_del", /*mutating=*/true);
+  auto kv_res = RequireKvStore(ctx, "rocksql_kv_del", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -624,7 +630,7 @@ Status EvalDelPrefixRow(const LogicalType& /*return_type*/,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* ctx) {
   auto kv_res =
-      RequireKvProvider(ctx, "rocksql_kv_del_prefix", /*mutating=*/true);
+      RequireKvStore(ctx, "rocksql_kv_del_prefix", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -653,7 +659,7 @@ Status EvalExistsRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_exists", /*mutating=*/false);
+  auto kv_res = RequireKvStore(ctx, "rocksql_kv_exists", /*mutating=*/false);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -676,7 +682,7 @@ Status EvalTtlRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_ttl", /*mutating=*/false);
+  auto kv_res = RequireKvStore(ctx, "rocksql_kv_ttl", /*mutating=*/false);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -694,7 +700,7 @@ Status EvalTtlRow(const LogicalType& /*return_type*/,
 Status EvalExpireRow(const LogicalType& /*return_type*/,
                      const std::vector<Vector>& arg_vecs, size_t in_idx,
                      Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_expire", /*mutating=*/true);
+  auto kv_res = RequireKvStore(ctx, "rocksql_kv_expire", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -720,7 +726,7 @@ Status EvalExpireRow(const LogicalType& /*return_type*/,
 Status EvalIncrRow(const LogicalType& /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvProvider(ctx, "rocksql_kv_incr", /*mutating=*/true);
+  auto kv_res = RequireKvStore(ctx, "rocksql_kv_incr", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -751,7 +757,7 @@ template <bool kAsBytes>
 Status EvalCasRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvProvider(
+  auto kv_res = RequireKvStore(
       ctx, kAsBytes ? "rocksql_kv_cas_bytes" : "rocksql_kv_cas",
       /*mutating=*/true);
   if (!kv_res.ok()) {
@@ -802,7 +808,7 @@ Status EvalMgetRow(const LogicalType& return_type,
     return Status::Ok();
   }
 
-  auto kv_res = RequireKvProvider(
+  auto kv_res = RequireKvStore(
       ctx, kAsBytes ? "rocksql_kv_mget_bytes" : "rocksql_kv_mget",
       /*mutating=*/false);
   if (!kv_res.ok()) {
@@ -850,7 +856,7 @@ template <bool kAsBytes>
 Status EvalMputRow(const LogicalType& /*return_type*/,
                    const std::vector<Vector>& arg_vecs, size_t in_idx,
                    Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvProvider(
+  auto kv_res = RequireKvStore(
       ctx, kAsBytes ? "rocksql_kv_mput_bytes" : "rocksql_kv_mput",
       /*mutating=*/true);
   if (!kv_res.ok()) {
@@ -908,8 +914,7 @@ Status EvalCompactRow(const LogicalType& /*return_type*/,
                       const std::vector<Vector>& /*arg_vecs*/,
                       size_t /*in_idx*/, Vector* dst, size_t out_idx,
                       const FunctionContext* ctx) {
-  auto kv_res =
-      RequireKvProvider(ctx, "rocksql_kv_compact", /*mutating=*/true);
+  auto kv_res = RequireKvStore(ctx, "rocksql_kv_compact", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -1000,7 +1005,7 @@ Result<TableFuncResolveResult> ResolveKvScan(const TableFunction& /*self*/,
 
 template <bool kAsBytes>
 struct KvScanState final : public TableFuncState {
-  std::unique_ptr<KvScanCursorProvider> cursor;
+  std::unique_ptr<KvPrefixScanCursor> cursor;
   std::optional<int64_t> limit_rows;
   int64_t emitted_rows = 0;
   SessionActivity* activity = nullptr;
@@ -1023,7 +1028,7 @@ Result<std::unique_ptr<TableFuncState>> InitKvScan(
     return state;
   }
 
-  if (ctx == nullptr || ctx->kv_provider == nullptr) {
+  if (ctx == nullptr || ctx->kv_store == nullptr) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR, "{} requires an active KV store",
         kAsBytes ? "rocksql_kv_scan_bytes" : "rocksql_kv_scan");
@@ -1059,7 +1064,7 @@ Result<std::unique_ptr<TableFuncState>> InitKvScan(
   // Always construct/validate via `NewPrefixScanCursor` even when `limit_rows
   // == 0` so invalid namespaces or oversized prefixes consistently fail with
   // `22023`.
-  auto cur_res = ctx->kv_provider->NewPrefixScanCursor(ns, prefix, after_key);
+  auto cur_res = ctx->kv_store->NewPrefixScanCursor(ns, prefix, after_key);
   if (!cur_res.ok()) {
     return cur_res.status();
   }

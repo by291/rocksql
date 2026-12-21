@@ -267,8 +267,8 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
     effective_ctx.services.cagg_refresh_provider =
         db_->continuous_agg_manager();
   }
-  if (effective_ctx.services.kv_provider == nullptr && db_ != nullptr) {
-    effective_ctx.services.kv_provider = db_->kv_provider();
+  if (effective_ctx.services.kv_store == nullptr && db_ != nullptr) {
+    effective_ctx.services.kv_store = db_->kv();
   }
   if (!effective_ctx.config.kv_sync_wal.has_value()) {
     effective_ctx.config.kv_sync_wal = eff.kv_sync_wal;
