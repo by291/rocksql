@@ -196,30 +196,25 @@ def compute_closures(
     direct_local: dict[str, list[str]],
     direct_sys: dict[str, list[str]],
 ) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
-    """Compute transitive local and system `#include` closures for all files."""
+    """Compute exact transitive local and system `#include` closures (cycle-safe)."""
     memo_local: dict[str, set[str]] = {}
     memo_sys: dict[str, set[str]] = {}
 
-    def dfs(rel: str, visiting: set[str]) -> tuple[set[str], set[str]]:
-        if rel in memo_local:
-            return memo_local[rel], memo_sys[rel]
-        if rel in visiting:
-            return set(), set()
-        visiting.add(rel)
+    for root in sorted(set(direct_local) | set(direct_sys)):
         loc_set: set[str] = set()
-        sys_set: set[str] = set(direct_sys.get(rel, ()))
-        for inc in direct_local.get(rel, ()):
-            loc_set.add(inc)
-            if inc in known_headers:
-                sub_loc, sub_sys = dfs(inc, visiting)
-                loc_set.update(sub_loc)
-                sys_set.update(sub_sys)
-        visiting.remove(rel)
-        memo_local[rel], memo_sys[rel] = loc_set, sys_set
-        return loc_set, sys_set
-
-    for rel in sorted(set(direct_local) | set(direct_sys)):
-        dfs(rel, set())
+        sys_set: set[str] = set(direct_sys.get(root, ()))
+        visited: set[str] = {root}
+        stack: list[str] = [root]
+        while stack:
+            cur = stack.pop()
+            for inc in direct_local.get(cur, ()):
+                loc_set.add(inc)
+                if inc in known_headers and inc not in visited:
+                    visited.add(inc)
+                    sys_set.update(direct_sys.get(inc, ()))
+                    stack.append(inc)
+        memo_local[root] = loc_set
+        memo_sys[root] = sys_set
     return memo_local, memo_sys
 
 
@@ -455,6 +450,11 @@ def check_cpp_hygiene(g: DepGraph, failures: list[str], src_root: pathlib.Path =
         for inc in incs
         if inc.startswith(("./", "../")) or "/../" in inc or "/./" in inc
         or (bool(g.known_headers) and inc not in g.known_headers and inc not in GENERATED_PROTO_HEADERS)
+    ] + [
+        f"{rel} -> <{inc}> (use quoted include for project header)"
+        for rel, incs in sorted(g.direct_sys.items())
+        for inc in incs
+        if inc in g.known_headers or inc in GENERATED_PROTO_HEADERS
     ]
     dyn_hits, posix_hits, raw_spdlog, unexpected_tls = [], [], [], set()
     for path in g.all_files:
@@ -471,7 +471,7 @@ def check_cpp_hygiene(g: DepGraph, failures: list[str], src_root: pathlib.Path =
             if check_spdlog and RAW_SPDLOG_CALL_RE.search(line):
                 raw_spdlog.append(f"{rel}:{lineno}")
 
-    _report(not non_canonical, "Canonical src/-relative local #includes enforced (zero '../' or './')", f"Non-canonical/relative #includes: {non_canonical}", failures)
+    _report(not non_canonical, "Canonical src/-relative local #includes enforced (zero '../', './', or <repo_hdr>)", f"Non-canonical/relative #includes: {non_canonical}", failures)
     _report(not dyn_hits, "Zero dynamic_cast<...> uses across src/", f"RTTI dynamic_cast<...> violations: {dyn_hits}", failures)
     _report(not posix_hits, "Zero raw POSIX ::open/::lseek/::pread/::pwrite in ddl/ and execution/", f"Raw POSIX I/O violations: {posix_hits}", failures)
     _report(not unexpected_tls and not raw_spdlog, f"thread_local confined to {len(THREAD_LOCAL_ALLOWLIST)}-file allowlist & zero raw spdlog::*", f"TLS/logging hygiene violations: tls={sorted(unexpected_tls)}, spdlog={raw_spdlog}", failures)
