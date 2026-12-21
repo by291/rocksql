@@ -166,21 +166,4 @@ template <typename OnCellFn, typename OnDefaultFn>
       std::forward<OnDefaultFn>(on_default));
 }
 
-// Zero-allocation streaming cell decoder over a raw `cf_data` row belonging to
-// `table` (non-TOAST-aware legacy callback signature).
-template <typename OnCellFn, typename OnDefaultFn>
-[[nodiscard]] inline Status ForEachTableRowCell(
-    const TableCatalogEntry& table, std::string_view raw_val,
-    std::span<const LogicalType> full_schema,
-    std::span<const uint32_t> projected_col_indices, OnCellFn&& on_cell,
-    OnDefaultFn&& on_default) {
-  return RowCodec::ForEachProjectedCellWithEvolution(
-      raw_val, table.schema_version, full_schema,
-      [&table](uint16_t row_ver) noexcept -> const RowVersionLayout* {
-        return table.FindEvolutionLayout(row_ver);
-      },
-      projected_col_indices, std::forward<OnCellFn>(on_cell),
-      std::forward<OnDefaultFn>(on_default));
-}
-
 }  // namespace rocksql

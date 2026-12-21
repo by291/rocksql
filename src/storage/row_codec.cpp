@@ -231,10 +231,16 @@ Result<std::vector<Value>> RowCodec::DecodeRow(
   std::vector<Value> result;
   result.reserve(projected_col_indices.size());
 
-  const Status st = ForEachProjectedCell(
+  const Status st = ForEachProjectedCellEx(
       raw_val, schema, projected_col_indices,
       [&result](size_t /*out_c*/, const LogicalType& col_type, bool is_null,
-                std::string_view cell) -> Status {
+                std::string_view cell, bool is_toasted) -> Status {
+        if (is_toasted) {
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "RowCodec::DecodeRow: encountered TOAST-encoded cell without "
+              "TOAST resolver");
+        }
         if (is_null) {
           result.push_back(Value::Null(col_type));
           return Status::Ok();

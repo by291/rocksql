@@ -1576,7 +1576,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
 
   // Pre-build the zero-allocation `evolution_layouts` cache deterministically
   // so every `TableCatalogEntry` loaded from disk or RYOW snapshots is ready
-  // for `DecodeTableRow` / `ForEachTableRowCell`.
+  // for `DecodeTableRow` / `ForEachTableRowCellEx`.
   entry.RefreshEvolutionLayouts();
 
   return entry;

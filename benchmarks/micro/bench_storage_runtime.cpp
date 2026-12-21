@@ -6,7 +6,7 @@
 // and in-memory execution runtime primitives:
 //   - `RowCodec/*`: `EncodeLiveRow`, zero-boxing `LiveRowBuilder`, full-row
 //     `DecodeRow`, narrow projection `DecodeRow`, and zero-allocation
-//     `ForEachProjectedCell` across narrow (5-col) and wide (50-col) schemas.
+//     `ForEachProjectedCellEx` across narrow (5-col) and wide (50-col) schemas.
 //   - `KeyCodec/*`: MemComparable `EncodeTableLogicalKey` / `DecodeTablePkValues`
 //     on `INT8` PKs and composite (`INT8`, `TEXT`, `NUMERIC(18,2)`) tuples.
 //   - `TupleDataCollection/*`: `AppendChunk` + `GatherRangeToChunk` scan on
@@ -300,7 +300,7 @@ void BM_RowCodec_DecodeProjectedNarrow(benchmark::State& state) {
   state.SetBytesProcessed(total_bytes);
 }
 
-// Measures zero-allocation streaming visitor `RowCodec::ForEachProjectedCell`
+// Measures zero-allocation streaming visitor `RowCodec::ForEachProjectedCellEx`
 // decoding 3 narrow columns out of a 50-column row without boxing `Value`s.
 void BM_RowCodec_ForEachProjectedNarrow(benchmark::State& state) {
   const size_t col_count = static_cast<size_t>(state.range(0));
@@ -312,10 +312,14 @@ void BM_RowCodec_ForEachProjectedNarrow(benchmark::State& state) {
   uint64_t checksum = 0;
 
   for (auto _ : state) {
-    const Status st = RowCodec::ForEachProjectedCell(
+    const Status st = RowCodec::ForEachProjectedCellEx(
         ds.encoded_rows[idx], ds.schema, narrow_cols,
         [&checksum](size_t /*out_c*/, LogicalType col_type, bool is_null,
-                    std::string_view cell) -> Status {
+                    std::string_view cell, bool is_toasted) -> Status {
+          if (is_toasted) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "unexpected TOAST cell in microbenchmark");
+          }
           if (is_null) {
             return Status::Ok();
           }

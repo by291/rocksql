@@ -3,9 +3,9 @@
 // =============================================================================
 //
 // Exercises `src/common/types/jsonb_patch.cpp`:
-//   - Byte-for-byte parity between zero-DOM `BinaryJsonbSet`, `BinaryJsonbConcat`,
-//     `BinaryJsonbDeleteKey`, `BinaryJsonbDeleteIndex`, `BinaryJsonbDeletePath`
-//     and the DOM reference implementation (`JsonbSet`, `JsonbConcat`, etc.).
+//   - Expected-output checks for zero-DOM `BinaryJsonbSet`, `BinaryJsonbConcat`,
+//     `BinaryJsonbDeleteKey`, `BinaryJsonbDeleteIndex`, and
+//     `BinaryJsonbDeletePath`.
 //   - `BinaryJsonbSetLax` across all 4 `JsonbNullTreatment` modes.
 //   - `BinaryJsonbInsert` on objects and arrays (`insert_after = false/true`,
 //     negative and out-of-bounds indices).
@@ -62,37 +62,38 @@ TEST(JsonbPatchTest, ZeroDomSetMatchesDomReference) {
   struct Case {
     std::vector<std::string> path;
     bool create;
+    std::string_view expected;
   };
 
+  constexpr std::string_view kUnchanged =
+      R"({"a": 1, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true})";
   const std::vector<Case> cases = {
-      {{"a"}, true},
-      {{"a"}, false},
-      {{"new_key"}, true},
-      {{"new_key"}, false},
-      {{"b", "x", "1"}, true},
-      {{"b", "x", "-1"}, true},
-      {{"b", "x", "10"}, true},
-      {{"b", "x", "10"}, false},
-      {{"b", "x", "-10"}, true},
-      {{"b", "x", "-10"}, false},
-      {{"b", "missing", "deep"}, true},
-      {{}, true},
+      {{"a"}, true,
+       R"({"a": 99, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true})"},
+      {{"a"}, false,
+       R"({"a": 99, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true})"},
+      {{"new_key"}, true,
+       R"({"a": 1, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true, "new_key": 99})"},
+      {{"new_key"}, false, kUnchanged},
+      {{"b", "x", "1"}, true,
+       R"({"a": 1, "b": {"x": [10, 99, 30], "y": "hi"}, "z": true})"},
+      {{"b", "x", "-1"}, true,
+       R"({"a": 1, "b": {"x": [10, 20, 99], "y": "hi"}, "z": true})"},
+      {{"b", "x", "10"}, true,
+       R"({"a": 1, "b": {"x": [10, 20, 30, 99], "y": "hi"}, "z": true})"},
+      {{"b", "x", "10"}, false, kUnchanged},
+      {{"b", "x", "-10"}, true,
+       R"({"a": 1, "b": {"x": [99, 10, 20, 30], "y": "hi"}, "z": true})"},
+      {{"b", "x", "-10"}, false, kUnchanged},
+      {{"b", "missing", "deep"}, true, kUnchanged},
+      {{}, true, kUnchanged},
   };
-
-  auto dom_doc = jsonb::DecodeBinaryToNode(doc);
-  ASSERT_TRUE(dom_doc.ok());
-  auto dom_val = jsonb::DecodeBinaryToNode(val99);
-  ASSERT_TRUE(dom_val.ok());
 
   for (const Case& c : cases) {
     auto fast = jsonb::BinaryJsonbSet(doc, c.path, val99, c.create);
     ASSERT_TRUE(fast.ok()) << fast.status().message();
-
-    const std::string expected = jsonb::EncodeNodeToBinary(
-        jsonb::JsonbSet(dom_doc.value(), c.path, dom_val.value(), c.create));
-    EXPECT_EQ(fast.value(), expected)
-        << "Mismatch on create=" << c.create << " fast=" << Format(fast.value())
-        << " expected=" << Format(expected);
+    EXPECT_EQ(Format(fast.value()), c.expected) << "Mismatch on create="
+                                                << c.create;
   }
 }
 

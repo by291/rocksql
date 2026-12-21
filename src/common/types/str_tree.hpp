@@ -280,11 +280,6 @@ class StrTreeKnnCursor {
   // without popping (returns `false` iff the heap is empty).
   [[nodiscard]] bool PeekMinDist(double* out_min_dist) const noexcept;
 
-  // Backward-compatible Stage 2A alias for `PeekMinDist`.
-  [[nodiscard]] bool PeekMinDistSq(double* out_min_dist_sq) const noexcept {
-    return PeekMinDist(out_min_dist_sq);
-  }
-
   [[nodiscard]] bool Empty() const noexcept;
 
  private:

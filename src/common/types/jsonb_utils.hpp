@@ -427,32 +427,8 @@ struct JsonbSubscriptPatch {
     bool allow_json_null = false);
 
 // -----------------------------------------------------------------------------
-// PostgreSQL JSONB Mutating Operators & Builders (Legacy DOM Helpers)
+// PostgreSQL JSONB DOM Builders & Helpers
 // -----------------------------------------------------------------------------
-
-// `lhs || rhs`: PostgreSQL `jsonb_concat` (object shallow merge, array concat,
-// or scalar+array / scalar+scalar array formation).
-[[nodiscard]] JsonbNode JsonbConcat(const JsonbNode& lhs, const JsonbNode& rhs);
-
-// `node - key`: removes object key or all matching string elements from array.
-[[nodiscard]] JsonbNode JsonbDeleteKey(const JsonbNode& node,
-                                       std::string_view key);
-
-// `node - idx`: removes element at signed index `idx` from array (errors
-// `22023` if `node` is not an array, or returns unchanged if out of bounds).
-[[nodiscard]] Result<JsonbNode> JsonbDeleteIndex(const JsonbNode& node,
-                                                 int64_t idx);
-
-// `node #- path`: removes key/element at nested path if present.
-[[nodiscard]] JsonbNode JsonbDeletePath(const JsonbNode& node,
-                                        const std::vector<std::string>& path);
-
-// `jsonb_set(target, path, new_val, create_if_missing)`: replaces or inserts
-// `new_val` at `path` matching PostgreSQL semantics.
-[[nodiscard]] JsonbNode JsonbSet(const JsonbNode& target,
-                                 const std::vector<std::string>& path,
-                                 const JsonbNode& new_val,
-                                 bool create_if_missing);
 
 // `jsonb_strip_nulls(node)`: recursively removes all object fields whose value
 // is JSON `null` (preserving `null` elements inside arrays per PG).

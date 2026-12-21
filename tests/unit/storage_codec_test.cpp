@@ -623,11 +623,47 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
     return nullptr;
   };
 
+  auto decode_with_evolution =
+      [](std::string_view raw_val, uint16_t current_ver,
+         std::span<const LogicalType> current_schema, auto&& version_lookup,
+         std::span<const uint32_t> proj) -> Result<std::vector<Value>> {
+    std::vector<Value> result;
+    result.reserve(proj.size());
+    const Status st = RowCodec::ForEachProjectedCellWithEvolutionEx(
+        raw_val, current_ver, current_schema,
+        std::forward<decltype(version_lookup)>(version_lookup), proj,
+        [&result](size_t /*out_c*/, const LogicalType& col_type, bool is_null,
+                  std::string_view cell, bool is_toasted) -> Status {
+          if (is_toasted) {
+            return Status::Error(SqlState::INTERNAL_ERROR,
+                                 "unexpected TOAST cell in test");
+          }
+          if (is_null) {
+            result.push_back(Value::Null(col_type));
+            return Status::Ok();
+          }
+          auto decoded = RowCodec::DecodeCellValue(col_type, cell);
+          if (!decoded.ok()) {
+            return decoded.status();
+          }
+          result.push_back(std::move(decoded).value());
+          return Status::Ok();
+        },
+        [&result](size_t /*out_c*/, const Value& default_val) -> Status {
+          result.push_back(default_val);
+          return Status::Ok();
+        });
+    if (!st.ok()) {
+      return st;
+    }
+    return result;
+  };
+
   // 1. Current version (v3) takes zero-overhead fast path (lookup_fn not called).
   {
     const std::vector<uint32_t> proj = {0, 1, 2, 3, 4};
-    auto res = RowCodec::DecodeRowWithEvolution(row_v3, /*current_ver=*/3,
-                                                v3_schema, lookup_fn, proj);
+    auto res = decode_with_evolution(row_v3, /*current_ver=*/3, v3_schema,
+                                     lookup_fn, proj);
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_EQ(lookup_calls, 0u);
     ASSERT_EQ(res.value().size(), 5u);
@@ -641,8 +677,8 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
   // 2. Historical v1 row fills ADD COLUMN defaults & skips dropped `legacy`.
   {
     const std::vector<uint32_t> proj = {4, 2, 1, 3, 0};
-    auto res = RowCodec::DecodeRowWithEvolution(row_v1, /*current_ver=*/3,
-                                                v3_schema, lookup_fn, proj);
+    auto res = decode_with_evolution(row_v1, /*current_ver=*/3, v3_schema,
+                                     lookup_fn, proj);
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_EQ(lookup_calls, 1u);
     ASSERT_EQ(res.value().size(), 5u);
@@ -656,8 +692,8 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
   // 3. Historical v2 row preserves NULL physical slot + fills v3 `active` default.
   {
     const std::vector<uint32_t> proj = {0, 1, 2, 3, 4};
-    auto res = RowCodec::DecodeRowWithEvolution(row_v2, /*current_ver=*/3,
-                                                v3_schema, lookup_fn, proj);
+    auto res = decode_with_evolution(row_v2, /*current_ver=*/3, v3_schema,
+                                     lookup_fn, proj);
     ASSERT_TRUE(res.ok()) << res.status().message();
     ASSERT_EQ(res.value().size(), 5u);
     EXPECT_EQ(res.value()[0], Value::MakeInt4(20));
@@ -671,39 +707,38 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
   //    out-of-range logical projection, and truncated buffer.
   const std::string row_unknown_ver = RowCodec::EncodeLiveRow(
       /*schema_version=*/99, std::vector<Value>{Value::MakeInt4(1)});
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(row_unknown_ver, 3, v3_schema,
-                                                lookup_fn,
-                                                std::vector<uint32_t>{0})
+  EXPECT_FALSE(decode_with_evolution(row_unknown_ver, 3, v3_schema, lookup_fn,
+                                     std::vector<uint32_t>{0})
                    .ok());
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(row_v1, 3, v3_schema, lookup_fn,
-                                                std::vector<uint32_t>{99})
+  EXPECT_FALSE(decode_with_evolution(row_v1, 3, v3_schema, lookup_fn,
+                                     std::vector<uint32_t>{99})
                    .ok());
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(row_v1.substr(0, 4), 3,
-                                                v3_schema, lookup_fn,
-                                                std::vector<uint32_t>{0})
+  EXPECT_FALSE(decode_with_evolution(row_v1.substr(0, 4), 3, v3_schema,
+                                     lookup_fn, std::vector<uint32_t>{0})
                    .ok());
 
   RowVersionLayout bad_count = layout_v1;
   bad_count.physical_col_count = 9;
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+  EXPECT_FALSE(decode_with_evolution(
                    row_v1, 3, v3_schema, [&](uint16_t) { return &bad_count; },
                    std::vector<uint32_t>{0})
                    .ok());
 
-  // 5. Direct `ForEachProjectedCellWithEvolution` visitor check (verifying
+  // 5. Direct `ForEachProjectedCellWithEvolutionEx` visitor check (verifying
   //    `on_cell` vs `on_default_value` routing) and defensive invariant checks.
   {
     const std::vector<uint32_t> proj = {0, 2, 4};  // physical, default, default
     size_t cell_calls = 0;
     size_t default_calls = 0;
-    Status st = RowCodec::ForEachProjectedCellWithEvolution(
+    Status st = RowCodec::ForEachProjectedCellWithEvolutionEx(
         row_v1, /*current_schema_version=*/3, v3_schema, lookup_fn, proj,
         [&](size_t out_c, const LogicalType& t, bool is_null,
-            std::string_view cell) -> Status {
+            std::string_view cell, bool is_toasted) -> Status {
           ++cell_calls;
           EXPECT_EQ(out_c, 0u);
           EXPECT_EQ(t.id, TypeId::INT4);
           EXPECT_FALSE(is_null);
+          EXPECT_FALSE(is_toasted);
           EXPECT_EQ(cell.size(), 4u);
           return Status::Ok();
         },
@@ -724,21 +759,21 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
 
   RowVersionLayout bad_ver = layout_v1;
   bad_ver.schema_version = 2;
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+  EXPECT_FALSE(decode_with_evolution(
                    row_v1, 3, v3_schema, [&](uint16_t) { return &bad_ver; },
                    std::vector<uint32_t>{0})
                    .ok());
 
   RowVersionLayout bad_type = layout_v1;
   bad_type.logical_to_physical[0].type = LogicalType{TypeId::TEXT};
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+  EXPECT_FALSE(decode_with_evolution(
                    row_v1, 3, v3_schema, [&](uint16_t) { return &bad_type; },
                    std::vector<uint32_t>{0})
                    .ok());
 
   RowVersionLayout bad_default_type = layout_v1;
   bad_default_type.logical_to_physical[2].default_value = Value::MakeText("x");
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+  EXPECT_FALSE(decode_with_evolution(
                    row_v1, 3, v3_schema,
                    [&](uint16_t) { return &bad_default_type; },
                    std::vector<uint32_t>{2})
@@ -746,14 +781,14 @@ TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
 
   RowVersionLayout bad_slot = layout_v1;
   bad_slot.logical_to_physical[0].physical_slot = 99u;
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+  EXPECT_FALSE(decode_with_evolution(
                    row_v1, 3, v3_schema, [&](uint16_t) { return &bad_slot; },
                    std::vector<uint32_t>{0})
                    .ok());
 
   RowVersionLayout bad_map_size = layout_v1;
   bad_map_size.logical_to_physical.pop_back();
-  EXPECT_FALSE(RowCodec::DecodeRowWithEvolution(
+  EXPECT_FALSE(decode_with_evolution(
                    row_v1, 3, v3_schema,
                    [&](uint16_t) { return &bad_map_size; },
                    std::vector<uint32_t>{0})

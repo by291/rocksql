@@ -11,7 +11,7 @@
 //     query rectangles, point/boundary/disjoint queries, deep >64-level stack
 //     overflow handling, and early-stopping `bool` callbacks.
 //   - Best-First `StrTreeKnnCursor` strictly non-decreasing distance order vs
-//     brute-force sort for point and polygon BBox queries, `PeekMinDistSq`
+//     brute-force sort for point and polygon BBox queries, `PeekMinDist`
 //     admissibility, deterministic ties, and empty/invalid-query cursors.
 //   - Review Focus #1: `StrTree::FromRawBuffers` structural and bounds
 //     validation against crafted/corrupted buffers (OOB, integer wrap,
@@ -430,7 +430,7 @@ TEST(StrTreeTest, KnnCursorExactOrderPeekAndEdgeCases) {
     StrTreeKnnCursor empty_cursor(&empty_tree, BBox2D{0.0, 0.0, 1.0, 1.0});
     EXPECT_TRUE(empty_cursor.Empty());
     double peek = -1.0;
-    EXPECT_FALSE(empty_cursor.PeekMinDistSq(&peek));
+    EXPECT_FALSE(empty_cursor.PeekMinDist(&peek));
     uint64_t id = 0;
     double d2 = 0.0;
     uint64_t visited = 0;
@@ -439,7 +439,7 @@ TEST(StrTreeTest, KnnCursorExactOrderPeekAndEdgeCases) {
 
     StrTreeKnnCursor null_cursor(nullptr, BBox2D{0.0, 0.0, 1.0, 1.0});
     EXPECT_TRUE(null_cursor.Empty());
-    EXPECT_FALSE(null_cursor.PeekMinDistSq(&peek));
+    EXPECT_FALSE(null_cursor.PeekMinDist(&peek));
     EXPECT_FALSE(null_cursor.Next(&id, &d2));
   }
 
@@ -487,13 +487,13 @@ TEST(StrTreeTest, KnnCursorExactOrderPeekAndEdgeCases) {
 
     while (!cursor.Empty()) {
       double peek_d2 = -1.0;
-      ASSERT_TRUE(cursor.PeekMinDistSq(&peek_d2));
+      ASSERT_TRUE(cursor.PeekMinDist(&peek_d2));
 
       uint64_t id = 0;
       double d2 = -1.0;
       ASSERT_TRUE(cursor.Next(&id, &d2, &visited));
 
-      // Admissibility: PeekMinDistSq never exceeds the next yielded distance.
+      // Admissibility: PeekMinDist never exceeds the next yielded distance.
       EXPECT_LE(peek_d2, d2);
       // Strictly non-decreasing yielded squared distance.
       EXPECT_GE(d2, prev_d2);
@@ -504,7 +504,7 @@ TEST(StrTreeTest, KnnCursorExactOrderPeekAndEdgeCases) {
 
     EXPECT_TRUE(cursor.Empty());
     double dummy = 0.0;
-    EXPECT_FALSE(cursor.PeekMinDistSq(&dummy));
+    EXPECT_FALSE(cursor.PeekMinDist(&dummy));
     uint64_t dummy_id = 0;
     EXPECT_FALSE(cursor.Next(&dummy_id, &dummy, &visited));
     EXPECT_EQ(visited, tree.node_count());

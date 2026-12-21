@@ -34,8 +34,8 @@
 //
 // Schema-Version Evolution (`RowVersionLayout`):
 //   Rows persisted before metadata-only `ALTER TABLE ADD/DROP COLUMN` carry an
-//   older `schema_version` in their 2-byte header. `DecodeRowWithEvolution` and
-//   `ForEachProjectedCellWithEvolution` fast-path directly when
+//   older `schema_version` in their 2-byte header.
+//   `ForEachProjectedCellWithEvolutionEx` fast-paths directly when
 //   `row_version == current_schema_version` (zero extra lookup), and otherwise
 //   translate current logical column indices through `RowVersionLayout`:
 //     - Columns added after `row_version` (`physical_slot == kAbsentSlot`)
@@ -297,27 +297,6 @@ class RowCodec {
     return Status::Ok();
   }
 
-  // Backward-compatible 4-argument visitor for callers that do not handle
-  // TOAST cells. Fails loudly with `INTERNAL_ERROR` if a projected cell is
-  // TOAST-encoded rather than silently misinterpreting TOAST bytes.
-  template <typename CellFn>
-  [[nodiscard]] static Status ForEachProjectedCell(
-      std::string_view raw_val, std::span<const LogicalType> schema,
-      std::span<const uint32_t> projected_col_indices, CellFn&& on_cell) {
-    return ForEachProjectedCellEx(
-        raw_val, schema, projected_col_indices,
-        [&on_cell](size_t out_c, const LogicalType& col_type, bool is_null,
-                   std::string_view cell, bool is_toasted) -> Status {
-          if (is_toasted) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "RowCodec::ForEachProjectedCell: encountered TOAST-encoded "
-                "cell without TOAST-aware visitor");
-          }
-          return on_cell(out_c, col_type, is_null, cell);
-        });
-  }
-
   // Extended zero-allocation schema-evolution visitor decoding projected
   // current-schema columns from a live row written at any historical
   // `schema_version` (with or without `toast_bitmap`).
@@ -335,7 +314,7 @@ class RowCodec {
     if (raw_val.size() < kHeaderFixedBytes) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "RowCodec::DecodeRowWithEvolution: truncated row header");
+          "RowCodec::ForEachProjectedCellWithEvolutionEx: truncated row header");
     }
 
     const uint16_t raw_header = binary_codec::DecodeU16Le(raw_val.data());
@@ -351,15 +330,16 @@ class RowCodec {
     if (layout == nullptr) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "RowCodec::DecodeRowWithEvolution: unknown row schema_version {}",
+          "RowCodec::ForEachProjectedCellWithEvolutionEx: unknown row "
+          "schema_version {}",
           row_version);
     }
 
     if (layout->schema_version != row_version) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "RowCodec::DecodeRowWithEvolution: lookup returned schema_version {} "
-          "for row schema_version {}",
+          "RowCodec::ForEachProjectedCellWithEvolutionEx: lookup returned "
+          "schema_version {} for row schema_version {}",
           layout->schema_version, row_version);
     }
 
@@ -368,16 +348,16 @@ class RowCodec {
     if (row_col_count != layout->physical_col_count) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "RowCodec::DecodeRowWithEvolution: row col_count {} does not match "
-          "schema_version {} physical_col_count {}",
+          "RowCodec::ForEachProjectedCellWithEvolutionEx: row col_count {} "
+          "does not match schema_version {} physical_col_count {}",
           row_col_count, row_version, layout->physical_col_count);
     }
 
     if (layout->logical_to_physical.size() != current_schema.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "RowCodec::DecodeRowWithEvolution: evolution map size does not match "
-          "current schema");
+          "RowCodec::ForEachProjectedCellWithEvolutionEx: evolution map size "
+          "does not match current schema");
     }
 
     const size_t bitmap_bytes = (static_cast<size_t>(row_col_count) + 7u) / 8u;
@@ -389,7 +369,8 @@ class RowCodec {
     if (raw_val.size() < header_size) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "RowCodec::DecodeRowWithEvolution: truncated row directory");
+          "RowCodec::ForEachProjectedCellWithEvolutionEx: truncated row "
+          "directory");
     }
 
     const size_t payload_size = raw_val.size() - header_size;
@@ -399,8 +380,8 @@ class RowCodec {
       if (logical_idx >= current_schema.size()) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "RowCodec::DecodeRowWithEvolution: projected column index out of "
-            "range");
+            "RowCodec::ForEachProjectedCellWithEvolutionEx: projected column "
+            "index out of range");
       }
 
       const EvolvedColumnBinding& binding =
@@ -408,16 +389,16 @@ class RowCodec {
       if (binding.type != current_schema[logical_idx]) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "RowCodec::DecodeRowWithEvolution: evolved column binding type "
-            "does not match current schema");
+            "RowCodec::ForEachProjectedCellWithEvolutionEx: evolved column "
+            "binding type does not match current schema");
       }
 
       if (binding.physical_slot == EvolvedColumnBinding::kAbsentSlot) {
         if (binding.default_value.Type() != current_schema[logical_idx]) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
-              "RowCodec::DecodeRowWithEvolution: absent column default value "
-              "type does not match current schema");
+              "RowCodec::ForEachProjectedCellWithEvolutionEx: absent column "
+              "default value type does not match current schema");
         }
         if (Status st = on_default_value(out_c, binding.default_value);
             !st.ok()) {
@@ -430,8 +411,8 @@ class RowCodec {
       if (phys_idx >= row_col_count) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "RowCodec::DecodeRowWithEvolution: evolved physical slot out of "
-            "range");
+            "RowCodec::ForEachProjectedCellWithEvolutionEx: evolved physical "
+            "slot out of range");
       }
 
       const uint8_t bitmap_byte =
@@ -455,7 +436,8 @@ class RowCodec {
       if (start_off > end_off || end_off > payload_size) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "RowCodec::DecodeRowWithEvolution: corrupt column offsets");
+            "RowCodec::ForEachProjectedCellWithEvolutionEx: corrupt column "
+            "offsets");
       }
 
       const bool is_toasted =
@@ -472,31 +454,6 @@ class RowCodec {
     }
 
     return Status::Ok();
-  }
-
-  // Backward-compatible 4-argument schema-evolution visitor. Fails loudly on
-  // TOAST-encoded cells so non-TOAST callers never corrupt TOAST payloads.
-  template <typename VersionLookupFn, typename CellFn, typename DefaultFn>
-  [[nodiscard]] static Status ForEachProjectedCellWithEvolution(
-      std::string_view raw_val, uint16_t current_schema_version,
-      std::span<const LogicalType> current_schema,
-      VersionLookupFn&& version_lookup_fn,
-      std::span<const uint32_t> projected_col_indices, CellFn&& on_cell,
-      DefaultFn&& on_default_value) {
-    return ForEachProjectedCellWithEvolutionEx(
-        raw_val, current_schema_version, current_schema,
-        std::forward<VersionLookupFn>(version_lookup_fn), projected_col_indices,
-        [&on_cell](size_t out_c, const LogicalType& col_type, bool is_null,
-                   std::string_view cell, bool is_toasted) -> Status {
-          if (is_toasted) {
-            return Status::Error(
-                SqlState::INTERNAL_ERROR,
-                "RowCodec::ForEachProjectedCellWithEvolution: encountered "
-                "TOAST-encoded cell without TOAST-aware visitor");
-          }
-          return on_cell(out_c, col_type, is_null, cell);
-        },
-        std::forward<DefaultFn>(on_default_value));
   }
 
   // Inspects a single logical column inside `raw_val` (handling schema
@@ -533,47 +490,6 @@ class RowCodec {
       return st;
     }
     return view;
-  }
-
-  // Materializing convenience wrapper around
-  // `ForEachProjectedCellWithEvolution` returning `std::vector<Value>` in the
-  // exact order of `projected_col_indices`.
-  template <typename VersionLookupFn>
-  [[nodiscard]] static Result<std::vector<Value>> DecodeRowWithEvolution(
-      std::string_view raw_val, uint16_t current_schema_version,
-      std::span<const LogicalType> current_schema,
-      VersionLookupFn&& version_lookup_fn,
-      std::span<const uint32_t> projected_col_indices) {
-    std::vector<Value> result;
-    result.reserve(projected_col_indices.size());
-
-    const Status st = ForEachProjectedCellWithEvolution(
-        raw_val, current_schema_version, current_schema,
-        std::forward<VersionLookupFn>(version_lookup_fn), projected_col_indices,
-        [&result](size_t /*out_c*/, const LogicalType& col_type, bool is_null,
-                  std::string_view cell) -> Status {
-          if (is_null) {
-            result.push_back(Value::Null(col_type));
-            return Status::Ok();
-          }
-
-          auto decoded = DecodeCellValue(col_type, cell);
-          if (!decoded.ok()) {
-            return decoded.status();
-          }
-          result.push_back(std::move(decoded).value());
-          return Status::Ok();
-        },
-        [&result](size_t /*out_c*/, const Value& default_val) -> Status {
-          result.push_back(default_val);
-          return Status::Ok();
-        });
-
-    if (!st.ok()) {
-      return st;
-    }
-
-    return result;
   }
 
   // Out-of-line bridge to `common/types/composite_codec.hpp` so `row_codec.hpp`
