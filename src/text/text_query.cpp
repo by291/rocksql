@@ -228,7 +228,7 @@ ParsedBm25Query ParseBm25Query(std::string_view query_text,
 
   // Deduplicate all non-negated scoring terms across term & phrase clauses so
   // WAND upper bounds and BM25F sums never double-count repeated terms.
-  ankerl::unordered_dense::set<std::string_view, TransparentTermHash,
+  ankerl::unordered_dense::set<std::string_view, TransparentStringHash,
                                std::equal_to<>>
       seen;
   for (const Bm25TermClause& tc : out.terms) {
@@ -410,7 +410,7 @@ std::string ExtractBm25Snippet(std::string_view text,
   }
 
   // Build lookup set of positive query terms to highlight.
-  ankerl::unordered_dense::set<std::string_view, TransparentTermHash,
+  ankerl::unordered_dense::set<std::string_view, TransparentStringHash,
                                std::equal_to<>>
       match_terms;
   for (const std::string& t : query.unique_positive_terms) {

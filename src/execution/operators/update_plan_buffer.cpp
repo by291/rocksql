@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "catalog/catalog_types.hpp"
+#include "common/base/binary_codec.hpp"
 #include "execution/inline_index_eval.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "storage/key_codec.hpp"
@@ -36,61 +37,13 @@ constexpr size_t kPlanOverheadBytes = 128;
 constexpr size_t kIndexRecPairOverheadBytes = 64;
 constexpr uint32_t kPkConstraintTag = std::numeric_limits<uint32_t>::max();
 
-void AppendU32Le(uint32_t value, std::string* dst) {
-  const uint8_t bytes[4] = {
-      static_cast<uint8_t>(value & 0xFFU),
-      static_cast<uint8_t>((value >> 8) & 0xFFU),
-      static_cast<uint8_t>((value >> 16) & 0xFFU),
-      static_cast<uint8_t>((value >> 24) & 0xFFU),
-  };
-  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
-}
-
-std::string EncodeU32Le(uint32_t value) {
-  std::string out;
-  out.reserve(sizeof(uint32_t));
-  AppendU32Le(value, &out);
-  return out;
-}
-
-uint32_t DecodeU32Le(const char* src) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(src);
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-}
-
-void AppendU64Le(uint64_t value, std::string* dst) {
-  uint8_t bytes[8];
-  for (size_t i = 0; i < 8; ++i) {
-    bytes[i] = static_cast<uint8_t>((value >> (i * 8)) & 0xFFU);
-  }
-  dst->append(reinterpret_cast<const char*>(bytes), sizeof(bytes));
-}
-
-uint64_t DecodeU64Le(const char* src) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(src);
-  uint64_t value = 0;
-  for (size_t i = 0; i < 8; ++i) {
-    value |= static_cast<uint64_t>(p[i]) << (i * 8);
-  }
-  return value;
-}
-
-uint32_t ReadU32Be(const char* src) noexcept {
-  const auto* p = reinterpret_cast<const uint8_t*>(src);
-  return (static_cast<uint32_t>(p[0]) << 24) |
-         (static_cast<uint32_t>(p[1]) << 16) |
-         (static_cast<uint32_t>(p[2]) << 8) | static_cast<uint32_t>(p[3]);
-}
-
 Status AppendLengthPrefixed(std::string_view bytes, std::string* dst) {
   if (bytes.size() > std::numeric_limits<uint32_t>::max()) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "PhysicalUpdate spill record field exceeds uint32 length limit");
   }
-  AppendU32Le(static_cast<uint32_t>(bytes.size()), dst);
+  binary_codec::AppendU32Le(dst, static_cast<uint32_t>(bytes.size()));
   dst->append(bytes);
   return Status::Ok();
 }
@@ -102,7 +55,7 @@ Status ReadLengthPrefixed(std::string_view payload, size_t* pos,
         SqlState::INTERNAL_ERROR,
         "corrupted PhysicalUpdate plan spill record: truncated length");
   }
-  const uint32_t len = DecodeU32Le(payload.data() + *pos);
+  const uint32_t len = binary_codec::DecodeU32Le(payload.data() + *pos);
   *pos += sizeof(uint32_t);
   if (*pos + len > payload.size()) {
     return Status::Error(
@@ -475,7 +428,7 @@ uint32_t PhysicalUpdate::UpdatePlanBuffer::ConstraintTagForKey(
   }
   if (key.size() >= 9 &&
       static_cast<uint8_t>(key[0]) == KeyCodec::kIndexPrefix) {
-    const uint32_t index_id = ReadU32Be(key.data() + 5);
+    const uint32_t index_id = binary_codec::DecodeU32Be(key.data() + 5);
     for (size_t idx_i = 0; idx_i < table_->indexes.size(); ++idx_i) {
       if (table_->indexes[idx_i].index_id == index_id) {
         return static_cast<uint32_t>(idx_i);
@@ -508,7 +461,8 @@ Status PhysicalUpdate::UpdatePlanBuffer::BuildUniqueViolationFromEncodedTag(
         SqlState::INTERNAL_ERROR,
         "corrupted PhysicalUpdate target spill constraint tag");
   }
-  return BuildUniqueViolationFromTag(DecodeU32Le(encoded_tag.data()));
+  return BuildUniqueViolationFromTag(
+      binary_codec::DecodeU32Le(encoded_tag.data()));
 }
 
 Status PhysicalUpdate::UpdatePlanBuffer::EncodePlan(const RowMutationPlan& plan,
@@ -534,7 +488,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::EncodePlan(const RowMutationPlan& plan,
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PhysicalUpdate plan index count overflow");
   }
-  AppendU32Le(static_cast<uint32_t>(plan.old_idx.size()), out);
+  binary_codec::AppendU32Le(out, static_cast<uint32_t>(plan.old_idx.size()));
 
   auto encode_opt_rec =
       [&](const std::optional<detail::EncodedIndexRecord>& rec) -> Status {
@@ -561,13 +515,14 @@ Status PhysicalUpdate::UpdatePlanBuffer::EncodePlan(const RowMutationPlan& plan,
       return st;
     }
   }
-  AppendU64Le(plan.epq_commit_ts, out);
+  binary_codec::AppendU64Le(out, plan.epq_commit_ts);
   if (plan.old_blob_keys_to_delete.size() >
       std::numeric_limits<uint32_t>::max()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "PhysicalUpdate plan blob tombstone count overflow");
   }
-  AppendU32Le(static_cast<uint32_t>(plan.old_blob_keys_to_delete.size()), out);
+  binary_codec::AppendU32Le(
+      out, static_cast<uint32_t>(plan.old_blob_keys_to_delete.size()));
   for (const std::string& blob_key : plan.old_blob_keys_to_delete) {
     if (Status st = AppendLengthPrefixed(blob_key, out); !st.ok()) {
       return st;
@@ -605,7 +560,7 @@ Status PhysicalUpdate::UpdatePlanBuffer::DecodePlan(
         SqlState::INTERNAL_ERROR,
         "corrupted PhysicalUpdate plan spill record: missing index count");
   }
-  const uint32_t count = DecodeU32Le(payload.data() + pos);
+  const uint32_t count = binary_codec::DecodeU32Le(payload.data() + pos);
   pos += sizeof(uint32_t);
   if (count != affected_index_indices_.size()) {
     return Status::Error(
@@ -669,9 +624,10 @@ Status PhysicalUpdate::UpdatePlanBuffer::DecodePlan(
         SqlState::INTERNAL_ERROR,
         "corrupted PhysicalUpdate plan spill record: missing toast metadata");
   }
-  out->epq_commit_ts = DecodeU64Le(payload.data() + pos);
+  out->epq_commit_ts = binary_codec::DecodeU64Le(payload.data() + pos);
   pos += sizeof(uint64_t);
-  const uint32_t blob_del_count = DecodeU32Le(payload.data() + pos);
+  const uint32_t blob_del_count =
+      binary_codec::DecodeU32Le(payload.data() + pos);
   pos += sizeof(uint32_t);
   out->old_blob_keys_to_delete.resize(blob_del_count);
   for (uint32_t b = 0; b < blob_del_count; ++b) {
@@ -787,7 +743,8 @@ Status PhysicalUpdate::UpdatePlanBuffer::FlushTargets() {
         if (it == target_mem_.end()) {
           return false;
         }
-        tag_val = EncodeU32Le(ConstraintTagForKey(*it));
+        tag_val.resize(sizeof(uint32_t));
+        binary_codec::EncodeU32Le(ConstraintTagForKey(*it), tag_val.data());
         *out_key = *it;
         *out_val = tag_val;
         ++it;

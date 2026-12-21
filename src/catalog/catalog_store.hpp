@@ -49,6 +49,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
+#include "common/base/hash_utils.hpp"
 #include "catalog/partition_directory.hpp"
 #include "common/base/status.hpp"
 #include "txn/txn_commit_participant.hpp"
@@ -121,24 +122,6 @@ struct CatalogSchemaObjectEqual {
   }
 };
 
-struct CatalogTransparentStringHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-
-  [[nodiscard]] uint64_t operator()(std::string_view s) const noexcept {
-    return ankerl::unordered_dense::hash<std::string_view>{}(s);
-  }
-};
-
-struct CatalogTransparentStringEqual {
-  using is_transparent = void;
-
-  [[nodiscard]] bool operator()(std::string_view a,
-                                std::string_view b) const noexcept {
-    return a == b;
-  }
-};
-
 // Unified per-table 4-epoch state separating schema-level DDL (`schema_epoch`)
 // from non-breaking replica reloptions (`replica_epoch`), parent partition
 // topology changes (`topology_epoch`), and `APPEND_ONLY` staging generation
@@ -187,8 +170,8 @@ struct CatalogSnapshot {
 
   template <typename V>
   using StringMap =
-      ankerl::unordered_dense::map<std::string, V, CatalogTransparentStringHash,
-                                   CatalogTransparentStringEqual>;
+      ankerl::unordered_dense::map<std::string, V, TransparentStringHash,
+                                   TransparentStringEqual>;
 
   // Authoritative primary maps keyed by stable numeric ID.
   ankerl::unordered_dense::map<uint32_t,

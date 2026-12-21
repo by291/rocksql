@@ -21,6 +21,7 @@
 #include <string_view>
 #include <utility>
 
+#include "common/base/binary_codec.hpp"
 #include "common/types/composite_codec.hpp"
 #include "common/types/value_compare.hpp"
 #include "common/vector/type_traits.hpp"
@@ -45,22 +46,6 @@ template <typename T>
 template <typename T>
 inline void WritePod(uint8_t* ptr, const T& value) noexcept {
   std::memcpy(ptr, static_cast<const void*>(&value), sizeof(T));
-}
-
-// Encodes/decodes little-endian `uint32_t` for binary spill serialization.
-inline void AppendU32Le(uint32_t value, std::string* out) {
-  char buf[4];
-  buf[0] = static_cast<char>(value & 0xFFU);
-  buf[1] = static_cast<char>((value >> 8) & 0xFFU);
-  buf[2] = static_cast<char>((value >> 16) & 0xFFU);
-  buf[3] = static_cast<char>((value >> 24) & 0xFFU);
-  out->append(buf, sizeof(buf));
-}
-
-[[nodiscard]] inline uint32_t ReadU32Le(const uint8_t* src) noexcept {
-  return static_cast<uint32_t>(src[0]) | (static_cast<uint32_t>(src[1]) << 8) |
-         (static_cast<uint32_t>(src[2]) << 16) |
-         (static_cast<uint32_t>(src[3]) << 24);
 }
 
 template <TypeId T>

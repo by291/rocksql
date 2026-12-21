@@ -26,6 +26,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
 #include "parser/ast.hpp"
 
@@ -68,24 +69,6 @@ class ParsedExprCache {
   void ClearForTest();
 
  private:
-  struct TransparentStringHash {
-    using is_transparent = void;
-    using is_avalanching = void;
-
-    [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-      return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-    }
-  };
-
-  struct TransparentStringEqual {
-    using is_transparent = void;
-
-    [[nodiscard]] bool operator()(std::string_view a,
-                                  std::string_view b) const noexcept {
-      return a == b;
-    }
-  };
-
   mutable std::mutex mu_;
   ankerl::unordered_dense::map<std::string, std::shared_ptr<const ast::Expr>,
                                TransparentStringHash, TransparentStringEqual>

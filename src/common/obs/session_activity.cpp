@@ -22,23 +22,8 @@
 namespace rocksql {
 namespace {
 
-constexpr bool IsAsciiWhitespace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\f' ||
-         ch == '\v';
-}
-
 constexpr bool IsAsciiDigit(char ch) noexcept {
   return ch >= '0' && ch <= '9';
-}
-
-std::string_view TrimAsciiWhitespace(std::string_view sv) noexcept {
-  while (!sv.empty() && IsAsciiWhitespace(sv.front())) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && IsAsciiWhitespace(sv.back())) {
-    sv.remove_suffix(1);
-  }
-  return sv;
 }
 
 bool EqualsIgnoreCaseAscii(std::string_view a, std::string_view b) noexcept {
@@ -95,7 +80,7 @@ int64_t NowSteadyNs() noexcept {
 }
 
 Result<uint64_t> ParsePgTimeoutMs(std::string_view raw) {
-  const std::string_view trimmed = TrimAsciiWhitespace(raw);
+  const std::string_view trimmed = text_utils::TrimAscii(raw);
   if (trimmed.empty()) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "invalid value for parameter: \"\"");
@@ -123,7 +108,8 @@ Result<uint64_t> ParsePgTimeoutMs(std::string_view raw) {
 
   // Optional whitespace may appear between the integer and unit suffix
   // (e.g., `"5 s"` or `"100 ms"`). Trailing whitespace was already stripped.
-  const std::string_view unit = TrimAsciiWhitespace(trimmed.substr(digit_len));
+  const std::string_view unit =
+      text_utils::TrimAscii(trimmed.substr(digit_len));
 
   uint64_t multiplier = 1;
   if (unit.empty() || EqualsIgnoreCaseAscii(unit, "ms")) {

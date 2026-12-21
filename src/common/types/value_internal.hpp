@@ -28,6 +28,7 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/base/text_utils.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -75,19 +76,11 @@ inline constexpr int64_t kPgUnixEpochDayOffset = 10957;
   return ch >= '0' && ch <= '9';
 }
 
-[[nodiscard]] constexpr char ToLowerAscii(char ch) noexcept {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
-}
+using text_utils::ToLowerAscii;
 
-[[nodiscard]] inline std::string_view TrimAsciiWhitespace(
+[[nodiscard]] constexpr std::string_view TrimAsciiWhitespace(
     std::string_view sv) noexcept {
-  while (!sv.empty() && IsAsciiWhitespace(sv.front())) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && IsAsciiWhitespace(sv.back())) {
-    sv.remove_suffix(1);
-  }
-  return sv;
+  return text_utils::TrimAscii(sv);
 }
 
 [[nodiscard]] inline bool EqualsIgnoreCaseAscii(std::string_view a,

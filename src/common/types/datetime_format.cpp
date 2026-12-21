@@ -20,6 +20,7 @@
 #include <string>
 #include <string_view>
 
+#include "common/base/text_utils.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/value.hpp"
 
@@ -63,16 +64,6 @@ bool StartsWithCaseInsensitive(std::string_view s,
     }
   }
   return true;
-}
-
-std::string_view TrimAscii(std::string_view s) noexcept {
-  while (!s.empty() && IsAsciiSpace(s.front())) {
-    s.remove_prefix(1);
-  }
-  while (!s.empty() && IsAsciiSpace(s.back())) {
-    s.remove_suffix(1);
-  }
-  return s;
 }
 
 bool IsLeapYear(int64_t year) noexcept {
@@ -830,7 +821,7 @@ Result<ParsedDatetime> ParseDatetimeWithTemplate(
 }
 
 Result<ParsedDatetime> ParseAutoIsoDatetime(std::string_view input) {
-  const std::string_view s = TrimAscii(input);
+  const std::string_view s = text_utils::TrimAscii(input);
   if (s.empty()) {
     return Status::Error(SqlState::INVALID_DATETIME_FORMAT,
                          "datetime format is not recognized: empty string");

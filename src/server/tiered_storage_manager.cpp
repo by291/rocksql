@@ -25,9 +25,7 @@
 
 #include "server/tiered_storage_manager.hpp"
 
-#include <fcntl.h>
 #include <signal.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -43,6 +41,7 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
+#include "common/base/atomic_file.hpp"
 #include "catalog/pax_segment_ledger.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
@@ -77,27 +76,6 @@ void MaybeTriggerTestCrashPoint(std::string_view point_name) noexcept {
   if (env_val != nullptr && std::string_view(env_val) == point_name) {
     (void)::raise(SIGKILL);
   }
-}
-
-// `fsync`s a directory path after atomic `.pax` file creation so newly renamed
-// segment directory entries are durable before Phase-2 commits their ledger
-// records.
-Status FsyncDirectoryBestEffort(const std::string& dir_path) {
-  if (dir_path.empty()) {
-    return Status::Ok();
-  }
-  const int fd = ::open(dir_path.c_str(), O_RDONLY);
-  if (fd < 0) {
-    return Status::Ok();
-  }
-  const int rc = ::fsync(fd);
-  ::close(fd);
-  if (rc != 0) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "TieredStorageManager: fsync failed on directory {}",
-                          dir_path);
-  }
-  return Status::Ok();
 }
 
 // Unlinks all Phase-1 pre-written `.pax` files when Phase-2 aborts or retries
@@ -612,7 +590,8 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
 
       if (!built_segments.empty()) {
         if (Status sync_st =
-                FsyncDirectoryBestEffort(col_mgr->ReplicaDirPath(artifact_id));
+                atomic_file::FsyncDirectory(
+                    col_mgr->ReplicaDirPath(artifact_id));
             !sync_st.ok()) {
           UnlinkBuiltSegments(built_segments);
           return sync_st;
@@ -995,7 +974,8 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
 
       if (!built_segments.empty()) {
         if (Status sync_st =
-                FsyncDirectoryBestEffort(col_mgr->ReplicaDirPath(artifact_id));
+                atomic_file::FsyncDirectory(
+                    col_mgr->ReplicaDirPath(artifact_id));
             !sync_st.ok()) {
           UnlinkBuiltSegments(built_segments);
           return sync_st;

@@ -79,52 +79,6 @@ constexpr std::string_view kManifestMagic = "RSQTMAN1";
                               (cjk_bigram ? 0x10u : 0x00u));
 }
 
-[[nodiscard]] uint16_t ReadU16Le(const uint8_t* p) noexcept {
-  return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-                               (static_cast<uint16_t>(p[1]) << 8u));
-}
-
-[[nodiscard]] uint32_t ReadU32Le(const uint8_t* p) noexcept {
-  uint32_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-[[nodiscard]] uint64_t ReadU64Le(const uint8_t* p) noexcept {
-  uint64_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-[[nodiscard]] float ReadF32Le(const uint8_t* p) noexcept {
-  float v = 0.0f;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-[[nodiscard]] double ReadF64Le(const uint8_t* p) noexcept {
-  double v = 0.0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-void AppendU16Le(std::string* out, uint16_t v) {
-  out->push_back(static_cast<char>(v & 0xFFu));
-  out->push_back(static_cast<char>((v >> 8u) & 0xFFu));
-}
-
-void AppendF32Le(std::string* out, float v) {
-  char buf[sizeof(float)];
-  std::memcpy(buf, &v, sizeof(float));
-  out->append(buf, sizeof(float));
-}
-
-void AppendF64Le(std::string* out, double v) {
-  char buf[sizeof(double)];
-  std::memcpy(buf, &v, sizeof(double));
-  out->append(buf, sizeof(double));
-}
-
 }  // namespace
 
 std::filesystem::path SegmentFilePath(const std::filesystem::path& artifact_dir,
@@ -151,7 +105,7 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
 
   // Section 1: field weights (`num_fields * f32`).
   for (float w : weights) {
-    AppendF32Le(&payload, w);
+    binary_codec::AppendF32Le(&payload, w);
   }
 
   // Section 2: document table (`num_docs` entries).
@@ -159,7 +113,7 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   const auto& mvccs = segment.doc_mvcc_raw();
   const auto& pks = segment.pk_keys_raw();
   for (size_t i = 0; i < mvccs.size(); ++i) {
-    AppendF32Le(&payload, lens[i]);
+    binary_codec::AppendF32Le(&payload, lens[i]);
     binary_codec::AppendU64Le(&payload, mvccs[i].insert_ts);
     binary_codec::AppendU64Le(&payload, mvccs[i].delete_ts);
     binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(pks[i].size()));
@@ -173,8 +127,8 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
     binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(t.term.size()));
     payload.append(t.term.data(), t.term.size());
     binary_codec::AppendU32Le(&payload, t.doc_freq);
-    AppendF32Le(&payload, t.max_tf);
-    AppendF32Le(&payload, t.min_dl);
+    binary_codec::AppendF32Le(&payload, t.max_tf);
+    binary_codec::AppendF32Le(&payload, t.min_dl);
     binary_codec::AppendU32Le(&payload, t.first_block);
     binary_codec::AppendU32Le(&payload, t.num_blocks);
   }
@@ -184,10 +138,10 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(blocks.size()));
   for (const Bm25PostingBlockMeta& blk : blocks) {
     binary_codec::AppendU32Le(&payload, blk.last_doc_id);
-    AppendU16Le(&payload, blk.doc_count);
-    AppendU16Le(&payload, 0u);  // alignment pad
-    AppendF32Le(&payload, blk.block_max_tf);
-    AppendF32Le(&payload, blk.block_min_dl);
+    binary_codec::AppendU16Le(&payload, blk.doc_count);
+    binary_codec::AppendU16Le(&payload, 0u);  // alignment pad
+    binary_codec::AppendF32Le(&payload, blk.block_max_tf);
+    binary_codec::AppendF32Le(&payload, blk.block_min_dl);
     binary_codec::AppendU64Le(&payload, blk.posting_offset);
     binary_codec::AppendU32Le(&payload, blk.posting_bytes);
     binary_codec::AppendU64Le(&payload, blk.pos_offset);
@@ -235,11 +189,11 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
       static_cast<char>(static_cast<uint8_t>(segment.index_mode())));
   file_bytes.push_back(static_cast<char>(EncodeModeFlags(
       segment.index_mode(), segment.gram_size(), segment.cjk_bigram())));
-  AppendF32Le(&file_bytes, segment.k1());
-  AppendF32Le(&file_bytes, segment.b());
+  binary_codec::AppendF32Le(&file_bytes, segment.k1());
+  binary_codec::AppendF32Le(&file_bytes, segment.b());
   binary_codec::AppendU64Le(&file_bytes, segment.num_docs());
   binary_codec::AppendU64Le(&file_bytes, segment.live_docs());
-  AppendF64Le(&file_bytes, segment.total_weighted_len());
+  binary_codec::AppendF64Le(&file_bytes, segment.total_weighted_len());
   binary_codec::AppendU64Le(&file_bytes, applied_ts);
   binary_codec::AppendU64Le(&file_bytes, artifact_id);
   binary_codec::AppendU64Le(&file_bytes, payload.size());
@@ -275,7 +229,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
                           "BM25 load: invalid magic in '{}'", path.string());
   }
 
-  const uint32_t version = ReadU32Le(hdr + 8);
+  const uint32_t version = binary_codec::DecodeU32Le(hdr + 8);
   if (version != kSegmentFormatVersion) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "BM25 load: unsupported format version {} in '{}'",
@@ -299,15 +253,15 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
                           "BM25 load: invalid index_mode/flags ({}/{}) in '{}'",
                           hdr[14], hdr[15], path.string());
   }
-  const float k1 = ReadF32Le(hdr + 16);
-  const float b = ReadF32Le(hdr + 20);
-  const uint64_t num_docs = ReadU64Le(hdr + 24);
-  const uint64_t live_docs = ReadU64Le(hdr + 32);
-  const double total_weighted_len = ReadF64Le(hdr + 40);
-  const uint64_t applied_ts = ReadU64Le(hdr + 48);
-  const uint64_t artifact_id = ReadU64Le(hdr + 56);
-  const uint64_t payload_bytes = ReadU64Le(hdr + 64);
-  const uint64_t expected_checksum = ReadU64Le(hdr + 72);
+  const float k1 = binary_codec::DecodeF32Le(hdr + 16);
+  const float b = binary_codec::DecodeF32Le(hdr + 20);
+  const uint64_t num_docs = binary_codec::DecodeU64Le(hdr + 24);
+  const uint64_t live_docs = binary_codec::DecodeU64Le(hdr + 32);
+  const double total_weighted_len = binary_codec::DecodeF64Le(hdr + 40);
+  const uint64_t applied_ts = binary_codec::DecodeU64Le(hdr + 48);
+  const uint64_t artifact_id = binary_codec::DecodeU64Le(hdr + 56);
+  const uint64_t payload_bytes = binary_codec::DecodeU64Le(hdr + 64);
+  const uint64_t expected_checksum = binary_codec::DecodeU64Le(hdr + 72);
 
   if (payload_bytes != raw.size() - kSegmentHeaderBytes) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -353,7 +307,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
   }
   std::vector<float> weights(num_fields);
   for (uint8_t i = 0; i < num_fields; ++i) {
-    weights[i] = ReadF32Le(cur);
+    weights[i] = binary_codec::DecodeF32Le(cur);
     cur += sizeof(float);
   }
 
@@ -366,13 +320,13 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
     if (Status st = require_bytes(24u); !st.ok()) {
       return st;
     }
-    doc_lens[i] = ReadF32Le(cur);
+    doc_lens[i] = binary_codec::DecodeF32Le(cur);
     cur += 4u;
-    doc_mvcc[i].insert_ts = ReadU64Le(cur);
+    doc_mvcc[i].insert_ts = binary_codec::DecodeU64Le(cur);
     cur += 8u;
-    doc_mvcc[i].delete_ts = ReadU64Le(cur);
+    doc_mvcc[i].delete_ts = binary_codec::DecodeU64Le(cur);
     cur += 8u;
-    const uint32_t pk_len = ReadU32Le(cur);
+    const uint32_t pk_len = binary_codec::DecodeU32Le(cur);
     cur += 4u;
     if (Status st = require_bytes(pk_len); !st.ok()) {
       return st;
@@ -385,7 +339,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
   if (Status st = require_bytes(sizeof(uint32_t)); !st.ok()) {
     return st;
   }
-  const uint32_t num_terms = ReadU32Le(cur);
+  const uint32_t num_terms = binary_codec::DecodeU32Le(cur);
   cur += sizeof(uint32_t);
   if (num_terms > static_cast<size_t>(end - cur) / 24u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -397,22 +351,22 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
     if (Status st = require_bytes(sizeof(uint32_t)); !st.ok()) {
       return st;
     }
-    const uint32_t tlen = ReadU32Le(cur);
+    const uint32_t tlen = binary_codec::DecodeU32Le(cur);
     cur += sizeof(uint32_t);
     if (Status st = require_bytes(static_cast<size_t>(tlen) + 20u); !st.ok()) {
       return st;
     }
     terms[i].term.assign(reinterpret_cast<const char*>(cur), tlen);
     cur += tlen;
-    terms[i].doc_freq = ReadU32Le(cur);
+    terms[i].doc_freq = binary_codec::DecodeU32Le(cur);
     cur += 4u;
-    terms[i].max_tf = ReadF32Le(cur);
+    terms[i].max_tf = binary_codec::DecodeF32Le(cur);
     cur += 4u;
-    terms[i].min_dl = ReadF32Le(cur);
+    terms[i].min_dl = binary_codec::DecodeF32Le(cur);
     cur += 4u;
-    terms[i].first_block = ReadU32Le(cur);
+    terms[i].first_block = binary_codec::DecodeU32Le(cur);
     cur += 4u;
-    terms[i].num_blocks = ReadU32Le(cur);
+    terms[i].num_blocks = binary_codec::DecodeU32Le(cur);
     cur += 4u;
   }
 
@@ -420,7 +374,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
   if (Status st = require_bytes(sizeof(uint32_t)); !st.ok()) {
     return st;
   }
-  const uint32_t num_blocks = ReadU32Le(cur);
+  const uint32_t num_blocks = binary_codec::DecodeU32Le(cur);
   cur += sizeof(uint32_t);
   constexpr size_t kBlockMetaBytes = 40u;
   if (num_blocks > static_cast<size_t>(end - cur) / kBlockMetaBytes) {
@@ -433,21 +387,21 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
     if (Status st = require_bytes(kBlockMetaBytes); !st.ok()) {
       return st;
     }
-    blocks[i].last_doc_id = ReadU32Le(cur);
+    blocks[i].last_doc_id = binary_codec::DecodeU32Le(cur);
     cur += 4u;
-    blocks[i].doc_count = ReadU16Le(cur);
+    blocks[i].doc_count = binary_codec::DecodeU16Le(cur);
     cur += 4u;  // u16 + 2B pad
-    blocks[i].block_max_tf = ReadF32Le(cur);
+    blocks[i].block_max_tf = binary_codec::DecodeF32Le(cur);
     cur += 4u;
-    blocks[i].block_min_dl = ReadF32Le(cur);
+    blocks[i].block_min_dl = binary_codec::DecodeF32Le(cur);
     cur += 4u;
-    blocks[i].posting_offset = ReadU64Le(cur);
+    blocks[i].posting_offset = binary_codec::DecodeU64Le(cur);
     cur += 8u;
-    blocks[i].posting_bytes = ReadU32Le(cur);
+    blocks[i].posting_bytes = binary_codec::DecodeU32Le(cur);
     cur += 4u;
-    blocks[i].pos_offset = ReadU64Le(cur);
+    blocks[i].pos_offset = binary_codec::DecodeU64Le(cur);
     cur += 8u;
-    blocks[i].pos_bytes = ReadU32Le(cur);
+    blocks[i].pos_bytes = binary_codec::DecodeU32Le(cur);
     cur += 4u;
   }
 
@@ -455,7 +409,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
   if (Status st = require_bytes(sizeof(uint64_t)); !st.ok()) {
     return st;
   }
-  const uint64_t pblob_len = ReadU64Le(cur);
+  const uint64_t pblob_len = binary_codec::DecodeU64Le(cur);
   cur += sizeof(uint64_t);
   if (Status st = require_bytes(static_cast<size_t>(pblob_len)); !st.ok()) {
     return st;
@@ -469,7 +423,7 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
   if (Status st = require_bytes(sizeof(uint64_t)); !st.ok()) {
     return st;
   }
-  const uint64_t posblob_len = ReadU64Le(cur);
+  const uint64_t posblob_len = binary_codec::DecodeU64Le(cur);
   cur += sizeof(uint64_t);
   if (Status st = require_bytes(static_cast<size_t>(posblob_len)); !st.ok()) {
     return st;
@@ -528,8 +482,8 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.index_mode)));
   body.push_back(static_cast<char>(EncodeModeFlags(
       manifest.index_mode, manifest.gram_size, manifest.cjk_bigram)));
-  AppendF32Le(&body, manifest.k1);
-  AppendF32Le(&body, manifest.b);
+  binary_codec::AppendF32Le(&body, manifest.k1);
+  binary_codec::AppendF32Le(&body, manifest.b);
   binary_codec::AppendU64Le(&body, 0u);
   binary_codec::AppendU64Le(&body, manifest.artifact_id);
   binary_codec::AppendU64Le(&body, manifest.active_gen);
@@ -562,7 +516,7 @@ Result<TextIndexManifest> LoadManifest(
   }
 
   const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
-  const uint64_t expected_checksum = ReadU64Le(p + 64);
+  const uint64_t expected_checksum = binary_codec::DecodeU64Le(p + 64);
   const uint64_t actual_checksum =
       HashBytes64(std::string_view(raw.data(), 64));
   if (actual_checksum != expected_checksum) {
@@ -571,7 +525,7 @@ Result<TextIndexManifest> LoadManifest(
                           path.string());
   }
 
-  const uint32_t version = ReadU32Le(p + 8);
+  const uint32_t version = binary_codec::DecodeU32Le(p + 8);
   if (version != kManifestFormatVersion) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "BM25 manifest: unsupported version {} in '{}'",
@@ -595,12 +549,12 @@ Result<TextIndexManifest> LoadManifest(
         "BM25 manifest: invalid index_mode/flags ({}/{}) in '{}'", p[14], p[15],
         path.string());
   }
-  out.k1 = ReadF32Le(p + 16);
-  out.b = ReadF32Le(p + 20);
-  out.artifact_id = ReadU64Le(p + 32);
-  out.active_gen = ReadU64Le(p + 40);
-  out.applied_ts = ReadU64Le(p + 48);
-  out.min_visible_snapshot_ts = ReadU64Le(p + 56);
+  out.k1 = binary_codec::DecodeF32Le(p + 16);
+  out.b = binary_codec::DecodeF32Le(p + 20);
+  out.artifact_id = binary_codec::DecodeU64Le(p + 32);
+  out.active_gen = binary_codec::DecodeU64Le(p + 40);
+  out.applied_ts = binary_codec::DecodeU64Le(p + 48);
+  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 56);
   if (out.num_fields == 0 || out.num_fields > 8u || !std::isfinite(out.k1) ||
       !std::isfinite(out.b)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,

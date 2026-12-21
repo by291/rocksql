@@ -31,22 +31,11 @@
 #include <string_view>
 #include <vector>
 
+#include "common/base/binary_codec.hpp"
 #include "common/base/status.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql::txn_write_buffer_detail {
-
-// -----------------------------------------------------------------------------
-// Little-Endian Fixed-Width Serialization Helpers
-// -----------------------------------------------------------------------------
-
-void AppendU32Le(uint32_t value, std::string* dst);
-[[nodiscard]] std::string EncodeU32Le(uint32_t value);
-[[nodiscard]] uint32_t DecodeU32Le(const char* src) noexcept;
-
-void AppendU64Le(uint64_t value, std::string* dst);
-[[nodiscard]] std::string EncodeU64Le(uint64_t value);
-[[nodiscard]] uint64_t DecodeU64Le(const char* src) noexcept;
 
 // -----------------------------------------------------------------------------
 // TxnWriteBufferCodec — Internal Binary Codecs & Memory/Batch Estimators

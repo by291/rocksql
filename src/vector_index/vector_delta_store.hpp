@@ -27,19 +27,12 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
+#include "common/base/hash_utils.hpp"
 
 namespace rocksql {
 
-struct VectorDeltaPkHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-  }
-};
-
 using VectorDeltaPkSet =
-    ankerl::unordered_dense::set<std::string, VectorDeltaPkHash,
+    ankerl::unordered_dense::set<std::string, TransparentStringHash,
                                  std::equal_to<>>;
 
 struct VectorDeltaVersion {
@@ -112,14 +105,6 @@ class VectorDeltaStore {
   [[nodiscard]] bool Empty() const noexcept { return chains_.empty(); }
 
  private:
-  struct TransparentStringHash {
-    using is_transparent = void;
-    using is_avalanching = void;
-    [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-      return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-    }
-  };
-
   void InsertVersion(std::string_view logical_pk, VectorDeltaVersion ver);
 
   ankerl::unordered_dense::map<std::string, std::vector<VectorDeltaVersion>,

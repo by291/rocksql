@@ -38,6 +38,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/base/index_enums.hpp"
 #include "common/base/status.hpp"
 
@@ -176,24 +177,6 @@ class PartitionDirectory {
   }
 
  private:
-  struct TransparentStringHash {
-    using is_transparent = void;
-    using is_avalanching = void;
-
-    [[nodiscard]] uint64_t operator()(std::string_view s) const noexcept {
-      return ankerl::unordered_dense::hash<std::string_view>{}(s);
-    }
-  };
-
-  struct TransparentStringEqual {
-    using is_transparent = void;
-
-    [[nodiscard]] bool operator()(std::string_view a,
-                                  std::string_view b) const noexcept {
-      return a == b;
-    }
-  };
-
   PartitionStrategy strategy_ = PartitionStrategy::NONE;
   size_t key_arity_ = 0;
   uint32_t default_partition_id_ = 0;

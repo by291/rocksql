@@ -724,7 +724,7 @@ Status RowLayout::SerializeRow(const uint8_t* row, std::string* out) const {
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "spill column value exceeds uint32 length limit");
       }
-      tuple_data_detail::AppendU32Le(static_cast<uint32_t>(sv.size()), out);
+      binary_codec::AppendU32Le(out, static_cast<uint32_t>(sv.size()));
       if (!sv.empty()) {
         out->append(sv.data(), sv.size());
       }
@@ -791,7 +791,7 @@ Status RowLayout::SerializeVectorTuple(std::span<const Vector> vecs,
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "spill column value exceeds uint32 length limit");
       }
-      tuple_data_detail::AppendU32Le(static_cast<uint32_t>(sv.size()), out);
+      binary_codec::AppendU32Le(out, static_cast<uint32_t>(sv.size()));
       if (!sv.empty()) {
         out->append(sv.data(), sv.size());
       }
@@ -830,7 +830,7 @@ Status RowLayout::DeserializeRowToBuffer(std::string_view bytes,
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "corrupt spill row: truncated varlen header");
       }
-      const uint32_t len = tuple_data_detail::ReadU32Le(base + pos);
+      const uint32_t len = binary_codec::DecodeU32Le(base + pos);
       pos += 4;
       if (bytes.size() - pos < len) {
         return Status::Error(SqlState::INTERNAL_ERROR,
@@ -878,7 +878,7 @@ Status RowLayout::DeserializeRowToBuffer(std::string_view bytes,
     }
 
     if (types_[c].UsesCompactSlot()) {
-      const uint32_t len = tuple_data_detail::ReadU32Le(base + pos);
+      const uint32_t len = binary_codec::DecodeU32Le(base + pos);
       pos += 4;
       const std::string_view sv(reinterpret_cast<const char*>(base + pos), len);
       pos += len;
@@ -946,7 +946,7 @@ Status RowLayout::DeserializeRowToChunkAt(std::string_view bytes,
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "corrupt spill row: truncated varlen header");
       }
-      const uint32_t len = tuple_data_detail::ReadU32Le(base + pos);
+      const uint32_t len = binary_codec::DecodeU32Le(base + pos);
       pos += 4;
       if (bytes.size() - pos < len) {
         return Status::Error(SqlState::INTERNAL_ERROR,

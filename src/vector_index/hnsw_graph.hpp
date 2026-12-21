@@ -48,6 +48,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
 #include "vector_index/vector_quant.hpp"
 
@@ -383,14 +384,6 @@ class HnswGraph {
   struct DistNode {
     float dist = 0.0f;
     uint32_t id = 0;
-  };
-
-  struct TransparentStringHash {
-    using is_transparent = void;
-    using is_avalanching = void;
-    [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-      return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-    }
   };
 
   [[nodiscard]] uint32_t SampleNodeLevel(uint32_t node_id) const noexcept;

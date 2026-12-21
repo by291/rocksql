@@ -171,8 +171,8 @@ struct SharedSegmentFixture {
          {"vector database", "hybrid bm25 retrieval", "block wand pruning",
           "mvcc snapshot transaction", "columnar storage compression"}) {
       auto parsed = text_query::ParseBm25Query(q, spec.tokenizer);
-      const ankerl::unordered_dense::set<
-          std::string, text_query::TransparentTermHash, std::equal_to<>>
+      const ankerl::unordered_dense::set<std::string, TransparentStringHash,
+                                         std::equal_to<>>
           empty_superseded;
       EffectiveBm25Stats st = segment->ComputeEffectiveStats(
           /*read_ts=*/10u, /*seg_applied_ts=*/1u, parsed.unique_positive_terms,

@@ -51,27 +51,19 @@ constexpr size_t kMaxStrTreeItems = static_cast<size_t>(1u) << 30;
          name.find('\0') == std::string_view::npos;
 }
 
-void AppendF64Le(std::string* out, double v) {
-  binary_codec::AppendU64Le(out, std::bit_cast<uint64_t>(v));
-}
-
 void AppendBBoxLe(std::string* out, const BBox2D& bbox) {
-  AppendF64Le(out, bbox.min_x);
-  AppendF64Le(out, bbox.min_y);
-  AppendF64Le(out, bbox.max_x);
-  AppendF64Le(out, bbox.max_y);
-}
-
-[[nodiscard]] double DecodeF64Le(const uint8_t* p) noexcept {
-  return std::bit_cast<double>(binary_codec::DecodeU64Le(p));
+  binary_codec::AppendF64Le(out, bbox.min_x);
+  binary_codec::AppendF64Le(out, bbox.min_y);
+  binary_codec::AppendF64Le(out, bbox.max_x);
+  binary_codec::AppendF64Le(out, bbox.max_y);
 }
 
 [[nodiscard]] BBox2D DecodeBBoxLe(const uint8_t* p) noexcept {
   return BBox2D{
-      DecodeF64Le(p),
-      DecodeF64Le(p + 8),
-      DecodeF64Le(p + 16),
-      DecodeF64Le(p + 24),
+      binary_codec::DecodeF64Le(p),
+      binary_codec::DecodeF64Le(p + 8),
+      binary_codec::DecodeF64Le(p + 16),
+      binary_codec::DecodeF64Le(p + 24),
   };
 }
 

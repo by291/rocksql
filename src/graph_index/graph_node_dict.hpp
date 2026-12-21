@@ -41,8 +41,8 @@
 #include <vector>
 
 #include <ankerl/unordered_dense.h>
-#include <xxhash.h>
 
+#include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
 #include "graph_index/graph_types.hpp"
 
@@ -50,23 +50,12 @@ namespace rocksql {
 
 namespace graph_detail {
 
-// Transparent XXH3-64 string hasher enabling zero-allocation `std::string_view`
-// lookups into `ankerl::unordered_dense::map<std::string_view, ...>`.
-struct TransparentGraphStrHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-
-  [[nodiscard]] size_t operator()(std::string_view sv) const noexcept {
-    return static_cast<size_t>(XXH3_64bits(sv.data(), sv.size()));
-  }
-};
-
 // XXH3-64 hasher for fixed 16-byte `PgUuid` keys.
 struct GraphUuidHash {
   using is_avalanching = void;
 
   [[nodiscard]] size_t operator()(const PgUuid& uuid) const noexcept {
-    return static_cast<size_t>(XXH3_64bits(uuid.bytes.data(), 16));
+    return static_cast<size_t>(HashRawBytes64(uuid.bytes.data(), 16));
   }
 };
 
@@ -173,7 +162,7 @@ class GraphNodeDict {
   ankerl::unordered_dense::map<PgUuid, GraphVid, graph_detail::GraphUuidHash>
       uuid_to_vid_;
   ankerl::unordered_dense::map<std::string_view, GraphVid,
-                               graph_detail::TransparentGraphStrHash,
+                               TransparentStringHash,
                                std::equal_to<>>
       text_to_vid_;
 };
@@ -241,7 +230,7 @@ class GraphLabelDict {
 
   // Populated ONLY in mutable mode (`immutable_ == false`).
   ankerl::unordered_dense::map<std::string_view, GraphLabelId,
-                               graph_detail::TransparentGraphStrHash,
+                               TransparentStringHash,
                                std::equal_to<>>
       label_to_id_;
 };

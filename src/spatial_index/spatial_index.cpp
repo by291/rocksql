@@ -574,7 +574,7 @@ Status SpatialIndex::CompactAndCheckpoint(
   if (prebuilt_exact_segment != nullptr) {
     new_seg_ptr = std::move(prebuilt_exact_segment);
   } else {
-    ankerl::unordered_dense::set<std::string_view, SpatialDeltaPkHash,
+    ankerl::unordered_dense::set<std::string_view, TransparentStringHash,
                                  std::equal_to<>>
         superseded;
     superseded.reserve(delta_latest.size());

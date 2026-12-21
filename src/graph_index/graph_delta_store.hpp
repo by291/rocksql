@@ -89,7 +89,7 @@ struct GraphDeltaSnapshot {
       in_adj;
   // Lookup for RYOW suppression: maps `logical_pk` -> all delta edge indices.
   ankerl::unordered_dense::map<std::string, std::vector<uint32_t>,
-                               graph_detail::TransparentGraphStrHash,
+                               TransparentStringHash,
                                std::equal_to<>>
       pk_to_edge_indices;
   uint64_t version = 0;
@@ -170,7 +170,7 @@ class GraphDeltaStore {
   // Exposed for `CompactGraphSegment` to fold committed delta chains.
   [[nodiscard]] const ankerl::unordered_dense::map<
       std::string, std::vector<GraphDeltaVersion>,
-      graph_detail::TransparentGraphStrHash, std::equal_to<>>&
+      TransparentStringHash, std::equal_to<>>&
   chains() const noexcept {
     return chains_;
   }
@@ -185,7 +185,7 @@ class GraphDeltaStore {
 
   // Per-`logical_pk` ascending `create_ts` committed delta versions.
   ankerl::unordered_dense::map<std::string, std::vector<GraphDeltaVersion>,
-                               graph_detail::TransparentGraphStrHash,
+                               TransparentStringHash,
                                std::equal_to<>>
       chains_;
 
@@ -194,7 +194,7 @@ class GraphDeltaStore {
   // deletes with `delete_ts > compact_ts` onto a compacted segment.
   GraphTombstoneMap base_tombstones_;
   ankerl::unordered_dense::map<std::string, uint64_t,
-                               graph_detail::TransparentGraphStrHash,
+                               TransparentStringHash,
                                std::equal_to<>>
       pending_delete_pks_;
 
@@ -279,7 +279,7 @@ class GraphRyowOverlay {
   GraphLabelDict extra_labels_;
 
   ankerl::unordered_dense::set<
-      std::string, graph_detail::TransparentGraphStrHash, std::equal_to<>>
+      std::string, TransparentStringHash, std::equal_to<>>
       suppressed_pks_;
   ankerl::unordered_dense::set<GraphEdgeId> suppressed_base_edges_;
   ankerl::unordered_dense::set<uint32_t> suppressed_delta_edges_;

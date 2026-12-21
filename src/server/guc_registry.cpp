@@ -30,7 +30,9 @@
 #include <vector>
 
 #include "common/base/config.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
+#include "common/base/text_utils.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/types/timezone.hpp"
@@ -43,29 +45,6 @@ namespace {
 // =============================================================================
 // GUC Parsing & Formatting Helpers
 // =============================================================================
-
-std::string_view TrimAsciiWs(std::string_view sv) noexcept {
-  auto is_ws = [](char ch) noexcept {
-    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r';
-  };
-  while (!sv.empty() && is_ws(sv.front())) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && is_ws(sv.back())) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
-std::string ToLowerAscii(std::string_view sv) {
-  std::string out;
-  out.reserve(sv.size());
-  for (char ch : sv) {
-    out.push_back((ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a')
-                                           : ch);
-  }
-  return out;
-}
 
 std::string_view PgIsolationDisplay(IsolationLevel iso) noexcept {
   switch (iso) {
@@ -100,7 +79,7 @@ std::string_view PgPlanCacheModeDisplay(PlanCacheMode mode) noexcept {
 }
 
 Result<PlanCacheMode> ParsePlanCacheMode(std::string_view raw) {
-  const std::string lowered = ToLowerAscii(raw);
+  const std::string lowered = text_utils::ToLowerAscii(raw);
   if (lowered == "auto") {
     return PlanCacheMode::AUTO;
   }
@@ -120,7 +99,7 @@ Result<PlanCacheMode> ParsePlanCacheMode(std::string_view raw) {
 // `[kMinWorkMemBytes, kMaxWorkMemBytes]` (`[64kB, 1GB]`). Bare integers default
 // to kilobytes (`kB`), matching PostgreSQL conventions.
 Result<uint64_t> ParseWorkMemBytes(std::string_view raw) {
-  const std::string_view sv = TrimAsciiWs(raw);
+  const std::string_view sv = text_utils::TrimAscii(raw);
   if (sv.empty() || sv.front() < '0' || sv.front() > '9') {
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                           "invalid value for parameter \"work_mem\": \"{}\"",
@@ -141,7 +120,7 @@ Result<uint64_t> ParseWorkMemBytes(std::string_view raw) {
     ++pos;
   }
 
-  const std::string unit = ToLowerAscii(TrimAsciiWs(sv.substr(pos)));
+  const std::string unit = text_utils::ToLowerAscii(text_utils::TrimAscii(sv.substr(pos)));
   uint64_t multiplier = 1024ULL;
   if (unit.empty() || unit == "kb") {
     multiplier = 1024ULL;
@@ -196,7 +175,7 @@ std::string FormatWorkMemBytes(uint64_t bytes) {
 Result<uint64_t> ParseBoundedUint64Guc(std::string_view name,
                                        std::string_view raw, uint64_t min_val,
                                        uint64_t max_val) {
-  const std::string_view trimmed = TrimAsciiWs(raw);
+  const std::string_view trimmed = text_utils::TrimAscii(raw);
   uint64_t val = 0;
   const auto [ptr, ec] =
       std::from_chars(trimmed.data(), trimmed.data() + trimmed.size(), val);
@@ -212,7 +191,7 @@ Result<uint64_t> ParseBoundedUint64Guc(std::string_view name,
 }
 
 Result<bool> ParsePgBoolGuc(std::string_view name, std::string_view raw) {
-  const std::string lowered = ToLowerAscii(TrimAsciiWs(raw));
+  const std::string lowered = text_utils::ToLowerAscii(text_utils::TrimAscii(raw));
   if (lowered == "on" || lowered == "true" || lowered == "t" ||
       lowered == "yes" || lowered == "y" || lowered == "1") {
     return true;
@@ -227,7 +206,7 @@ Result<bool> ParsePgBoolGuc(std::string_view name, std::string_view raw) {
 }
 
 Result<double> ParsePgDoubleGuc(std::string_view name, std::string_view raw) {
-  std::string_view sv = TrimAsciiWs(raw);
+  std::string_view sv = text_utils::TrimAscii(raw);
   if (sv.empty()) {
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                           "invalid value for parameter \"{}\": \"{}\"", name,
@@ -279,7 +258,7 @@ Result<double> ParsePgDoubleGuc(std::string_view name, std::string_view raw) {
 }
 
 Result<uint32_t> ParseMaxParallelWorkers(std::string_view raw) {
-  std::string_view sv = TrimAsciiWs(raw);
+  std::string_view sv = text_utils::TrimAscii(raw);
   if (sv.empty()) {
     return Status::Errorf(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -329,7 +308,7 @@ Result<uint32_t> ParseMaxParallelWorkers(std::string_view raw) {
 }
 
 Result<std::vector<std::string>> ParseSearchPathString(std::string_view raw) {
-  raw = TrimAsciiWs(raw);
+  raw = text_utils::TrimAscii(raw);
   if (raw.empty()) {
     return std::vector<std::string>{};
   }
@@ -357,7 +336,7 @@ Result<std::vector<std::string>> ParseSearchPathString(std::string_view raw) {
                            "invalid list syntax in parameter \"search_path\"");
     }
 
-    std::string_view seg = TrimAsciiWs(raw.substr(start, pos - start));
+    std::string_view seg = text_utils::TrimAscii(raw.substr(start, pos - start));
     if (seg.empty()) {
       return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                            "invalid list syntax in parameter \"search_path\"");
@@ -380,7 +359,7 @@ Result<std::vector<std::string>> ParseSearchPathString(std::string_view raw) {
         out.push_back(std::move(unquoted));
       }
     } else {
-      out.push_back(ToLowerAscii(seg));
+      out.push_back(text_utils::ToLowerAscii(seg));
     }
 
     if (pos == raw.size()) {
@@ -452,26 +431,6 @@ struct GucDescriptor {
   std::function<std::string(const GucShowContext&)> show_fn;
 };
 
-// Transparent hash/equality for zero-allocation `std::string_view` lookup in
-// `ankerl::unordered_dense::map`.
-struct SvHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-
-  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-  }
-};
-
-struct SvEqual {
-  using is_transparent = void;
-
-  [[nodiscard]] bool operator()(std::string_view a,
-                                std::string_view b) const noexcept {
-    return a == b;
-  }
-};
-
 // Factory helpers for repetitive typed GUC categories (timeouts, booleans,
 // cost weights) so each parameter is a single declarative line in the table.
 GucDescriptor MakeTimeoutGuc(std::string_view name,
@@ -504,7 +463,7 @@ GucDescriptor MakeTimeoutGuc(std::string_view name,
 }
 
 Result<int64_t> ParseLogMinDurationStatementMs(std::string_view raw) {
-  const std::string_view sv = TrimAsciiWs(raw);
+  const std::string_view sv = text_utils::TrimAscii(raw);
   if (sv.empty()) {
     return Status::Errorf(
         SqlState::INVALID_PARAMETER_VALUE,
@@ -512,7 +471,7 @@ Result<int64_t> ParseLogMinDurationStatementMs(std::string_view raw) {
         raw);
   }
 
-  const std::string lowered = ToLowerAscii(sv);
+  const std::string lowered = text_utils::ToLowerAscii(sv);
   if (lowered == "-1" || lowered == "-1ms") {
     return int64_t{-1};
   }
@@ -663,8 +622,8 @@ GucDescriptor MakeCostParamGuc(std::string_view name,
 
 struct GucRegistry::Impl {
   std::vector<GucDescriptor> descriptors;
-  ankerl::unordered_dense::map<std::string_view, const GucDescriptor*, SvHash,
-                               SvEqual>
+  ankerl::unordered_dense::map<std::string_view, const GucDescriptor*, TransparentStringHash,
+                               TransparentStringEqual>
       by_name;
 };
 

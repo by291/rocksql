@@ -15,20 +15,12 @@
 #include <system_error>
 #include <unordered_set>
 
+#include "common/base/text_utils.hpp"
+
 namespace rocksql::copy {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::string ToLowerAscii(std::string_view sv) {
-  std::string out(sv);
-  for (char& ch : out) {
-    if (ch >= 'A' && ch <= 'Z') {
-      ch = static_cast<char>(ch - 'A' + 'a');
-    }
-  }
-  return out;
-}
 
 // Parses a PostgreSQL `defGetBoolean`-compatible COPY boolean option:
 //   - `NONE` (`WITH (HEADER)` or legacy `HEADER`) -> `true`
@@ -52,7 +44,7 @@ Result<bool> ParseCopyBool(const ast::CopyOption& opt) {
       return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                             "{} requires a Boolean value", opt.name);
     case VK::STRING: {
-      const std::string low = ToLowerAscii(opt.str_val);
+      const std::string low = text_utils::ToLowerAscii(opt.str_val);
       if (low == "true" || low == "t" || low == "on" || low == "1" ||
           low == "yes") {
         return true;
@@ -145,7 +137,7 @@ std::string_view CopyFormatName(CopyFormat fmt) noexcept {
 std::optional<CopyFormat> InferCopyFormatFromFilename(
     std::string_view filename) noexcept {
   const fs::path p(filename);
-  const std::string ext = ToLowerAscii(p.extension().string());
+  const std::string ext = text_utils::ToLowerAscii(p.extension().string());
   if (ext == ".csv") {
     return CopyFormat::CSV;
   }
@@ -196,7 +188,7 @@ Result<CopyOptions> ParseCopyOptions(const ast::CopyStmt& stmt) {
         return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                              "COPY FORMAT requires a format name");
       }
-      const std::string fmt_low = ToLowerAscii(opt.str_val);
+      const std::string fmt_low = text_utils::ToLowerAscii(opt.str_val);
       if (fmt_low == "text") {
         out.format = CopyFormat::TEXT;
       } else if (fmt_low == "csv") {
@@ -440,7 +432,7 @@ Result<CopyOptions> ParseCopyOptions(const ast::CopyStmt& stmt) {
         return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                              "COPY ON_ERROR requires 'stop' or 'ignore'");
       }
-      const std::string mode = ToLowerAscii(opt.str_val);
+      const std::string mode = text_utils::ToLowerAscii(opt.str_val);
       if (mode == "stop") {
         out.on_error = CopyOnError::STOP;
       } else if (mode == "ignore") {
@@ -459,7 +451,7 @@ Result<CopyOptions> ParseCopyOptions(const ast::CopyStmt& stmt) {
         return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                              "COPY ENCODING requires a string argument");
       }
-      const std::string enc = ToLowerAscii(opt.str_val);
+      const std::string enc = text_utils::ToLowerAscii(opt.str_val);
       if (enc != "utf8" && enc != "utf-8") {
         return Status::Errorf(
             SqlState::FEATURE_NOT_SUPPORTED,

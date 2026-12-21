@@ -62,6 +62,7 @@
 #include "graph_index/graph_index.hpp"
 #include "graph_index/graph_index_manager.hpp"
 #include "graph_index/graph_read_view.hpp"
+#include "common/base/hash_utils.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
 #include "runtime/memory_pool.hpp"
@@ -70,17 +71,6 @@
 
 namespace rocksql {
 namespace {
-
-// Transparent `std::string_view` hasher for `name_to_index_id_` so statement-
-// scoped scalar cache lookups incur zero temporary `std::string` allocations.
-struct TransparentStringHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-
-  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-  }
-};
 
 constexpr int32_t kDefaultScalarMaxHops = 16;
 constexpr size_t kScalarCancelStride = 256u;

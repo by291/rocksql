@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/base/binary_codec.hpp"
+#include "common/base/text_utils.hpp"
 #include "common/types/geometry_geos.hpp"
 #include "common/types/jsonb_utils.hpp"
 
@@ -353,21 +354,6 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
 // Text Parsing Helpers (Whitespace, Hex, EWKT SRID Prefix)
 // -----------------------------------------------------------------------------
 
-[[nodiscard]] constexpr bool IsAsciiSpace(char ch) noexcept {
-  return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' ||
-         ch == '\f';
-}
-
-[[nodiscard]] std::string_view TrimAsciiSpace(std::string_view sv) noexcept {
-  while (!sv.empty() && IsAsciiSpace(sv.front())) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && IsAsciiSpace(sv.back())) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
 [[nodiscard]] int HexDigitValue(char ch) noexcept {
   if (ch >= '0' && ch <= '9') {
     return ch - '0';
@@ -390,7 +376,7 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
 }
 
 [[nodiscard]] Result<int32_t> ParseStrictSridDigits(std::string_view s) {
-  s = TrimAsciiSpace(s);
+  s = text_utils::TrimAscii(s);
   if (s.empty()) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "empty SRID in EWKT");
@@ -1249,7 +1235,7 @@ Result<std::string> ParseText(std::string_view text, int32_t override_srid) {
                           override_srid, kMaxGeometrySrid);
   }
 
-  const std::string_view trimmed = TrimAsciiSpace(text);
+  const std::string_view trimmed = text_utils::TrimAscii(text);
   if (trimmed.empty()) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "empty geometry text");
@@ -1290,7 +1276,7 @@ Result<std::string> ParseText(std::string_view text, int32_t override_srid) {
       return srid_res.status();
     }
     parsed_srid = srid_res.value();
-    wkt_part = TrimAsciiSpace(trimmed.substr(semi + 1));
+    wkt_part = text_utils::TrimAscii(trimmed.substr(semi + 1));
     if (wkt_part.empty() || StartsWithAsciiIEquals(wkt_part, "SRID=")) {
       return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                            "invalid EWKT geometry body");

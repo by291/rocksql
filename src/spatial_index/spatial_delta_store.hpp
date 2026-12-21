@@ -30,21 +30,14 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/base/hash_utils.hpp"
 #include "common/types/geometry_types.hpp"
 #include "spatial_index/spatial_segment.hpp"
 
 namespace rocksql {
 
-struct SpatialDeltaPkHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-  }
-};
-
 using SpatialDeltaPkSet =
-    ankerl::unordered_dense::set<std::string, SpatialDeltaPkHash,
+    ankerl::unordered_dense::set<std::string, TransparentStringHash,
                                  std::equal_to<>>;
 
 // Mutation kind recorded in `SpatialDeltaStore`.
@@ -172,7 +165,7 @@ class SpatialDeltaStore {
   void InsertVersion(std::string_view logical_pk, SpatialDeltaVersion ver);
 
   ankerl::unordered_dense::map<std::string, std::vector<SpatialDeltaVersion>,
-                               SpatialDeltaPkHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       chains_;
   size_t version_count_ = 0;
   uint64_t estimated_bytes_ = 0;

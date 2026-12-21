@@ -14,9 +14,9 @@
 #include <utility>
 #include <vector>
 
-#include <xxhash.h>
-
 #include "common/base/atomic_file.hpp"
+#include "common/base/binary_codec.hpp"
+#include "common/base/hash_utils.hpp"
 
 namespace rocksql::graph_format {
 
@@ -39,88 +39,6 @@ inline constexpr uint32_t kFlagOmitCreateTs = 1u << 3;
 inline constexpr uint32_t kFlagOmitDeleteTs = 1u << 4;
 inline constexpr uint32_t kValidSegmentFlagsMask =
     kValidSchemaFlagsMask | kFlagOmitCreateTs | kFlagOmitDeleteTs;
-
-// --- Little-endian binary encoding helpers (alignment-safe via memcpy) -------
-
-void AppendU32LE(std::string* out, uint32_t v) {
-  const uint8_t b[4] = {
-      static_cast<uint8_t>(v & 0xFFu),
-      static_cast<uint8_t>((v >> 8) & 0xFFu),
-      static_cast<uint8_t>((v >> 16) & 0xFFu),
-      static_cast<uint8_t>((v >> 24) & 0xFFu),
-  };
-  out->append(reinterpret_cast<const char*>(b), 4);
-}
-
-void AppendU64LE(std::string* out, uint64_t v) {
-  const uint8_t b[8] = {
-      static_cast<uint8_t>(v & 0xFFu),
-      static_cast<uint8_t>((v >> 8) & 0xFFu),
-      static_cast<uint8_t>((v >> 16) & 0xFFu),
-      static_cast<uint8_t>((v >> 24) & 0xFFu),
-      static_cast<uint8_t>((v >> 32) & 0xFFu),
-      static_cast<uint8_t>((v >> 40) & 0xFFu),
-      static_cast<uint8_t>((v >> 48) & 0xFFu),
-      static_cast<uint8_t>((v >> 56) & 0xFFu),
-  };
-  out->append(reinterpret_cast<const char*>(b), 8);
-}
-
-void AppendI64LE(std::string* out, int64_t v) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &v, sizeof(bits));
-  AppendU64LE(out, bits);
-}
-
-void AppendF64LE(std::string* out, double v) {
-  uint64_t bits = 0;
-  std::memcpy(&bits, &v, sizeof(bits));
-  AppendU64LE(out, bits);
-}
-
-void WriteU64LEAt(std::string* out, size_t offset, uint64_t v) {
-  const uint8_t b[8] = {
-      static_cast<uint8_t>(v & 0xFFu),
-      static_cast<uint8_t>((v >> 8) & 0xFFu),
-      static_cast<uint8_t>((v >> 16) & 0xFFu),
-      static_cast<uint8_t>((v >> 24) & 0xFFu),
-      static_cast<uint8_t>((v >> 32) & 0xFFu),
-      static_cast<uint8_t>((v >> 40) & 0xFFu),
-      static_cast<uint8_t>((v >> 48) & 0xFFu),
-      static_cast<uint8_t>((v >> 56) & 0xFFu),
-  };
-  std::memcpy(out->data() + offset, b, 8);
-}
-
-[[nodiscard]] uint32_t ReadU32LE(const uint8_t* p) noexcept {
-  return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-}
-
-[[nodiscard]] uint64_t ReadU64LE(const uint8_t* p) noexcept {
-  return static_cast<uint64_t>(p[0]) | (static_cast<uint64_t>(p[1]) << 8) |
-         (static_cast<uint64_t>(p[2]) << 16) |
-         (static_cast<uint64_t>(p[3]) << 24) |
-         (static_cast<uint64_t>(p[4]) << 32) |
-         (static_cast<uint64_t>(p[5]) << 40) |
-         (static_cast<uint64_t>(p[6]) << 48) |
-         (static_cast<uint64_t>(p[7]) << 56);
-}
-
-[[maybe_unused]] [[nodiscard]] int64_t ReadI64LE(const uint8_t* p) noexcept {
-  const uint64_t bits = ReadU64LE(p);
-  int64_t v = 0;
-  std::memcpy(&v, &bits, sizeof(v));
-  return v;
-}
-
-[[maybe_unused]] [[nodiscard]] double ReadF64LE(const uint8_t* p) noexcept {
-  const uint64_t bits = ReadU64LE(p);
-  double v = 0.0;
-  std::memcpy(&v, &bits, sizeof(v));
-  return v;
-}
 
 [[nodiscard]] uint32_t EncodeSchemaFlags(
     const GraphSchemaConfig& schema) noexcept {
@@ -182,7 +100,7 @@ class SectionReader {
                             "graph_format: truncated uint64 scalar ({})",
                             label);
     }
-    *out = ReadU64LE(data_ + pos_);
+    *out = binary_codec::DecodeU64Le(data_ + pos_);
     pos_ += 8u;
     return Status::Ok();
   }
@@ -202,7 +120,7 @@ class SectionReader {
       }
     } else {
       for (size_t i = 0; i < out->size(); ++i) {
-        (*out)[i] = ReadU32LE(data_ + pos_);
+        (*out)[i] = binary_codec::DecodeU32Le(data_ + pos_);
         pos_ += 4u;
       }
     }
@@ -224,7 +142,7 @@ class SectionReader {
       }
     } else {
       for (size_t i = 0; i < out->size(); ++i) {
-        (*out)[i] = ReadU64LE(data_ + pos_);
+        (*out)[i] = binary_codec::DecodeU64Le(data_ + pos_);
         pos_ += 8u;
       }
     }
@@ -246,7 +164,7 @@ class SectionReader {
       }
     } else {
       for (size_t i = 0; i < out->size(); ++i) {
-        (*out)[i] = ReadI64LE(data_ + pos_);
+        (*out)[i] = static_cast<int64_t>(binary_codec::DecodeU64Le(data_ + pos_));
         pos_ += 8u;
       }
     }
@@ -268,7 +186,7 @@ class SectionReader {
       }
     } else {
       for (size_t i = 0; i < out->size(); ++i) {
-        (*out)[i] = ReadF64LE(data_ + pos_);
+        (*out)[i] = binary_codec::DecodeF64Le(data_ + pos_);
         pos_ += 8u;
       }
     }
@@ -338,19 +256,19 @@ void WriteAdjSection(std::string* out, std::span<const uint64_t> offsets,
                      std::span<const double> weights,
                      std::span<const GraphLabelId> label_ids) {
   for (uint64_t v : offsets) {
-    AppendU64LE(out, v);
+    binary_codec::AppendU64Le(out, v);
   }
   for (GraphVid v : neighbor_vids) {
-    AppendU32LE(out, v);
+    binary_codec::AppendU32Le(out, v);
   }
   for (GraphEdgeId e : edge_ids) {
-    AppendU32LE(out, e);
+    binary_codec::AppendU32Le(out, e);
   }
   for (double w : weights) {
-    AppendF64LE(out, w);
+    binary_codec::AppendF64Le(out, w);
   }
   for (GraphLabelId l : label_ids) {
-    AppendU32LE(out, l);
+    binary_codec::AppendU32Le(out, l);
   }
 }
 
@@ -418,19 +336,19 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
 
   // Reserve 104-byte header (section_offsets[0..4] patched once written).
   buf.append(kSegmentMagic, 8);
-  AppendU32LE(&buf, kSegmentFormatVersion);
-  AppendU32LE(&buf, seg_flags);
+  binary_codec::AppendU32Le(&buf, kSegmentFormatVersion);
+  binary_codec::AppendU32Le(&buf, seg_flags);
   buf.push_back(static_cast<char>(schema.key_kind));
   buf.append(7, '\0');  // reserved
-  AppendU64LE(&buf, artifact_id);
-  AppendU64LE(&buf, applied_ts);
-  AppendU32LE(&buf, segment.num_nodes());
-  AppendU32LE(&buf, segment.num_labels());
-  AppendU64LE(&buf, static_cast<uint64_t>(segment.num_edges()));
-  AppendU64LE(&buf, segment.num_fwd_entries());
+  binary_codec::AppendU64Le(&buf, artifact_id);
+  binary_codec::AppendU64Le(&buf, applied_ts);
+  binary_codec::AppendU32Le(&buf, segment.num_nodes());
+  binary_codec::AppendU32Le(&buf, segment.num_labels());
+  binary_codec::AppendU64Le(&buf, static_cast<uint64_t>(segment.num_edges()));
+  binary_codec::AppendU64Le(&buf, segment.num_fwd_entries());
   const size_t offsets_table_pos = buf.size();
   for (int i = 0; i < 5; ++i) {
-    AppendU64LE(&buf, 0u);
+    binary_codec::AppendU64Le(&buf, 0u);
   }
   if (buf.size() != kSegmentHeaderBytes) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -444,7 +362,7 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   switch (schema.key_kind) {
     case GraphNodeKeyKind::INT64:
       for (int64_t k : segment.node_dict().int64_keys()) {
-        AppendI64LE(&buf, k);
+        binary_codec::AppendI64Le(&buf, k);
       }
       break;
     case GraphNodeKeyKind::UUID:
@@ -454,7 +372,7 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
       break;
     case GraphNodeKeyKind::TEXT:
       for (uint32_t off : segment.node_dict().text_offsets()) {
-        AppendU32LE(&buf, off);
+        binary_codec::AppendU32Le(&buf, off);
       }
       if (!segment.node_dict().text_arena().empty()) {
         buf.append(segment.node_dict().text_arena().data(),
@@ -466,7 +384,7 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   // Section 2: Label Dictionary.
   sec_offsets[1] = static_cast<uint64_t>(buf.size());
   for (uint32_t off : segment.label_dict().text_offsets()) {
-    AppendU32LE(&buf, off);
+    binary_codec::AppendU32Le(&buf, off);
   }
   if (!segment.label_dict().text_arena().empty()) {
     buf.append(segment.label_dict().text_arena().data(),
@@ -490,19 +408,19 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   // Section 5: Compact Logical Edge MVCC & Ascending Primary Key Table.
   sec_offsets[4] = static_cast<uint64_t>(buf.size());
   if (segment.omit_create_ts()) {
-    AppendU64LE(&buf, segment.uniform_create_ts());
+    binary_codec::AppendU64Le(&buf, segment.uniform_create_ts());
   } else {
     for (uint64_t ts : segment.edge_create_ts()) {
-      AppendU64LE(&buf, ts);
+      binary_codec::AppendU64Le(&buf, ts);
     }
   }
   if (!segment.omit_delete_ts()) {
     for (uint64_t ts : segment.edge_delete_ts()) {
-      AppendU64LE(&buf, ts);
+      binary_codec::AppendU64Le(&buf, ts);
     }
   }
   for (uint32_t off : segment.pk_offsets()) {
-    AppendU32LE(&buf, off);
+    binary_codec::AppendU32Le(&buf, off);
   }
   if (!segment.pk_arena().empty()) {
     buf.append(reinterpret_cast<const char*>(segment.pk_arena().data()),
@@ -511,11 +429,12 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
 
   // Patch section offsets table in header before computing XXH3-64 trailer.
   for (size_t i = 0; i < 5; ++i) {
-    WriteU64LEAt(&buf, offsets_table_pos + i * 8u, sec_offsets[i]);
+    binary_codec::EncodeU64Le(sec_offsets[i],
+                              buf.data() + offsets_table_pos + i * 8u);
   }
 
-  const uint64_t checksum = XXH3_64bits(buf.data(), buf.size());
-  AppendU64LE(&buf, checksum);
+  const uint64_t checksum = HashRawBytes64(buf.data(), buf.size());
+  binary_codec::AppendU64Le(&buf, checksum);
 
   return atomic_file::WriteFileAtomically(dest_path, buf);
 }
@@ -538,8 +457,8 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
   const size_t payload_end = raw.size() - kSegmentFooterBytes;
 
   // Verify XXH3-64 trailer checksum FIRST before trusting any header counts.
-  const uint64_t stored_crc = ReadU64LE(bytes + payload_end);
-  const uint64_t actual_crc = XXH3_64bits(bytes, payload_end);
+  const uint64_t stored_crc = binary_codec::DecodeU64Le(bytes + payload_end);
+  const uint64_t actual_crc = HashRawBytes64(bytes, payload_end);
   if (stored_crc != actual_crc) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "graph_format: checksum mismatch in {}",
@@ -552,14 +471,14 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
                           path.string());
   }
 
-  const uint32_t version = ReadU32LE(bytes + 8);
+  const uint32_t version = binary_codec::DecodeU32Le(bytes + 8);
   if (version != kSegmentFormatVersion) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "graph_format: unsupported segment version {} in {}",
                           version, path.string());
   }
 
-  const uint32_t flags = ReadU32LE(bytes + 12);
+  const uint32_t flags = binary_codec::DecodeU32Le(bytes + 12);
   if ((flags & ~kValidSegmentFlagsMask) != 0u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "graph_format: unsupported reserved flags 0x{:x}",
@@ -582,12 +501,12 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
   }
   const GraphSchemaConfig schema = schema_res.value();
 
-  const uint64_t artifact_id = ReadU64LE(bytes + 24);
-  const uint64_t applied_ts = ReadU64LE(bytes + 32);
-  const uint32_t num_nodes = ReadU32LE(bytes + 40);
-  const uint32_t num_labels = ReadU32LE(bytes + 44);
-  const uint64_t num_edges_u64 = ReadU64LE(bytes + 48);
-  const uint64_t num_fwd_entries = ReadU64LE(bytes + 56);
+  const uint64_t artifact_id = binary_codec::DecodeU64Le(bytes + 24);
+  const uint64_t applied_ts = binary_codec::DecodeU64Le(bytes + 32);
+  const uint32_t num_nodes = binary_codec::DecodeU32Le(bytes + 40);
+  const uint32_t num_labels = binary_codec::DecodeU32Le(bytes + 44);
+  const uint64_t num_edges_u64 = binary_codec::DecodeU64Le(bytes + 48);
+  const uint64_t num_fwd_entries = binary_codec::DecodeU64Le(bytes + 56);
 
   if (num_nodes >= kInvalidGraphVid) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -602,7 +521,7 @@ Result<LoadedGraphSnapshot> LoadSegmentFromFile(
 
   std::array<uint64_t, 6> bounds{};
   for (size_t i = 0; i < 5; ++i) {
-    bounds[i] = ReadU64LE(bytes + 64 + i * 8u);
+    bounds[i] = binary_codec::DecodeU64Le(bytes + 64 + i * 8u);
   }
   bounds[5] = static_cast<uint64_t>(payload_end);
 
@@ -810,21 +729,21 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   buf.reserve(kManifestBytes);
 
   buf.append(kManifestMagic, 8);
-  AppendU32LE(&buf, kManifestFormatVersion);
-  AppendU32LE(&buf, EncodeSchemaFlags(manifest.schema));
+  binary_codec::AppendU32Le(&buf, kManifestFormatVersion);
+  binary_codec::AppendU32Le(&buf, EncodeSchemaFlags(manifest.schema));
   buf.push_back(static_cast<char>(manifest.schema.key_kind));
   buf.append(7, '\0');  // reserved
-  AppendU64LE(&buf, manifest.artifact_id);
-  AppendU64LE(&buf, manifest.active_gen);
-  AppendU64LE(&buf, manifest.applied_ts);
-  AppendU64LE(&buf, manifest.durable_applied_ts);
-  AppendU64LE(&buf, manifest.min_visible_snapshot_ts);
-  AppendU64LE(&buf, manifest.node_count);
-  AppendU64LE(&buf, manifest.live_edge_count);
-  AppendU64LE(&buf, manifest.deleted_edge_count);
+  binary_codec::AppendU64Le(&buf, manifest.artifact_id);
+  binary_codec::AppendU64Le(&buf, manifest.active_gen);
+  binary_codec::AppendU64Le(&buf, manifest.applied_ts);
+  binary_codec::AppendU64Le(&buf, manifest.durable_applied_ts);
+  binary_codec::AppendU64Le(&buf, manifest.min_visible_snapshot_ts);
+  binary_codec::AppendU64Le(&buf, manifest.node_count);
+  binary_codec::AppendU64Le(&buf, manifest.live_edge_count);
+  binary_codec::AppendU64Le(&buf, manifest.deleted_edge_count);
 
-  const uint64_t checksum = XXH3_64bits(buf.data(), buf.size());
-  AppendU64LE(&buf, checksum);
+  const uint64_t checksum = HashRawBytes64(buf.data(), buf.size());
+  binary_codec::AppendU64Le(&buf, checksum);
 
   if (buf.size() != kManifestBytes) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -850,8 +769,8 @@ Result<GraphIndexManifest> LoadManifest(
   }
 
   const auto* bytes = reinterpret_cast<const uint8_t*>(raw.data());
-  const uint64_t stored_crc = ReadU64LE(bytes + kManifestBytes - 8u);
-  const uint64_t actual_crc = XXH3_64bits(bytes, kManifestBytes - 8u);
+  const uint64_t stored_crc = binary_codec::DecodeU64Le(bytes + kManifestBytes - 8u);
+  const uint64_t actual_crc = HashRawBytes64(bytes, kManifestBytes - 8u);
   if (stored_crc != actual_crc) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "graph_format: manifest checksum mismatch in {}",
@@ -864,7 +783,7 @@ Result<GraphIndexManifest> LoadManifest(
                           path.string());
   }
 
-  const uint32_t version = ReadU32LE(bytes + 8);
+  const uint32_t version = binary_codec::DecodeU32Le(bytes + 8);
   if (version != kManifestFormatVersion) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "graph_format: unsupported manifest version {} in {}",
@@ -878,21 +797,21 @@ Result<GraphIndexManifest> LoadManifest(
           "graph_format: non-zero reserved manifest byte at offset {}", i);
     }
   }
-  auto schema_res = DecodeSchema(ReadU32LE(bytes + 12), bytes[16]);
+  auto schema_res = DecodeSchema(binary_codec::DecodeU32Le(bytes + 12), bytes[16]);
   if (!schema_res.ok()) {
     return schema_res.status();
   }
 
   GraphIndexManifest mf;
   mf.schema = schema_res.value();
-  mf.artifact_id = ReadU64LE(bytes + 24);
-  mf.active_gen = ReadU64LE(bytes + 32);
-  mf.applied_ts = ReadU64LE(bytes + 40);
-  mf.durable_applied_ts = ReadU64LE(bytes + 48);
-  mf.min_visible_snapshot_ts = ReadU64LE(bytes + 56);
-  mf.node_count = ReadU64LE(bytes + 64);
-  mf.live_edge_count = ReadU64LE(bytes + 72);
-  mf.deleted_edge_count = ReadU64LE(bytes + 80);
+  mf.artifact_id = binary_codec::DecodeU64Le(bytes + 24);
+  mf.active_gen = binary_codec::DecodeU64Le(bytes + 32);
+  mf.applied_ts = binary_codec::DecodeU64Le(bytes + 40);
+  mf.durable_applied_ts = binary_codec::DecodeU64Le(bytes + 48);
+  mf.min_visible_snapshot_ts = binary_codec::DecodeU64Le(bytes + 56);
+  mf.node_count = binary_codec::DecodeU64Le(bytes + 64);
+  mf.live_edge_count = binary_codec::DecodeU64Le(bytes + 72);
+  mf.deleted_edge_count = binary_codec::DecodeU64Le(bytes + 80);
   return mf;
 }
 

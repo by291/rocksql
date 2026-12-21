@@ -12,40 +12,6 @@
 namespace rocksql::txn_write_buffer_detail {
 
 // -----------------------------------------------------------------------------
-// Little-Endian Fixed-Width Serialization Helpers
-// -----------------------------------------------------------------------------
-
-void AppendU32Le(uint32_t value, std::string* dst) {
-  binary_codec::AppendU32Le(dst, value);
-}
-
-std::string EncodeU32Le(uint32_t value) {
-  std::string out;
-  out.reserve(sizeof(uint32_t));
-  binary_codec::AppendU32Le(&out, value);
-  return out;
-}
-
-uint32_t DecodeU32Le(const char* src) noexcept {
-  return binary_codec::DecodeU32Le(src);
-}
-
-void AppendU64Le(uint64_t value, std::string* dst) {
-  binary_codec::AppendU64Le(dst, value);
-}
-
-std::string EncodeU64Le(uint64_t value) {
-  std::string out;
-  out.reserve(sizeof(uint64_t));
-  binary_codec::AppendU64Le(&out, value);
-  return out;
-}
-
-uint64_t DecodeU64Le(const char* src) noexcept {
-  return binary_codec::DecodeU64Le(src);
-}
-
-// -----------------------------------------------------------------------------
 // Byte Footprint Estimators
 // -----------------------------------------------------------------------------
 
@@ -134,7 +100,7 @@ std::string TxnWriteBufferCodec::EncodeCommittedEntry(
       static_cast<char>(static_cast<uint8_t>(entry.write_entry.intent)));
   out.push_back(static_cast<char>(entry.conflict_ts.has_value() ? 1 : 0));
   if (entry.conflict_ts.has_value()) {
-    AppendU64Le(*entry.conflict_ts, &out);
+    binary_codec::AppendU64Le(&out, *entry.conflict_ts);
   }
   out.append(entry.write_entry.value);
   return out;
@@ -166,7 +132,7 @@ Status TxnWriteBufferCodec::DecodeCommittedHeader(
           SqlState::INTERNAL_ERROR,
           "corrupted committed spill record: truncated conflict_ts");
     }
-    ts = DecodeU64Le(payload.data() + 3);
+    ts = binary_codec::DecodeU64Le(payload.data() + 3);
     hdr_len += sizeof(uint64_t);
   }
 
@@ -215,9 +181,9 @@ Status TxnWriteBufferCodec::EncodeUndoRecord(
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "undo record key exceeds uint32 length limit");
   }
-  AppendU32Le(static_cast<uint32_t>(rec.key.size()), dst);
+  binary_codec::AppendU32Le(dst, static_cast<uint32_t>(rec.key.size()));
   dst->append(rec.key);
-  AppendU64Le(rec.prev_min_write_conflict_ts, dst);
+  binary_codec::AppendU64Le(dst, rec.prev_min_write_conflict_ts);
   dst->push_back(static_cast<char>(rec.prev_entry.has_value() ? 1 : 0));
 
   if (rec.prev_entry.has_value()) {
@@ -231,9 +197,10 @@ Status TxnWriteBufferCodec::EncodeUndoRecord(
         static_cast<char>(static_cast<uint8_t>(prev.write_entry.intent)));
     dst->push_back(static_cast<char>(prev.conflict_ts.has_value() ? 1 : 0));
     if (prev.conflict_ts.has_value()) {
-      AppendU64Le(*prev.conflict_ts, dst);
+      binary_codec::AppendU64Le(dst, *prev.conflict_ts);
     }
-    AppendU32Le(static_cast<uint32_t>(prev.write_entry.value.size()), dst);
+    binary_codec::AppendU32Le(
+        dst, static_cast<uint32_t>(prev.write_entry.value.size()));
     dst->append(prev.write_entry.value);
   }
   return Status::Ok();
@@ -246,7 +213,7 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "corrupted undo spill chunk: truncated key_len");
   }
-  const uint32_t key_len = DecodeU32Le(chunk.data() + *pos);
+  const uint32_t key_len = binary_codec::DecodeU32Le(chunk.data() + *pos);
   *pos += sizeof(uint32_t);
   if (*pos + key_len + sizeof(uint64_t) + 1 > chunk.size()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -255,7 +222,8 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
 
   out->key.assign(chunk.data() + *pos, key_len);
   *pos += key_len;
-  out->prev_min_write_conflict_ts = DecodeU64Le(chunk.data() + *pos);
+  out->prev_min_write_conflict_ts =
+      binary_codec::DecodeU64Le(chunk.data() + *pos);
   *pos += sizeof(uint64_t);
   const uint8_t has_prev = static_cast<uint8_t>(chunk[*pos]);
   *pos += 1;
@@ -299,7 +267,7 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
           SqlState::INTERNAL_ERROR,
           "corrupted undo spill chunk: truncated prev conflict_ts");
     }
-    prev.conflict_ts = DecodeU64Le(chunk.data() + *pos);
+    prev.conflict_ts = binary_codec::DecodeU64Le(chunk.data() + *pos);
     *pos += sizeof(uint64_t);
   }
 
@@ -308,7 +276,7 @@ Status TxnWriteBufferCodec::DecodeUndoRecord(std::string_view chunk,
         SqlState::INTERNAL_ERROR,
         "corrupted undo spill chunk: truncated prev value_len");
   }
-  const uint32_t val_len = DecodeU32Le(chunk.data() + *pos);
+  const uint32_t val_len = binary_codec::DecodeU32Le(chunk.data() + *pos);
   *pos += sizeof(uint32_t);
   if (*pos + val_len > chunk.size()) {
     return Status::Error(SqlState::INTERNAL_ERROR,

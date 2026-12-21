@@ -18,6 +18,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/base/hash_utils.hpp"
 #include "text/assets/jieba_dict_data.hpp"
 
 namespace rocksql::text_tokenizer {
@@ -35,17 +36,6 @@ constexpr size_t kStateS = 3;  // Single-character word
 // CJK Extension-B codepoints never wipe out accumulated `prev_dp` scores).
 constexpr float kMinHmmLogProb = -1.0e30f;
 constexpr float kUnseenHmmEmitLogProb = -25.0f;
-
-// Transparent hash for zero-allocation `std::string_view` lookups into the
-// read-only prefix dictionary map.
-struct TransparentSvHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-
-  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-  }
-};
 
 struct HmmEmitEntry {
   uint32_t codepoint = 0;
@@ -341,7 +331,7 @@ class JiebaDictionary {
   }
 
   std::string string_arena_;
-  ankerl::unordered_dense::map<std::string_view, float, TransparentSvHash,
+  ankerl::unordered_dense::map<std::string_view, float, TransparentStringHash,
                                std::equal_to<>>
       prefix_map_;
   std::array<float, jieba_detail::kJiebaHmmStateCount> hmm_start_{};

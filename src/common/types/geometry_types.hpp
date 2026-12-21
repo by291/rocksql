@@ -18,7 +18,8 @@
 //     `DecodeGeometryTypmod`) and case-insensitive subtype name parsers.
 //
 // Dependency Invariant:
-//   Depends ONLY on C++ standard library headers (never includes GEOS headers).
+//   Depends ONLY on C++ standard library headers and
+//   `common/base/text_utils.hpp` (never includes GEOS headers).
 // =============================================================================
 
 #include <algorithm>
@@ -31,6 +32,8 @@
 #include <optional>
 #include <string_view>
 #include <utility>
+
+#include "common/base/text_utils.hpp"
 
 namespace rocksql {
 
@@ -386,17 +389,13 @@ struct GeometryHeader {
 
 namespace detail {
 
-[[nodiscard]] constexpr char ToLowerAsciiGeom(char ch) noexcept {
-  return (ch >= 'A' && ch <= 'Z') ? static_cast<char>(ch - 'A' + 'a') : ch;
-}
-
 [[nodiscard]] constexpr bool AsciiIEqualsGeom(std::string_view a,
                                               std::string_view b) noexcept {
   if (a.size() != b.size()) {
     return false;
   }
   for (size_t i = 0; i < a.size(); ++i) {
-    if (ToLowerAsciiGeom(a[i]) != ToLowerAsciiGeom(b[i])) {
+    if (text_utils::ToLowerAscii(a[i]) != text_utils::ToLowerAscii(b[i])) {
       return false;
     }
   }

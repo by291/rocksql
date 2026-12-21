@@ -1540,25 +1540,6 @@ RocksEngine::MultiGetBlobsAtTimestamp(
   return result;
 }
 
-namespace {
-
-inline void EncodeU64BeBytes(uint64_t v, char* dst) noexcept {
-  for (int i = 7; i >= 0; --i) {
-    dst[i] = static_cast<char>(v & 0xFFu);
-    v >>= 8u;
-  }
-}
-
-inline uint64_t DecodeU64BeBytes(const char* src) noexcept {
-  uint64_t v = 0;
-  for (size_t i = 0; i < sizeof(uint64_t); ++i) {
-    v = (v << 8u) | static_cast<uint8_t>(src[i]);
-  }
-  return v;
-}
-
-}  // namespace
-
 std::string RocksEngine::EncodeBlobGcKey(uint64_t retire_ts,
                                          std::string_view blob_key) {
   std::string out;
@@ -1566,7 +1547,7 @@ std::string RocksEngine::EncodeBlobGcKey(uint64_t retire_ts,
               blob_key.size());
   out.append(Impl::kSysBlobGcPrefix);
   char ts_be[sizeof(uint64_t)];
-  EncodeU64BeBytes(retire_ts, ts_be);
+  binary_codec::EncodeU64Be(retire_ts, ts_be);
   out.append(ts_be, sizeof(ts_be));
   out.append(blob_key.data(), blob_key.size());
   return out;
@@ -1589,7 +1570,7 @@ bool RocksEngine::HasReclaimableRetiredBlobs(uint64_t safe_gc_ts) const {
     return false;
   }
   const uint64_t retire_ts =
-      DecodeU64BeBytes(key.data() + Impl::kSysBlobGcPrefix.size());
+      binary_codec::DecodeU64Be(key.data() + Impl::kSysBlobGcPrefix.size());
   return retire_ts <= safe_gc_ts;
 }
 
@@ -1640,7 +1621,8 @@ Result<size_t> RocksEngine::ReclaimRetiredBlobs(uint64_t safe_gc_ts) {
           "RocksEngine::ReclaimRetiredBlobs encountered malformed blob_gc key");
     }
 
-    const uint64_t retire_ts = DecodeU64BeBytes(gc_key.data() + kPrefixLen);
+    const uint64_t retire_ts =
+        binary_codec::DecodeU64Be(gc_key.data() + kPrefixLen);
     if (retire_ts > safe_gc_ts) {
       // Keys are sorted in ascending big-endian `retire_ts` order, so every
       // subsequent entry is still pinned by a newer/active MVCC snapshot.

@@ -24,13 +24,6 @@ namespace {
 constexpr size_t kDmlPkMaxRunsBeforeCompaction = 8;
 constexpr uint64_t kHashNodeOverheadBytes = 48ULL;
 
-struct TransparentStringEq {
-  using is_transparent = void;
-  bool operator()(std::string_view a, std::string_view b) const noexcept {
-    return a == b;
-  }
-};
-
 }  // namespace
 
 struct DmlTargetPkSet::Impl {
@@ -45,7 +38,7 @@ struct DmlTargetPkSet::Impl {
 
   ~Impl() noexcept {
     std::unordered_set<std::string, TransparentStringHash,
-                       TransparentStringEq>()
+                       TransparentStringEqual>()
         .swap(mem_set);
     if (spill_store != nullptr) {
       spill_store->Reset();
@@ -119,7 +112,7 @@ struct DmlTargetPkSet::Impl {
     // Swap-clear releases `std::unordered_set` hash buckets back to the
     // allocator (unlike `.clear()`, which retains the bucket array in RSS).
     std::unordered_set<std::string, TransparentStringHash,
-                       TransparentStringEq>()
+                       TransparentStringEqual>()
         .swap(mem_set);
     tracker.Release(tracker.UsedBytes());
 
@@ -147,7 +140,7 @@ struct DmlTargetPkSet::Impl {
   uint64_t txn_id = 0;
   uint64_t total_disk_bytes = 0;
 
-  std::unordered_set<std::string, TransparentStringHash, TransparentStringEq>
+  std::unordered_set<std::string, TransparentStringHash, TransparentStringEqual>
       mem_set;
   std::unique_ptr<SortedSpillFile> spill_store;
 };

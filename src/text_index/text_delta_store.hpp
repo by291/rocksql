@@ -41,7 +41,7 @@ struct TextDeltaCandidate {
 };
 
 using TextDeltaPkSet =
-    ankerl::unordered_dense::set<std::string, text_query::TransparentTermHash,
+    ankerl::unordered_dense::set<std::string, TransparentStringHash,
                                  std::equal_to<>>;
 
 // Summary of visible delta documents at `read_ts` used to compute exact
@@ -124,7 +124,7 @@ class TextDeltaStore {
   // `Bm25Segment::Compact` to fold delta versions `<= compact_ts`).
   [[nodiscard]] const ankerl::unordered_dense::map<
       std::string, std::vector<TextDeltaVersion>,
-      text_query::TransparentTermHash, std::equal_to<>>&
+      TransparentStringHash, std::equal_to<>>&
   chains() const noexcept {
     return chains_;
   }
@@ -134,7 +134,7 @@ class TextDeltaStore {
   void InsertVersion(std::string_view logical_pk, TextDeltaVersion ver);
 
   ankerl::unordered_dense::map<std::string, std::vector<TextDeltaVersion>,
-                               text_query::TransparentTermHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       chains_;
   size_t version_count_ = 0;
   uint64_t estimated_bytes_ = 0;

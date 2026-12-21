@@ -203,14 +203,14 @@ class Bm25SearchCursor {
   std::vector<TermPostingCursor> pos_cursors_;
   // Maps term string -> index into `pos_cursors_` (or `UINT32_MAX` if absent).
   ankerl::unordered_dense::map<std::string_view, uint32_t,
-                               text_query::TransparentTermHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       pos_cursor_map_;
 
   // Auxiliary posting cursors for negated terms / phrases (strictly excluded
   // from WAND upper-bound sums!).
   std::vector<TermPostingCursor> neg_cursors_;
   ankerl::unordered_dense::map<std::string_view, uint32_t,
-                               text_query::TransparentTermHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       neg_cursor_map_;
 
   // Scratch index list sorted by `pos_cursors_[idx].cur_doc` during WAND steps.
@@ -401,10 +401,10 @@ class Bm25SegmentBuilder {
   std::vector<std::string> pk_keys_;
 
   ankerl::unordered_dense::map<std::string, uint32_t,
-                               text_query::TransparentTermHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       live_pk_to_doc_id_;
   ankerl::unordered_dense::map<std::string, std::vector<PendingPosting>,
-                               text_query::TransparentTermHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       term_postings_;
 };
 
@@ -472,7 +472,7 @@ class Bm25Segment {
       uint64_t read_ts, uint64_t seg_applied_ts,
       const std::vector<std::string>& unique_positive_terms,
       const ankerl::unordered_dense::set<std::string,
-                                         text_query::TransparentTermHash,
+                                         TransparentStringHash,
                                          std::equal_to<>>& superseded_pks,
       uint64_t extra_live_docs, double extra_weighted_len,
       std::span<const uint64_t> extra_term_dfs) const;
@@ -523,12 +523,6 @@ class Bm25Segment {
       TextIndexMode index_mode = TextIndexMode::BM25, uint8_t gram_size = 3,
       bool cjk_bigram = true);
 
-  // Helper varint codec shared between `Bm25SegmentBuilder`, `Bm25SearchCursor`,
-  // and `Compact`.
-  static void AppendVarintU32(std::vector<uint8_t>* out, uint32_t v);
-  [[nodiscard]] static bool ReadVarintU32(const uint8_t* data, size_t size,
-                                          size_t* pos, uint32_t* out) noexcept;
-
  private:
   friend class Bm25SegmentBuilder;
   friend class Bm25SearchCursor;
@@ -563,7 +557,7 @@ class Bm25Segment {
   // Rebuilt on construct/load for O(1) lookup when subtracting superseded
   // live segment docs overridden by delta/RYOW writes.
   ankerl::unordered_dense::map<std::string_view, uint32_t,
-                               text_query::TransparentTermHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       live_pk_to_doc_id_;
 };
 

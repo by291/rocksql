@@ -228,18 +228,6 @@ bool IsLogWhitespaceOrControl(unsigned char ch) noexcept {
   return ch <= 0x20u || ch == 0x7Fu;
 }
 
-std::string_view TrimAsciiWhitespace(std::string_view sv) noexcept {
-  while (!sv.empty() &&
-         IsLogWhitespaceOrControl(static_cast<unsigned char>(sv.front()))) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() &&
-         IsLogWhitespaceOrControl(static_cast<unsigned char>(sv.back()))) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
-
 // Collapses whitespace/control bytes and truncates cleanly on a UTF-8
 // codepoint boundary into `out` (appending `"..."` when truncated).
 void SanitizeSingleLineUtf8(fmt::memory_buffer& out, std::string_view input,
@@ -530,7 +518,7 @@ const char* LogFormatName(LogFormat format) noexcept {
 }
 
 Result<LogLevel> ParseLogLevel(std::string_view level_str) {
-  const std::string_view trimmed = TrimAsciiWhitespace(level_str);
+  const std::string_view trimmed = text_utils::TrimAscii(level_str);
   std::string lower;
   lower.reserve(trimmed.size());
   for (char ch : trimmed) {
@@ -566,7 +554,7 @@ Result<LogLevel> ParseLogLevel(std::string_view level_str) {
 }
 
 Result<LogComp> ParseLogComp(std::string_view comp_str) {
-  const std::string_view trimmed = TrimAsciiWhitespace(comp_str);
+  const std::string_view trimmed = text_utils::TrimAscii(comp_str);
   std::string lower;
   lower.reserve(trimmed.size());
   for (char ch : trimmed) {
@@ -609,7 +597,7 @@ Result<LogComp> ParseLogComp(std::string_view comp_str) {
 }
 
 Result<LogFormat> ParseLogFormat(std::string_view format_str) {
-  const std::string_view trimmed = TrimAsciiWhitespace(format_str);
+  const std::string_view trimmed = text_utils::TrimAscii(format_str);
   std::string lower;
   lower.reserve(trimmed.size());
   for (char ch : trimmed) {
@@ -631,7 +619,7 @@ Result<LogFormat> ParseLogFormat(std::string_view format_str) {
 Result<std::vector<ComponentLevelOverride>> ParseComponentLogLevels(
     std::string_view spec) {
   std::vector<ComponentLevelOverride> overrides;
-  const std::string_view trimmed_all = TrimAsciiWhitespace(spec);
+  const std::string_view trimmed_all = text_utils::TrimAscii(spec);
   if (trimmed_all.empty()) {
     return overrides;
   }
@@ -643,7 +631,7 @@ Result<std::vector<ComponentLevelOverride>> ParseComponentLogLevels(
         (comma == std::string_view::npos)
             ? trimmed_all.substr(pos)
             : trimmed_all.substr(pos, comma - pos);
-    const std::string_view item = TrimAsciiWhitespace(raw_item);
+    const std::string_view item = text_utils::TrimAscii(raw_item);
     if (item.empty()) {
       return Status::Errorf(
           SqlState::INVALID_PARAMETER_VALUE,
@@ -658,8 +646,8 @@ Result<std::vector<ComponentLevelOverride>> ParseComponentLogLevels(
           "invalid log_components entry '{}'; expected comp=level", item);
     }
 
-    const std::string_view comp_part = TrimAsciiWhitespace(item.substr(0, eq));
-    const std::string_view lvl_part = TrimAsciiWhitespace(item.substr(eq + 1));
+    const std::string_view comp_part = text_utils::TrimAscii(item.substr(0, eq));
+    const std::string_view lvl_part = text_utils::TrimAscii(item.substr(eq + 1));
 
     auto comp_res = ParseLogComp(comp_part);
     if (!comp_res.ok()) {

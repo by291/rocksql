@@ -58,28 +58,6 @@ constexpr std::string_view kManifestMagic = "RSQVMAN1";
   }
 }
 
-[[nodiscard]] uint16_t ReadU16Le(const uint8_t* p) noexcept {
-  return static_cast<uint16_t>(static_cast<uint16_t>(p[0]) |
-                               (static_cast<uint16_t>(p[1]) << 8u));
-}
-
-[[nodiscard]] uint32_t ReadU32Le(const uint8_t* p) noexcept {
-  uint32_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-[[nodiscard]] uint64_t ReadU64Le(const uint8_t* p) noexcept {
-  uint64_t v = 0;
-  std::memcpy(&v, p, sizeof(v));
-  return v;
-}
-
-void AppendU16Le(std::string* out, uint16_t v) {
-  out->push_back(static_cast<char>(v & 0xFFu));
-  out->push_back(static_cast<char>((v >> 8u) & 0xFFu));
-}
-
 }  // namespace
 
 std::filesystem::path GraphFilePath(const std::filesystem::path& artifact_dir,
@@ -232,9 +210,9 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
   file_bytes.push_back(static_cast<char>(static_cast<uint8_t>(graph.metric())));
   file_bytes.push_back(
       static_cast<char>(static_cast<uint8_t>(graph.encoding())));
-  AppendU16Le(&file_bytes, graph.dim());
-  AppendU16Le(&file_bytes, graph.m());
-  AppendU16Le(&file_bytes, graph.ef_construction());
+  binary_codec::AppendU16Le(&file_bytes, graph.dim());
+  binary_codec::AppendU16Le(&file_bytes, graph.m());
+  binary_codec::AppendU16Le(&file_bytes, graph.ef_construction());
   binary_codec::AppendU32Le(&file_bytes,
                             static_cast<uint32_t>(graph.max_level()));
   binary_codec::AppendU32Le(&file_bytes, graph.entry_point());
@@ -276,7 +254,7 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
                           "HNSW load: invalid magic in '{}'", path.string());
   }
 
-  const uint32_t version = ReadU32Le(hdr + 8);
+  const uint32_t version = binary_codec::DecodeU32Le(hdr + 8);
   if (version != kGraphFormatVersion) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "HNSW load: unsupported format version {} in '{}'",
@@ -297,17 +275,17 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
                           path.string());
   }
 
-  const uint16_t dim = ReadU16Le(hdr + 14);
-  const uint16_t m = ReadU16Le(hdr + 16);
-  const uint16_t ef_construction = ReadU16Le(hdr + 18);
+  const uint16_t dim = binary_codec::DecodeU16Le(hdr + 14);
+  const uint16_t m = binary_codec::DecodeU16Le(hdr + 16);
+  const uint16_t ef_construction = binary_codec::DecodeU16Le(hdr + 18);
   const int max_level =
-      static_cast<int>(static_cast<int32_t>(ReadU32Le(hdr + 20)));
-  const uint32_t entry_point = ReadU32Le(hdr + 24);
-  const uint64_t num_nodes = ReadU64Le(hdr + 32);
-  const uint64_t applied_ts = ReadU64Le(hdr + 48);
-  const uint64_t artifact_id = ReadU64Le(hdr + 56);
-  const uint64_t payload_bytes = ReadU64Le(hdr + 64);
-  const uint64_t expected_checksum = ReadU64Le(hdr + 72);
+      static_cast<int>(static_cast<int32_t>(binary_codec::DecodeU32Le(hdr + 20)));
+  const uint32_t entry_point = binary_codec::DecodeU32Le(hdr + 24);
+  const uint64_t num_nodes = binary_codec::DecodeU64Le(hdr + 32);
+  const uint64_t applied_ts = binary_codec::DecodeU64Le(hdr + 48);
+  const uint64_t artifact_id = binary_codec::DecodeU64Le(hdr + 56);
+  const uint64_t payload_bytes = binary_codec::DecodeU64Le(hdr + 64);
+  const uint64_t expected_checksum = binary_codec::DecodeU64Le(hdr + 72);
 
   if (raw.size() != kGraphHeaderBytes + payload_bytes) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -470,7 +448,7 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
       if (Status st = require_bytes(sizeof(uint32_t)); !st.ok()) {
         return st;
       }
-      const uint32_t cnt = ReadU32Le(cur);
+      const uint32_t cnt = binary_codec::DecodeU32Le(cur);
       cur += sizeof(uint32_t);
       if (Status st =
               require_bytes(static_cast<size_t>(cnt) * sizeof(uint32_t));
@@ -479,7 +457,7 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
       }
       upper_links[i][l].resize(cnt);
       for (uint32_t k = 0; k < cnt; ++k) {
-        upper_links[i][l][k] = ReadU32Le(cur);
+        upper_links[i][l][k] = binary_codec::DecodeU32Le(cur);
         cur += sizeof(uint32_t);
       }
     }
@@ -492,9 +470,9 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
   }
   std::vector<NodeMvccTs> node_mvcc(static_cast<size_t>(num_nodes));
   for (size_t i = 0; i < num_nodes; ++i) {
-    node_mvcc[i].insert_ts = ReadU64Le(cur);
+    node_mvcc[i].insert_ts = binary_codec::DecodeU64Le(cur);
     cur += sizeof(uint64_t);
-    node_mvcc[i].delete_ts = ReadU64Le(cur);
+    node_mvcc[i].delete_ts = binary_codec::DecodeU64Le(cur);
     cur += sizeof(uint64_t);
   }
 
@@ -504,7 +482,7 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
     if (Status st = require_bytes(sizeof(uint32_t)); !st.ok()) {
       return st;
     }
-    const uint32_t pk_len = ReadU32Le(cur);
+    const uint32_t pk_len = binary_codec::DecodeU32Le(cur);
     cur += sizeof(uint32_t);
     if (Status st = require_bytes(pk_len); !st.ok()) {
       return st;
@@ -561,10 +539,10 @@ Status SaveManifest(const std::filesystem::path& artifact_dir,
   body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.encoding)));
   body.push_back('\0');
   body.push_back('\0');
-  AppendU16Le(&body, manifest.dim);
-  AppendU16Le(&body, manifest.m);
-  AppendU16Le(&body, manifest.ef_construction);
-  AppendU16Le(&body, 0u);
+  binary_codec::AppendU16Le(&body, manifest.dim);
+  binary_codec::AppendU16Le(&body, manifest.m);
+  binary_codec::AppendU16Le(&body, manifest.ef_construction);
+  binary_codec::AppendU16Le(&body, 0u);
   binary_codec::AppendU64Le(&body, manifest.artifact_id);
   binary_codec::AppendU64Le(&body, manifest.active_gen);
   binary_codec::AppendU64Le(&body, manifest.applied_ts);
@@ -597,7 +575,7 @@ Result<VectorIndexManifest> LoadManifest(
   }
 
   const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
-  const uint64_t expected_checksum = ReadU64Le(p + 56);
+  const uint64_t expected_checksum = binary_codec::DecodeU64Le(p + 56);
   const uint64_t actual_checksum =
       HashBytes64(std::string_view(raw.data(), 56));
   if (actual_checksum != expected_checksum) {
@@ -606,7 +584,7 @@ Result<VectorIndexManifest> LoadManifest(
                           path.string());
   }
 
-  const uint32_t version = ReadU32Le(p + 8);
+  const uint32_t version = binary_codec::DecodeU32Le(p + 8);
   if (version != kManifestFormatVersion) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "HNSW manifest: unsupported version {} in '{}'",
@@ -630,13 +608,13 @@ Result<VectorIndexManifest> LoadManifest(
   VectorIndexManifest out;
   out.metric = metric;
   out.encoding = encoding;
-  out.dim = ReadU16Le(p + 16);
-  out.m = ReadU16Le(p + 18);
-  out.ef_construction = ReadU16Le(p + 20);
-  out.artifact_id = ReadU64Le(p + 24);
-  out.active_gen = ReadU64Le(p + 32);
-  out.applied_ts = ReadU64Le(p + 40);
-  out.min_visible_snapshot_ts = ReadU64Le(p + 48);
+  out.dim = binary_codec::DecodeU16Le(p + 16);
+  out.m = binary_codec::DecodeU16Le(p + 18);
+  out.ef_construction = binary_codec::DecodeU16Le(p + 20);
+  out.artifact_id = binary_codec::DecodeU64Le(p + 24);
+  out.active_gen = binary_codec::DecodeU64Le(p + 32);
+  out.applied_ts = binary_codec::DecodeU64Le(p + 40);
+  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 48);
   return out;
 }
 

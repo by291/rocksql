@@ -795,7 +795,7 @@ uint64_t TupleDataCollection::EstimateSerializedRowAdditionalBytes(
       if (bytes.size() - pos < 4u) {
         break;
       }
-      const uint32_t len = tuple_data_detail::ReadU32Le(base + pos);
+      const uint32_t len = binary_codec::DecodeU32Le(base + pos);
       pos += 4u;
       if (bytes.size() - pos < len) {
         break;
@@ -846,7 +846,7 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
         return Status::Error(SqlState::INTERNAL_ERROR,
                              "corrupt spill row: truncated varlen header");
       }
-      const uint32_t len = tuple_data_detail::ReadU32Le(base + pos);
+      const uint32_t len = binary_codec::DecodeU32Le(base + pos);
       pos += 4;
       if (bytes.size() - pos < len) {
         return Status::Error(SqlState::INTERNAL_ERROR,
@@ -888,7 +888,7 @@ Result<uint64_t> TupleDataCollection::AppendSerializedRow(
 
     uint8_t* col_dst = slot + layout_.column_offset(c);
     if (layout_.types()[c].UsesCompactSlot()) {
-      const uint32_t len = tuple_data_detail::ReadU32Le(base + pos);
+      const uint32_t len = binary_codec::DecodeU32Le(base + pos);
       pos += 4;
       const std::string_view sv(reinterpret_cast<const char*>(base + pos), len);
       pos += len;

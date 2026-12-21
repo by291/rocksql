@@ -10,17 +10,22 @@
 #include <cassert>
 #include <utility>
 
+#include "common/base/binary_codec.hpp"
 #include "common/obs/logging.hpp"
 #include "storage/key_codec.hpp"
 #include "txn/txn_write_buffer_codec.hpp"
 
 namespace rocksql {
 
-using txn_write_buffer_detail::DecodeU64Le;
-using txn_write_buffer_detail::EncodeU64Le;
 using txn_write_buffer_detail::TxnWriteBufferCodec;
 
 namespace {
+
+[[nodiscard]] std::string EncodeU64LeString(uint64_t value) {
+  std::string out(sizeof(uint64_t), '\0');
+  binary_codec::EncodeU64Le(value, out.data());
+  return out;
+}
 
 [[nodiscard]] bool IsMetaLogicalKey(std::string_view key) noexcept {
   return !key.empty() && static_cast<uint8_t>(key[0]) == KeyCodec::kMetaPrefix;
@@ -231,7 +236,7 @@ class StmtOverrideCursor {
           *out_st = status_;
           return std::nullopt;
         }
-        ts = DecodeU64Le(cursor_.Value().data());
+        ts = binary_codec::DecodeU64Le(cursor_.Value().data());
       }
       result = result.has_value() ? std::max(*result, ts) : ts;
       cursor_.Next();
@@ -901,7 +906,7 @@ Status TxnWriteBuffer::FlushStmtOverrides() {
         if (it == stmt_conflict_ts_overrides_.end()) {
           return false;
         }
-        encoded_val = EncodeU64Le(it->second);
+        encoded_val = EncodeU64LeString(it->second);
         *out_key = it->first;
         *out_val = encoded_val;
         ++it;
@@ -929,9 +934,9 @@ Status TxnWriteBuffer::FlushStmtOverrides() {
                 "corrupted statement conflict_ts override during compaction");
             return {};
           }
-          const uint64_t a = DecodeU64Le(existing_val.data());
-          const uint64_t b = DecodeU64Le(newer_val.data());
-          return EncodeU64Le(std::max(a, b));
+          const uint64_t a = binary_codec::DecodeU64Le(existing_val.data());
+          const uint64_t b = binary_codec::DecodeU64Le(newer_val.data());
+          return EncodeU64LeString(std::max(a, b));
         });
     if (!compact_err.ok()) {
       return compact_err;

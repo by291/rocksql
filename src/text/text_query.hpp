@@ -36,6 +36,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "common/base/hash_utils.hpp"
 #include "text/text_tokenizer.hpp"
 
 namespace rocksql::text_query {
@@ -79,21 +80,11 @@ struct DocTermPosting {
   std::vector<uint32_t> positions;
 };
 
-// Lightweight transparent hash for zero-allocation `string_view` term lookups.
-struct TransparentTermHash {
-  using is_transparent = void;
-  using is_avalanching = void;
-
-  [[nodiscard]] uint64_t operator()(std::string_view sv) const noexcept {
-    return ankerl::unordered_dense::hash<std::string_view>{}(sv);
-  }
-};
-
 // Tokenized document ready for boolean matching, Okapi BM25F scoring, or
 // ingestion into `Bm25Segment` / `TextDeltaStore`.
 struct TokenizedDocument {
-  ankerl::unordered_dense::map<std::string, DocTermPosting, TransparentTermHash,
-                               std::equal_to<>>
+  ankerl::unordered_dense::map<std::string, DocTermPosting,
+                               TransparentStringHash, std::equal_to<>>
       postings;
   float weighted_doc_len = 0.0f;
   bool is_all_null = true;

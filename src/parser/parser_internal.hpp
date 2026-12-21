@@ -111,14 +111,7 @@ namespace rocksql::parser_detail {
 
 // Locale-independent ASCII lowercase normalization for SQL identifiers and
 // built-in function/type/collation names.
-[[nodiscard]] inline std::string ToLowerAscii(std::string_view s) {
-  std::string out;
-  out.reserve(s.size());
-  for (char ch : s) {
-    out.push_back(text_utils::ToLowerAscii(ch));
-  }
-  return out;
-}
+using text_utils::ToLowerAscii;
 
 // Extracts a string from a `PgQuery__Node` holding `PG_QUERY__NODE__NODE_STRING`.
 [[nodiscard]] inline Result<std::string> ExtractPgStringNode(

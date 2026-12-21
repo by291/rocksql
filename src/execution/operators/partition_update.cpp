@@ -46,6 +46,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/partition_directory.hpp"
+#include "common/base/binary_codec.hpp"
 #include "execution/fk_enforcer.hpp"
 #include "execution/inline_index_eval.hpp"
 #include "execution/operators/cagg_dirty_hook.hpp"
@@ -66,27 +67,6 @@ using partition_dml_detail::CloneCheckConstraintsForChild;
 using partition_dml_detail::CloneGeneratedCols;
 using partition_dml_detail::ExtractChunkTypes;
 using partition_dml_detail::RemapInlineIndexesForChild;
-
-void AppendU32Le(std::string* out, uint32_t v) {
-  char buf[4];
-  buf[0] = static_cast<char>(v & 0xFFu);
-  buf[1] = static_cast<char>((v >> 8) & 0xFFu);
-  buf[2] = static_cast<char>((v >> 16) & 0xFFu);
-  buf[3] = static_cast<char>((v >> 24) & 0xFFu);
-  out->append(buf, 4);
-}
-
-[[nodiscard]] bool ReadU32Le(std::string_view src, size_t* pos, uint32_t* out) {
-  if (*pos + 4 > src.size()) {
-    return false;
-  }
-  const auto* p = reinterpret_cast<const uint8_t*>(src.data() + *pos);
-  *out = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
-         (static_cast<uint32_t>(p[2]) << 16) |
-         (static_cast<uint32_t>(p[3]) << 24);
-  *pos += 4;
-  return true;
-}
 
 [[nodiscard]] size_t EstimateRowValuesBytes(std::span<const Value> vals) {
   size_t total = vals.size() * sizeof(Value);
@@ -289,10 +269,11 @@ struct PhysicalPartitionUpdate::CrossPartitionMoveBuffer {
               : RowCodec::EncodeLiveRow(0, row.extra_returning);
 
       payload.reserve(12 + enc_user.size() + enc_extra.size());
-      AppendU32Le(&payload, row.dest_tid);
-      AppendU32Le(&payload, static_cast<uint32_t>(enc_user.size()));
+      binary_codec::AppendU32Le(&payload, row.dest_tid);
+      binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(enc_user.size()));
       payload.append(enc_user);
-      AppendU32Le(&payload, static_cast<uint32_t>(enc_extra.size()));
+      binary_codec::AppendU32Le(&payload,
+                                static_cast<uint32_t>(enc_extra.size()));
       payload.append(enc_extra);
 
       if (Status st = spill_.AppendRecord(payload); !st.ok()) {
@@ -315,8 +296,9 @@ struct PhysicalPartitionUpdate::CrossPartitionMoveBuffer {
     size_t pos = 0;
     uint32_t dest_tid = 0;
     uint32_t user_len = 0;
-    if (!ReadU32Le(payload, &pos, &dest_tid) ||
-        !ReadU32Le(payload, &pos, &user_len) || pos + user_len > payload.size()) {
+    if (!binary_codec::ReadU32Le(payload, &pos, &dest_tid) ||
+        !binary_codec::ReadU32Le(payload, &pos, &user_len) ||
+        pos + user_len > payload.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "CrossPartitionMoveBuffer: corrupted spill record header");
@@ -325,7 +307,7 @@ struct PhysicalPartitionUpdate::CrossPartitionMoveBuffer {
     pos += user_len;
 
     uint32_t extra_len = 0;
-    if (!ReadU32Le(payload, &pos, &extra_len) ||
+    if (!binary_codec::ReadU32Le(payload, &pos, &extra_len) ||
         pos + extra_len != payload.size()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

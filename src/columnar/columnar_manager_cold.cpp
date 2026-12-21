@@ -14,13 +14,8 @@
 
 #include "columnar/columnar_manager.hpp"
 
-#include <fcntl.h>
-#include <unistd.h>
-
 #include <algorithm>
-#include <cerrno>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -37,6 +32,7 @@
 #include "columnar/pax_codec.hpp"
 #include "columnar/pax_segment_reader.hpp"
 #include "columnar/pax_segment_writer.hpp"
+#include "common/base/atomic_file.hpp"
 #include "runtime/cooperative_scheduler.hpp"
 #include "runtime/memory_pool.hpp"
 #include "storage/key_codec.hpp"
@@ -328,25 +324,6 @@ class ColdSegmentStreamBuilder {
   return Status::Ok();
 }
 
-// Best-effort directory `fsync` ensuring newly renamed `.pax` directory entries
-// survive sudden power loss or `SIGKILL`.
-Status FsyncArtifactDirBestEffort(const std::string& dir_path) {
-  const int fd = ::open(dir_path.c_str(), O_RDONLY | O_DIRECTORY);
-  if (fd < 0) {
-    return Status::Ok();
-  }
-  const int rc = ::fsync(fd);
-  const int saved_errno = errno;
-  ::close(fd);
-  if (rc != 0 && saved_errno != EINVAL && saved_errno != EBADF &&
-      saved_errno != EROFS) {
-    return Status::Errorf(SqlState::IO_ERROR,
-                          "fsync failed on PAX artifact directory {}: {}",
-                          dir_path, std::strerror(saved_errno));
-  }
-  return Status::Ok();
-}
-
 }  // namespace
 
 // =============================================================================
@@ -442,7 +419,7 @@ Result<std::vector<BuiltColdSegment>> AppendOnlySegmentStream::FinishAll() {
 
   std::vector<BuiltColdSegment> segments = std::move(built_res).value();
   if (!segments.empty()) {
-    if (Status sync_st = FsyncArtifactDirBestEffort(impl_->artifact_dir);
+    if (Status sync_st = atomic_file::FsyncDirectory(impl_->artifact_dir);
         !sync_st.ok()) {
       std::error_code ec;
       for (const BuiltColdSegment& seg : segments) {
@@ -715,7 +692,7 @@ ColumnarManager::BuildColdSegmentsFromRowStore(
     return built_res.status();
   }
   if (!built_res.value().empty()) {
-    if (Status sync_st = FsyncArtifactDirBestEffort(artifact_dir);
+    if (Status sync_st = atomic_file::FsyncDirectory(artifact_dir);
         !sync_st.ok()) {
       std::error_code rm_ec;
       for (const BuiltColdSegment& seg : built_res.value()) {
@@ -1067,7 +1044,7 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
     return built_res.status();
   }
   if (!built_res.value().empty()) {
-    if (Status sync_st = FsyncArtifactDirBestEffort(artifact_dir);
+    if (Status sync_st = atomic_file::FsyncDirectory(artifact_dir);
         !sync_st.ok()) {
       std::error_code rm_ec;
       for (const BuiltColdSegment& seg : built_res.value()) {
@@ -1326,7 +1303,7 @@ ColumnarManager::BuildCompactedSegmentsFromSegmentIds(
   }
   std::vector<BuiltColdSegment> segments = std::move(built_res).value();
   if (!segments.empty()) {
-    if (Status sync_st = FsyncArtifactDirBestEffort(artifact_dir);
+    if (Status sync_st = atomic_file::FsyncDirectory(artifact_dir);
         !sync_st.ok()) {
       std::error_code rm_ec;
       for (const BuiltColdSegment& seg : segments) {

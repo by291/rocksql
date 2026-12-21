@@ -19,6 +19,7 @@
 #include <fmt/format.h>
 
 #include "common/base/hash_utils.hpp"
+#include "common/base/text_utils.hpp"
 #include "storage/key_codec.hpp"
 
 namespace rocksql {
@@ -40,18 +41,6 @@ constexpr int64_t kMaxPgDateYear = 5874897;
 // `294276 AD`).
 constexpr int64_t kMinPgTimestampYear = -4712;
 constexpr int64_t kMaxPgTimestampYear = 294276;
-
-std::string_view TrimAscii(std::string_view sv) noexcept {
-  while (!sv.empty() && (sv.front() == ' ' || sv.front() == '\t' ||
-                         sv.front() == '\n' || sv.front() == '\r')) {
-    sv.remove_prefix(1);
-  }
-  while (!sv.empty() && (sv.back() == ' ' || sv.back() == '\t' ||
-                         sv.back() == '\n' || sv.back() == '\r')) {
-    sv.remove_suffix(1);
-  }
-  return sv;
-}
 
 bool IsTemporalPartitionKey(TypeId id) noexcept {
   return id == TypeId::DATE || id == TypeId::TIMESTAMP ||
@@ -383,7 +372,7 @@ Result<ComputedPartitionBucket> ComputeTimestampBucketWithOffset(
 
 Result<PartitionIntervalValue> ParsePartitionIntervalOption(
     std::string_view raw, LogicalType key_type) {
-  const std::string_view trimmed = TrimAscii(raw);
+  const std::string_view trimmed = text_utils::TrimAscii(raw);
   if (trimmed.empty()) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "partition_interval must not be empty");
@@ -471,7 +460,7 @@ Result<PartitionIntervalValue> ParseTemporalPolicyIntervalOption(
                     option_name));
   }
 
-  const std::string_view trimmed = TrimAscii(raw);
+  const std::string_view trimmed = text_utils::TrimAscii(raw);
   if (trimmed.empty()) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          fmt::format("{} must not be empty", option_name));

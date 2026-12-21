@@ -17,6 +17,7 @@
 #include <limits>
 #include <utility>
 
+#include "common/base/binary_codec.hpp"
 #include "text_index/text_delta_store.hpp"
 
 namespace rocksql {
@@ -61,8 +62,8 @@ namespace bm25_detail {
   for (uint16_t i = 0; i < meta.doc_count; ++i) {
     uint32_t delta = 0;
     uint32_t tf_x16 = 0;
-    if (!Bm25Segment::ReadVarintU32(ptr, meta.posting_bytes, &pos, &delta) ||
-        !Bm25Segment::ReadVarintU32(ptr, meta.posting_bytes, &pos, &tf_x16)) {
+    if (!binary_codec::ReadVarintU32(ptr, meta.posting_bytes, &pos, &delta) ||
+        !binary_codec::ReadVarintU32(ptr, meta.posting_bytes, &pos, &tf_x16)) {
       return false;
     }
     const uint32_t doc_id = (i == 0) ? delta : (prev_doc + delta);
@@ -89,7 +90,7 @@ namespace bm25_detail {
 
   for (uint16_t i = 0; i < meta.doc_count; ++i) {
     uint32_t pcnt = 0;
-    if (!Bm25Segment::ReadVarintU32(ptr, meta.pos_bytes, &pos, &pcnt)) {
+    if (!binary_codec::ReadVarintU32(ptr, meta.pos_bytes, &pos, &pcnt)) {
       return false;
     }
     auto& pvec = (*out_positions)[i];
@@ -97,7 +98,7 @@ namespace bm25_detail {
     uint32_t prev_p = 0;
     for (uint32_t j = 0; j < pcnt; ++j) {
       uint32_t delta = 0;
-      if (!Bm25Segment::ReadVarintU32(ptr, meta.pos_bytes, &pos, &delta)) {
+      if (!binary_codec::ReadVarintU32(ptr, meta.pos_bytes, &pos, &delta)) {
         return false;
       }
       const uint32_t p = (j == 0) ? delta : (prev_p + delta);
@@ -113,37 +114,6 @@ namespace bm25_detail {
 using bm25_detail::DecodePositionBlock;
 using bm25_detail::DecodePostingBlock;
 using bm25_detail::DecodeTfX16;
-
-// =============================================================================
-// Varint Helpers
-// =============================================================================
-
-void Bm25Segment::AppendVarintU32(std::vector<uint8_t>* out, uint32_t v) {
-  while (v >= 0x80u) {
-    out->push_back(static_cast<uint8_t>((v & 0x7Fu) | 0x80u));
-    v >>= 7u;
-  }
-  out->push_back(static_cast<uint8_t>(v));
-}
-
-bool Bm25Segment::ReadVarintU32(const uint8_t* data, size_t size, size_t* pos,
-                                uint32_t* out) noexcept {
-  uint32_t result = 0;
-  uint32_t shift = 0;
-  size_t p = *pos;
-
-  while (p < size && shift < 35u) {
-    const uint8_t byte = data[p++];
-    result |= static_cast<uint32_t>(byte & 0x7Fu) << shift;
-    if ((byte & 0x80u) == 0u) {
-      *pos = p;
-      *out = result;
-      return true;
-    }
-    shift += 7u;
-  }
-  return false;
-}
 
 // =============================================================================
 // Bm25SegmentBuilder
@@ -309,20 +279,20 @@ Bm25Segment Bm25SegmentBuilder::Build() {
         const uint32_t doc_delta =
             (i == start) ? p.doc_id : (p.doc_id - prev_doc);
         prev_doc = p.doc_id;
-        Bm25Segment::AppendVarintU32(&seg.postings_blob_, doc_delta);
-        Bm25Segment::AppendVarintU32(&seg.postings_blob_, p.tf_x16);
+        binary_codec::AppendVarintU32(&seg.postings_blob_, doc_delta);
+        binary_codec::AppendVarintU32(&seg.postings_blob_, p.tf_x16);
 
         // Encode sorted positions separately so non-phrase queries skip them,
         // and omit the position stream entirely in compact `TRIGRAM` mode.
         if (store_positions) {
-          Bm25Segment::AppendVarintU32(
+          binary_codec::AppendVarintU32(
               &seg.positions_blob_, static_cast<uint32_t>(p.positions.size()));
           uint32_t prev_p = 0;
           for (size_t j = 0; j < p.positions.size(); ++j) {
             const uint32_t p_delta =
                 (j == 0) ? p.positions[j] : (p.positions[j] - prev_p);
             prev_p = p.positions[j];
-            Bm25Segment::AppendVarintU32(&seg.positions_blob_, p_delta);
+            binary_codec::AppendVarintU32(&seg.positions_blob_, p_delta);
           }
         }
       }
@@ -427,7 +397,7 @@ EffectiveBm25Stats Bm25Segment::ComputeEffectiveStats(
     uint64_t read_ts, uint64_t seg_applied_ts,
     const std::vector<std::string>& unique_positive_terms,
     const ankerl::unordered_dense::set<std::string,
-                                       text_query::TransparentTermHash,
+                                       TransparentStringHash,
                                        std::equal_to<>>& superseded_pks,
     uint64_t extra_live_docs, double extra_weighted_len,
     std::span<const uint64_t> extra_term_dfs) const {
@@ -531,7 +501,7 @@ Result<Bm25Segment> Bm25Segment::Compact(uint64_t safe_gc_ts,
   };
   std::vector<FoldedDeltaItem> folded_items;
   ankerl::unordered_dense::map<std::string_view, uint64_t,
-                               text_query::TransparentTermHash, std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       earliest_delta_ts_per_pk;
 
   if (delta_to_fold != nullptr) {
