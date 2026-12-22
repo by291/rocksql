@@ -44,6 +44,7 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
@@ -51,21 +52,8 @@
 namespace rocksql {
 namespace {
 
-std::filesystem::path FreshIntegDir(const std::string& suffix) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p6_4a_integ_" + suffix);
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 void WaitUntilWaitingLockCount(
@@ -92,7 +80,7 @@ void WaitUntilWaitingLockCount(
 
 TEST(ConcurrencyMdlAnalyzeIntegrationTest,
      HtapOnlineMdlCreateIndexStatsAnalyzeAndFkCascade) {
-  const auto dir = FreshIntegDir("online_mdl_matrix");
+  test::ScopedTempDir dir("rocksql_concurrency_mdl_matrix");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -193,8 +181,6 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
     // After `s_oltp` commits, `CREATE INDEX ON child` succeeds cleanly.
     ExecOk(*s_ddl, "CREATE INDEX idx_child_v ON child (v)");
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -203,7 +189,7 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
 
 TEST(ConcurrencyMdlAnalyzeIntegrationTest,
      SerializableOlapScanWith500OltpCommitsBoundedAndCleanPrune) {
-  const auto dir = FreshIntegDir("ssi_olap_oltp_storm");
+  test::ScopedTempDir dir("rocksql_concurrency_ssi_storm");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -281,8 +267,6 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
     EXPECT_EQ(db->txn_manager()->ssi_manager()->TrackedTxnCount(), 0u);
     EXPECT_EQ(db->txn_manager()->ActiveTxnCount(), 0u);
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -292,7 +276,7 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
 
 TEST(ConcurrencyMdlAnalyzeIntegrationTest,
      BareAnalyzeAndAutoAnalyzeShortSnapshotReleaseDropRenameAndVacuum) {
-  const auto dir = FreshIntegDir("bare_analyze_short_snap");
+  test::ScopedTempDir dir("rocksql_concurrency_analyze_short");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -412,8 +396,6 @@ TEST(ConcurrencyMdlAnalyzeIntegrationTest,
     EXPECT_TRUE(db->txn_manager()->lock_manager()->Snapshot().empty());
     ExecOk(*s_setup, "VACUUM");
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

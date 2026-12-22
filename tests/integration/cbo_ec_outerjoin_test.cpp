@@ -15,37 +15,17 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path FreshCboDir(const std::string& suffix) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p3_2a_cbo_" + suffix);
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, const std::string& sql) {
-  QueryResult qr = ExecOk(sess, "EXPLAIN " + sql);
-  std::string out;
-  for (const auto& row : qr.rows) {
-    if (!row.empty() && !row[0].IsNull()) {
-      out += row[0].GetText();
-      out.push_back('\n');
-    }
-  }
-  return out;
+  return test::ExplainSql(sess, sql);
 }
 
 // =============================================================================
@@ -53,7 +33,7 @@ std::string ExplainText(Session& sess, const std::string& sql) {
 // =============================================================================
 
 TEST(CboEcOuterJoinTest, SkewedMcvHistogramPlanFlipsAndRestartDurability) {
-  const auto dir = FreshCboDir("skewed_mcv_hist");
+  test::ScopedTempDir dir("rocksql_cbo_skewed_mcv_hist");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -139,8 +119,6 @@ TEST(CboEcOuterJoinTest, SkewedMcvHistogramPlanFlipsAndRestartDurability) {
 
     sess.reset();
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -148,7 +126,7 @@ TEST(CboEcOuterJoinTest, SkewedMcvHistogramPlanFlipsAndRestartDurability) {
 // =============================================================================
 
 TEST(CboEcOuterJoinTest, OuterJoinSimplificationCascadingAndNegative3vl) {
-  const auto dir = FreshCboDir("outer_join_simplify");
+  test::ScopedTempDir dir("rocksql_cbo_outer_join_simplify");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -309,7 +287,6 @@ TEST(CboEcOuterJoinTest, OuterJoinSimplificationCascadingAndNegative3vl) {
 
   sess.reset();
   db.reset();
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -319,7 +296,7 @@ TEST(CboEcOuterJoinTest, OuterJoinSimplificationCascadingAndNegative3vl) {
 
 TEST(CboEcOuterJoinTest,
      EquivalenceClassesTransitiveIndexScanChainReorderCyclesAndContradictions) {
-  const auto dir = FreshCboDir("equivalence_classes");
+  test::ScopedTempDir dir("rocksql_cbo_equivalence_classes");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -518,7 +495,6 @@ TEST(CboEcOuterJoinTest,
 
   sess.reset();
   db.reset();
-  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

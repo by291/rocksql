@@ -27,30 +27,15 @@
 #include "plan/explain.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
-
-std::unique_ptr<Database> OpenEmpDb(const ScopedTempDir& dir) {
-  DbConfig cfg;
-  cfg.data_dir = dir.path.string();
-  cfg.gc_interval_ms = 0;
-  auto db = Database::Open(cfg).value();
+std::unique_ptr<Database> OpenEmpDb(const test::ScopedTempDir& dir) {
+  auto db = test::OpenTestDb(dir);
+  EXPECT_NE(db, nullptr);
   auto s = db->CreateSession();
 
   EXPECT_TRUE(s->Execute("CREATE TABLE dept (id INT PRIMARY KEY, name TEXT, "
@@ -93,7 +78,7 @@ SqlState ExecErrorState(Session* s, std::string_view sql) {
 }  // namespace
 
 TEST(CteDerivedTest, DerivedTablesAggregationColumnAliasesAndErrors) {
-  ScopedTempDir tmp("rocksql_m4_derived_basic_test");
+  test::ScopedTempDir tmp("rocksql_cte_derived_basic");
   auto db = OpenEmpDb(tmp);
   auto s = db->CreateSession();
 
@@ -172,7 +157,7 @@ TEST(CteDerivedTest, DerivedTablesAggregationColumnAliasesAndErrors) {
 }
 
 TEST(CteDerivedTest, NonRecursiveCtesChainedSelfJoinScopingAndRejections) {
-  ScopedTempDir tmp("rocksql_m4_cte_basic_test");
+  test::ScopedTempDir tmp("rocksql_cte_basic");
   auto db = OpenEmpDb(tmp);
   auto s = db->CreateSession();
 
@@ -327,7 +312,7 @@ TEST(CteDerivedTest, NonRecursiveCtesChainedSelfJoinScopingAndRejections) {
 }
 
 TEST(CteDerivedTest, JoinsPushdownSafetyOptimizerExplainAndParams) {
-  ScopedTempDir tmp("rocksql_m4_cte_opt_test");
+  test::ScopedTempDir tmp("rocksql_cte_opt");
   auto db = OpenEmpDb(tmp);
   auto s = db->CreateSession();
 

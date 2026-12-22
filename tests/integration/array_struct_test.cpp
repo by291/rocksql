@@ -39,17 +39,10 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshTestDir(const std::string& tag) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p34b_array_struct_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -88,25 +81,18 @@ std::vector<std::vector<std::string>> SortedRows(const QueryResult& res) {
 class ArrayStructTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshTestDir(tag);
+    ASSERT_TRUE(dir_.CreateDir());
     OpenDb();
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb() {
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
     cfg.olap_max_cores = 4;
     cfg.max_parallel_workers_per_gather = 4;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
   void ReopenDb() {
@@ -116,29 +102,17 @@ class ArrayStructTest : public ::testing::Test {
 
   std::unique_ptr<Session> MakeSession() { return db_->CreateSession(); }
 
-  void ExecOk(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    ASSERT_TRUE(res.ok()) << "SQL: " << sql
-                          << "\nError: " << res.status().message();
-  }
+  void ExecOk(Session& s, std::string_view sql) { test::ExecOk(s, sql); }
 
   QueryResult QueryOne(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL: " << sql
-                          << "\nError: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(s, sql);
   }
 
   SqlState ExecError(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected error for SQL: " << sql;
-    return res.ok() ? SqlState::OK : res.status().sql_state();
+    return test::ExecErr(s, sql).sql_state();
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_array_struct"};
   std::unique_ptr<Database> db_;
 };
 
@@ -598,12 +572,12 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
   ExecOk(*s, "SET max_parallel_workers_per_gather = 0");
   auto seq_ungrouped = FormatRows(QueryOne(*s, ungrouped_sql));
   EXPECT_EQ(seq_ungrouped[0][0], "1200");
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   ExecOk(*s, "SET max_parallel_workers_per_gather = 4");
   auto par_ungrouped = FormatRows(QueryOne(*s, ungrouped_sql));
   EXPECT_EQ(par_ungrouped, seq_ungrouped);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   const std::string grouped_sql =
       "SELECT grp, cardinality(array_agg(txt)), MIN(arr), MAX(rec) "
@@ -614,12 +588,12 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
   for (const auto& row : seq_grouped) {
     EXPECT_EQ(row[1], "240");
   }
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   ExecOk(*s, "SET max_parallel_workers_per_gather = 4");
   auto par_grouped = FormatRows(QueryOne(*s, grouped_sql));
   EXPECT_EQ(par_grouped, seq_grouped);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // 3. Blocking & Join operators on `ARRAY` and `STRUCT` keys under tight
   //    `work_mem = '64kB'`: ORDER BY, TopN, DISTINCT, GROUP BY, HashJoin,
@@ -640,14 +614,14 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
                "SELECT arr, rec, COUNT(*) FROM agg_t "
                "GROUP BY arr, rec ORDER BY arr DESC, rec ASC LIMIT 5"));
   ASSERT_EQ(topn_res.size(), 5u);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // DISTINCT on composite keys.
   auto dist_cnt = FormatRows(QueryOne(
       *s, "SELECT COUNT(*) FROM (SELECT DISTINCT arr, rec FROM agg_t) AS d"));
   EXPECT_EQ(dist_cnt[0][0],
             FormatRows(QueryOne(*s, "SELECT COUNT(*) FROM join_rhs"))[0][0]);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // HashJoin on `ARRAY` + `STRUCT` equality keys (parallel + tight work_mem).
   const std::string hj_sql =
@@ -659,7 +633,7 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
   for (const auto& r : hj_rows) {
     EXPECT_EQ(r[1], "240");
   }
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // Materialized CTE carrying ARRAY/STRUCT columns across 2 consumers + Window.
   auto cte_rows = SortedRows(QueryOne(
@@ -668,7 +642,7 @@ TEST_F(ArrayStructTest, ArrayAggMinMaxSpillParallelAndBlockingOperators) {
       "SELECT c1.id, ROW_NUMBER() OVER (PARTITION BY c1.rec ORDER BY c1.id) "
       "FROM c c1 JOIN c c2 ON c1.arr = c2.arr AND c1.id = c2.id"));
   EXPECT_EQ(cte_rows.size(), 40u);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   ExecOk(*s, "RESET work_mem");
   ExecOk(*s, "RESET max_parallel_workers_per_gather");

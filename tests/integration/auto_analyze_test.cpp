@@ -16,25 +16,13 @@
 #include "catalog/catalog.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path FreshAutoAnalyzeDir(const std::string& suffix) {
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p3_2a_auto_analyze_" + suffix);
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 // =============================================================================
@@ -43,7 +31,7 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
 
 TEST(AutoAnalyzeIntegrationTest,
      ThresholdScaleFactorRollbackTruncateDropAndRestart) {
-  const auto dir = FreshAutoAnalyzeDir("threshold_lifecycle");
+  test::ScopedTempDir dir("rocksql_auto_analyze_threshold");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -167,8 +155,6 @@ TEST(AutoAnalyzeIntegrationTest,
     EXPECT_EQ(stats->column_stats[1].mcv[0].value.GetText(), "hot");
     EXPECT_NEAR(stats->column_stats[1].mcv[0].freq, 0.90, 1e-6);
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -177,7 +163,7 @@ TEST(AutoAnalyzeIntegrationTest,
 
 TEST(AutoAnalyzeIntegrationTest,
      NowaitShareMdlSkipsLockedTableWithoutBlocking) {
-  const auto dir = FreshAutoAnalyzeDir("nowait_mdl");
+  test::ScopedTempDir dir("rocksql_auto_analyze_nowait_mdl");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -235,7 +221,6 @@ TEST(AutoAnalyzeIntegrationTest,
   s2.reset();
   s1.reset();
   db.reset();
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -244,7 +229,7 @@ TEST(AutoAnalyzeIntegrationTest,
 
 TEST(AutoAnalyzeIntegrationTest,
      BackgroundThreadAutoAnalyzesAndInvalidatesPlanCache) {
-  const auto dir = FreshAutoAnalyzeDir("bg_thread_cache");
+  test::ScopedTempDir dir("rocksql_auto_analyze_bg_thread");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -319,8 +304,6 @@ TEST(AutoAnalyzeIntegrationTest,
     sess.reset();
     // `~Database()` MUST join the background auto-analyze thread promptly.
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

@@ -70,6 +70,7 @@ extern char** environ;
 #include "server/tiered_storage_manager.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -84,38 +85,12 @@ constexpr const char* kEnvTieredPipeFd = "ROCKSQL_TIERED_SIGKILL_PIPE_FD";
 constexpr const char* kEnvTieredStage = "ROCKSQL_TIERED_SIGKILL_STAGE";
 constexpr const char* kEnvCrashPoint = "ROCKSQL_TEST_TIERED_CRASH_POINT";
 
-std::string MakeUniqueDir(const char* prefix) {
-  static std::atomic<uint64_t> seq{0};
-  fs::path p = fs::temp_directory_path() /
-               (std::string(prefix) + "_" + std::to_string(::getpid()) + "_" +
-                std::to_string(seq.fetch_add(1)));
-  std::error_code ec;
-  fs::remove_all(p, ec);
-  return p.string();
-}
-
-struct ScopedTempDir {
-  std::string path;
-  explicit ScopedTempDir(const char* prefix) : path(MakeUniqueDir(prefix)) {}
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-};
-
 QueryResult MustExec(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\nError: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 Status ExecStatus(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  return res.ok() ? Status::Ok() : res.status();
+  return test::ExecStatus(*sess, sql);
 }
 
 std::string CurrentExecutablePath() {
@@ -216,9 +191,9 @@ size_t CountPaxFilesUnder(const std::string& root_dir) {
 
 TEST(ColumnarTieredStorageTest,
      TieredDdlModeTransitionsAttachDetachTruncateDropAndTelemetry) {
-  ScopedTempDir dir("stage2b_ddl_lifecycle");
+  test::ScopedTempDir dir("rocksql_columnar_tiered_ddl");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
 
   auto db_res = Database::Open(cfg);
@@ -462,9 +437,9 @@ TEST(ColumnarTieredStorageTest,
 
 TEST(ColumnarTieredStorageTest,
      ColdPartitionDmlPointSelectToastAnalyzeCheckAndOracleEquivalence) {
-  ScopedTempDir dir("stage2b_cold_dml_oracle");
+  test::ScopedTempDir dir("rocksql_columnar_tiered_cold_dml");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
 
   auto db_res = Database::Open(cfg);
@@ -687,9 +662,9 @@ TEST(ColumnarTieredStorageTest,
 
 TEST(ColumnarTieredStorageTest,
      OutgoingForeignKeyCascadesSnapshotIsolationEpqAndStreamingPatchFallback) {
-  ScopedTempDir dir("stage2b_fk_si_epq_stream");
+  test::ScopedTempDir dir("rocksql_columnar_tiered_fk_si_epq");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
 
   auto db_res = Database::Open(cfg);
@@ -984,9 +959,9 @@ TEST(ColumnarTieredStorageTest,
 
 TEST(ColumnarTieredStorageTest,
      AutoTieringDeterministicClockAndPatchCompactionThreshold) {
-  ScopedTempDir dir("stage2b_auto_tiering_phase3");
+  test::ScopedTempDir dir("rocksql_columnar_tiered_auto_tier");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.partition_maintenance_interval_ms = 0;  // Manual deterministic ticks.
 
@@ -1214,7 +1189,7 @@ TEST(ColumnarTieredStorageTest,
   const std::string exe = CurrentExecutablePath();
   ASSERT_FALSE(exe.empty());
 
-  ScopedTempDir dir("stage2b_sigkill");
+  test::ScopedTempDir dir("rocksql_columnar_tiered_sigkill");
 
   auto spawn_and_wait_sigkill = [&](const std::string& stage) {
     int fds[2] = {-1, -1};
@@ -1246,7 +1221,7 @@ TEST(ColumnarTieredStorageTest,
       }
     }
     env_storage.push_back(std::string(kEnvTieredChild) + "=1");
-    env_storage.push_back(std::string(kEnvTieredDir) + "=" + dir.path);
+    env_storage.push_back(std::string(kEnvTieredDir) + "=" + dir.string());
     env_storage.push_back(std::string(kEnvTieredPipeFd) + "=" +
                           std::to_string(fds[1]));
     env_storage.push_back(std::string(kEnvTieredStage) + "=" + stage);
@@ -1290,19 +1265,19 @@ TEST(ColumnarTieredStorageTest,
   // --- Stage 1: SIGKILL mid-Phase-1 Seal -> orphan `.pax` swept, still HOT ---
   {
     spawn_and_wait_sigkill("seal_phase1_crash");
-    EXPECT_GE(CountPaxFilesUnder((fs::path(dir.path) / "columnar").string()),
-              1u);
+    EXPECT_GE(
+        CountPaxFilesUnder((fs::path(dir.string()) / "columnar").string()), 1u);
 
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
 
     auto p1 = db->catalog()->GetTable("public", "crash_p1").value();
     EXPECT_EQ(p1->storage_tier, PartitionStorageTier::HOT);
-    EXPECT_EQ(CountPaxFilesUnder((fs::path(dir.path) / "columnar").string()),
-              0u);
+    EXPECT_EQ(
+        CountPaxFilesUnder((fs::path(dir.string()) / "columnar").string()), 0u);
 
     QueryResult qr =
         MustExec(sess.get(), "SELECT id, val FROM crash_t ORDER BY id");
@@ -1317,7 +1292,7 @@ TEST(ColumnarTieredStorageTest,
     spawn_and_wait_sigkill("post_seal_and_patch");
 
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1344,7 +1319,7 @@ TEST(ColumnarTieredStorageTest,
     spawn_and_wait_sigkill("thaw_phase1_crash");
 
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1371,7 +1346,7 @@ TEST(ColumnarTieredStorageTest,
     spawn_and_wait_sigkill("post_thaw");
 
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1381,8 +1356,8 @@ TEST(ColumnarTieredStorageTest,
     EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   p1->pax_ledger_artifact_id),
               0u);
-    EXPECT_EQ(CountPaxFilesUnder((fs::path(dir.path) / "columnar").string()),
-              0u);
+    EXPECT_EQ(
+        CountPaxFilesUnder((fs::path(dir.string()) / "columnar").string()), 0u);
 
     QueryResult qr =
         MustExec(sess.get(), "SELECT id, val FROM crash_t ORDER BY id");
@@ -1400,9 +1375,9 @@ TEST(ColumnarTieredStorageTest,
 
 TEST(ColumnarTieredStorageTest,
      OnlineConcurrentTailDeltasToastAndDirectChildGuard) {
-  ScopedTempDir dir("stage2b_online_tail_deltas");
+  test::ScopedTempDir dir("rocksql_columnar_tiered_tail_deltas");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;

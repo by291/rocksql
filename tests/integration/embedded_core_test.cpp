@@ -22,31 +22,15 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 
+#include "tests/common/test_db_fixture.hpp"
+
 using namespace rocksql;
 
-namespace {
-
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
-
-}  // namespace
+namespace {}  // namespace
 
 TEST(EmbeddedCoreTest,
      MultiBatchScanEmptyFilterMiddleBatchAndRestartPersistence) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_embedded_m1_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_embedded_core");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
 
@@ -124,13 +108,12 @@ TEST(EmbeddedCoreTest,
     EXPECT_EQ(res.value()[0].rows[0][0].GetText(), "first");
     EXPECT_EQ(res.value()[0].rows[1][0].GetText(), "second");
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(EmbeddedCoreTest, MultiStatementDdlEmptyQueriesAndZeroColPrunedScan) {
-  ScopedTempDir tmp("rocksql_embedded_m1_multi_stmt");
+  test::ScopedTempDir tmp("rocksql_embedded_multi_stmt");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
 
   auto db_res = Database::Open(cfg);
@@ -224,9 +207,9 @@ TEST(EmbeddedCoreTest, MultiStatementDdlEmptyQueriesAndZeroColPrunedScan) {
 }
 
 TEST(EmbeddedCoreTest, InsertAtomicRollbackAndIntraStatementDuplicatePk) {
-  ScopedTempDir tmp("rocksql_embedded_m1_atomic_insert");
+  test::ScopedTempDir tmp("rocksql_embedded_atomic_insert");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
 
   auto db = Database::Open(cfg).value();
@@ -267,9 +250,9 @@ TEST(EmbeddedCoreTest, InsertAtomicRollbackAndIntraStatementDuplicatePk) {
 }
 
 TEST(EmbeddedCoreTest, AllTypesNullLogicAndConcurrentSessions) {
-  ScopedTempDir tmp("rocksql_embedded_m1_types_concurrency");
+  test::ScopedTempDir tmp("rocksql_embedded_types_concurrency");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
 
   auto db = Database::Open(cfg).value();

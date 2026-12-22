@@ -63,6 +63,7 @@ extern char** environ;
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -80,38 +81,12 @@ constexpr const char* kEnvClusteringLedgerPipeFd =
 constexpr const char* kEnvClusteringLedgerStage =
     "ROCKSQL_CLUSTERING_LEDGER_SIGKILL_STAGE";
 
-std::string MakeUniqueDir(const char* prefix) {
-  static std::atomic<uint64_t> seq{0};
-  fs::path p = fs::temp_directory_path() /
-               (std::string(prefix) + "_" + std::to_string(::getpid()) + "_" +
-                std::to_string(seq.fetch_add(1)));
-  std::error_code ec;
-  fs::remove_all(p, ec);
-  return p.string();
-}
-
-struct ScopedTempDir {
-  std::string path;
-  explicit ScopedTempDir(const char* prefix) : path(MakeUniqueDir(prefix)) {}
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-};
-
 QueryResult MustExec(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\nError: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 Status ExecStatus(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  return res.ok() ? Status::Ok() : res.status();
+  return test::ExecStatus(*sess, sql);
 }
 
 std::string CurrentExecutablePath() {
@@ -329,9 +304,9 @@ RunLedgerScanCollectIds(ColumnarManager* col_mgr,
 
 TEST(ColumnarClusteringLedgerTest,
      ColumnarOrderByDdlOnlineAlterPartitionInheritanceAndDropGuard) {
-  ScopedTempDir dir("stage2a_ddl");
+  test::ScopedTempDir dir("rocksql_columnar_clustering_ddl");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
 
   auto db_res = Database::Open(cfg);
@@ -498,9 +473,9 @@ TEST(ColumnarClusteringLedgerTest,
 
 TEST(ColumnarClusteringLedgerTest,
      SortedReplicaFlushCompactionMidFlightDeletesAndSegmentPruning) {
-  ScopedTempDir dir("stage2a_replica_sort");
+  test::ScopedTempDir dir("rocksql_columnar_clustering_replica_sort");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
 
   auto db_res = Database::Open(cfg);
@@ -641,9 +616,9 @@ TEST(ColumnarClusteringLedgerTest,
 
 TEST(ColumnarClusteringLedgerTest,
      AuthoritativeLedgerScanRyowUsesLedgerCommitTsAndFailClosedCorruption) {
-  ScopedTempDir dir("stage2a_ledger_scan");
+  test::ScopedTempDir dir("rocksql_columnar_clustering_ledger_scan");
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
 
   uint64_t artifact_id = 0;
@@ -1041,7 +1016,7 @@ TEST(ColumnarClusteringLedgerTest,
     ::_exit(rc);
   }
 
-  ScopedTempDir dir("stage2a_sigkill");
+  test::ScopedTempDir dir("rocksql_columnar_clustering_sigkill");
 
   auto spawn_and_wait_sigkill = [&](const std::string& stage, void* out_buf,
                                     size_t out_len) {
@@ -1081,7 +1056,7 @@ TEST(ColumnarClusteringLedgerTest,
     }
     env_storage.push_back(std::string(kEnvClusteringLedgerChild) + "=1");
     env_storage.push_back(std::string(kEnvClusteringLedgerDir) + "=" +
-                          dir.path);
+                          dir.string());
     env_storage.push_back(std::string(kEnvClusteringLedgerPipeFd) + "=" +
                           std::to_string(fds[1]));
     env_storage.push_back(std::string(kEnvClusteringLedgerStage) + "=" + stage);
@@ -1125,8 +1100,8 @@ TEST(ColumnarClusteringLedgerTest,
 
     // Confirm orphan `.pax` exists on disk before recovery.
     size_t pax_before = 0;
-    for (const auto& entry :
-         fs::recursive_directory_iterator(fs::path(dir.path) / "columnar")) {
+    for (const auto& entry : fs::recursive_directory_iterator(
+             fs::path(dir.string()) / "columnar")) {
       if (entry.is_regular_file() && entry.path().extension() == ".pax") {
         ++pax_before;
       }
@@ -1134,7 +1109,7 @@ TEST(ColumnarClusteringLedgerTest,
     EXPECT_EQ(pax_before, 1u);
 
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto tbl = db->catalog()->GetTable("public", "t_led").value();
@@ -1143,8 +1118,8 @@ TEST(ColumnarClusteringLedgerTest,
               0u);
 
     size_t pax_after = 0;
-    for (const auto& entry :
-         fs::recursive_directory_iterator(fs::path(dir.path) / "columnar")) {
+    for (const auto& entry : fs::recursive_directory_iterator(
+             fs::path(dir.string()) / "columnar")) {
       if (entry.is_regular_file() && entry.path().extension() == ".pax") {
         ++pax_after;
       }
@@ -1160,7 +1135,7 @@ TEST(ColumnarClusteringLedgerTest,
     ASSERT_GT(seg_a_id, 0u);
 
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1192,7 +1167,7 @@ TEST(ColumnarClusteringLedgerTest,
     ASSERT_GT(new_seg_id, old_seg_id);
 
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
 

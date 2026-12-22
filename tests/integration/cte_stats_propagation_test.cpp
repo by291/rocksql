@@ -13,37 +13,18 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, std::string_view sql) {
-  QueryResult qr = ExecOk(sess, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (const auto& row : qr.rows) {
-    if (!row.empty() && !row[0].IsNull()) {
-      out += row[0].GetText();
-      out.push_back('\n');
-    }
-  }
-  return out;
+  return test::ExplainSql(sess, sql);
 }
 
 std::vector<std::string> FormatSortedRows(const QueryResult& qr) {
@@ -64,7 +45,7 @@ std::vector<std::string> FormatSortedRows(const QueryResult& qr) {
 
 TEST(CteStatsPropagationTest,
      LargeMaterializedCteFlipsHashJoinBuildToSmallTable) {
-  auto dir = FreshTestDir("rocksql_cte_stats_build_probe");
+  test::ScopedTempDir dir("rocksql_cte_stats_build_probe");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -121,7 +102,7 @@ TEST(CteStatsPropagationTest,
 }
 
 TEST(CteStatsPropagationTest, SmallVsLargeCteDrivesInljVsHashJoin) {
-  auto dir = FreshTestDir("rocksql_cte_stats_inlj");
+  test::ScopedTempDir dir("rocksql_cte_stats_inlj");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -163,7 +144,7 @@ TEST(CteStatsPropagationTest, SmallVsLargeCteDrivesInljVsHashJoin) {
 
 TEST(CteStatsPropagationTest,
      DecorrelatedCteDerivedWrappedCteSubqueryAndRecursiveParity) {
-  auto dir = FreshTestDir("rocksql_cte_stats_decorr_and_subq");
+  test::ScopedTempDir dir("rocksql_cte_stats_decorr_subq");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

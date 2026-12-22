@@ -38,6 +38,7 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -61,37 +62,12 @@ PortalExecuteResult RunPrepared(
   return std::move(exec_res).value();
 }
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p43b_it_" + name + "_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, const std::string& sql) {
-  auto res = ExecOk(sess, "EXPLAIN " + sql);
-  std::string out;
-  for (const auto& r : res.rows) {
-    if (!r.empty() && !r[0].IsNull()) {
-      out += r[0].GetText() + "\n";
-    }
-  }
-  return out;
+  return test::ExplainSql(sess, sql);
 }
 
 double ExtractOperatorRows(const std::string& explain,
@@ -134,7 +110,8 @@ std::string ExtractFirstScanAfterHashJoin(const std::string& explain) {
 }
 
 TEST(CostModelFkIntegrationTest, CompositeFkJoinOrderAndCardinalityAccuracy) {
-  const auto dir = MakeFreshDir("composite_fk");
+  test::ScopedTempDir dir("rocksql_cost_model_fk_composite");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -203,7 +180,8 @@ TEST(CostModelFkIntegrationTest, CompositeFkJoinOrderAndCardinalityAccuracy) {
 }
 
 TEST(CostModelFkIntegrationTest, WideTableCoveringIndexAndWorkMemPlanShifts) {
-  const auto dir = MakeFreshDir("width_spill_shifts");
+  test::ScopedTempDir dir("rocksql_cost_model_fk_width_spill");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -297,7 +275,8 @@ TEST(CostModelFkIntegrationTest, WideTableCoveringIndexAndWorkMemPlanShifts) {
 
 TEST(CostModelFkIntegrationTest,
      ParallelCostGucsPlanCacheInvalidationAndTableFuncJoinFlip) {
-  const auto dir = MakeFreshDir("parallel_cache_tf");
+  test::ScopedTempDir dir("rocksql_cost_model_fk_parallel");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

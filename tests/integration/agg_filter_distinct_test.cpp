@@ -27,17 +27,10 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshAggModDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p33a_agg_mod_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -56,39 +49,26 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
 class AggFilterDistinctTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshAggModDir(tag);
-
-    DbConfig cfg;
-    cfg.data_dir = dir_.string();
-    cfg.sync_wal = false;
-    cfg.gc_interval_ms = 0;
-    cfg.auto_analyze_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    ASSERT_TRUE(dir_.CreateDir());
+    db_ = test::OpenTestDbWith(dir_, [](DbConfig& cfg) {
+      cfg.sync_wal = false;
+      cfg.auto_analyze_interval_ms = 0;
+    });
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOne(Session& sess, const std::string& sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed [" << sql
-                          << "]: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExecOne(sess, sql);
   }
 
   std::string ExplainText(Session& sess, const std::string& sql,
                           bool analyze = false) {
-    const std::string prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
-    QueryResult qr = ExecOne(sess, prefix + sql);
+    if (!analyze) {
+      return test::ExplainSql(sess, sql);
+    }
+    QueryResult qr = test::MustExecOne(sess, "EXPLAIN ANALYZE " + sql);
     std::string out;
     for (const auto& row : qr.rows) {
       if (!row.empty() && !row[0].IsNull()) {
@@ -101,7 +81,7 @@ class AggFilterDistinctTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_agg_filter_distinct"};
   std::unique_ptr<Database> db_;
 };
 
@@ -257,7 +237,7 @@ TEST_F(AggFilterDistinctTest, GlobalAndGroupedDistinctFilterSpillAndCleanup) {
   EXPECT_EQ(gqr.rows[0][1].GetInt8(), 150);
   EXPECT_EQ(gqr.rows[0][2].GetInt8(), 22350);
   EXPECT_EQ(gqr.rows[0][3].GetInt8(), 1200);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // Grouped (`num_group_cols == 1`) Partition-Freeze +
   // `FILTER` + `DISTINCT` spill under tight `work_mem`.
@@ -282,7 +262,7 @@ TEST_F(AggFilterDistinctTest, GlobalAndGroupedDistinctFilterSpillAndCleanup) {
     EXPECT_EQ(gr.rows[g][2].GetInt8(), 15);
     EXPECT_EQ(gr.rows[g][3].GetInt8(), (g % 2 == 0) ? 15 : 0);
   }
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 }
 
 TEST_F(AggFilterDistinctTest, ValidationErrorsAndViewFormatRoundTrip) {

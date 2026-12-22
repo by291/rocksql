@@ -46,41 +46,17 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p43a_it_" + name + "_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, const std::string& sql) {
-  auto res = ExecOk(sess, "EXPLAIN " + sql);
-  std::string out;
-  for (const auto& r : res.rows) {
-    if (!r.empty() && !r[0].IsNull()) {
-      out += r[0].GetText() + "\n";
-    }
-  }
-  return out;
+  return test::ExplainSql(sess, sql);
 }
 
 double ExtractOperatorRows(const std::string& explain,
@@ -132,7 +108,8 @@ PortalExecuteResult RunPrepared(
 // =============================================================================
 
 TEST(ExtendedStatsIntegrationTest, EndToEndPlanShiftJoinBuildFlipAndGroupBy) {
-  const auto dir = MakeFreshDir("plan_shift");
+  test::ScopedTempDir dir("rocksql_extended_stats_plan_shift");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -226,7 +203,8 @@ TEST(ExtendedStatsIntegrationTest, EndToEndPlanShiftJoinBuildFlipAndGroupBy) {
 
 TEST(ExtendedStatsIntegrationTest,
      PgStatisticExtAndPgStatsExtIntrospectionAndRyow) {
-  const auto dir = MakeFreshDir("pg_catalog_views");
+  test::ScopedTempDir dir("rocksql_extended_stats_pg_views");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -347,7 +325,8 @@ TEST(ExtendedStatsIntegrationTest,
 
 TEST(ExtendedStatsIntegrationTest,
      AutoAnalyzeRefreshesExtendedStatsAndInvalidatesPlanCache) {
-  const auto dir = MakeFreshDir("auto_analyze_plan_cache");
+  test::ScopedTempDir dir("rocksql_extended_stats_auto_analyze");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -468,7 +447,8 @@ TEST(ExtendedStatsIntegrationTest,
 
 TEST(ExtendedStatsIntegrationTest,
      ConcurrentMdlStressNoDeadlockAndCleanSerialization) {
-  const auto dir = MakeFreshDir("concurrent_mdl");
+  test::ScopedTempDir dir("rocksql_extended_stats_concurrent_mdl");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

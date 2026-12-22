@@ -28,36 +28,21 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p44b_int_" + name + "_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, const std::string& sql,
                         bool analyze = false) {
-  const std::string prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
-  QueryResult qr = ExecOk(sess, prefix + sql);
+  if (!analyze) {
+    return test::ExplainSql(sess, sql);
+  }
+  QueryResult qr = test::MustExec(sess, "EXPLAIN ANALYZE " + sql);
   std::string out;
   for (const auto& r : qr.rows) {
     if (!r.empty() && !r[0].IsNull()) {
@@ -94,7 +79,8 @@ std::vector<std::string> RowsToStrings(const QueryResult& qr) {
 
 TEST(DphypParetoJoinOrderIntegrationTest,
      MixedOuterSemiAntiSqlEquivalenceGauntlet) {
-  const auto dir = MakeFreshDir("outer_gauntlet");
+  test::ScopedTempDir dir("rocksql_dphyp_outer_gauntlet");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -202,13 +188,12 @@ TEST(DphypParetoJoinOrderIntegrationTest,
 
   sess.reset();
   db.reset();
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(DphypParetoJoinOrderIntegrationTest,
      ParetoZeroSortRuntimeFilterTelemetryAndLargeJoinFallback) {
-  const auto dir = MakeFreshDir("pareto_rf_scale");
+  test::ScopedTempDir dir("rocksql_dphyp_pareto_rf_scale");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -306,13 +291,12 @@ TEST(DphypParetoJoinOrderIntegrationTest,
 
   sess.reset();
   db.reset();
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(DphypParetoJoinOrderIntegrationTest,
      PreparedGenericPlanCacheDphypAndParetoStability) {
-  const auto dir = MakeFreshDir("plan_cache");
+  test::ScopedTempDir dir("rocksql_dphyp_plan_cache");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -370,8 +354,6 @@ TEST(DphypParetoJoinOrderIntegrationTest,
 
   sess.reset();
   db.reset();
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace

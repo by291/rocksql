@@ -32,36 +32,22 @@
 #include "catalog/catalog.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 class ExprPartialIndexCboTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto now_ns =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = std::filesystem::temp_directory_path() /
-              ("rocksql_expr_partial_cbo_" + std::string(info->name()) + "_" +
-               std::to_string(now_ns));
-    std::filesystem::remove_all(db_dir_);
-    OpenDb();
-  }
+  void SetUp() override { OpenDb(); }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(db_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb() {
     DbConfig cfg;
-    cfg.data_dir = db_dir_.string();
     cfg.auto_analyze_interval_ms = 0;
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res.value());
+    db_ = test::OpenTestDb(db_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
   void ReopenDb() {
@@ -70,25 +56,11 @@ class ExprPartialIndexCboTest : public ::testing::Test {
   }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\nError: "
-                          << (res.ok() ? "" : res.status().message());
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   std::string ExplainText(Session& sess, std::string_view sql) {
-    QueryResult qr = ExecOk(sess, "EXPLAIN " + std::string(sql));
-    std::string plan;
-    for (const auto& row : qr.rows) {
-      if (!row.empty()) {
-        plan += row[0].GetText();
-        plan.push_back('\n');
-      }
-    }
-    return plan;
+    return test::ExplainSql(sess, sql);
   }
 
   // Parses the top-level `rows=<N>` estimate from an `EXPLAIN` plan string.
@@ -143,7 +115,7 @@ class ExprPartialIndexCboTest : public ::testing::Test {
     ExecOk(sess, "COMMIT");
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_expr_partial_cbo"};
   std::unique_ptr<Database> db_;
 };
 

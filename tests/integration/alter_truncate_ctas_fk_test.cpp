@@ -39,6 +39,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/change_stream.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
@@ -48,61 +49,42 @@ namespace rocksql {
 namespace {
 
 struct P22bTestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit P22bTestDb(std::string_view suffix) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_p2_2b_test_" + std::string(suffix));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+  explicit P22bTestDb(std::string_view suffix)
+      : dir("rocksql_alter_ctas_fk_" + std::string(suffix)) {
     Open();
   }
 
   ~P22bTestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   void Open() {
     session.reset();
     db.reset();
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    db = Database::Open(cfg).value();
+    db = test::OpenTestDb(dir);
+    ASSERT_NE(db, nullptr);
     session = db->CreateSession();
   }
 
   QueryResult MustExec(std::string_view sql) {
-    auto res = session->Execute(sql);
-    EXPECT_TRUE(res.ok()) << sql << " -> " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(*session, sql);
   }
 
   Status ExecStatus(std::string_view sql) {
-    auto res = session->Execute(sql);
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecStatus(*session, sql);
   }
 
   static QueryResult MustExecOn(Session* s, std::string_view sql) {
-    auto res = s->Execute(sql);
-    EXPECT_TRUE(res.ok()) << sql << " -> " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(*s, sql);
   }
 
   static Status ExecStatusOn(Session* s, std::string_view sql) {
-    auto res = s->Execute(sql);
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecStatus(*s, sql);
   }
 };
 
@@ -926,7 +908,7 @@ TEST(AlterTruncateCtasFkTest, ForeignKeyConcurrentWriteSkewZeroOrphans) {
 // =============================================================================
 
 TEST(AlterTruncateCtasFkTest, EdgeCasesAndRegressions) {
-  P22bTestDb env("p2_2b_review_findings");
+  P22bTestDb env("review_findings");
 
   // Same-transaction swap-rename & rename-then-create name reuse.
   env.MustExec("CREATE TABLE swap_a (v INT PRIMARY KEY)");

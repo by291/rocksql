@@ -68,6 +68,7 @@ extern char** environ;
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -82,41 +83,12 @@ constexpr const char* kEnvAppendOnlyPipeFd =
 constexpr const char* kEnvAppendOnlyStage = "ROCKSQL_APPEND_ONLY_SIGKILL_STAGE";
 constexpr const char* kEnvCrashPoint = "ROCKSQL_TEST_APPEND_ONLY_CRASH_POINT";
 
-std::string MakeUniqueDir(const char* prefix) {
-  static std::atomic<uint64_t> seq{0};
-  fs::path p = fs::temp_directory_path() /
-               (std::string(prefix) + "_" + std::to_string(::getpid()) + "_" +
-                std::to_string(seq.fetch_add(1)));
-  std::error_code ec;
-  fs::remove_all(p, ec);
-  return p.string();
-}
-
-struct ScopedTempDir {
-  std::string path;
-  explicit ScopedTempDir(const char* prefix) : path(MakeUniqueDir(prefix)) {
-    std::error_code ec;
-    fs::create_directories(path, ec);
-  }
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-};
-
 QueryResult MustExec(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\nError: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 Status ExecStatus(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  return res.ok() ? Status::Ok() : res.status();
+  return test::ExecStatus(*sess, sql);
 }
 
 // Deterministic pseudo-random incompressible ASCII string (forces out-of-line
@@ -255,9 +227,10 @@ bool ReadExactFdWithTimeout(int fd, void* data, size_t len, int timeout_ms) {
 
 TEST(ColumnarAppendOnlyPaxTest,
      AppendOnlyDdlLifecyclePartitioningAttachDetachMetadataAndTelemetry) {
-  ScopedTempDir dir("stage2c_ddl_lifecycle");
+  test::ScopedTempDir dir("rocksql_columnar_ao_ddl");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -530,11 +503,13 @@ TEST(ColumnarAppendOnlyPaxTest,
 
 TEST(ColumnarAppendOnlyPaxTest,
      DualPathWriteOracleEquivalenceCopyToastHalloweenSavepointAndTruncate) {
-  ScopedTempDir dir("stage2c_dual_path_oracle");
-  ScopedTempDir copy_dir("stage2c_copy_io");
+  test::ScopedTempDir dir("rocksql_columnar_ao_dual_path");
+  ASSERT_TRUE(dir.CreateDir());
+  test::ScopedTempDir copy_dir("rocksql_columnar_ao_copy_io");
+  ASSERT_TRUE(copy_dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = dir.path;
-  cfg.copy_allowed_dir = copy_dir.path;
+  cfg.data_dir = dir.string();
+  cfg.copy_allowed_dir = copy_dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -608,7 +583,7 @@ TEST(ColumnarAppendOnlyPaxTest,
 
   // 4. `COPY FROM` (small -> S_stage, bulk -> Direct-to-PAX) & `COPY TO`.
   const std::string csv_small =
-      (fs::path(copy_dir.path) / "small.csv").string();
+      (fs::path(copy_dir.string()) / "small.csv").string();
   {
     std::ofstream ofs(csv_small);
     ofs << "5010,7,copy_small_1\n5011,8,copy_small_2\n";
@@ -617,7 +592,8 @@ TEST(ColumnarAppendOnlyPaxTest,
   MustExec(sess.get(),
            "COPY heap_oracle FROM '" + csv_small + "' WITH (FORMAT csv)");
 
-  const std::string csv_out = (fs::path(copy_dir.path) / "out.csv").string();
+  const std::string csv_out =
+      (fs::path(copy_dir.string()) / "out.csv").string();
   MustExec(sess.get(), "COPY ao_t TO '" + csv_out + "' WITH (FORMAT csv)");
   EXPECT_TRUE(fs::exists(csv_out));
 
@@ -740,9 +716,10 @@ TEST(ColumnarAppendOnlyPaxTest,
 
 TEST(ColumnarAppendOnlyPaxTest,
      ConcurrentStagingFlushNo40001CrossSwapRyowSsiAndCompaction) {
-  ScopedTempDir dir("stage2c_concurrency_ssi");
+  test::ScopedTempDir dir("rocksql_columnar_ao_concurrency_ssi");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -911,9 +888,10 @@ TEST(ColumnarAppendOnlyPaxTest,
 
 TEST(ColumnarAppendOnlyPaxTest,
      DeterministicBackgroundStagingFlushCompactionAndTargetedVacuum) {
-  ScopedTempDir dir("stage2c_bg_maint_vacuum");
+  test::ScopedTempDir dir("rocksql_columnar_ao_bg_maint");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = dir.path;
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -1267,15 +1245,16 @@ TEST(ColumnarAppendOnlyPaxTest,
     return;
   }
 
-  ScopedTempDir dir("stage2c_sigkill");
+  test::ScopedTempDir dir("rocksql_columnar_ao_sigkill");
+  ASSERT_TRUE(dir.CreateDir());
 
   // Stage 1: `direct_pax_before_commit` -> orphan `.pax` cleaned up on open,
   // only row 1 (`stage_durable`) survives!
   ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(
-      dir.path, /*stage=*/1, /*parent_sends_sigkill=*/false));
+      dir.string(), /*stage=*/1, /*parent_sends_sigkill=*/false));
   {
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1283,8 +1262,8 @@ TEST(ColumnarAppendOnlyPaxTest,
     EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   tbl->pax_ledger_artifact_id),
               0u);
-    EXPECT_EQ(CountPaxFilesUnder((fs::path(dir.path) / "columnar").string()),
-              0u);
+    EXPECT_EQ(
+        CountPaxFilesUnder((fs::path(dir.string()) / "columnar").string()), 0u);
     QueryResult qr = MustExec(sess.get(), "SELECT id, msg FROM ao_crash");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
@@ -1294,10 +1273,10 @@ TEST(ColumnarAppendOnlyPaxTest,
   // Stage 2: `stage_flush_phase1_before_commit` -> orphan `.pax` cleaned up,
   // `S_stage` row 1 intact!
   ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(
-      dir.path, /*stage=*/2, /*parent_sends_sigkill=*/false));
+      dir.string(), /*stage=*/2, /*parent_sends_sigkill=*/false));
   {
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1305,8 +1284,8 @@ TEST(ColumnarAppendOnlyPaxTest,
     EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   tbl->pax_ledger_artifact_id),
               0u);
-    EXPECT_EQ(CountPaxFilesUnder((fs::path(dir.path) / "columnar").string()),
-              0u);
+    EXPECT_EQ(
+        CountPaxFilesUnder((fs::path(dir.string()) / "columnar").string()), 0u);
     QueryResult qr = MustExec(sess.get(), "SELECT id, msg FROM ao_crash");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
@@ -1315,10 +1294,10 @@ TEST(ColumnarAppendOnlyPaxTest,
   // Stage 3: `compaction_phase1_before_commit` -> orphan compacted `.pax`
   // cleaned up, all 3 original segments (`1, 10, 20`) intact!
   ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(
-      dir.path, /*stage=*/3, /*parent_sends_sigkill=*/false));
+      dir.string(), /*stage=*/3, /*parent_sends_sigkill=*/false));
   {
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1326,8 +1305,8 @@ TEST(ColumnarAppendOnlyPaxTest,
     EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   tbl->pax_ledger_artifact_id),
               3u);
-    EXPECT_EQ(CountPaxFilesUnder((fs::path(dir.path) / "columnar").string()),
-              3u);
+    EXPECT_EQ(
+        CountPaxFilesUnder((fs::path(dir.string()) / "columnar").string()), 3u);
     QueryResult qr =
         MustExec(sess.get(), "SELECT id FROM ao_crash ORDER BY id");
     ASSERT_EQ(qr.rows.size(), 3u);
@@ -1338,11 +1317,11 @@ TEST(ColumnarAppendOnlyPaxTest,
 
   // Stage 4: Committed compaction + sudden `SIGKILL` -> on restart, 1 active
   // compacted segment remains, all 3 retired `.pax` files reclaimed cleanly!
-  ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(dir.path, /*stage=*/4,
+  ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(dir.string(), /*stage=*/4,
                                                 /*parent_sends_sigkill=*/true));
   {
     DbConfig cfg;
-    cfg.data_dir = dir.path;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = true;
     auto db = Database::Open(cfg).value();
     auto sess = db->CreateSession();
@@ -1350,8 +1329,8 @@ TEST(ColumnarAppendOnlyPaxTest,
     EXPECT_EQ(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   tbl->pax_ledger_artifact_id),
               1u);
-    EXPECT_EQ(CountPaxFilesUnder((fs::path(dir.path) / "columnar").string()),
-              1u);
+    EXPECT_EQ(
+        CountPaxFilesUnder((fs::path(dir.string()) / "columnar").string()), 1u);
     QueryResult qr =
         MustExec(sess.get(), "SELECT id, msg FROM ao_crash ORDER BY id");
     ASSERT_EQ(qr.rows.size(), 3u);

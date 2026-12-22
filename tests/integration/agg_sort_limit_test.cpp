@@ -36,23 +36,11 @@
 #include "server/session.hpp"
 #include "txn/txn_manager.hpp"
 
+#include "tests/common/test_db_fixture.hpp"
+
 using namespace rocksql;
 
 namespace {
-
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
 
 struct ExecutedQuery {
   std::vector<std::vector<Value>> rows;
@@ -196,12 +184,9 @@ class FanOutDuplicateOp final : public PhysicalOperator {
 }  // namespace
 
 TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_m3_agg_test";
-  std::filesystem::remove_all(tmp);
-  DbConfig cfg;
-  cfg.data_dir = tmp.string();
-  cfg.gc_interval_ms = 0;
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir tmp("rocksql_agg_sort_empty_multi_batch");
+  auto db = test::OpenTestDb(tmp);
+  ASSERT_NE(db, nullptr);
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
@@ -280,15 +265,12 @@ TEST(AggSortLimitTest, EmptyTableAggNullGroupingHavingSortLimitAndMultiBatch) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(AggSortLimitTest, FloatCanonicalGroupingNumericAvgAndOverflowChecks) {
-  ScopedTempDir tmp("rocksql_m3_agg_types_overflow");
-  DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
-  cfg.gc_interval_ms = 0;
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir tmp("rocksql_agg_types_overflow");
+  auto db = test::OpenTestDb(tmp);
+  ASSERT_NE(db, nullptr);
   auto s = db->CreateSession();
 
   ASSERT_TRUE(s->Execute("CREATE TABLE metrics ("
@@ -417,11 +399,9 @@ TEST(AggSortLimitTest, FloatCanonicalGroupingNumericAvgAndOverflowChecks) {
 }
 
 TEST(AggSortLimitTest, MultiBatchSortDistinctLimitAndTelemetry) {
-  ScopedTempDir tmp("rocksql_m3_multi_batch_tel");
-  DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
-  cfg.gc_interval_ms = 0;
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir tmp("rocksql_agg_multi_batch_tel");
+  auto db = test::OpenTestDb(tmp);
+  ASSERT_NE(db, nullptr);
   auto s = db->CreateSession();
 
   ASSERT_TRUE(
@@ -557,11 +537,9 @@ TEST(AggSortLimitTest, PipelineHaveMoreOutputAndJoinUnsupportedError) {
 
   // single-pipeline `PipelineBuilder::Build` rejects joins with 0A000,
   // while `PipelineBuilder::BuildExecutor` executes them cleanly.
-  ScopedTempDir tmp("rocksql_m3_join_stub");
-  DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
-  cfg.gc_interval_ms = 0;
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir tmp("rocksql_agg_join_stub");
+  auto db = test::OpenTestDb(tmp);
+  ASSERT_NE(db, nullptr);
   auto s = db->CreateSession();
   ASSERT_TRUE(s->Execute("CREATE TABLE a (id INT PRIMARY KEY)").ok());
   ASSERT_TRUE(s->Execute("CREATE TABLE b (id INT PRIMARY KEY)").ok());

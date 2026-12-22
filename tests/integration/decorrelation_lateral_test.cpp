@@ -39,17 +39,10 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshTestDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p33c_decorr_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -68,44 +61,31 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
 class DecorrelationLateralTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshTestDir(tag);
-
+    ASSERT_TRUE(dir_.CreateDir());
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   std::unique_ptr<Session> MakeSession() { return db_->CreateSession(); }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   Status ExecErr(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected error but succeeded: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(sess, sql);
   }
 
   std::string ExplainText(Session& sess, std::string_view sql,
                           bool analyze = false) {
-    const std::string prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
-    QueryResult res = ExecOk(sess, prefix + std::string(sql));
+    if (!analyze) {
+      return test::ExplainSql(sess, sql);
+    }
+    QueryResult res =
+        test::MustExec(sess, "EXPLAIN ANALYZE " + std::string(sql));
     std::string out;
     for (const auto& row : res.rows) {
       out += row[0].GetText();
@@ -114,7 +94,7 @@ class DecorrelationLateralTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_decorrelation_lateral"};
   std::unique_ptr<Database> db_;
 };
 
@@ -848,14 +828,14 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
     const std::string an = ExplainText(*s, sql, /*analyze=*/true);
     EXPECT_NE(an.find("HashJoin [MARK]"), std::string::npos) << an;
     EXPECT_NE(an.find("spill="), std::string::npos) << an;
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
     QueryResult r = ExecOk(*s, sql);
     // Out of 1..1500, numbers with g%100 != 0 and g%600 in [500..599]:
     //   501..599 (99) + 1101..1199 (99) = 198 rows!
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].GetInt8(), 198);
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 5b. Spilled correlated `> ANY` (`HashJoin [MARK]` with `mark_test_expr`).
@@ -866,7 +846,7 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
                "WHERE a.id > ANY (SELECT b.v FROM big_b b WHERE b.k = a.k)");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_GT(r.rows[0][0].GetInt8(), 0);
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 5c. Spilled `HashJoin [SINGLE]`: unique subset succeeds, duplicate subset
@@ -881,13 +861,13 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
                ") q");
     ASSERT_EQ(ok_r.rows.size(), 1u);
     EXPECT_EQ(ok_r.rows[0][0].GetInt8(), 1500);
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
     Status err = ExecErr(
         *s,
         "SELECT a.id, (SELECT b.v FROM big_b b WHERE b.k = a.k) FROM big_a a");
     EXPECT_EQ(err.sql_state(), SqlState::CARDINALITY_VIOLATION);
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 5d. Spilled correlated ungrouped aggregate (`IS NOT DISTINCT FROM` domain
@@ -901,7 +881,7 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
     ASSERT_EQ(r.rows.size(), 10u);
     EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(r.rows[0][1].GetInt8(), 3);  // k=1 appears at g=1,501,1001
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 5e. Cooperative cancellation (`57014`) inside `DependentJoinOp` over large
@@ -913,7 +893,7 @@ TEST_F(DecorrelationLateralTest, SpillUnderTightWorkMemAndCancellation) {
         ExecErr(*cancel_sess,
                 "SELECT COUNT(*) FROM big_a a, generate_series(1, 50000) g(x)");
     EXPECT_EQ(st.sql_state(), SqlState::QUERY_CANCELED);
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 }
 
@@ -1103,7 +1083,7 @@ TEST_F(DecorrelationLateralTest, DependentJoinO1StreamingEarlyExitAndCleanup) {
     QueryResult r = ExecOk(*s, sql);
     ASSERT_EQ(r.rows.size(), 15u);
     EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 2. Full `LEFT JOIN LATERAL generate_series` crossing multiple 1024-row

@@ -50,6 +50,7 @@
 #include "server/mdl_extractor.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
@@ -57,25 +58,6 @@ using namespace rocksql;
 namespace {
 
 namespace fs = std::filesystem;
-
-struct ScopedTempDir {
-  fs::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(fs::temp_directory_path() /
-             (name + "_" + std::to_string(next_id_++))) {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-
- private:
-  static inline std::atomic<uint64_t> next_id_{1};
-};
 
 DbConfig MakeTestConfig(const fs::path& dir) {
   DbConfig cfg;
@@ -87,14 +69,7 @@ DbConfig MakeTestConfig(const fs::path& dir) {
 }
 
 QueryResult MustExec(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  ["
-                        << SqlStateCode(res.status().sql_state()) << "] "
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 void ExpectSqlError(Session* sess, const std::string& sql, SqlState expected) {
@@ -191,8 +166,8 @@ std::vector<std::vector<Value>> ScanAllViaColumnar(
 
 TEST(ColumnarDdlTest,
      CreateTableWithReloptionsAutocommitTransactionalAndRollback) {
-  ScopedTempDir tmp("col_ddl_create");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_ddl_create");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
@@ -340,8 +315,8 @@ TEST(ColumnarDdlTest,
 
 TEST(ColumnarDdlTest,
      AlterTableOnlineBackfillConcurrentRepeatableReadAndReconfigure) {
-  ScopedTempDir tmp("col_ddl_online_backfill");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_ddl_online_backfill");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto ddl_sess = db->CreateSession();
@@ -518,8 +493,8 @@ TEST(ColumnarDdlTest,
 
 TEST(ColumnarDdlTest,
      AlterTableDisableResetPlanCacheInvalidationAndVacuumReclaim) {
-  ScopedTempDir tmp("col_ddl_disable_reset");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_ddl_disable_reset");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
@@ -591,8 +566,8 @@ TEST(ColumnarDdlTest,
 // =============================================================================
 
 TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
-  ScopedTempDir tmp("col_ddl_validation");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_ddl_validation");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
@@ -800,8 +775,8 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
 
 TEST(ColumnarDdlTest,
      FullDdlLifecycleEvolutionRewritesTruncateDropAndResyncFallback) {
-  ScopedTempDir tmp("col_ddl_lifecycle");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_ddl_lifecycle");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
@@ -990,8 +965,8 @@ TEST(ColumnarDdlTest,
 
 TEST(ColumnarDdlTest,
      ExplicitTxnMixedAlterRollbackSavepointTruncateDropAndRewriteCoalescing) {
-  ScopedTempDir tmp("col_ddl_review_regressions");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_ddl_review_regressions");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
@@ -1093,8 +1068,8 @@ TEST(ColumnarDdlTest,
 
 TEST(ColumnarDdlTest,
      EndToEndColumnarScanExecutionRoutingGucInvalidationAndExplainTelemetry) {
-  ScopedTempDir tmp("col_e2e_scan_routing");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_e2e_scan_routing");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();

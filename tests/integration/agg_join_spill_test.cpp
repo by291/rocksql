@@ -35,6 +35,7 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -84,31 +85,16 @@ void ExpectPgEquivalentRows(const std::vector<std::vector<Value>>& actual,
 class AggJoinSpillTest : public ::testing::Test {
  protected:
   void OpenDb(DbConfig cfg = DbConfig{}) {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    data_dir_ = fs::temp_directory_path() /
-                (std::string("rocksql_p3_1b_int_") + info->name());
-    std::error_code ec;
-    fs::remove_all(data_dir_, ec);
-
-    cfg.data_dir = data_dir_.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
-
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(data_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    if (!data_dir_.empty()) {
-      std::error_code ec;
-      fs::remove_all(data_dir_, ec);
-    }
-  }
+  void TearDown() override { db_.reset(); }
 
   [[nodiscard]] size_t CountSpillFiles() const {
-    const fs::path tmp_dir = data_dir_ / "tmp";
+    const fs::path tmp_dir = data_dir_.path() / "tmp";
     std::error_code ec;
     if (!fs::exists(tmp_dir, ec)) {
       return 0;
@@ -124,13 +110,7 @@ class AggJoinSpillTest : public ::testing::Test {
   }
 
   [[nodiscard]] QueryResult ExecSingle(Session* sess, const std::string& sql) {
-    auto res = sess->Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << " -> "
-                          << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(*sess, sql);
   }
 
   [[nodiscard]] std::string ExecExplainText(Session* sess,
@@ -146,7 +126,7 @@ class AggJoinSpillTest : public ::testing::Test {
     return out;
   }
 
-  fs::path data_dir_;
+  test::ScopedTempDir data_dir_{"rocksql_agg_join_spill"};
   std::unique_ptr<Database> db_;
 };
 

@@ -41,17 +41,10 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshCteDagDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p33b_cte_dag_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -70,32 +63,18 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
 class CteDagTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshCteDagDir(tag);
-
+    ASSERT_TRUE(dir_.CreateDir());
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   std::unique_ptr<Session> MakeSession() { return db_->CreateSession(); }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   std::string ExplainText(Session& sess, std::string_view sql) {
@@ -110,7 +89,7 @@ class CteDagTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_cte_dag"};
   std::unique_ptr<Database> db_;
 };
 
@@ -326,7 +305,7 @@ TEST_F(CteDagTest, SpilledMaterializedCteSelfJoinAndEarlyLimitCleanup) {
   EXPECT_EQ(res.rows[0][0].GetInt8(), 2500);
   EXPECT_EQ(res.rows[0][1].GetInt4(), 1);
   EXPECT_EQ(res.rows[0][2].GetInt4(), 2500);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // Early `LIMIT` consumer on a spilled materialized CTE closes cleanly and
   // unlinks temporary spill files with zero leaks.
@@ -338,7 +317,7 @@ TEST_F(CteDagTest, SpilledMaterializedCteSelfJoinAndEarlyLimitCleanup) {
   ASSERT_EQ(lim_res.rows.size(), 5u);
   EXPECT_EQ(lim_res.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(lim_res.rows[4][0].GetInt4(), 5);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 }
 
 // =============================================================================

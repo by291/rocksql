@@ -37,53 +37,24 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class ScopedDbDir {
- public:
-  explicit ScopedDbDir(std::string_view name) {
-    path_ = std::filesystem::temp_directory_path() / std::string(name);
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  ~ScopedDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string str() const { return path_.string(); }
-
- private:
-  std::filesystem::path path_;
-};
-
-std::unique_ptr<Database> OpenDb(const std::string& dir,
+std::unique_ptr<Database> OpenDb(const test::ScopedTempDir& dir,
                                  uint32_t max_parallel_workers = 4) {
   DbConfig cfg;
-  cfg.data_dir = dir;
   cfg.max_parallel_workers_per_gather = max_parallel_workers;
-  auto res = Database::Open(cfg);
-  EXPECT_TRUE(res.ok()) << res.status().message();
-  return res.ok() ? std::move(res).value() : nullptr;
+  return test::OpenTestDb(dir, cfg);
 }
 
 void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
+  test::ExecOk(sess, sql);
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
@@ -107,15 +78,7 @@ std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
 }
 
 std::string ExplainText(Session& sess, std::string_view sql) {
-  const QueryResult qr = ExecQuery(sess, "EXPLAIN " + std::string(sql));
-  std::string joined;
-  for (const auto& r : qr.rows) {
-    if (!r.empty() && !r[0].IsNull()) {
-      joined += r[0].ToPgText();
-      joined += "\n";
-    }
-  }
-  return joined;
+  return test::ExplainSql(sess, sql);
 }
 
 // =============================================================================
@@ -125,8 +88,8 @@ std::string ExplainText(Session& sess, std::string_view sql) {
 
 TEST(AggRadixSortIntegrationTest,
      MultiBatchHashAggStreamAggAllAggregatesFilterDistinctAndGroupingSets) {
-  ScopedDbDir dir("rocksql_p53b_agg_stream");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
+  test::ScopedTempDir dir("rocksql_agg_radix_stream");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/0);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
@@ -268,8 +231,8 @@ TEST(AggRadixSortIntegrationTest,
 
 TEST(AggRadixSortIntegrationTest,
      RadixOrderByAllTypesSkewSpillTopNAndGatherParity) {
-  ScopedDbDir dir("rocksql_p53b_radix_sort");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
+  test::ScopedTempDir dir("rocksql_agg_radix_sort");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/0);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
@@ -383,8 +346,8 @@ TEST(AggRadixSortIntegrationTest,
 
 TEST(AggRadixSortIntegrationTest,
      SpillParallelParityAndStreamingPortalZeroLeak) {
-  ScopedDbDir dir("rocksql_p53b_spill_parallel");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
+  test::ScopedTempDir dir("rocksql_agg_radix_spill_par");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 

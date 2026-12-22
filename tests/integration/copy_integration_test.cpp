@@ -40,6 +40,7 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -49,22 +50,13 @@ namespace fs = std::filesystem;
 class CopyIntegrationTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ = fs::temp_directory_path() /
-                fmt::format("rocksql_copy_integ_{}_{}", info->name(), nonce);
-    db_dir_ = root_dir_ / "db";
-    copy_dir_ = root_dir_ / "copy_sandbox";
+    db_dir_ = root_dir_.path() / "db";
+    copy_dir_ = root_dir_.path() / "copy_sandbox";
     fs::create_directories(copy_dir_);
     OpenDb(/*enable_copy_dir=*/true);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb(bool enable_copy_dir) {
     db_.reset();
@@ -81,19 +73,11 @@ class CopyIntegrationTest : public ::testing::Test {
   }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   Status ExecErr(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected SQL failure, but succeeded: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(sess, sql);
   }
 
   void WriteFile(const fs::path& path, std::string_view content) {
@@ -110,7 +94,7 @@ class CopyIntegrationTest : public ::testing::Test {
                        std::istreambuf_iterator<char>());
   }
 
-  fs::path root_dir_;
+  test::ScopedTempDir root_dir_{"rocksql_copy_integ"};
   fs::path db_dir_;
   fs::path copy_dir_;
   std::unique_ptr<Database> db_;
@@ -147,7 +131,7 @@ TEST_F(CopyIntegrationTest, SecuritySandboxAndUnsupportedModes) {
   OpenDb(/*enable_copy_dir=*/true);
   {
     auto sess2 = db_->CreateSession();
-    const fs::path outside = root_dir_ / "outside.csv";
+    const fs::path outside = root_dir_.path() / "outside.csv";
     WriteFile(outside, "99,escape\n");
     Status st = ExecErr(*sess2, fmt::format("COPY t FROM '{}/../outside.csv'",
                                             copy_dir_.string()));

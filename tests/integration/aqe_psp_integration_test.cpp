@@ -28,27 +28,20 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::unique_ptr<Database> OpenFreshDb(std::string_view dir_name,
+std::unique_ptr<Database> OpenFreshDb(const test::ScopedTempDir& dir,
                                       uint32_t max_parallel_workers = 4) {
-  auto tmp = std::filesystem::temp_directory_path() / std::string(dir_name);
-  std::error_code ec;
-  std::filesystem::remove_all(tmp, ec);
   DbConfig cfg;
-  cfg.data_dir = tmp.string();
   cfg.max_parallel_workers_per_gather = max_parallel_workers;
-  auto res = Database::Open(cfg);
-  EXPECT_TRUE(res.ok()) << res.status().message();
-  return res.ok() ? std::move(res).value() : nullptr;
+  return test::OpenTestDb(dir, cfg);
 }
 
 void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
+  test::ExecOk(sess, sql);
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
@@ -93,7 +86,8 @@ std::vector<std::vector<std::string>> NormalizeRows(
 }
 
 TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
-  auto db = OpenFreshDb("rocksql_p45b_int_aqe", /*max_parallel_workers=*/4);
+  test::ScopedTempDir dir("rocksql_aqe_psp_aqe");
+  auto db = OpenFreshDb(dir, /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
@@ -213,7 +207,8 @@ TEST(AqePspIntegrationTest, AllFourAqeActionsEndToEndParityAndZeroLeaks) {
 }
 
 TEST(AqePspIntegrationTest, PspMultiVariantStreamingPortalsAndAqeSynergy) {
-  auto db = OpenFreshDb("rocksql_p45b_int_psp", /*max_parallel_workers=*/2);
+  test::ScopedTempDir dir("rocksql_aqe_psp_psp");
+  auto db = OpenFreshDb(dir, /*max_parallel_workers=*/2);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 

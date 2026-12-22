@@ -41,42 +41,18 @@
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p42b_it_" + name + "_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, const std::string& sql) {
-  auto res = ExecOk(sess, "EXPLAIN " + sql);
-  std::string out;
-  for (const auto& r : res.rows) {
-    if (!r.empty() && !r[0].IsNull()) {
-      out += r[0].GetText() + "\n";
-    }
-  }
-  return out;
+  return test::ExplainSql(sess, sql);
 }
 
 // Executes `sql` with `enable_constraint_rewrites` explicitly toggled via
@@ -132,8 +108,10 @@ std::vector<std::vector<std::string>> RunWithConstraintRewritesToggle(
 
 TEST(ConstraintRewritesIntegrationTest,
      CombinedConstraintRewritesViewsCtesAndConvergence) {
+  test::ScopedTempDir dir("rocksql_constraint_rewrites_combined");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("combined_parity");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -227,8 +205,10 @@ TEST(ConstraintRewritesIntegrationTest,
 // =============================================================================
 
 TEST(ConstraintRewritesIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
+  test::ScopedTempDir dir("rocksql_constraint_rewrites_dml");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("dml_returning");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -291,8 +271,10 @@ TEST(ConstraintRewritesIntegrationTest, DmlReturningAndCheckPruningEndToEnd) {
 
 TEST(ConstraintRewritesIntegrationTest,
      MvccRepeatableReadAndPreparedPlanCacheIsolation) {
+  test::ScopedTempDir dir("rocksql_constraint_rewrites_mvcc");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("mvcc_plan_cache");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 

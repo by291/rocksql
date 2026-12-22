@@ -34,30 +34,15 @@
 #include "tests/common/catalog_test_helpers.hpp"
 #include "txn/txn_manager.hpp"
 
+#include "tests/common/test_db_fixture.hpp"
+
 using namespace rocksql;
 
-namespace {
-
-struct ScopedDir {
-  std::filesystem::path path;
-
-  explicit ScopedDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
-
-}  // namespace
+namespace {}  // namespace
 
 // Runs SQL directly through Parser -> Binder -> Planner -> Pipeline under TxnManager
 TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_m2_dml_idx_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_dml_index_maintenance");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -171,13 +156,11 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
   ASSERT_TRUE(run_dml("DELETE FROM items WHERE code = 'c2'").ok());
   EXPECT_TRUE(run_select("SELECT id FROM items WHERE code = 'c2'").empty());
   EXPECT_EQ(run_select("SELECT id FROM items").size(), 2u);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
-  ScopedDir tmp("rocksql_m2_dml_range_edge_test");
-  auto eng = RocksEngine::Open(tmp.path.string()).value();
+  test::ScopedTempDir tmp("rocksql_dml_range_edge");
+  auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -347,8 +330,8 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
 }
 
 TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
-  ScopedDir tmp("rocksql_m2_dml_update_edge_test");
-  auto eng = RocksEngine::Open(tmp.path.string()).value();
+  test::ScopedTempDir tmp("rocksql_dml_update_edge");
+  auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -494,9 +477,9 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
 }
 
 TEST(DmlIndexTest, MultiBatchIndexScanAndSessionEndToEnd) {
-  ScopedDir tmp("rocksql_m2_dml_multibatch_test");
+  test::ScopedTempDir tmp("rocksql_dml_multibatch");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
 
   auto db = Database::Open(cfg).value();
@@ -553,8 +536,8 @@ TEST(DmlIndexTest, MultiBatchIndexScanAndSessionEndToEnd) {
 }
 
 TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
-  ScopedDir tmp("rocksql_m2_dml_cov_conflict_test");
-  auto eng = RocksEngine::Open(tmp.path.string()).value();
+  test::ScopedTempDir tmp("rocksql_dml_cov_conflict");
+  auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
 

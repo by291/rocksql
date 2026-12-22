@@ -58,6 +58,7 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/change_stream.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -65,26 +66,6 @@ namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-// Scoped temporary directory isolated per test case and removed on teardown.
-struct ScopedTempDir {
-  fs::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(fs::temp_directory_path() /
-             (name + "_" + std::to_string(next_id_++))) {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-
- private:
-  static inline std::atomic<uint64_t> next_id_{1};
-};
 
 DbConfig MakeTestConfig(const fs::path& dir) {
   DbConfig cfg;
@@ -96,14 +77,7 @@ DbConfig MakeTestConfig(const fs::path& dir) {
 }
 
 QueryResult MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  ["
-                        << SqlStateCode(res.status().sql_state()) << "] "
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {
@@ -313,8 +287,8 @@ std::string MakeSqlNullableTag(std::mt19937_64& rng, int null_pct) {
 
 TEST(ColumnarReplicaIntegrationTest,
      RandomizedDifferentialSqlParityPkAndKeylessTables) {
-  ScopedTempDir tmp("col_integ_diff_parity");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_integ_diff_parity");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
@@ -658,8 +632,8 @@ TEST(ColumnarReplicaIntegrationTest,
 
 TEST(ColumnarReplicaIntegrationTest,
      RepeatableReadPinnedSnapshotAcrossConcurrentDmlVacuumAndTruncate) {
-  ScopedTempDir tmp("col_integ_rr_snapshot");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_integ_rr_snapshot");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
 
@@ -815,8 +789,8 @@ TEST(ColumnarReplicaIntegrationTest,
 
 TEST(ColumnarReplicaIntegrationTest,
      SerializableWriteSkewDetectionViaColumnarScan) {
-  ScopedTempDir tmp("col_integ_ssi_write_skew");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_integ_ssi_write_skew");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
 
@@ -946,8 +920,8 @@ TEST(ColumnarReplicaIntegrationTest,
 
 TEST(ColumnarReplicaIntegrationTest,
      HalloweenImmunityAndSameTxnRyowWithSavepoints) {
-  ScopedTempDir tmp("col_integ_ryow_halloween");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_integ_ryow_halloween");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
@@ -1091,8 +1065,8 @@ TEST(ColumnarReplicaIntegrationTest,
 
 TEST(ColumnarReplicaIntegrationTest,
      ResyncRequiredOverflowRecoveryAndTelemetryView) {
-  ScopedTempDir tmp("col_integ_resync_telemetry");
-  auto db_res = Database::Open(MakeTestConfig(tmp.path));
+  test::ScopedTempDir tmp("col_integ_resync_telemetry");
+  auto db_res = Database::Open(MakeTestConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
