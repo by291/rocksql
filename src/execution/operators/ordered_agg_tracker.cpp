@@ -115,8 +115,8 @@ struct OrderedMergeHeapGreater {
   [[nodiscard]] bool operator()(size_t lhs_idx, size_t rhs_idx) const {
     const OrderedAggTracker::MergeCursor& lhs = *(*cursors)[lhs_idx];
     const OrderedAggTracker::MergeCursor& rhs = *(*cursors)[rhs_idx];
-    const int cmp = layout->CompareRows(lhs.current.Data(), rhs.current.Data(),
-                                        sort_specs);
+    const int cmp =
+        layout->CompareRows(lhs.current.Data(), rhs.current.Data(), sort_specs);
     if (cmp != 0) {
       return cmp > 0;
     }
@@ -157,8 +157,8 @@ OrderedAggTracker::OrderedAggTracker(
     std::string spill_dir, std::string spill_prefix)
     : layout_(BuildOrderedAggLayout(order_keys, arg_types, is_distinct)),
       arg_types_(std::move(arg_types)),
-      sort_specs_(BuildOrderedAggSortSpecs(order_keys, arg_types_.size(),
-                                           is_distinct)),
+      sort_specs_(
+          BuildOrderedAggSortSpecs(order_keys, arg_types_.size(), is_distinct)),
       num_sort_keys_(order_keys.size()),
       num_args_(arg_types_.size()),
       arg_src_offset_(is_distinct ? (1u + order_keys.size())
@@ -169,7 +169,8 @@ OrderedAggTracker::OrderedAggTracker(
       exec_ctx_(exec_ctx),
       spill_dir_(std::move(spill_dir)),
       spill_prefix_(std::move(spill_prefix)),
-      in_mem_tuples_(std::make_unique<TupleDataCollection>(layout_, tracker_)) {}
+      in_mem_tuples_(std::make_unique<TupleDataCollection>(layout_, tracker_)) {
+}
 
 OrderedAggTracker::OrderedAggTracker(
     std::vector<LogicalType> arg_types,

@@ -118,11 +118,10 @@ void ExpandViewReadClosure(const CatalogView& cat,
       if (visited_mvids.insert(dep_mvid).second) {
         if (auto mv_res = cat.GetMaterializedViewById(dep_mvid);
             mv_res.ok() && mv_res.value() != nullptr) {
-          targets->emplace_back(LockResourceKind::RELATION,
-                                mv_res.value()->schema_name,
-                                mv_res.value()->view_name,
-                                RowLockMode::ACCESS_SHARE,
-                                MdlObjectDomain::TABLE);
+          targets->emplace_back(
+              LockResourceKind::RELATION, mv_res.value()->schema_name,
+              mv_res.value()->view_name, RowLockMode::ACCESS_SHARE,
+              MdlObjectDomain::TABLE);
           mv_queue.push_back(dep_mvid);
         }
       }
@@ -173,10 +172,9 @@ void AppendMatviewBackingTableMdl(const CatalogView& cat,
     for (uint32_t cid : cat.GetChildPartitionIds(back.table_id)) {
       if (auto c_res = cat.GetTableById(cid);
           c_res.ok() && c_res.value() != nullptr) {
-        targets->emplace_back(LockResourceKind::RELATION,
-                              c_res.value()->schema_name,
-                              c_res.value()->table_name, backing_mode,
-                              MdlObjectDomain::TABLE);
+        targets->emplace_back(
+            LockResourceKind::RELATION, c_res.value()->schema_name,
+            c_res.value()->table_name, backing_mode, MdlObjectDomain::TABLE);
       }
     }
   }
@@ -329,9 +327,9 @@ void ExpandPartitionReadClosure(const CatalogView& cat,
       continue;
     }
 
-    const std::string_view sch =
-        t.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
-                         : std::string_view{t.schema};
+    const std::string_view sch = t.schema.empty()
+                                     ? std::string_view{Catalog::kDefaultSchema}
+                                     : std::string_view{t.schema};
     if (sch == Catalog::kPgCatalogSchema) {
       continue;
     }
@@ -345,11 +343,10 @@ void ExpandPartitionReadClosure(const CatalogView& cat,
     if (tbl.IsPartitionChild()) {
       if (auto p_res = cat.GetTableById(tbl.parent_table_id);
           p_res.ok() && p_res.value() != nullptr) {
-        targets->emplace_back(LockResourceKind::RELATION,
-                              p_res.value()->schema_name,
-                              p_res.value()->table_name,
-                              RowLockMode::ACCESS_SHARE,
-                              MdlObjectDomain::TABLE);
+        targets->emplace_back(
+            LockResourceKind::RELATION, p_res.value()->schema_name,
+            p_res.value()->table_name, RowLockMode::ACCESS_SHARE,
+            MdlObjectDomain::TABLE);
       }
     } else if (tbl.IsPartitionedParent()) {
       // `ANALYZE parent` takes `SHARE_UPDATE_EXCLUSIVE` on parent and must
@@ -362,10 +359,9 @@ void ExpandPartitionReadClosure(const CatalogView& cat,
       for (uint32_t cid : cat.GetChildPartitionIds(tbl.table_id)) {
         if (auto c_res = cat.GetTableById(cid);
             c_res.ok() && c_res.value() != nullptr) {
-          targets->emplace_back(LockResourceKind::RELATION,
-                                c_res.value()->schema_name,
-                                c_res.value()->table_name, child_mode,
-                                MdlObjectDomain::TABLE);
+          targets->emplace_back(
+              LockResourceKind::RELATION, c_res.value()->schema_name,
+              c_res.value()->table_name, child_mode, MdlObjectDomain::TABLE);
         }
       }
     }
@@ -984,14 +980,12 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 if (mv == nullptr) {
                   continue;
                 }
-                targets.emplace_back(LockResourceKind::RELATION,
-                                     mv->schema_name, mv->view_name,
-                                     RowLockMode::EXCLUSIVE,
-                                     MdlObjectDomain::TABLE);
+                targets.emplace_back(
+                    LockResourceKind::RELATION, mv->schema_name, mv->view_name,
+                    RowLockMode::EXCLUSIVE, MdlObjectDomain::TABLE);
                 root_mvids.push_back(mv->matview_id);
-                AppendMatviewBackingTableMdl(cat, *mv,
-                                             RowLockMode::ACCESS_EXCLUSIVE,
-                                             &targets);
+                AppendMatviewBackingTableMdl(
+                    cat, *mv, RowLockMode::ACCESS_EXCLUSIVE, &targets);
               }
               for (const SequenceCatalogEntry& seq :
                    cat.ListSequencesInSchema(sch)) {
@@ -1071,10 +1065,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 if (mv == nullptr) {
                   continue;
                 }
-                targets.emplace_back(LockResourceKind::RELATION,
-                                     mv->schema_name, mv->view_name,
-                                     RowLockMode::EXCLUSIVE,
-                                     MdlObjectDomain::TABLE);
+                targets.emplace_back(
+                    LockResourceKind::RELATION, mv->schema_name, mv->view_name,
+                    RowLockMode::EXCLUSIVE, MdlObjectDomain::TABLE);
                 root_mvids.push_back(mv->matview_id);
               }
               for (const SequenceCatalogEntry& seq :
@@ -1239,8 +1232,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
     }
 
     if (stmt.kind == ast::StmtKind::CREATE_MATERIALIZED_VIEW) {
-      const auto& s =
-          static_cast<const ast::CreateMaterializedViewStmt&>(stmt);
+      const auto& s = static_cast<const ast::CreateMaterializedViewStmt&>(stmt);
       return AcquireClosureMdl(
           owner_id,
           [&](const CatalogView& cat) {
@@ -1255,10 +1247,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             // Serialize lazy first-time `pg_rocksql_internal` creation under
             // `EXCLUSIVE` schema MDL when the schema does not exist yet.
             if (!cat.SchemaExists(Catalog::kInternalSchemaName)) {
-              targets.emplace_back(LockResourceKind::OBJECT,
-                                   Catalog::kInternalSchemaName, "",
-                                   RowLockMode::EXCLUSIVE,
-                                   MdlObjectDomain::SCHEMA);
+              targets.emplace_back(
+                  LockResourceKind::OBJECT, Catalog::kInternalSchemaName, "",
+                  RowLockMode::EXCLUSIVE, MdlObjectDomain::SCHEMA);
             }
 
             // Upgrade referenced base source table(s) (and their child
@@ -1287,12 +1278,11 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                        cat.GetChildPartitionIds(tbl_res.value()->table_id)) {
                     if (auto c_res = cat.GetTableById(cid);
                         c_res.ok() && c_res.value() != nullptr) {
-                      targets.emplace_back(
-                          LockResourceKind::RELATION,
-                          c_res.value()->schema_name,
-                          c_res.value()->table_name,
-                          RowLockMode::SHARE_ROW_EXCLUSIVE,
-                          MdlObjectDomain::TABLE);
+                      targets.emplace_back(LockResourceKind::RELATION,
+                                           c_res.value()->schema_name,
+                                           c_res.value()->table_name,
+                                           RowLockMode::SHARE_ROW_EXCLUSIVE,
+                                           MdlObjectDomain::TABLE);
                     }
                   }
                 }
@@ -1331,9 +1321,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
             if (auto mv_res =
                     cat.GetMaterializedView(resolved_schema, s.mv_name);
                 mv_res.ok() && mv_res.value() != nullptr) {
-              AppendMatviewBackingTableMdl(
-                  cat, *mv_res.value(), RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                  &targets);
+              AppendMatviewBackingTableMdl(cat, *mv_res.value(),
+                                           RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+                                           &targets);
             }
             AppendSchemaShareMdlForObjects(&targets);
             return targets;
@@ -1343,8 +1333,7 @@ Status MetadataLockPlanner::AcquireStatementMdl(
     }
 
     if (stmt.kind == ast::StmtKind::RENAME_MATERIALIZED_VIEW) {
-      const auto& s =
-          static_cast<const ast::RenameMaterializedViewStmt&>(stmt);
+      const auto& s = static_cast<const ast::RenameMaterializedViewStmt&>(stmt);
       return AcquireClosureMdl(
           owner_id,
           [&](const CatalogView& cat) {
@@ -1570,11 +1559,10 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                 for (uint32_t cid : cat.GetChildPartitionIds(tid)) {
                   if (auto c_res = cat.GetTableById(cid);
                       c_res.ok() && c_res.value() != nullptr) {
-                    targets.emplace_back(LockResourceKind::RELATION,
-                                         c_res.value()->schema_name,
-                                         c_res.value()->table_name,
-                                         RowLockMode::ACCESS_EXCLUSIVE,
-                                         MdlObjectDomain::TABLE);
+                    targets.emplace_back(
+                        LockResourceKind::RELATION, c_res.value()->schema_name,
+                        c_res.value()->table_name,
+                        RowLockMode::ACCESS_EXCLUSIVE, MdlObjectDomain::TABLE);
                     if (visited_tids.insert(cid).second) {
                       queue.push_back(cid);
                     }
@@ -1717,11 +1705,10 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               if (tbl.IsPartitionChild()) {
                 if (auto p_res = cat.GetTableById(tbl.parent_table_id);
                     p_res.ok() && p_res.value() != nullptr) {
-                  targets.emplace_back(LockResourceKind::RELATION,
-                                       p_res.value()->schema_name,
-                                       p_res.value()->table_name,
-                                       RowLockMode::ACCESS_SHARE,
-                                       MdlObjectDomain::TABLE);
+                  targets.emplace_back(
+                      LockResourceKind::RELATION, p_res.value()->schema_name,
+                      p_res.value()->table_name, RowLockMode::ACCESS_SHARE,
+                      MdlObjectDomain::TABLE);
                 }
               } else if (tbl.IsPartitionedParent()) {
                 bool has_schema_cascade = false;
@@ -1754,11 +1741,10 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                       child_tids.push_back(cid);
                       if (has_schema_cascade) {
                         for (const IndexCatalogEntry& cidx : child.indexes) {
-                          targets.emplace_back(LockResourceKind::OBJECT,
-                                               cidx.schema_name,
-                                               cidx.index_name,
-                                               RowLockMode::ACCESS_EXCLUSIVE,
-                                               MdlObjectDomain::INDEX);
+                          targets.emplace_back(
+                              LockResourceKind::OBJECT, cidx.schema_name,
+                              cidx.index_name, RowLockMode::ACCESS_EXCLUSIVE,
+                              MdlObjectDomain::INDEX);
                         }
                         if (needs_owned_seqs) {
                           for (const SequenceCatalogEntry& seq :
@@ -1770,9 +1756,9 @@ Status MetadataLockPlanner::AcquireStatementMdl(
                           }
                         }
                         if (needs_child_check) {
-                          const RowLockMode fk_mode = has_cascade
-                                                          ? RowLockMode::EXCLUSIVE
-                                                          : RowLockMode::SHARE;
+                          const RowLockMode fk_mode =
+                              has_cascade ? RowLockMode::EXCLUSIVE
+                                          : RowLockMode::SHARE;
                           for (const auto& [ref_child_tbl, fk] :
                                cat.ListReferencingForeignKeys(cid)) {
                             (void)fk;
@@ -1863,22 +1849,20 @@ Status MetadataLockPlanner::AcquireStatementMdl(
               if (root_tbl.IsPartitionChild()) {
                 if (auto p_res = cat.GetTableById(root_tbl.parent_table_id);
                     p_res.ok() && p_res.value() != nullptr) {
-                  targets.emplace_back(LockResourceKind::RELATION,
-                                       p_res.value()->schema_name,
-                                       p_res.value()->table_name,
-                                       RowLockMode::ACCESS_SHARE,
-                                       MdlObjectDomain::TABLE);
+                  targets.emplace_back(
+                      LockResourceKind::RELATION, p_res.value()->schema_name,
+                      p_res.value()->table_name, RowLockMode::ACCESS_SHARE,
+                      MdlObjectDomain::TABLE);
                 }
               } else if (root_tbl.IsPartitionedParent()) {
                 for (uint32_t cid :
                      cat.GetChildPartitionIds(root_tbl.table_id)) {
                   if (auto c_res = cat.GetTableById(cid);
                       c_res.ok() && c_res.value() != nullptr) {
-                    targets.emplace_back(LockResourceKind::RELATION,
-                                         c_res.value()->schema_name,
-                                         c_res.value()->table_name,
-                                         RowLockMode::ROW_EXCLUSIVE,
-                                         MdlObjectDomain::TABLE);
+                    targets.emplace_back(
+                        LockResourceKind::RELATION, c_res.value()->schema_name,
+                        c_res.value()->table_name, RowLockMode::ROW_EXCLUSIVE,
+                        MdlObjectDomain::TABLE);
                   }
                 }
               }

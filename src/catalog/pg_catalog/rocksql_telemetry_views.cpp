@@ -919,20 +919,17 @@ std::vector<std::vector<Value>> MaterializeRocksqlColumnarTables(
             ? Value::MakeText(*r.parent_table_name)
             : Value::Null(LogicalType{TypeId::TEXT}),
         Value::MakeText(r.columnar_mode),
-        r.storage_tier.has_value()
-            ? Value::MakeText(*r.storage_tier)
-            : Value::Null(LogicalType{TypeId::TEXT}),
+        r.storage_tier.has_value() ? Value::MakeText(*r.storage_tier)
+                                   : Value::Null(LogicalType{TypeId::TEXT}),
         Value::MakeInt8(ClampUint64ToInt8(r.ledger_segments)),
         Value::MakeInt8(ClampUint64ToInt8(r.total_rows)),
         Value::MakeInt8(ClampUint64ToInt8(r.pax_disk_bytes)),
         Value::MakeInt8(ClampUint64ToInt8(r.patch_rows)),
         Value::MakeText(r.order_by),
-        r.tier_after.has_value()
-            ? Value::MakeText(*r.tier_after)
-            : Value::Null(LogicalType{TypeId::TEXT}),
-        r.retention.has_value()
-            ? Value::MakeText(*r.retention)
-            : Value::Null(LogicalType{TypeId::TEXT}),
+        r.tier_after.has_value() ? Value::MakeText(*r.tier_after)
+                                 : Value::Null(LogicalType{TypeId::TEXT}),
+        r.retention.has_value() ? Value::MakeText(*r.retention)
+                                : Value::Null(LogicalType{TypeId::TEXT}),
     };
     rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));
   }

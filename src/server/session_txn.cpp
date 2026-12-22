@@ -249,9 +249,9 @@ bool IsLockFreeTableExpr(const ast::TableExpr* te,
           return false;
         }
       }
-      auto check_cols = [&](auto& self,
-                            const std::vector<ast::JsonTableColumnDef>& cols)
-          -> bool {
+      auto check_cols =
+          [&](auto& self,
+              const std::vector<ast::JsonTableColumnDef>& cols) -> bool {
         for (const ast::JsonTableColumnDef& col : cols) {
           if (!IsLockFreeExpr(col.on_empty.default_expr.get(), ctes) ||
               !IsLockFreeExpr(col.on_error.default_expr.get(), ctes) ||

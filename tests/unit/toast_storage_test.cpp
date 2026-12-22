@@ -188,7 +188,9 @@ TEST(ToastStorageTest, ExternalToastPointerWireRoundTripAndValidation) {
 
 TEST(ToastStorageTest, ToastCodecDecisionTreeAndCompressionRoundTrip) {
   uint64_t next_id = 10;
-  auto alloc = [&]() -> Result<uint64_t> { return next_id++; };
+  auto alloc = [&]() -> Result<uint64_t> {
+    return next_id++;
+  };
 
   ToastStorageOptions opts;
   opts.toast_threshold = 4096;
@@ -270,7 +272,8 @@ TEST(ToastStorageTest, ToastCodecDecisionTreeAndCompressionRoundTrip) {
     EXPECT_EQ(res.value().external_blob->second, rand_large);
 
     // Validating length mismatch on ResolveExternalBlob fails cleanly.
-    EXPECT_FALSE(ToastCodec::ResolveExternalBlob(ptr_res.value(), "short").ok());
+    EXPECT_FALSE(
+        ToastCodec::ResolveExternalBlob(ptr_res.value(), "short").ok());
     auto ok_dec = ToastCodec::ResolveExternalBlob(
         ptr_res.value(), res.value().external_blob->second);
     ASSERT_TRUE(ok_dec.ok());
@@ -419,16 +422,16 @@ TEST(ToastStorageTest, RowCodecToastBitmapAutoCompactAndEvolution) {
     return (v == 5) ? &v5_layout : nullptr;
   };
 
-  auto raw_col1 = RowCodec::ReadRawCellWithEvolution(
-      toasted_row, 6, evolved_schema, lookup, 1);
+  auto raw_col1 = RowCodec::ReadRawCellWithEvolution(toasted_row, 6,
+                                                     evolved_schema, lookup, 1);
   ASSERT_TRUE(raw_col1.ok());
   EXPECT_FALSE(raw_col1.value().is_absent);
   EXPECT_FALSE(raw_col1.value().is_null);
   EXPECT_TRUE(raw_col1.value().is_toasted);
   EXPECT_EQ(raw_col1.value().cell_bytes, ptr.Encode());
 
-  auto raw_col3 = RowCodec::ReadRawCellWithEvolution(
-      toasted_row, 6, evolved_schema, lookup, 3);
+  auto raw_col3 = RowCodec::ReadRawCellWithEvolution(toasted_row, 6,
+                                                     evolved_schema, lookup, 3);
   ASSERT_TRUE(raw_col3.ok());
   EXPECT_TRUE(raw_col3.value().is_absent);
 
@@ -659,12 +662,11 @@ TEST(ToastStorageTest, Pre020DatabaseMissingCfBlobIsRejected) {
   ASSERT_TRUE(
       rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(), tmp.dir, &cf_names)
           .ok());
-  EXPECT_EQ(std::find(cf_names.begin(), cf_names.end(),
-                      RocksEngine::kCfBlobName),
-            cf_names.end());
   EXPECT_EQ(
-      std::find(cf_names.begin(), cf_names.end(), RocksEngine::kCfKvName),
+      std::find(cf_names.begin(), cf_names.end(), RocksEngine::kCfBlobName),
       cf_names.end());
+  EXPECT_EQ(std::find(cf_names.begin(), cf_names.end(), RocksEngine::kCfKvName),
+            cf_names.end());
 }
 
 TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
@@ -908,7 +910,8 @@ TEST(ToastStorageTest, TxnDdlJournalDropsBlobTableAndColumnWithSavepoints) {
   EXPECT_FALSE(journal.IsKeyDropped(k_t2_c2));
 }
 
-TEST(ToastStorageTest, SerializableDisjointBlobTxnsDoNotFalseConflictAndChunkCommitWorks) {
+TEST(ToastStorageTest,
+     SerializableDisjointBlobTxnsDoNotFalseConflictAndChunkCommitWorks) {
   ScopedDir tmp("rocksql_toast_txn_ssi_chunk");
   RocksEngineOptions opts;
   opts.sync_wal = false;
@@ -970,7 +973,8 @@ TEST(ToastStorageTest, SerializableDisjointBlobTxnsDoNotFalseConflictAndChunkCom
   EXPECT_EQ(*mg.value()[2], p2);
 }
 
-TEST(ToastStorageTest, LargeTxnDoubleCrashRollbackPreservesLiveBlobsAndCleansOrphans) {
+TEST(ToastStorageTest,
+     LargeTxnDoubleCrashRollbackPreservesLiveBlobsAndCleansOrphans) {
   ScopedDir tmp("rocksql_toast_double_crash");
   RocksEngineOptions opts;
   opts.sync_wal = false;
@@ -994,14 +998,16 @@ TEST(ToastStorageTest, LargeTxnDoubleCrashRollbackPreservesLiveBlobsAndCleansOrp
     for (int i = 1; i <= kLiveCount; ++i) {
       const Value pk[] = {Value::MakeInt4(i)};
       row_keys.push_back(KeyCodec::EncodeTableLogicalKey(30, pk));
-      old_blobs.push_back(KeyCodec::EncodeBlobKey(30, 2, static_cast<uint64_t>(i)));
-      old_payloads.push_back(MakeIncompressibleBytes(8192, static_cast<uint64_t>(i)));
+      old_blobs.push_back(
+          KeyCodec::EncodeBlobKey(30, 2, static_cast<uint64_t>(i)));
+      old_payloads.push_back(
+          MakeIncompressibleBytes(8192, static_cast<uint64_t>(i)));
       ASSERT_TRUE(seed->BufferPut(row_keys.back(), "v1_" + std::to_string(i),
                                   WriteIntent::INSERT)
                       .ok());
-      ASSERT_TRUE(
-          seed->BufferPut(old_blobs.back(), old_payloads.back(), WriteIntent::INSERT)
-              .ok());
+      ASSERT_TRUE(seed->BufferPut(old_blobs.back(), old_payloads.back(),
+                                  WriteIntent::INSERT)
+                      .ok());
     }
     ASSERT_TRUE(seed->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(seed.get()).ok());
@@ -1021,10 +1027,10 @@ TEST(ToastStorageTest, LargeTxnDoubleCrashRollbackPreservesLiveBlobsAndCleansOrp
       ASSERT_TRUE(big->BufferDelete(old_blobs[i]).ok());
       new_blobs.push_back(
           KeyCodec::EncodeBlobKey(30, 2, static_cast<uint64_t>(100 + i)));
-      ASSERT_TRUE(big->BufferPut(
-                         new_blobs.back(),
-                         MakeIncompressibleBytes(8192, static_cast<uint64_t>(100 + i)),
-                         WriteIntent::INSERT)
+      ASSERT_TRUE(big->BufferPut(new_blobs.back(),
+                                 MakeIncompressibleBytes(
+                                     8192, static_cast<uint64_t>(100 + i)),
+                                 WriteIntent::INSERT)
                       .ok());
     }
     ASSERT_TRUE(big->CommitStatement().ok());

@@ -154,8 +154,7 @@ TEST_F(ExprPartialIndexDmlTest, CreateIndexBackfillAndUniqueSemantics) {
          "WHERE tenant_id = 10");
 
   // Reject non-immutable expression (42P17) and Sidecar AM expr/partial (0A000).
-  ExpectErrorState(*sess,
-                   "CREATE INDEX idx_bad_vol ON users (random())",
+  ExpectErrorState(*sess, "CREATE INDEX idx_bad_vol ON users (random())",
                    SqlState::INVALID_OBJECT_DEFINITION);
   ExpectErrorState(*sess,
                    "CREATE INDEX idx_bad_pred_vol ON users (email) "
@@ -172,14 +171,14 @@ TEST_F(ExprPartialIndexDmlTest, CreateIndexBackfillAndUniqueSemantics) {
 
   // pg_index & pg_get_indexdef introspection: indkey has 0 for expressions,
   // indexprs and indpred are populated, and pg_get_indexdef renders both.
-  QueryResult pg_idx = ExecOk(
-      *sess,
-      "SELECT c.relname, i.indkey, i.indexprs IS NOT NULL, "
-      "       i.indpred IS NOT NULL, pg_get_indexdef(i.indexrelid) "
-      "FROM pg_index i "
-      "JOIN pg_class c ON c.oid = i.indexrelid "
-      "WHERE c.relname IN ('idx_tenant_age', 'idx_active_doc_email') "
-      "ORDER BY c.relname");
+  QueryResult pg_idx =
+      ExecOk(*sess,
+             "SELECT c.relname, i.indkey, i.indexprs IS NOT NULL, "
+             "       i.indpred IS NOT NULL, pg_get_indexdef(i.indexrelid) "
+             "FROM pg_index i "
+             "JOIN pg_class c ON c.oid = i.indexrelid "
+             "WHERE c.relname IN ('idx_tenant_age', 'idx_active_doc_email') "
+             "ORDER BY c.relname");
   ASSERT_EQ(pg_idx.rows.size(), 2u);
   // idx_active_doc_email
   EXPECT_EQ(pg_idx.rows[0][0].GetText(), "idx_active_doc_email");
@@ -233,8 +232,7 @@ TEST_F(ExprPartialIndexDmlTest, PartialUniqueUpdateBoundaryTransitions) {
 
   // Multi-row atomic TRUE -> FALSE (row 1) + FALSE -> TRUE (row 2) handoff of
   // code 'A' in a SINGLE UPDATE statement via UpdatePlanBuffer!
-  ExecOk(*sess,
-         "UPDATE items SET active = NOT active WHERE id IN (1, 2)");
+  ExecOk(*sess, "UPDATE items SET active = NOT active WHERE id IN (1, 2)");
 
   // Now row 2 holds active 'A' and row 1 is inactive; activating row 1 fails.
   ExpectErrorState(*sess, "UPDATE items SET active = true WHERE id = 1",
@@ -250,9 +248,8 @@ TEST_F(ExprPartialIndexDmlTest, PartialUniqueUpdateBoundaryTransitions) {
          "WHERE id IN (2, 3)");
 
   // Verify final table state and unique constraint reflects swapped keys.
-  QueryResult qr = ExecOk(
-      *sess,
-      "SELECT id, active, doc->>'code' FROM items ORDER BY id");
+  QueryResult qr =
+      ExecOk(*sess, "SELECT id, active, doc->>'code' FROM items ORDER BY id");
   ASSERT_EQ(qr.rows.size(), 4u);
   EXPECT_FALSE(qr.rows[0][1].GetBool());
   EXPECT_EQ(qr.rows[0][2].GetText(), "A");
@@ -308,8 +305,7 @@ TEST_F(ExprPartialIndexDmlTest, DeleteWithColumnPruningOnExprPartialIndex) {
 
   // Duplicate open 'K1' must still fail.
   ExpectErrorState(
-      *sess,
-      "INSERT INTO tickets VALUES (4, 'open', '{\"k\":\"K1\"}'::jsonb)",
+      *sess, "INSERT INTO tickets VALUES (4, 'open', '{\"k\":\"K1\"}'::jsonb)",
       SqlState::UNIQUE_VIOLATION);
 }
 
@@ -343,8 +339,7 @@ TEST_F(ExprPartialIndexDmlTest, OnConflictArbiterCopyFkAndAlterTable) {
          "ON CONFLICT ((doc->>'email')) WHERE active = true "
          "DO UPDATE SET hits = contacts.hits + 1");
 
-  QueryResult qr = ExecOk(
-      *sess, "SELECT id, hits FROM contacts WHERE id = 1");
+  QueryResult qr = ExecOk(*sess, "SELECT id, hits FROM contacts WHERE id = 1");
   ASSERT_EQ(qr.rows.size(), 1u);
   EXPECT_EQ(qr.rows[0][1].GetInt4(), 2);
 
@@ -377,8 +372,8 @@ TEST_F(ExprPartialIndexDmlTest, OnConflictArbiterCopyFkAndAlterTable) {
     ofs << "10,true,\"{\"\"email\"\":\"\"c@x.com\"\"}\",1\n";
     ofs << "11,false,\"{\"\"email\"\":\"\"c@x.com\"\"}\",1\n";
   }
-  ExecOk(*sess, "COPY contacts FROM '" + csv_path.string() +
-                    "' WITH (FORMAT csv)");
+  ExecOk(*sess,
+         "COPY contacts FROM '" + csv_path.string() + "' WITH (FORMAT csv)");
   // Inserting duplicate active 'c@x.com' proves COPY populated the partial index.
   ExpectErrorState(*sess,
                    "INSERT INTO contacts VALUES "
@@ -421,9 +416,8 @@ TEST_F(ExprPartialIndexDmlTest, OnConflictArbiterCopyFkAndAlterTable) {
   // ON UPDATE CASCADE shifts child pid 1 -> 5, updating partial expr index.
   ExecOk(*sess, "UPDATE parent_p SET id = 5 WHERE id = 1");
   // Old key (1, 'alpha') must be gone; new key (5, 'alpha') must conflict.
-  ExpectErrorState(
-      *sess, "INSERT INTO child_c VALUES (11, 5, true, 'ALPHA')",
-      SqlState::UNIQUE_VIOLATION);
+  ExpectErrorState(*sess, "INSERT INTO child_c VALUES (11, 5, true, 'ALPHA')",
+                   SqlState::UNIQUE_VIOLATION);
   ExecOk(*sess, "INSERT INTO child_c VALUES (12, 2, true, 'ALPHA')");
 
   // ON DELETE CASCADE deletes child 10 and removes its partial expr index entry.
@@ -477,8 +471,7 @@ TEST_F(ExprPartialIndexDmlTest, OnConflictArbiterCopyFkAndAlterTable) {
     ExecOk(*sess,
            "CREATE UNIQUE INDEX uq_fk_parent_part ON fk_parent (code) "
            "WHERE active = true");
-    ExecOk(*sess,
-           "CREATE UNIQUE INDEX uq_fk_parent_full ON fk_parent (code)");
+    ExecOk(*sess, "CREATE UNIQUE INDEX uq_fk_parent_full ON fk_parent (code)");
     ExecOk(*sess,
            "INSERT INTO fk_parent VALUES (1, 'ACTIVE_1', true), "
            "                             (2, 'INACTIVE_2', false)");
@@ -492,11 +485,10 @@ TEST_F(ExprPartialIndexDmlTest, OnConflictArbiterCopyFkAndAlterTable) {
            "FOREIGN KEY (pcode) REFERENCES fk_parent (code)");
 
     // `pg_constraint.conindid` must point to `uq_fk_parent_full`, not partial.
-    QueryResult qr = ExecOk(
-        *sess,
-        "SELECT c.relname FROM pg_constraint con "
-        "JOIN pg_class c ON c.oid = con.conindid "
-        "WHERE con.conname = 'fk_child_code'");
+    QueryResult qr = ExecOk(*sess,
+                            "SELECT c.relname FROM pg_constraint con "
+                            "JOIN pg_class c ON c.oid = con.conindid "
+                            "WHERE con.conname = 'fk_child_code'");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetText(), "uq_fk_parent_full");
   }

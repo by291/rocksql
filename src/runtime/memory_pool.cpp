@@ -629,9 +629,9 @@ bool RootMemoryPool::TryReserveColumnarCache(uint64_t bytes) noexcept {
       return false;
     }
     const uint64_t next_total = cur_total + bytes;
-    if (total_tracked_bytes_.compare_exchange_weak(
-            cur_total, next_total, std::memory_order_acq_rel,
-            std::memory_order_relaxed)) {
+    if (total_tracked_bytes_.compare_exchange_weak(cur_total, next_total,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
       RecordTierAddition(bytes, MemoryPoolKind::COLUMNAR_CACHE, next_total);
       MaybeAdjustElasticCache();
       return true;

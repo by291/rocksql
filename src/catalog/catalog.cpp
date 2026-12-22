@@ -174,9 +174,8 @@ Result<std::unique_ptr<Catalog>> Catalog::Load(RocksEngine* engine,
       if (!val.empty()) {
         (void)std::from_chars(val.data(), val.data() + val.size(), staged_t0);
       }
-      const uint64_t delete_ts =
-          std::max({engine->FullHistoryTsLow(), last_commit_ts, staged_t0,
-                    uint64_t{1}});
+      const uint64_t delete_ts = std::max(
+          {engine->FullHistoryTsLow(), last_commit_ts, staged_t0, uint64_t{1}});
 
       const std::string data_prefix = KeyCodec::EncodeTablePrefix(sid);
       const std::string data_upper = KeyCodec::PrefixUpperBound(data_prefix);
@@ -1042,9 +1041,9 @@ Catalog::ResolveMaterializedView(std::string_view explicit_schema,
   if (rel.kind == ResolvedRelationKind::MATVIEW && rel.matview != nullptr) {
     return rel.matview;
   }
-  return Status::Error(SqlState::WRONG_OBJECT_TYPE,
-                       "\"" + std::string(name) +
-                           "\" is not a materialized view");
+  return Status::Error(
+      SqlState::WRONG_OBJECT_TYPE,
+      "\"" + std::string(name) + "\" is not a materialized view");
 }
 
 Result<SequenceCatalogEntry> Catalog::ResolveSequence(
@@ -1361,10 +1360,9 @@ Catalog::ListDependentMatviewsOfTableColumn(uint32_t table_id, uint32_t col_id,
                                             CatalogReadContext ctx) const {
   auto all = ListDependentMatviewsOfTable(table_id, ctx);
   std::erase_if(all, [&](const auto& mv) {
-    return mv == nullptr ||
-           std::find(mv->dep_source_col_ids.begin(),
-                     mv->dep_source_col_ids.end(),
-                     col_id) == mv->dep_source_col_ids.end();
+    return mv == nullptr || std::find(mv->dep_source_col_ids.begin(),
+                                      mv->dep_source_col_ids.end(),
+                                      col_id) == mv->dep_source_col_ids.end();
   });
   return all;
 }

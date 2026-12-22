@@ -264,9 +264,8 @@ class TxnManager {
   using StagePaxLedgerOpsCallback =
       std::function<Status(std::span<const StagedPaxSegmentOp> ops,
                            uint64_t commit_ts, StorageWriteBatch* batch)>;
-  using PublishPaxLedgerOpsCallback =
-      std::function<void(std::span<const StagedPaxSegmentOp> ops,
-                         uint64_t commit_ts)>;
+  using PublishPaxLedgerOpsCallback = std::function<void(
+      std::span<const StagedPaxSegmentOp> ops, uint64_t commit_ts)>;
   using PaxOrphanCleanupCallback =
       std::function<void(std::span<const std::string> orphan_paths)>;
 

@@ -228,8 +228,8 @@ Result<LoweredChain> LowerJoinNode(const PhysicalPlanNode& node,
             "mismatch for predicate kind");
       }
 
-      auto state =
-          std::make_shared<SpatialJoinState>(ctx.exec_ctx, ctx.telemetry, &node);
+      auto state = std::make_shared<SpatialJoinState>(ctx.exec_ctx,
+                                                      ctx.telemetry, &node);
       state->join_type = sj.join_type;
       state->pred_kind = sj.pred_kind;
       state->has_radius = needs_radius;

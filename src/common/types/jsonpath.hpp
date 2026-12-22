@@ -146,9 +146,9 @@ struct JsonPathQueryResult {
 // returns `std::nullopt` (SQL NULL) when the root predicate is UNKNOWN? No:
 // `jsonb_path_exists` returns `true` iff >= 1 item is produced (including a
 // boolean `false` item!) and `false` if 0 items (or suppressed error).
-[[nodiscard]] Result<bool> EvalJsonPathExists(
-    std::string_view target_jsonb, const CompiledJsonPath& path,
-    const JsonPathEvalOptions& opts);
+[[nodiscard]] Result<bool> EvalJsonPathExists(std::string_view target_jsonb,
+                                              const CompiledJsonPath& path,
+                                              const JsonPathEvalOptions& opts);
 
 // Evaluates `jsonb_path_match[_tz]` / `@@`. Returns `true`, `false`, or
 // `std::nullopt` (SQL NULL when predicate evaluates to `UNKNOWN`, or when
@@ -204,11 +204,11 @@ struct JsonPathQueryResult {
 // Compact CBO probe tree mirroring `CompiledJsonPath`'s `AND`/`OR` structure
 // for `JsonbColumnStats` selectivity estimation in `selectivity_jsonb.cpp`.
 enum class JsonPathCboProbeKind : uint8_t {
-  UNKNOWN = 0,          // Fall back to default selectivity
-  PATH_LEAF_HASH = 1,   // Probe `JsonbColumnStats::top_path_vals`
-  TOP_KEY = 2,          // Probe `JsonbColumnStats::top_keys`
-  RANGE_ON_KEY = 3,     // Path presence * range factor (`0.25`)
-  REGEX_ON_KEY = 4,     // Path presence * regex/prefix factor (`0.10`)
+  UNKNOWN = 0,         // Fall back to default selectivity
+  PATH_LEAF_HASH = 1,  // Probe `JsonbColumnStats::top_path_vals`
+  TOP_KEY = 2,         // Probe `JsonbColumnStats::top_keys`
+  RANGE_ON_KEY = 3,    // Path presence * range factor (`0.25`)
+  REGEX_ON_KEY = 4,    // Path presence * regex/prefix factor (`0.10`)
   AND = 5,
   OR = 6,
 };

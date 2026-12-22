@@ -104,10 +104,9 @@ void StorageWriteBatch::DeleteRangeUdt(std::string_view start_key,
   if (KeyCodec::IsBlobKey(start_key)) {
     // Callers (`DeferredDropQueue::Reclaim`) only issue `cf_blob` range deletes
     // after `drop_ts <= oldest_active_read_ts`, when no older snapshot remains.
-    impl_->batch.DeleteRange(
-        impl_->engine->impl_->cf_blob,
-        rocksdb::Slice(start_key.data(), start_key.size()),
-        rocksdb::Slice(end_key.data(), end_key.size()));
+    impl_->batch.DeleteRange(impl_->engine->impl_->cf_blob,
+                             rocksdb::Slice(start_key.data(), start_key.size()),
+                             rocksdb::Slice(end_key.data(), end_key.size()));
     return;
   }
 
@@ -140,19 +139,17 @@ void StorageWriteBatch::PutKv(std::string_view encoded_key,
   assert(impl_ != nullptr && impl_->engine != nullptr &&
          impl_->engine->impl_ != nullptr &&
          impl_->engine->impl_->cf_kv != nullptr);
-  impl_->batch.Put(
-      impl_->engine->impl_->cf_kv,
-      rocksdb::Slice(encoded_key.data(), encoded_key.size()),
-      rocksdb::Slice(encoded_value.data(), encoded_value.size()));
+  impl_->batch.Put(impl_->engine->impl_->cf_kv,
+                   rocksdb::Slice(encoded_key.data(), encoded_key.size()),
+                   rocksdb::Slice(encoded_value.data(), encoded_value.size()));
 }
 
 void StorageWriteBatch::DeleteKv(std::string_view encoded_key) {
   assert(impl_ != nullptr && impl_->engine != nullptr &&
          impl_->engine->impl_ != nullptr &&
          impl_->engine->impl_->cf_kv != nullptr);
-  impl_->batch.Delete(
-      impl_->engine->impl_->cf_kv,
-      rocksdb::Slice(encoded_key.data(), encoded_key.size()));
+  impl_->batch.Delete(impl_->engine->impl_->cf_kv,
+                      rocksdb::Slice(encoded_key.data(), encoded_key.size()));
 }
 
 void StorageWriteBatch::DeleteBlobImmediate(std::string_view blob_key) {
@@ -651,10 +648,9 @@ Result<std::optional<std::string>> RocksEngine::GetKv(
   }
 
   std::string value;
-  const rocksdb::Status status =
-      impl_->db->Get(rocksdb::ReadOptions(), impl_->cf_kv,
-                     rocksdb::Slice(encoded_key.data(), encoded_key.size()),
-                     &value);
+  const rocksdb::Status status = impl_->db->Get(
+      rocksdb::ReadOptions(), impl_->cf_kv,
+      rocksdb::Slice(encoded_key.data(), encoded_key.size()), &value);
 
   if (status.IsNotFound()) {
     return std::optional<std::string>{std::nullopt};
@@ -696,9 +692,9 @@ Result<std::vector<std::optional<std::string>>> RocksEngine::MultiGetKv(
     if (statuses[i].ok()) {
       out[i].emplace(values[i].data(), values[i].size());
     } else if (!statuses[i].IsNotFound()) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "RocksDB MultiGetKv failed: " +
-                               statuses[i].ToString());
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksDB MultiGetKv failed: " + statuses[i].ToString());
     }
   }
 
@@ -739,9 +735,9 @@ Status RocksEngine::DeleteKv(std::string_view encoded_key, bool sync_wal) {
   write_opts.sync = sync_wal;
   write_opts.disableWAL = false;
 
-  const rocksdb::Status status = impl_->db->Delete(
-      write_opts, impl_->cf_kv,
-      rocksdb::Slice(encoded_key.data(), encoded_key.size()));
+  const rocksdb::Status status =
+      impl_->db->Delete(write_opts, impl_->cf_kv,
+                        rocksdb::Slice(encoded_key.data(), encoded_key.size()));
   if (!status.ok()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RocksDB DeleteKv failed: " + status.ToString());
@@ -762,10 +758,10 @@ Status RocksEngine::DeleteRangeKv(std::string_view start_key,
   write_opts.sync = sync_wal;
   write_opts.disableWAL = false;
 
-  const rocksdb::Status status = impl_->db->DeleteRange(
-      write_opts, impl_->cf_kv,
-      rocksdb::Slice(start_key.data(), start_key.size()),
-      rocksdb::Slice(end_key.data(), end_key.size()));
+  const rocksdb::Status status =
+      impl_->db->DeleteRange(write_opts, impl_->cf_kv,
+                             rocksdb::Slice(start_key.data(), start_key.size()),
+                             rocksdb::Slice(end_key.data(), end_key.size()));
   if (!status.ok()) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "RocksDB DeleteRangeKv failed: " + status.ToString());
@@ -1405,11 +1401,11 @@ Result<uint64_t> RocksEngine::AllocateBlobId() {
     rocksdb::WriteOptions write_opts;
     write_opts.sync = impl_->sync_wal;
     write_opts.disableWAL = false;
-    const rocksdb::Status st = impl_->db->Put(
-        write_opts, impl_->cf_sys,
-        rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
-                       Impl::kSysBlobIdLeaseKey.size()),
-        rocksdb::Slice(lease_buf, sizeof(lease_buf)));
+    const rocksdb::Status st =
+        impl_->db->Put(write_opts, impl_->cf_sys,
+                       rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
+                                      Impl::kSysBlobIdLeaseKey.size()),
+                       rocksdb::Slice(lease_buf, sizeof(lease_buf)));
     if (!st.ok()) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -1437,9 +1433,9 @@ Result<std::optional<std::string>> RocksEngine::GetBlobAtTimestamp(
   }
 
   std::string val;
-  const rocksdb::Status st = impl_->db->Get(
-      ropts, impl_->cf_blob, rocksdb::Slice(blob_key.data(), blob_key.size()),
-      &val);
+  const rocksdb::Status st =
+      impl_->db->Get(ropts, impl_->cf_blob,
+                     rocksdb::Slice(blob_key.data(), blob_key.size()), &val);
   if (st.IsNotFound()) {
     return std::optional<std::string>{std::nullopt};
   }
@@ -1476,10 +1472,9 @@ RocksEngine::MultiGetBlobsAtTimestamp(
     sorted.push_back(IndexedKey{blob_keys[i], i});
   }
 
-  std::sort(sorted.begin(), sorted.end(),
-            [](const IndexedKey& a, const IndexedKey& b) {
-              return a.key < b.key;
-            });
+  std::sort(
+      sorted.begin(), sorted.end(),
+      [](const IndexedKey& a, const IndexedKey& b) { return a.key < b.key; });
 
   // Deduplicate sorted keys before invoking native `DB::MultiGet(...,
   // sorted_input=true)` on non-UDT `cf_blob` so repeated references to the

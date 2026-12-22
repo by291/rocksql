@@ -359,9 +359,9 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
                                "PhysicalDelete: missing CompiledInlineIndex "
                                "for GIN index");
         }
-        auto keys_res = EvalGinIndexKeys(*compiled, user_schema_types_,
-                                         row_vals, exec_ctx_,
-                                         &reusable_idx_chunk);
+        auto keys_res =
+            EvalGinIndexKeys(*compiled, user_schema_types_, row_vals, exec_ctx_,
+                             &reusable_idx_chunk);
         if (!keys_res.ok()) {
           return keys_res.status();
         }
@@ -386,17 +386,16 @@ Result<SinkResult> PhysicalDelete::Consume(const DataChunk& chunk) {
       if (const CompiledInlineIndex* compiled =
               FindCompiledInlineIndex(inline_indexes_, idx.index_id);
           compiled != nullptr && !compiled->IsPlainBtree()) {
-        auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
-                                             user_schema_types_, row_vals,
-                                             pk_vals, exec_ctx_,
-                                             &reusable_idx_chunk);
+        auto eval_res = EvalBtreeIndexRecord(
+            *compiled, write_sid, user_schema_types_, row_vals, pk_vals,
+            exec_ctx_, &reusable_idx_chunk);
         if (!eval_res.ok()) {
           return eval_res.status();
         }
         idx_opt = std::move(eval_res).value();
       } else {
-        idx_opt = detail::EncodeIndexRecordFromRow(write_sid, idx, row_vals,
-                                                   pk_vals);
+        idx_opt =
+            detail::EncodeIndexRecordFromRow(write_sid, idx, row_vals, pk_vals);
       }
       if (!idx_opt.has_value()) {
         continue;

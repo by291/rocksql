@@ -59,10 +59,11 @@ using PartitionBranchFactory =
 // subplans of `PhysicalPartitionAppendNode`.
 class PhysicalPartitionAppendSource final : public PhysicalSource {
  public:
-  PhysicalPartitionAppendSource(
-      const PhysicalPartitionAppendNode* plan_node,
-      PartitionBranchFactory branch_factory, const ExecContext* exec_ctx,
-      detail::PipelineTelemetryTable* telemetry, bool parallel_safe);
+  PhysicalPartitionAppendSource(const PhysicalPartitionAppendNode* plan_node,
+                                PartitionBranchFactory branch_factory,
+                                const ExecContext* exec_ctx,
+                                detail::PipelineTelemetryTable* telemetry,
+                                bool parallel_safe);
 
   ~PhysicalPartitionAppendSource() noexcept override;
 

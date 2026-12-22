@@ -273,9 +273,8 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
         });
       }
 
-      auto lower_plan =
-          [&](auto& self, const BoundJsonTablePlanNode& bplan)
-              -> Result<std::unique_ptr<PhysicalJsonTablePlanNode>> {
+      auto lower_plan = [&](auto& self, const BoundJsonTablePlanNode& bplan)
+          -> Result<std::unique_ptr<PhysicalJsonTablePlanNode>> {
         auto scan_path = jsonpath::ParseJsonPath(bplan.path_canonical);
         if (!scan_path.ok()) {
           return scan_path.status();
@@ -307,8 +306,9 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
           }
 
           if (bcol.on_empty_expr != nullptr) {
-            pcol.on_empty_volatile = optimizer_detail::ExprHasVolatileOrSubquery(
-                bcol.on_empty_expr.get());
+            pcol.on_empty_volatile =
+                optimizer_detail::ExprHasVolatileOrSubquery(
+                    bcol.on_empty_expr.get());
             auto e_res = LowerBoundExprToPhysical(bcol.on_empty_expr.get(),
                                                   empty_slots, lctx);
             if (!e_res.ok()) {
@@ -318,8 +318,9 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
           }
 
           if (bcol.on_error_expr != nullptr) {
-            pcol.on_error_volatile = optimizer_detail::ExprHasVolatileOrSubquery(
-                bcol.on_error_expr.get());
+            pcol.on_error_volatile =
+                optimizer_detail::ExprHasVolatileOrSubquery(
+                    bcol.on_error_expr.get());
             auto e_res = LowerBoundExprToPhysical(bcol.on_error_expr.get(),
                                                   empty_slots, lctx);
             if (!e_res.ok()) {
@@ -356,9 +357,9 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
       }
 
       phys = std::make_unique<PhysicalJsonTableNode>(
-          std::move(ctx_res).value(), jt.context_format, std::move(phys_passing),
-          std::move(pplan_res).value(), jt.on_error, jt.alias, jt.schema,
-          jt.projected_columns);
+          std::move(ctx_res).value(), jt.context_format,
+          std::move(phys_passing), std::move(pplan_res).value(), jt.on_error,
+          jt.alias, jt.schema, jt.projected_columns);
       break;
     }
 
@@ -1059,8 +1060,8 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
       const OrderSpec child_req = BuildWindowRequiredOrder(
           gf.table_index, group_ref_exprs, bucket_ord, required_order);
 
-      auto child = LowerSingleChild(gf, "LogicalGapfill", child_req,
-                                    std::nullopt, lctx);
+      auto child =
+          LowerSingleChild(gf, "LogicalGapfill", child_req, std::nullopt, lctx);
       if (!child.ok()) {
         return child.status();
       }
@@ -1153,8 +1154,7 @@ Result<LoweredPlan> LowerLogicalNode(const LogicalPlanNode& logical,
         group_slots.push_back(git->second);
       }
 
-      auto lower_opt =
-          [&](const std::unique_ptr<BoundExpr>& e)
+      auto lower_opt = [&](const std::unique_ptr<BoundExpr>& e)
           -> Result<std::unique_ptr<PhysicalExpr>> {
         if (e == nullptr) {
           return std::unique_ptr<PhysicalExpr>{nullptr};

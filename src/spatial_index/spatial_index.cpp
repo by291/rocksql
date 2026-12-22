@@ -131,10 +131,9 @@ void SpatialIndex::EvictSelfUnderLockLocked() noexcept {
 
 void SpatialIndex::AdvanceMinVisibleSnapshotTs(uint64_t ts) noexcept {
   uint64_t cur_min = min_visible_snapshot_ts_.load(std::memory_order_acquire);
-  while (cur_min < ts &&
-         !min_visible_snapshot_ts_.compare_exchange_weak(
-             cur_min, ts, std::memory_order_release,
-             std::memory_order_relaxed)) {}
+  while (cur_min < ts && !min_visible_snapshot_ts_.compare_exchange_weak(
+                             cur_min, ts, std::memory_order_release,
+                             std::memory_order_relaxed)) {}
 }
 
 void SpatialIndex::InstallSegmentLocked(
@@ -502,8 +501,8 @@ bool SpatialIndex::NeedsCompaction(size_t delta_merge_threshold,
 
   const uint64_t base_items = segment_->item_count();
   if (base_items > 0) {
-    const double dirty_ratio =
-        static_cast<double>(delta_.KeyCount()) / static_cast<double>(base_items);
+    const double dirty_ratio = static_cast<double>(delta_.KeyCount()) /
+                               static_cast<double>(base_items);
     if (dirty_ratio >= dirty_ratio_threshold) {
       return true;
     }

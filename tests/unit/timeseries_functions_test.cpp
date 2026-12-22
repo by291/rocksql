@@ -64,12 +64,11 @@ TEST(TimeSeriesFunctionsTest, TemporalGenerateSeriesPositiveNegativeAndMonths) {
       "'2026-06-01 00:00:00'::timestamp, '2026-06-01 01:00:00', '30 minutes') "
       "AS g(ts) ORDER BY ts");
   ASSERT_TRUE(r1.ok()) << r1.status().message();
-  EXPECT_EQ(SingleColText(r1.value()[0]),
-            (std::vector<std::string>{
-                "2026-06-01 00:00:00",
-                "2026-06-01 00:30:00",
-                "2026-06-01 01:00:00",
-            }));
+  EXPECT_EQ(SingleColText(r1.value()[0]), (std::vector<std::string>{
+                                              "2026-06-01 00:00:00",
+                                              "2026-06-01 00:30:00",
+                                              "2026-06-01 01:00:00",
+                                          }));
 
   // 2. Negative step descending TIMESTAMPTZ series.
   auto r2 = env.session->Execute(
@@ -77,12 +76,11 @@ TEST(TimeSeriesFunctionsTest, TemporalGenerateSeriesPositiveNegativeAndMonths) {
       "'2026-06-03 00:00:00+00'::timestamptz, "
       "'2026-06-01 00:00:00+00'::timestamptz, '-1 day'::interval) AS g(ts)");
   ASSERT_TRUE(r2.ok()) << r2.status().message();
-  EXPECT_EQ(SingleColText(r2.value()[0]),
-            (std::vector<std::string>{
-                "2026-06-03 00:00:00+00",
-                "2026-06-02 00:00:00+00",
-                "2026-06-01 00:00:00+00",
-            }));
+  EXPECT_EQ(SingleColText(r2.value()[0]), (std::vector<std::string>{
+                                              "2026-06-03 00:00:00+00",
+                                              "2026-06-02 00:00:00+00",
+                                              "2026-06-01 00:00:00+00",
+                                          }));
 
   // 3. Calendar-month stepping preserves Jan 31 -> Feb 28 -> Mar 31 (zero
   //    day-31 drift!).
@@ -91,12 +89,11 @@ TEST(TimeSeriesFunctionsTest, TemporalGenerateSeriesPositiveNegativeAndMonths) {
       "'2026-01-31 00:00:00'::timestamp, "
       "'2026-03-31 00:00:00'::timestamp, '1 month'::interval) AS g(ts)");
   ASSERT_TRUE(r3.ok()) << r3.status().message();
-  EXPECT_EQ(SingleColText(r3.value()[0]),
-            (std::vector<std::string>{
-                "2026-01-31 00:00:00",
-                "2026-02-28 00:00:00",
-                "2026-03-31 00:00:00",
-            }));
+  EXPECT_EQ(SingleColText(r3.value()[0]), (std::vector<std::string>{
+                                              "2026-01-31 00:00:00",
+                                              "2026-02-28 00:00:00",
+                                              "2026-03-31 00:00:00",
+                                          }));
 
   // 4. Zero temporal step -> 22023; 2-arg temporal -> 42883; NULL -> empty.
   auto r_zero = env.session->Execute(
@@ -210,12 +207,11 @@ TEST(TimeBucketPushdownTest, PartitionPruningJoinHavingCalendarOffsetAndDst) {
   TimeSeriesFuncEnv env("bucket_pushdown");
 
   ASSERT_TRUE(env.session
-                  ->Execute(
-                      "CREATE TABLE metrics ("
-                      "  ts TIMESTAMPTZ NOT NULL,"
-                      "  dev INT NOT NULL,"
-                      "  val DOUBLE PRECISION"
-                      ") PARTITION BY RANGE (ts)")
+                  ->Execute("CREATE TABLE metrics ("
+                            "  ts TIMESTAMPTZ NOT NULL,"
+                            "  dev INT NOT NULL,"
+                            "  val DOUBLE PRECISION"
+                            ") PARTITION BY RANGE (ts)")
                   .ok());
   ASSERT_TRUE(
       env.session
@@ -239,16 +235,14 @@ TEST(TimeBucketPushdownTest, PartitionPruningJoinHavingCalendarOffsetAndDst) {
               "00:00:00+00')")
           .ok());
 
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "INSERT INTO metrics VALUES "
-              "('2026-01-15 10:05:00+00', 1, 10.0),"
-              "('2026-02-15 10:05:00+00', 1, 20.0),"
-              "('2026-03-01 12:00:00+00', 1, 30.0),"
-              "('2026-03-08 15:00:00+00', 2, 40.0),"
-              "('2026-03-20 10:05:00+00', 2, 50.0)")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("INSERT INTO metrics VALUES "
+                            "('2026-01-15 10:05:00+00', 1, 10.0),"
+                            "('2026-02-15 10:05:00+00', 1, 20.0),"
+                            "('2026-03-01 12:00:00+00', 1, 30.0),"
+                            "('2026-03-08 15:00:00+00', 2, 40.0),"
+                            "('2026-03-20 10:05:00+00', 2, 50.0)")
+                  .ok());
 
   // 1. Single-table range query prunes 2/3 partitions via derived `ts >= ...`
   //    and `ts < ...` bounds!
@@ -302,12 +296,10 @@ TEST(TimeBucketPushdownTest, PartitionPruningJoinHavingCalendarOffsetAndDst) {
 
   // 5. JOIN + HAVING pushdown: derived bounds push past JOIN and HAVING.
   ASSERT_TRUE(
-      env.session
-          ->Execute("CREATE TABLE devs (id INT PRIMARY KEY, name TEXT)")
+      env.session->Execute("CREATE TABLE devs (id INT PRIMARY KEY, name TEXT)")
           .ok());
   ASSERT_TRUE(
-      env.session
-          ->Execute("INSERT INTO devs VALUES (1, 'd1'), (2, 'd2')")
+      env.session->Execute("INSERT INTO devs VALUES (1, 'd1'), (2, 'd2')")
           .ok());
 
   auto q_join = env.session->Execute(
@@ -337,18 +329,16 @@ TEST(TimeBucketPushdownTest, PartitionPruningJoinHavingCalendarOffsetAndDst) {
 TEST(TimeSeriesAggregatesTest, FirstLastArgMinArgMaxCounterDeltaRateAndLttb) {
   TimeSeriesFuncEnv env("ts_aggs");
 
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "CREATE TABLE telemetry ("
-              "  id INT PRIMARY KEY,"
-              "  dev INT,"
-              "  ts TIMESTAMPTZ,"
-              "  temp DOUBLE PRECISION,"
-              "  bytes BIGINT,"
-              "  label TEXT"
-              ")")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("CREATE TABLE telemetry ("
+                            "  id INT PRIMARY KEY,"
+                            "  dev INT,"
+                            "  ts TIMESTAMPTZ,"
+                            "  temp DOUBLE PRECISION,"
+                            "  bytes BIGINT,"
+                            "  label TEXT"
+                            ")")
+                  .ok());
 
   ASSERT_TRUE(
       env.session
@@ -358,7 +348,7 @@ TEST(TimeSeriesAggregatesTest, FirstLastArgMinArgMaxCounterDeltaRateAndLttb) {
               "(2, 1, '2026-06-01 00:00:10+00', 25.0, 250, 'a'),"
               "(3, 1, '2026-06-01 00:00:20+00', 22.0, 50,  'b'),"  // counter reset!
               "(4, 1, '2026-06-01 00:00:30+00', NULL, 200, 'd'),"  // NULL val at latest ts!
-              "(5, 1, NULL,                     99.0, 999, NULL)," // NULL ts skipped!
+              "(5, 1, NULL,                     99.0, 999, NULL),"  // NULL ts skipped!
               "(6, 2, '2026-06-01 00:00:00+00', 10.0, 500, 'x')")  // single point group
           .ok());
 
@@ -414,9 +404,8 @@ TEST(TimeSeriesAggregatesTest, FirstLastArgMinArgMaxCounterDeltaRateAndLttb) {
           .ok());
   ASSERT_TRUE(
       env.session
-          ->Execute(
-              "INSERT INTO wave VALUES "
-              "(0, 0.0), (1, 0.1), (2, 100.0), (3, 0.2), (4, 0.0)")
+          ->Execute("INSERT INTO wave VALUES "
+                    "(0, 0.0), (1, 0.1), (2, 100.0), (3, 0.2), (4, 0.0)")
           .ok());
 
   auto lttb3 = env.session->Execute("SELECT lttb(x, y, 3) FROM wave");
@@ -452,52 +441,46 @@ TEST(GapfillBinderAndGucTest, GucLifecycleAndBinderValidationRules) {
 
   ASSERT_TRUE(
       env.session->Execute("SET rocksql.max_gapfill_buckets = 5000").ok());
-  EXPECT_EQ(
-      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
-          .value()[0]
-          .rows[0][0]
-          .GetText(),
-      "5000");
+  EXPECT_EQ(env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+                .value()[0]
+                .rows[0][0]
+                .GetText(),
+            "5000");
 
   ASSERT_TRUE(env.session->Execute("BEGIN").ok());
   ASSERT_TRUE(
       env.session->Execute("SET LOCAL rocksql.max_gapfill_buckets = 123").ok());
-  EXPECT_EQ(
-      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
-          .value()[0]
-          .rows[0][0]
-          .GetText(),
-      "123");
+  EXPECT_EQ(env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+                .value()[0]
+                .rows[0][0]
+                .GetText(),
+            "123");
   ASSERT_TRUE(env.session->Execute("ROLLBACK").ok());
-  EXPECT_EQ(
-      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
-          .value()[0]
-          .rows[0][0]
-          .GetText(),
-      "5000");
+  EXPECT_EQ(env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+                .value()[0]
+                .rows[0][0]
+                .GetText(),
+            "5000");
 
-  ASSERT_TRUE(
-      env.session->Execute("RESET rocksql.max_gapfill_buckets").ok());
-  EXPECT_EQ(
-      env.session->Execute("SHOW rocksql.max_gapfill_buckets")
-          .value()[0]
-          .rows[0][0]
-          .GetText(),
-      "1000000");
+  ASSERT_TRUE(env.session->Execute("RESET rocksql.max_gapfill_buckets").ok());
+  EXPECT_EQ(env.session->Execute("SHOW rocksql.max_gapfill_buckets")
+                .value()[0]
+                .rows[0][0]
+                .GetText(),
+            "1000000");
 
   // 2. Binder validation rules for `time_bucket_gapfill`, `locf`, `interpolate`.
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "CREATE TABLE readings ("
-              "  ts TIMESTAMPTZ NOT NULL,"
-              "  dev INT NOT NULL,"
-              "  temp DOUBLE PRECISION,"
-              "  note TEXT"
-              ")")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("CREATE TABLE readings ("
+                            "  ts TIMESTAMPTZ NOT NULL,"
+                            "  dev INT NOT NULL,"
+                            "  temp DOUBLE PRECISION,"
+                            "  note TEXT"
+                            ")")
+                  .ok());
 
-  auto bind_sql = [&](const std::string& sql) -> Result<std::unique_ptr<BoundStatement>> {
+  auto bind_sql =
+      [&](const std::string& sql) -> Result<std::unique_ptr<BoundStatement>> {
     auto parsed = Parser::Parse(sql);
     if (!parsed.ok()) {
       return parsed.status();
@@ -523,7 +506,8 @@ TEST(GapfillBinderAndGucTest, GucLifecycleAndBinderValidationRules) {
   EXPECT_EQ(sel.gapfill_exprs.size(), 2u);
 
   // `locf` without `time_bucket_gapfill` -> 0A000.
-  auto err_no_gf = bind_sql("SELECT dev, locf(AVG(temp)) FROM readings GROUP BY dev");
+  auto err_no_gf =
+      bind_sql("SELECT dev, locf(AVG(temp)) FROM readings GROUP BY dev");
   ASSERT_FALSE(err_no_gf.ok());
   EXPECT_EQ(err_no_gf.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 
@@ -561,15 +545,13 @@ TEST(GapfillBinderAndGucTest, GucLifecycleAndBinderValidationRules) {
   // 3. EXPLAIN verifies PhysicalGapfillNode formatting, redundant outer Sort
   //    elimination (nullable group key + ORDER BY dev, b), and preservation of
   //    `COALESCE(COUNT(*), 0)` against non-null folding!
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "CREATE TABLE nullable_readings ("
-              "  ts TIMESTAMPTZ NOT NULL,"
-              "  dev INT,"
-              "  temp DOUBLE PRECISION"
-              ")")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("CREATE TABLE nullable_readings ("
+                            "  ts TIMESTAMPTZ NOT NULL,"
+                            "  dev INT,"
+                            "  temp DOUBLE PRECISION"
+                            ")")
+                  .ok());
   auto exp_gf = env.session->Execute(
       "EXPLAIN SELECT time_bucket_gapfill('5 minutes', ts, "
       "'2026-06-01 00:00:00+00', '2026-06-01 01:00:00+00') AS b, "

@@ -132,8 +132,9 @@ struct JsonbColumnStats {
   double avg_keys_per_doc = 0.0;
   double default_unseen_key_freq = 0.01;
   double default_unseen_path_val_freq = 0.005;
-  std::vector<JsonbKeyFreq> top_keys;          // Up to 128, sorted by `key`
-  std::vector<JsonbPathValFreq> top_path_vals; // Up to 128, sorted by `path_hash`
+  std::vector<JsonbKeyFreq> top_keys;  // Up to 128, sorted by `key`
+  std::vector<JsonbPathValFreq>
+      top_path_vals;  // Up to 128, sorted by `path_hash`
 
   bool operator==(const JsonbColumnStats&) const = default;
 };
@@ -396,8 +397,7 @@ struct TableStats {
   bool operator==(const TableStats& o) const {
     return table_id == o.table_id && row_count == o.row_count &&
            column_stats == o.column_stats &&
-           extended_stats == o.extended_stats &&
-           index_stats == o.index_stats;
+           extended_stats == o.extended_stats && index_stats == o.index_stats;
   }
 };
 

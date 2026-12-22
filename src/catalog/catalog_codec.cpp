@@ -309,7 +309,8 @@ Status WriteColumnarMetadataToPb(const TableCatalogEntry& entry,
 
   pb::ColumnarStorageOptionsPb* o_pb = doc->mutable_columnar_options();
   o_pb->set_row_group_target_rows(opts.row_group_target_rows);
-  o_pb->set_compression(static_cast<pb::ColumnarCompressionPb>(opts.compression));
+  o_pb->set_compression(
+      static_cast<pb::ColumnarCompressionPb>(opts.compression));
   for (uint32_t cid : opts.order_by_col_ids) {
     o_pb->add_order_by_col_ids(cid);
   }
@@ -873,7 +874,8 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       }
     } else if (const GinIndexSpec* gin_spec = idx.SpecAs<GinIndexSpec>();
                gin_spec != nullptr) {
-      i_pb->mutable_gin()->set_opclass(static_cast<uint32_t>(gin_spec->opclass));
+      i_pb->mutable_gin()->set_opclass(
+          static_cast<uint32_t>(gin_spec->opclass));
     } else if (const SpatialIndexSpec* spatial_spec =
                    idx.SpecAs<SpatialIndexSpec>();
                spatial_spec != nullptr) {

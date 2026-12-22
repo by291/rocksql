@@ -2169,9 +2169,8 @@ TEST(ColumnarPaxTest, DecodePaxMiniBlockCommitTsAllEncodingsParity) {
               expected[i] = 1'000'000'000ULL + static_cast<uint64_t>(i) * 3ULL;
               break;
             case PaxEncoding::DELTA_OF_DELTA:
-              expected[i] =
-                  1'000'000'000ULL + static_cast<uint64_t>(i) * 1'000'000ULL +
-                  (i % 5u);
+              expected[i] = 1'000'000'000ULL +
+                            static_cast<uint64_t>(i) * 1'000'000ULL + (i % 5u);
               break;
             case PaxEncoding::FOR_BITPACK:
               expected[i] = (uint64_t{1} << 60u) +
@@ -2896,7 +2895,8 @@ TEST(ColumnarPaxTest, TwoLevelSpatialZoneMapRoundTripAndPruning) {
     const uint32_t rg = i / kRgRows;
     const uint32_t mb = (i % kRgRows) / kMbRows;
     const uint32_t local = i % kMbRows;
-    const double frac = static_cast<double>(local) / static_cast<double>(kMbRows - 1u);
+    const double frac =
+        static_cast<double>(local) / static_cast<double>(kMbRows - 1u);
 
     Value g1 = Value::Null(TypeId::GEOMETRY);
     Value g2 = make_geom("SRID=4326;POINT(0 0)");
@@ -2956,9 +2956,9 @@ TEST(ColumnarPaxTest, TwoLevelSpatialZoneMapRoundTripAndPruning) {
       }
     } else {
       // RowGroup 1: Clean SRID=4326 Points inside [100, 110] x [100, 110].
-      const double x = (mb == 0) ? (100.0 + frac * 2.0)
-                                 : (mb == 1 ? (105.0 + frac * 2.0)
-                                            : (108.0 + frac * 2.0));
+      const double x =
+          (mb == 0) ? (100.0 + frac * 2.0)
+                    : (mb == 1 ? (105.0 + frac * 2.0) : (108.0 + frac * 2.0));
       g1 = make_geom("SRID=4326;POINT(" + std::to_string(x) + " " +
                      std::to_string(x) + ")");
       g2 = make_geom("SRID=4326;POINT(10 10)");
@@ -3356,8 +3356,7 @@ TEST(ColumnarPaxTest, MissingAndCorruptSpatialZoneMapPbFooterValidation) {
   EXPECT_FALSE(dec_raw_rg.ok());
   EXPECT_EQ(dec_raw_rg.status().sql_state(), SqlState::INTERNAL_ERROR);
 
-  auto dec_raw_mb =
-      DecodePaxFooter(build_raw_footer("", mb_corrupt_submsg));
+  auto dec_raw_mb = DecodePaxFooter(build_raw_footer("", mb_corrupt_submsg));
   EXPECT_FALSE(dec_raw_mb.ok());
   EXPECT_EQ(dec_raw_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
 
@@ -3376,7 +3375,8 @@ TEST(ColumnarPaxTest, MissingAndCorruptSpatialZoneMapPbFooterValidation) {
   auto dec_raw_valid =
       DecodePaxFooter(build_raw_footer(zm_valid_submsg, mb_valid_submsg));
   ASSERT_TRUE(dec_raw_valid.ok()) << dec_raw_valid.status().message();
-  const auto& dec_rg_zm = dec_raw_valid.value().row_groups[0].columns[0].zone_map;
+  const auto& dec_rg_zm =
+      dec_raw_valid.value().row_groups[0].columns[0].zone_map;
   EXPECT_TRUE(dec_rg_zm.has_spatial_zone_map);
   EXPECT_FALSE(dec_rg_zm.spatial_zone_map.has_bbox);
   EXPECT_EQ(dec_rg_zm.spatial_zone_map.uniform_srid, 4326);

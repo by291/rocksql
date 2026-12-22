@@ -786,9 +786,9 @@ Result<FunctionBindResult> ResolveGreatestOrLeast(
   }
   const LogicalType& common = common_res.value();
   if (common.id != TypeId::SQL_NULL && !common.IsOrderable()) {
-    return Status::Error(SqlState::UNDEFINED_FUNCTION,
-                         "could not identify an ordering operator for type " +
-                             common.Name());
+    return Status::Error(
+        SqlState::UNDEFINED_FUNCTION,
+        "could not identify an ordering operator for type " + common.Name());
   }
 
   std::vector<BoundArgAction> actions;

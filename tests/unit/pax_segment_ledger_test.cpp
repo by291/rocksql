@@ -33,9 +33,8 @@ struct LedgerTestEnv {
   std::unique_ptr<Catalog> catalog;
 
   explicit LedgerTestEnv(std::string_view tag, GroupCommitConfig gc_cfg = {}) {
-    const auto now_ns = std::chrono::steady_clock::now()
-                            .time_since_epoch()
-                            .count();
+    const auto now_ns =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     dir = fs::temp_directory_path() /
           ("rocksql_pax_ledger_test_" + std::string(tag) + "_" +
            std::to_string(now_ns));
@@ -55,8 +54,8 @@ struct LedgerTestEnv {
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     engine = std::move(eng_res).value();
 
-    txn_mgr = std::make_unique<TxnManager>(engine.get(), /*sync_wal=*/false,
-                                           gc_cfg);
+    txn_mgr =
+        std::make_unique<TxnManager>(engine.get(), /*sync_wal=*/false, gc_cfg);
     ASSERT_TRUE(txn_mgr->init_status().ok())
         << txn_mgr->init_status().message();
 
@@ -170,7 +169,8 @@ TEST(PaxSegmentLedgerTest,
   auto seg1 = env.catalog->AllocatePaxSegmentId().value();
   {
     auto txn = env.txn_mgr->Begin();
-    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeReg(100, seg1, 5, 2, "a", "m")).ok());
+    ASSERT_TRUE(
+        txn->StagePaxSegmentOp(MakeReg(100, seg1, 5, 2, "a", "m")).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(env.txn_mgr->Commit(txn.get(), env.catalog.get()).ok());
   }
@@ -179,7 +179,8 @@ TEST(PaxSegmentLedgerTest,
   auto seg2 = env.catalog->AllocatePaxSegmentId().value();
   {
     auto txn = env.txn_mgr->Begin();
-    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeReg(100, seg2, 5, 2, "n", "z")).ok());
+    ASSERT_TRUE(
+        txn->StagePaxSegmentOp(MakeReg(100, seg2, 5, 2, "n", "z")).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(env.txn_mgr->Commit(txn.get(), env.catalog.get()).ok());
   }
@@ -202,8 +203,7 @@ TEST(PaxSegmentLedgerTest,
     for (StagedPaxSegmentOp& ret : ledger->BuildRetireAllOpsForArtifact(100)) {
       compact_txn->ddl_journal().RecordPaxSegmentOp(std::move(ret));
     }
-    ASSERT_TRUE(
-        env.txn_mgr->Commit(compact_txn.get(), env.catalog.get()).ok());
+    ASSERT_TRUE(env.txn_mgr->Commit(compact_txn.get(), env.catalog.get()).ok());
   }
   const uint64_t ts3 = env.txn_mgr->CurrentTimestamp();
 

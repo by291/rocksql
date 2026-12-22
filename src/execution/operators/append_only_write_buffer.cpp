@@ -91,18 +91,18 @@ AppendOnlyWriteBuffer::AppendOnlyWriteBuffer(
       txn_(txn),
       catalog_(catalog),
       exec_ctx_(exec_ctx),
-      mem_tracker_(MakeOperatorPool(
-          exec_ctx,
-          (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes
-                                : kDefaultWorkMemBytes,
-          /*is_spillable=*/true)),
-      direct_write_min_rows_(
-          (exec_ctx != nullptr) ? exec_ctx->config.pax_direct_write_min_rows
-                                : kDefaultPaxDirectWriteMinRows) {
-  const uint64_t work_mem = (exec_ctx != nullptr &&
-                             exec_ctx->config.work_mem_bytes > 0)
-                                ? exec_ctx->config.work_mem_bytes
-                                : kDefaultWorkMemBytes;
+      mem_tracker_(MakeOperatorPool(exec_ctx,
+                                    (exec_ctx != nullptr)
+                                        ? exec_ctx->config.work_mem_bytes
+                                        : kDefaultWorkMemBytes,
+                                    /*is_spillable=*/true)),
+      direct_write_min_rows_((exec_ctx != nullptr)
+                                 ? exec_ctx->config.pax_direct_write_min_rows
+                                 : kDefaultPaxDirectWriteMinRows) {
+  const uint64_t work_mem =
+      (exec_ctx != nullptr && exec_ctx->config.work_mem_bytes > 0)
+          ? exec_ctx->config.work_mem_bytes
+          : kDefaultWorkMemBytes;
   stage_flush_byte_cap_ = std::min(work_mem, kMaxSingleBufferStageBytes);
 
   if (table_ != nullptr) {
@@ -375,9 +375,9 @@ Status AppendOnlyWriteBuffer::FlushToStageIfBuffering() {
       }
       ToastEncodedRow toast_enc = std::move(enc_res).value();
       for (auto& [blob_key, blob_payload] : toast_enc.new_blobs) {
-        if (Status bst = txn_->BufferPut(std::move(blob_key),
-                                         std::move(blob_payload),
-                                         WriteIntent::INSERT);
+        if (Status bst =
+                txn_->BufferPut(std::move(blob_key), std::move(blob_payload),
+                                WriteIntent::INSERT);
             !bst.ok()) {
           return bst;
         }

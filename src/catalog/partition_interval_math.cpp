@@ -172,8 +172,8 @@ std::string FormatTemporalBucketTag(int64_t pg_days, int64_t tod_usecs,
                        minute);
   }
   if (step_usecs % kUsecsPerSecond == 0 && usec == 0) {
-    return fmt::format("{}{:02}{:02}_{:02}{:02}{:02}", y_str, month, day,
-                       hour, minute, second);
+    return fmt::format("{}{:02}{:02}_{:02}{:02}{:02}", y_str, month, day, hour,
+                       minute, second);
   }
   return fmt::format("{}{:02}{:02}_{:02}{:02}{:02}_{:06}", y_str, month, day,
                      hour, minute, second, usec);
@@ -468,10 +468,9 @@ Result<PartitionIntervalValue> ParseTemporalPolicyIntervalOption(
 
   auto parsed = Value::ParseFromText(LogicalType{TypeId::INTERVAL}, trimmed);
   if (!parsed.ok()) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        fmt::format("invalid {} value: {}", option_name,
-                    parsed.status().message()));
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         fmt::format("invalid {} value: {}", option_name,
+                                     parsed.status().message()));
   }
 
   const PgInterval iv = parsed.value().GetInterval();

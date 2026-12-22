@@ -606,15 +606,13 @@ BindCreateMaterializedView(const ast::CreateMaterializedViewStmt& stmt,
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>>
 BindRefreshMaterializedView(const ast::RefreshMaterializedViewStmt& stmt,
                             const CatalogView& catalog);
-[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
-BindAlterMaterializedView(const ast::AlterMaterializedViewStmt& stmt,
-                          const CatalogView& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindAlterMaterializedView(
+    const ast::AlterMaterializedViewStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>>
 BindRenameMaterializedView(const ast::RenameMaterializedViewStmt& stmt,
                            const CatalogView& catalog);
-[[nodiscard]] Result<std::unique_ptr<BoundStatement>>
-BindDropMaterializedView(const ast::DropMaterializedViewStmt& stmt,
-                         const CatalogView& catalog);
+[[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropMaterializedView(
+    const ast::DropMaterializedViewStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindCreateType(
     const ast::CreateTypeStmt& stmt, const CatalogView& catalog);
 [[nodiscard]] Result<std::unique_ptr<BoundStatement>> BindDropType(

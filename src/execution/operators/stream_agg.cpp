@@ -675,10 +675,10 @@ Status PhysicalStreamAgg::DrainOrderedTrackers() {
     const AggregateExecSpec& spec = agg_specs_[j];
     uint8_t* slot =
         (state_buf_ != nullptr) ? (state_buf_ + spec.state_offset) : nullptr;
-    if (Status st = ot->DrainInto(
-            [&](int64_t /*group_id*/,
-                const std::vector<const Vector*>& arg_ptrs,
-                size_t batch_row_idx) -> Status {
+    if (Status st =
+            ot->DrainInto([&](int64_t /*group_id*/,
+                              const std::vector<const Vector*>& arg_ptrs,
+                              size_t batch_row_idx) -> Status {
               return UpdateSlotWithTracking(spec, arg_ptrs, batch_row_idx,
                                             slot);
             });

@@ -257,7 +257,8 @@ TEST(KvWireTest, SimpleDirectExtendedBinaryByteaAndPipelinedBurst) {
   }
 
   // 1. Simple Query wire direct path (`SELECT rocksql_kv_put/get`).
-  SendSimpleQueryFrame(sp.fds[0], "SELECT rocksql_kv_put('wire', 'k0', 'hello')");
+  SendSimpleQueryFrame(sp.fds[0],
+                       "SELECT rocksql_kv_put('wire', 'k0', 'hello')");
   EXPECT_EQ(ReadBackendPacket(sp.fds[0]).type, 'T');
   {
     BackendPacket d = ReadBackendPacket(sp.fds[0]);
@@ -273,11 +274,11 @@ TEST(KvWireTest, SimpleDirectExtendedBinaryByteaAndPipelinedBurst) {
   SendParseFrame(sp.fds[0], "kv_put_bin",
                  "SELECT rocksql_kv_put_bytes($1, $2, $3)", {});
   SendDescribeFrame(sp.fds[0], 'S', "kv_put_bin");
-  SendBindFrame(sp.fds[0], "", "kv_put_bin", {0, 0, 1},
-                {std::optional<std::string>("wire"),
-                 std::optional<std::string>("bin_k"),
-                 std::optional<std::string>(raw_bin)},
-                {});
+  SendBindFrame(
+      sp.fds[0], "", "kv_put_bin", {0, 0, 1},
+      {std::optional<std::string>("wire"), std::optional<std::string>("bin_k"),
+       std::optional<std::string>(raw_bin)},
+      {});
   SendExecuteFrame(sp.fds[0], "", 0);
   SendFrontendPacket(sp.fds[0], 'S', "");
 

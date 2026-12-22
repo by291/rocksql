@@ -134,10 +134,10 @@ void PropagatePartitionAppendLimitHint(PhysicalPlanNode* node,
 
       case PhysicalPlanKind::PARTITION_APPEND: {
         auto* app = static_cast<PhysicalPartitionAppendNode*>(cur);
-        app->row_limit_hint = (app->row_limit_hint == 0)
-                                  ? limit_plus_offset
-                                  : std::min(app->row_limit_hint,
-                                             limit_plus_offset);
+        app->row_limit_hint =
+            (app->row_limit_hint == 0)
+                ? limit_plus_offset
+                : std::min(app->row_limit_hint, limit_plus_offset);
         return;
       }
 
@@ -380,10 +380,10 @@ Result<LoweredPlan> LowerPartitionedGetLeaf(
       get.partition_pruning->static_pruning_applied) {
     surviving_ids = get.partition_pruning->surviving_child_ids;
     total_partitions = get.partition_pruning->total_partition_count;
-    pruned_static = (total_partitions >= surviving_ids.size())
-                        ? static_cast<uint32_t>(total_partitions -
-                                                surviving_ids.size())
-                        : 0u;
+    pruned_static =
+        (total_partitions >= surviving_ids.size())
+            ? static_cast<uint32_t>(total_partitions - surviving_ids.size())
+            : 0u;
     dynamic_preds = &get.partition_pruning->dynamic_prune_predicates;
   } else if (dir != nullptr) {
     if (dir->strategy() == PartitionStrategy::RANGE) {
@@ -415,8 +415,7 @@ Result<LoweredPlan> LowerPartitionedGetLeaf(
   // zero-cost empty `PhysicalValuesNode`.
   if (children_entries.empty()) {
     auto empty_vals = std::make_unique<PhysicalValuesNode>(
-        get.schema,
-        std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
+        get.schema, std::vector<std::vector<std::unique_ptr<PhysicalExpr>>>{});
     AnnotateNodeCost(empty_vals.get(), lctx, LookupLogicalProps(get, lctx));
     return LoweredPlan{std::move(empty_vals), PhysicalProperties{}};
   }
@@ -485,9 +484,9 @@ Result<LoweredPlan> LowerPartitionedGetLeaf(
   for (const auto& child_tbl : children_entries) {
     LogicalGet child_get(child_tbl, get.projected_col_indices, get.schema,
                          get.table_index);
-    auto child_plan_res = LowerGetLeaf(child_get, enclosing_filter,
-                                       child_req_order, enclosing_limit_rows,
-                                       lctx, /*zero_output_cols=*/false);
+    auto child_plan_res =
+        LowerGetLeaf(child_get, enclosing_filter, child_req_order,
+                     enclosing_limit_rows, lctx, /*zero_output_cols=*/false);
     if (!child_plan_res.ok()) {
       return child_plan_res.status();
     }
@@ -501,8 +500,8 @@ Result<LoweredPlan> LowerPartitionedGetLeaf(
 
   if (dynamic_preds != nullptr && !dynamic_preds->empty() &&
       !key_col_indices.empty()) {
-    auto clauses_res = LowerDynamicPruneClauses(
-        *dynamic_preds, get.table_index, key_col_indices, lctx);
+    auto clauses_res = LowerDynamicPruneClauses(*dynamic_preds, get.table_index,
+                                                key_col_indices, lctx);
     if (!clauses_res.ok()) {
       return clauses_res.status();
     }
@@ -517,8 +516,8 @@ Result<LoweredPlan> LowerPartitionedGetLeaf(
       out_props.non_null_bindings.insert(ColumnBinding{get.table_index, kcol});
     }
     if (enclosing_filter != nullptr && enclosing_filter->predicate != nullptr) {
-      out_props =
-          PropagateFilterProperties(out_props, enclosing_filter->predicate.get());
+      out_props = PropagateFilterProperties(out_props,
+                                            enclosing_filter->predicate.get());
     }
   }
 
@@ -1341,9 +1340,9 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
 Result<std::optional<LoweredPlan>> TryBuildExprOrderIndexScanPlan(
     const LogicalSort& sort, std::optional<double> enclosing_limit_rows,
     const LowerContext& lctx) {
-  if (!lctx.opt_ctx.config.toggles.enable_indexscan ||
-      sort.order_by.empty() || sort.children.size() != 1 ||
-      sort.children[0] == nullptr || !lctx.opt_ctx.catalog) {
+  if (!lctx.opt_ctx.config.toggles.enable_indexscan || sort.order_by.empty() ||
+      sort.children.size() != 1 || sort.children[0] == nullptr ||
+      !lctx.opt_ctx.catalog) {
     return std::optional<LoweredPlan>{std::nullopt};
   }
 
@@ -1354,7 +1353,8 @@ Result<std::optional<LoweredPlan>> TryBuildExprOrderIndexScanPlan(
 
   if (cur->kind == LogicalPlanKind::PROJECTION) {
     inner_proj = static_cast<const LogicalProjection*>(cur);
-    if (inner_proj->children.size() != 1 || inner_proj->children[0] == nullptr) {
+    if (inner_proj->children.size() != 1 ||
+        inner_proj->children[0] == nullptr) {
       return std::optional<LoweredPlan>{std::nullopt};
     }
     cur = inner_proj->children[0].get();
@@ -1398,8 +1398,8 @@ Result<std::optional<LoweredPlan>> TryBuildExprOrderIndexScanPlan(
     if (inner_proj != nullptr && resolved->kind == BoundExprKind::COLUMN_REF) {
       const auto& ref = static_cast<const BoundColumnRefExpr&>(*resolved);
       bool mapped = false;
-      for (size_t p = 0;
-           p < inner_proj->bindings.size() && p < inner_proj->expressions.size();
+      for (size_t p = 0; p < inner_proj->bindings.size() &&
+                         p < inner_proj->expressions.size();
            ++p) {
         if (inner_proj->bindings[p] == ref.binding &&
             inner_proj->expressions[p] != nullptr) {
@@ -1554,9 +1554,9 @@ Result<std::optional<LoweredPlan>> TryBuildExprOrderIndexScanPlan(
           get->projected_col_indices, get->schema);
       cand_scan->preserve_order = true;
       std::unique_ptr<PhysicalPlanNode> cand_node = std::move(cand_scan);
-      PhysicalProperties cand_props = DeriveIndexScanProperties(
-          *get->table, base_cand->spec, get->projected_col_indices,
-          get->bindings);
+      PhysicalProperties cand_props =
+          DeriveIndexScanProperties(*get->table, base_cand->spec,
+                                    get->projected_col_indices, get->bindings);
       if (filter_pred != nullptr) {
         cand_props = PropagateFilterProperties(cand_props, filter_pred);
       }
@@ -1591,8 +1591,8 @@ Result<std::optional<LoweredPlan>> TryBuildExprOrderIndexScanPlan(
       }
 
       if (inner_proj != nullptr) {
-        auto proj_slots_res =
-            BuildSlotMap(inner_proj->children[0]->bindings, "LogicalProjection");
+        auto proj_slots_res = BuildSlotMap(inner_proj->children[0]->bindings,
+                                           "LogicalProjection");
         if (!proj_slots_res.ok()) {
           return proj_slots_res.status();
         }
@@ -1698,8 +1698,8 @@ Result<LoweredPlan> LowerSortNode(const LogicalSort& sort,
   if (!expr_ord_res.ok()) {
     return expr_ord_res.status();
   }
-  if (expr_ord_res.value().has_value() && expr_ord_res.value()->node != nullptr &&
-      sort_plan.node != nullptr) {
+  if (expr_ord_res.value().has_value() &&
+      expr_ord_res.value()->node != nullptr && sort_plan.node != nullptr) {
     const double elided_cost = ComputeEffectiveOrderedCost(
         *expr_ord_res.value()->node, /*satisfies_order=*/true,
         enclosing_limit_rows, lctx);

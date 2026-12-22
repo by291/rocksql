@@ -904,9 +904,8 @@ void RowStoreScanSession::BuildLateMatPlan() {
   // mode (no Stage-2 deferral and no inline pre-arena filter), stage raw rows
   // into `RawRowArena` first so `FinishSingleStageChunk` issues one batched
   // `MultiGetBlobs` call per chunk instead of per-row `GetBlob` lookups.
-  batch_decode_single_stage_ =
-      !use_two_stage_ && !use_inline_pushed_filter_ &&
-      has_unskipped_toast_proj();
+  batch_decode_single_stage_ = !use_two_stage_ && !use_inline_pushed_filter_ &&
+                               has_unskipped_toast_proj();
 }
 
 Status RowStoreScanSession::EnsureSerialIterOpen() {

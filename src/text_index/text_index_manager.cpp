@@ -494,9 +494,9 @@ Status TextIndexManager::DoPrebuildSnapshotToDir(
   }
   ScopedSidecarReservation guard(memory_pool_, seg_bytes);
 
-  if (Status st = SaveSegmentAndManifest(dir, index_entry, /*gen=*/1u,
-                                         snapshot_ts, snapshot_ts,
-                                         built.value());
+  if (Status st =
+          SaveSegmentAndManifest(dir, index_entry, /*gen=*/1u, snapshot_ts,
+                                 snapshot_ts, built.value());
       !st.ok()) {
     cleanup_dir();
     return st;
@@ -546,10 +546,9 @@ Result<std::shared_ptr<TextIndex>> TextIndexManager::RecoverSingleIndex(
     // Reject checkpoints ahead of the recovered RocksDB timeline
     // (`sync_wal=false`), and require full MVCC history across
     // `(applied_ts, recovered_ts]`.
-    const bool history_ok =
-        (man.applied_ts <= recovered_ts) &&
-        ((man.applied_ts == recovered_ts) ||
-         (man.applied_ts + 1u >= history_low));
+    const bool history_ok = (man.applied_ts <= recovered_ts) &&
+                            ((man.applied_ts == recovered_ts) ||
+                             (man.applied_ts + 1u >= history_low));
 
     if (meta_ok && history_ok) {
       auto snap_res = bm25_format::LoadSegmentFromFile(
@@ -565,12 +564,11 @@ Result<std::shared_ptr<TextIndex>> TextIndexManager::RecoverSingleIndex(
             std::max(min_vis_snap_ts, man.min_visible_snapshot_ts);
         loaded_from_disk = true;
       } else {
-        RSQL_LOG(
-            OPS, WARN, "text_index_recover_corrupt_snapshot_rebuild",
-            KV("index_id", index_entry.index_id),
-            KV("artifact_id", artifact_id),
-            KV("err", snap_res.ok() ? "manifest/segment metadata mismatch"
-                                    : snap_res.status().message()));
+        RSQL_LOG(OPS, WARN, "text_index_recover_corrupt_snapshot_rebuild",
+                 KV("index_id", index_entry.index_id),
+                 KV("artifact_id", artifact_id),
+                 KV("err", snap_res.ok() ? "manifest/segment metadata mismatch"
+                                         : snap_res.status().message()));
       }
     }
   }
@@ -637,8 +635,8 @@ Result<std::shared_ptr<TextIndex>> TextIndexManager::RecoverSingleIndex(
       /*start_evicted=*/!reserved, artifact_io_gate_);
 
   if (reserved && loaded_from_disk && applied_ts < recovered_ts) {
-    Status st = ReplayDeltaTailIntoIndex(tidx, table, applied_ts + 1u,
-                                         recovered_ts);
+    Status st =
+        ReplayDeltaTailIntoIndex(tidx, table, applied_ts + 1u, recovered_ts);
     if (!st.ok()) {
       if (ToastCodec::IsMissingBlobError(st)) {
         RSQL_LOG(OPS, WARN, "text_index_recovery_tail_blob_gc_rebuild",
@@ -799,8 +797,8 @@ Result<std::shared_ptr<TextIndex>> TextIndexManager::ActivatePrebuiltInternal(
             "text activation tail history pruned; caller must fall back to "
             "post-commit rebuild");
       }
-      if (Status st = ReplayDeltaTailIntoIndex(
-              tidx, replay_tbl, backfill_read_ts + 1u, tail_end);
+      if (Status st = ReplayDeltaTailIntoIndex(tidx, replay_tbl,
+                                               backfill_read_ts + 1u, tail_end);
           !st.ok()) {
         slk.unlock();
         tidx->MarkDroppingAndClose();
@@ -1014,10 +1012,9 @@ Status TextIndexManager::DoReloadOne(const std::shared_ptr<TextIndex>& idx,
   if (man_res.ok()) {
     const TextIndexManifest& man = man_res.value();
     const bool meta_ok = ManifestMatchesEntry(man, *entry);
-    const bool history_ok =
-        (man.applied_ts <= recovered_ts) &&
-        ((man.applied_ts == recovered_ts) ||
-         (man.applied_ts + 1u >= history_low));
+    const bool history_ok = (man.applied_ts <= recovered_ts) &&
+                            ((man.applied_ts == recovered_ts) ||
+                             (man.applied_ts + 1u >= history_low));
     if (meta_ok && history_ok) {
       auto snap_res = bm25_format::LoadSegmentFromFile(
           bm25_format::SegmentFilePath(dir, man.active_gen));
@@ -1053,10 +1050,9 @@ Status TextIndexManager::DoReloadOne(const std::shared_ptr<TextIndex>& idx,
 
     auto built =
         BuildSegmentFromSnapshot(*table, *entry, recovered_ts, [&]() -> Status {
-          return reload_aborted()
-                     ? Status::Error(SqlState::QUERY_CANCELED,
-                                     "text index reload aborted")
-                     : Status::Ok();
+          return reload_aborted() ? Status::Error(SqlState::QUERY_CANCELED,
+                                                  "text index reload aborted")
+                                  : Status::Ok();
         });
     if (!built.ok()) {
       idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
@@ -1080,9 +1076,8 @@ Status TextIndexManager::DoReloadOne(const std::shared_ptr<TextIndex>& idx,
       }
 
       min_vis_ts = std::max(min_vis_ts, recovered_ts);
-      if (Status st = SaveSegmentAndManifest(dir, *entry, next_gen,
-                                             recovered_ts, min_vis_ts,
-                                             built.value());
+      if (Status st = SaveSegmentAndManifest(
+              dir, *entry, next_gen, recovered_ts, min_vis_ts, built.value());
           !st.ok()) {
         idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
                                   st.message());

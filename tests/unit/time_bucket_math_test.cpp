@@ -103,9 +103,9 @@ TEST(TimeBucketMathTest, ValidateIntervalAndOffsetRules) {
 TEST(TimeBucketMathTest, FixedStrideNegativePreOriginAndCeil) {
   using namespace time_bucket_math;
 
-  auto stride = ValidateBucketInterval(PgInterval{0, 0, 15LL * 60LL * kUsecsPerSec},
-                                       true)
-                    .value();
+  auto stride =
+      ValidateBucketInterval(PgInterval{0, 0, 15LL * 60LL * kUsecsPerSec}, true)
+          .value();
   BucketGridSpec grid{
       .stride = stride,
       .origin_usecs = DefaultBucketOrigin(stride),
@@ -146,9 +146,10 @@ TEST(TimeBucketMathTest, CalendarMonthsDay31OriginAndOffsetConsistency) {
       .offset_usecs = 0,
       .tz = nullptr,
   };
-  EXPECT_EQ(FormatTs(FloorBucket(ParseTs("2026-03-19 14:22:00"), default_grid)
-                         .value()),
-            "2026-03-01 00:00:00");
+  EXPECT_EQ(
+      FormatTs(
+          FloorBucket(ParseTs("2026-03-19 14:22:00"), default_grid).value()),
+      "2026-03-01 00:00:00");
 
   // Day-31 origin: Jan 31 -> Feb 28 -> Mar 31 (zero cumulative Feb-28 drift!).
   BucketGridSpec day31_grid{

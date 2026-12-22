@@ -96,13 +96,13 @@ struct EncStatRow {
 std::unordered_map<std::string, std::vector<EncStatRow>> QueryEncodingStats(
     Session* sess, const std::string& table_name) {
   std::unordered_map<std::string, std::vector<EncStatRow>> out;
-  QueryResult qr = MustExec(
-      sess,
-      "SELECT column_name, encoding, mini_block_count, row_count, "
-      "       encoded_bytes, compressed_bytes, compression_ratio "
-      "FROM pg_catalog.rocksql_pax_encoding_stats "
-      "WHERE table_name = '" +
-          table_name + "' ORDER BY column_name, encoding");
+  QueryResult qr =
+      MustExec(sess,
+               "SELECT column_name, encoding, mini_block_count, row_count, "
+               "       encoded_bytes, compressed_bytes, compression_ratio "
+               "FROM pg_catalog.rocksql_pax_encoding_stats "
+               "WHERE table_name = '" +
+                   table_name + "' ORDER BY column_name, encoding");
   for (const auto& r : qr.rows) {
     EncStatRow row;
     row.encoding = r[1].GetText();
@@ -183,8 +183,10 @@ TEST(TimeSeriesStage3BIntegrationTest,
       "SELECT "
       "  '2026-06-01 00:00:00+00'::timestamptz + (g * interval '1 second'), "
       "  (g % 8)::int, "
-      "  (2000000 + (((g::bigint * g::bigint * 131 + g::bigint * 7919) % 100003) % 4096))::double precision / 100000.0, "
-      "  1000.0 + (g::double precision) / 137.0 + ((g % 31)::double precision) / 1000003.0 "
+      "  (2000000 + (((g::bigint * g::bigint * 131 + g::bigint * 7919) % "
+      "100003) % 4096))::double precision / 100000.0, "
+      "  1000.0 + (g::double precision) / 137.0 + ((g % 31)::double precision) "
+      "/ 1000003.0 "
       "FROM generate_series(0, 16383) AS g";
 
   // --- Mode 1: `APPEND_ONLY USING pax` A/B (`off` vs `on`) ------------------
@@ -282,16 +284,14 @@ TEST(TimeSeriesStage3BIntegrationTest,
       "SELECT count(*), min(temp_c), max(temp_c), sum(temp_c), sum(signal_fft) "
       "FROM rep_metrics");
   auto rep_col_rows = MustExec(
-      sess,
-      "SELECT temp_c, signal_fft FROM rep_metrics ORDER BY ts LIMIT 256");
+      sess, "SELECT temp_c, signal_fft FROM rep_metrics ORDER BY ts LIMIT 256");
   MustExec(sess, "SET enable_columnar_scan = off");
   auto rep_row = MustExec(
       sess,
       "SELECT count(*), min(temp_c), max(temp_c), sum(temp_c), sum(signal_fft) "
       "FROM rep_metrics");
   auto rep_row_rows = MustExec(
-      sess,
-      "SELECT temp_c, signal_fft FROM rep_metrics ORDER BY ts LIMIT 256");
+      sess, "SELECT temp_c, signal_fft FROM rep_metrics ORDER BY ts LIMIT 256");
   MustExec(sess, "SET enable_columnar_scan = on");
   EXPECT_EQ(rep_col.rows[0][0].GetInt8(), rep_row.rows[0][0].GetInt8());
   EXPECT_EQ(std::bit_cast<uint64_t>(rep_col.rows[0][1].GetFloat8()),
@@ -376,36 +376,40 @@ TEST(TimeSeriesStage3BIntegrationTest,
 
   // Segment 1: written with `pax_enable_ts_codecs = off` (legacy encodings).
   MustExec(sess, "SET rocksql.pax_enable_ts_codecs = off");
-  MustExec(
-      sess,
-      "INSERT INTO mixed_ts "
-      "SELECT '2026-06-01 00:00:00+00'::timestamptz + (g * interval '1 second'), "
-      "       (1000 + ((g * 1013 + (g / 17) * 37) % 3500))::double precision / 100.0, "
-      "       1000.0 + (g::double precision) / 137.0 + ((g % 31)::double precision) / 1000003.0 "
-      "FROM generate_series(0, 4095) AS g");
+  MustExec(sess,
+           "INSERT INTO mixed_ts "
+           "SELECT '2026-06-01 00:00:00+00'::timestamptz + (g * interval '1 "
+           "second'), "
+           "       (1000 + ((g * 1013 + (g / 17) * 37) % 3500))::double "
+           "precision / 100.0, "
+           "       1000.0 + (g::double precision) / 137.0 + ((g % 31)::double "
+           "precision) / 1000003.0 "
+           "FROM generate_series(0, 4095) AS g");
 
   // Segment 2: written with `pax_enable_ts_codecs = on` (Stage 3B encodings),
   // including special IEEE-754 values (`-0.0`, `NaN`, `Infinity`, `-Infinity`,
   // `NULL`).
   MustExec(sess, "SET rocksql.pax_enable_ts_codecs = on");
-  MustExec(
-      sess,
-      "INSERT INTO mixed_ts "
-      "SELECT '2026-06-01 02:00:00+00'::timestamptz + (g * interval '1 second'), "
-      "       CASE g "
-      "         WHEN 0 THEN '-0.0'::double precision "
-      "         WHEN 1 THEN 'NaN'::double precision "
-      "         WHEN 2 THEN 'Infinity'::double precision "
-      "         WHEN 3 THEN '-Infinity'::double precision "
-      "         WHEN 4 THEN NULL "
-      "         ELSE (2000 + ((g * 1013 + (g / 17) * 37) % 3500))::double precision / 100.0 "
-      "       END, "
-      "       CASE g "
-      "         WHEN 0 THEN '-0.0'::double precision "
-      "         WHEN 1 THEN 'NaN'::double precision "
-      "         ELSE 1000.0 + (g::double precision) / 137.0 + ((g % 31)::double precision) / 1000003.0 "
-      "       END "
-      "FROM generate_series(0, 4095) AS g");
+  MustExec(sess,
+           "INSERT INTO mixed_ts "
+           "SELECT '2026-06-01 02:00:00+00'::timestamptz + (g * interval '1 "
+           "second'), "
+           "       CASE g "
+           "         WHEN 0 THEN '-0.0'::double precision "
+           "         WHEN 1 THEN 'NaN'::double precision "
+           "         WHEN 2 THEN 'Infinity'::double precision "
+           "         WHEN 3 THEN '-Infinity'::double precision "
+           "         WHEN 4 THEN NULL "
+           "         ELSE (2000 + ((g * 1013 + (g / 17) * 37) % 3500))::double "
+           "precision / 100.0 "
+           "       END, "
+           "       CASE g "
+           "         WHEN 0 THEN '-0.0'::double precision "
+           "         WHEN 1 THEN 'NaN'::double precision "
+           "         ELSE 1000.0 + (g::double precision) / 137.0 + ((g % "
+           "31)::double precision) / 1000003.0 "
+           "       END "
+           "FROM generate_series(0, 4095) AS g");
 
   // Verify BOTH legacy (`DELTA_BITPACK`) and Stage 3B (`DELTA_OF_DELTA`, `ALP`,
   // `CHIMP128`) coexist cleanly on `mixed_ts`.
@@ -414,8 +418,10 @@ TEST(TimeSeriesStage3BIntegrationTest,
   bool saw_delta = false;
   bool saw_dod = false;
   for (const auto& r : mixed_stats["ts"]) {
-    if (r.encoding == "DELTA_BITPACK") saw_delta = true;
-    if (r.encoding == "DELTA_OF_DELTA") saw_dod = true;
+    if (r.encoding == "DELTA_BITPACK")
+      saw_delta = true;
+    if (r.encoding == "DELTA_OF_DELTA")
+      saw_dod = true;
   }
   EXPECT_TRUE(saw_delta);
   EXPECT_TRUE(saw_dod);
@@ -425,12 +431,11 @@ TEST(TimeSeriesStage3BIntegrationTest,
     auto cnt = MustExec(s, "SELECT count(*) FROM mixed_ts");
     EXPECT_EQ(cnt.rows[0][0].GetInt8(), 8192);
 
-    auto sp = MustExec(
-        s,
-        "SELECT v_dec, v_sig FROM mixed_ts "
-        "WHERE ts >= '2026-06-01 02:00:00+00' "
-        "  AND ts <= '2026-06-01 02:00:04+00' "
-        "ORDER BY ts");
+    auto sp = MustExec(s,
+                       "SELECT v_dec, v_sig FROM mixed_ts "
+                       "WHERE ts >= '2026-06-01 02:00:00+00' "
+                       "  AND ts <= '2026-06-01 02:00:04+00' "
+                       "ORDER BY ts");
     ASSERT_EQ(sp.rows.size(), 5u);
     EXPECT_TRUE(std::signbit(sp.rows[0][0].GetFloat8()));
     EXPECT_EQ(sp.rows[0][0].GetFloat8(), 0.0);
@@ -450,8 +455,7 @@ TEST(TimeSeriesStage3BIntegrationTest,
   env.Open(/*enable_ts_codecs=*/true);
   check_specials(env.session.get());
 
-  auto post_restart_stats =
-      QueryEncodingStats(env.session.get(), "mixed_ts");
+  auto post_restart_stats = QueryEncodingStats(env.session.get(), "mixed_ts");
   EXPECT_EQ(post_restart_stats["ts"].size(), 2u);
 }
 

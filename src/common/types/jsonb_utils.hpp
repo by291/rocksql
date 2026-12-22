@@ -393,9 +393,9 @@ struct JsonbSubscriptPatch {
 // affected container is rebuilt at most once.
 // Returns `std::nullopt` iff `target_bin` is SQL `NULL` and every patch is a
 // no-op (`has_null_step == true`), preserving the column's SQL `NULL`.
-[[nodiscard]] Result<std::optional<std::string>> BinaryJsonbSubscriptAssignBatch(
-    std::optional<std::string_view> target_bin,
-    std::span<const JsonbSubscriptPatch> patches);
+[[nodiscard]] Result<std::optional<std::string>>
+BinaryJsonbSubscriptAssignBatch(std::optional<std::string_view> target_bin,
+                                std::span<const JsonbSubscriptPatch> patches);
 
 // Converts any RockSQL `Value` directly into a canonical Binary JSONB buffer
 // (rejects embedded NUL bytes with `22P05`; SQL `NULL` encodes as `[0x01]`).

@@ -247,8 +247,7 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   }
   if (effective_ctx.services.spatial_index_manager == nullptr &&
       db_ != nullptr) {
-    effective_ctx.services.spatial_index_manager =
-        db_->spatial_index_manager();
+    effective_ctx.services.spatial_index_manager = db_->spatial_index_manager();
   }
   if (effective_ctx.services.activity == nullptr) {
     effective_ctx.services.activity = activity_.get();
@@ -338,10 +337,9 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (!effective_ctx.callbacks.ensure_auto_partition && db_ != nullptr &&
       db_->partition_lifecycle_manager() != nullptr) {
     PartitionLifecycleManager* plm = db_->partition_lifecycle_manager();
-    const uint32_t session_pid =
-        (effective_ctx.services.activity != nullptr)
-            ? effective_ctx.services.activity->pid()
-            : 0u;
+    const uint32_t session_pid = (effective_ctx.services.activity != nullptr)
+                                     ? effective_ctx.services.activity->pid()
+                                     : 0u;
     const uint64_t lock_timeout_ms = effective_ctx.config.lock_timeout_ms;
     SessionActivity* activity = effective_ctx.services.activity;
     effective_ctx.callbacks.ensure_auto_partition =
@@ -1006,10 +1004,9 @@ Result<std::vector<QueryResult>> Session::ExecuteSqlBatch(
       return err;
     }
 
-    auto stmt_res =
-        ExecuteStatement(*stmt, /*param_type_hints=*/nullptr,
-                         /*exec_ctx=*/nullptr, /*plan_cache=*/nullptr,
-                         materialize_rows);
+    auto stmt_res = ExecuteStatement(*stmt, /*param_type_hints=*/nullptr,
+                                     /*exec_ctx=*/nullptr,
+                                     /*plan_cache=*/nullptr, materialize_rows);
     if (!stmt_res.ok()) {
       LogQueryError("simple", sql, last_txn_id_, stmt_res.status(),
                     elapsed_ms());
@@ -1279,8 +1276,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
       }
       if (rel_res.value().kind != ResolvedRelationKind::MATVIEW) {
         return Status::Errorf(SqlState::WRONG_OBJECT_TYPE,
-                              "\"{}\" is not a materialized view",
-                              rmv.mv_name);
+                              "\"{}\" is not a materialized view", rmv.mv_name);
       }
       resolved_schema = rel_res.value().schema_name;
     }
@@ -1327,11 +1323,11 @@ Result<QueryResult> Session::ExecuteInIdleState(
     Result<GcStats> gc_res = GcStats{};
     if (!vac_stmt.target_table.empty()) {
       const SessionGucs& eff = config_.effective();
-      const uint32_t session_pid = (activity_ != nullptr) ? activity_->pid() : 0;
-      gc_res = db_->RunVacuumTable(vac_stmt.target_schema,
-                                   vac_stmt.target_table, eff.search_path,
-                                   activity_.get(), eff.lock_timeout_ms,
-                                   session_pid);
+      const uint32_t session_pid =
+          (activity_ != nullptr) ? activity_->pid() : 0;
+      gc_res = db_->RunVacuumTable(
+          vac_stmt.target_schema, vac_stmt.target_table, eff.search_path,
+          activity_.get(), eff.lock_timeout_ms, session_pid);
     } else {
       gc_res = db_->RunVacuum();
     }

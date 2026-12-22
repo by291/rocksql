@@ -262,8 +262,8 @@ bool TryParseExactDecimal(const BinaryNumberView& nv, ExactDec* out) noexcept {
   if (num_text.empty()) {
     return false;
   }
-  auto res =
-      scalar_cast::ParseNumericRaw(LogicalType::Numeric(38, kWorkScale), num_text);
+  auto res = scalar_cast::ParseNumericRaw(LogicalType::Numeric(38, kWorkScale),
+                                          num_text);
   if (!res.ok()) {
     return false;
   }
@@ -489,15 +489,15 @@ class JsonPathEvaluator {
 
       case JsonPathOp::VARIABLE: {
         if (opts_.vars_jsonb.empty()) {
-          return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                               "could not find jsonpath variable \"" +
-                                   n.string_val + "\"");
+          return Status::Error(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "could not find jsonpath variable \"" + n.string_val + "\"");
         }
         auto val = jsonb::BinaryGetField(opts_.vars_jsonb, n.string_val);
         if (!val.has_value()) {
-          return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                               "could not find jsonpath variable \"" +
-                                   n.string_val + "\"");
+          return Status::Error(
+              SqlState::INVALID_PARAMETER_VALUE,
+              "could not find jsonpath variable \"" + n.string_val + "\"");
         }
         return Emit(EvalItem::FromSlice(*val), out);
       }
@@ -507,8 +507,9 @@ class JsonPathEvaluator {
           return Status::Error(SqlState::INTERNAL_ERROR,
                                "jsonpath LAST evaluated outside subscript");
         }
-        return Emit(EvalItem::FromOwned(MakeBinaryInt64(last_index_stack_.back())),
-                    out);
+        return Emit(
+            EvalItem::FromOwned(MakeBinaryInt64(last_index_stack_.back())),
+            out);
 
       case JsonPathOp::LIT_NULL:
         return Emit(EvalItem::FromOwned(MakeBinaryNull()), out);
@@ -755,9 +756,8 @@ class JsonPathEvaluator {
       if (!arr.TryElem(i, &elem)) {
         continue;
       }
-      if (recursive &&
-          static_cast<BinaryTag>(static_cast<uint8_t>(elem[0])) ==
-              BinaryTag::kArray) {
+      if (recursive && static_cast<BinaryTag>(static_cast<uint8_t>(elem[0])) ==
+                           BinaryTag::kArray) {
         if (Status st = CheckCancelledAndDepth(); !st.ok()) {
           return st;
         }
@@ -766,8 +766,8 @@ class JsonPathEvaluator {
           uint32_t& d;
           ~DGuard() { --d; }
         } dg{eval_depth_};
-        if (Status st =
-                UnwrapArrayView(elem, is_slice_backing, /*recursive=*/true, out);
+        if (Status st = UnwrapArrayView(elem, is_slice_backing,
+                                        /*recursive=*/true, out);
             !st.ok()) {
           return st;
         }
@@ -838,9 +838,9 @@ class JsonPathEvaluator {
           if (opts_.silent) {
             continue;
           }
-          return Status::Error(SqlState::SQL_JSON_MEMBER_NOT_FOUND,
-                               "JSON object does not contain key \"" +
-                                   n.string_val + "\"");
+          return Status::Error(
+              SqlState::SQL_JSON_MEMBER_NOT_FOUND,
+              "JSON object does not contain key \"" + n.string_val + "\"");
         }
         continue;
       }
@@ -971,15 +971,18 @@ class JsonPathEvaluator {
       const Int128 whole = dec.raw / Pow10I128(kWorkScale);
       if (whole < std::numeric_limits<int32_t>::min() ||
           whole > std::numeric_limits<int32_t>::max()) {
-        return Status::Error(SqlState::INVALID_SQL_JSON_SUBSCRIPT,
-                             "jsonpath array subscript is out of integer range");
+        return Status::Error(
+            SqlState::INVALID_SQL_JSON_SUBSCRIPT,
+            "jsonpath array subscript is out of integer range");
       }
       return static_cast<int64_t>(whole);
     }
     auto d_res = scalar_cast::ParseFloat8Raw(nv.raw);
     if (!d_res.ok() || !std::isfinite(d_res.value()) ||
-        d_res.value() < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
-        d_res.value() > static_cast<double>(std::numeric_limits<int32_t>::max())) {
+        d_res.value() <
+            static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        d_res.value() >
+            static_cast<double>(std::numeric_limits<int32_t>::max())) {
       return Status::Error(SqlState::INVALID_SQL_JSON_SUBSCRIPT,
                            "jsonpath array subscript is out of integer range");
     }
@@ -1043,8 +1046,9 @@ class JsonPathEvaluator {
           hi = to_res.value();
           if (lo > hi) {
             if (impl_.is_strict && !opts_.silent) {
-              return Status::Error(SqlState::INVALID_SQL_JSON_SUBSCRIPT,
-                                   "jsonpath array subscript range is inverted");
+              return Status::Error(
+                  SqlState::INVALID_SQL_JSON_SUBSCRIPT,
+                  "jsonpath array subscript range is inverted");
             }
             continue;
           }
@@ -1170,8 +1174,7 @@ class JsonPathEvaluator {
       return Status::Ok();
     }
     for (const EvalItem& it : inputs) {
-      if (Status st =
-              TraverseAnyRec(it, 0, min_lvl, max_lvl, out, stop_early);
+      if (Status st = TraverseAnyRec(it, 0, min_lvl, max_lvl, out, stop_early);
           !st.ok()) {
         return st;
       }
@@ -1355,7 +1358,8 @@ class JsonPathEvaluator {
         !ReadBinaryNumberView(b.BinaryView(), &nb)) {
       return JsonPathBool::UNKNOWN;
     }
-    return ApplyOrderResult(op, jsonb::detail::CompareBinaryNumberViews(na, nb));
+    return ApplyOrderResult(op,
+                            jsonb::detail::CompareBinaryNumberViews(na, nb));
   }
 
   static JsonPathBool ApplyOrderResult(JsonPathOp op, int cmp) noexcept {
@@ -1445,13 +1449,15 @@ class JsonPathEvaluator {
     std::vector<EvalItem> rhs_raw;
     Status st_l = EvalNode(n.left, &lhs_raw);
     if (!st_l.ok()) {
-      return IsHardRuntimeError(st_l) ? Result<JsonPathBool>(st_l)
-                                      : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
+      return IsHardRuntimeError(st_l)
+                 ? Result<JsonPathBool>(st_l)
+                 : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
     }
     Status st_r = EvalNode(n.right, &rhs_raw);
     if (!st_r.ok()) {
-      return IsHardRuntimeError(st_r) ? Result<JsonPathBool>(st_r)
-                                      : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
+      return IsHardRuntimeError(st_r)
+                 ? Result<JsonPathBool>(st_r)
+                 : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
     }
 
     std::vector<EvalItem> lhs;
@@ -1485,8 +1491,9 @@ class JsonPathEvaluator {
     std::vector<EvalItem> lhs_raw;
     Status st_l = EvalNode(n.left, &lhs_raw);
     if (!st_l.ok()) {
-      return IsHardRuntimeError(st_l) ? Result<JsonPathBool>(st_l)
-                                      : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
+      return IsHardRuntimeError(st_l)
+                 ? Result<JsonPathBool>(st_l)
+                 : Result<JsonPathBool>(JsonPathBool::UNKNOWN);
     }
 
     std::vector<EvalItem> lhs;
@@ -1610,8 +1617,8 @@ class JsonPathEvaluator {
                            "arithmetic operand is not a numeric jsonpath item");
     }
 
-    auto res = EvalBinaryNumericOp(n.op, lhs[0].BinaryView(),
-                                   rhs[0].BinaryView());
+    auto res =
+        EvalBinaryNumericOp(n.op, lhs[0].BinaryView(), rhs[0].BinaryView());
     if (!res.ok()) {
       if (opts_.silent && !IsHardRuntimeError(res.status())) {
         return Status::Ok();
@@ -1668,8 +1675,8 @@ class JsonPathEvaluator {
           } else {
             type_name = jsonb::BinaryTypeOf(it.BinaryView());
           }
-          if (Status st = Emit(EvalItem::FromOwned(MakeBinaryString(type_name)),
-                               out);
+          if (Status st =
+                  Emit(EvalItem::FromOwned(MakeBinaryString(type_name)), out);
               !st.ok()) {
             return st;
           }
@@ -1892,11 +1899,10 @@ class JsonPathEvaluator {
 
         case JsonPathOp::METHOD_STRING: {
           if (it.IsDatetime()) {
-            if (Status st = Emit(
-                    EvalItem::FromOwned(MakeBinaryString(
-                        datetime_fmt::FormatJsonPathDatetimeIso(
-                            it.dt, opts_.use_tz, opts_.tz))),
-                    out);
+            if (Status st = Emit(EvalItem::FromOwned(MakeBinaryString(
+                                     datetime_fmt::FormatJsonPathDatetimeIso(
+                                         it.dt, opts_.use_tz, opts_.tz))),
+                                 out);
                 !st.ok()) {
               return st;
             }
@@ -1908,14 +1914,14 @@ class JsonPathEvaluator {
               return st;
             }
           } else if (tag == BinaryTag::kBoolTrue) {
-            if (Status st = Emit(EvalItem::FromOwned(MakeBinaryString("true")),
-                                 out);
+            if (Status st =
+                    Emit(EvalItem::FromOwned(MakeBinaryString("true")), out);
                 !st.ok()) {
               return st;
             }
           } else if (tag == BinaryTag::kBoolFalse) {
-            if (Status st = Emit(EvalItem::FromOwned(MakeBinaryString("false")),
-                                 out);
+            if (Status st =
+                    Emit(EvalItem::FromOwned(MakeBinaryString("false")), out);
                 !st.ok()) {
               return st;
             }
@@ -1941,9 +1947,8 @@ class JsonPathEvaluator {
 
         case JsonPathOp::METHOD_BOOLEAN: {
           bool bv = false;
-          if (!it.IsDatetime() &&
-              (it.Tag() == BinaryTag::kBoolTrue ||
-               it.Tag() == BinaryTag::kBoolFalse)) {
+          if (!it.IsDatetime() && (it.Tag() == BinaryTag::kBoolTrue ||
+                                   it.Tag() == BinaryTag::kBoolFalse)) {
             bv = (it.Tag() == BinaryTag::kBoolTrue);
           } else if (!it.IsDatetime() && it.Tag() == BinaryTag::kNumber) {
             BinaryNumberView nv;
@@ -1988,19 +1993,17 @@ class JsonPathEvaluator {
             (void)ReadBinaryNumberView(it.BinaryView(), &nv);
             ExactDec dec;
             if (TryParseExactDecimal(nv, &dec)) {
-              auto ir = is_i4
-                            ? Result<int64_t>(scalar_cast::NumericToInt4(
-                                                  dec.raw, kWorkScale)
-                                                  .ok()
-                                                  ? Result<int64_t>(
-                                                        scalar_cast::NumericToInt4(
-                                                            dec.raw, kWorkScale)
-                                                            .value())
-                                                  : Result<int64_t>(
-                                                        Status::Error(
-                                                            SqlState::NUMERIC_OUT_OF_RANGE,
-                                                            "integer out of range")))
-                            : scalar_cast::NumericToInt8(dec.raw, kWorkScale);
+              auto ir =
+                  is_i4
+                      ? Result<int64_t>(
+                            scalar_cast::NumericToInt4(dec.raw, kWorkScale).ok()
+                                ? Result<int64_t>(scalar_cast::NumericToInt4(
+                                                      dec.raw, kWorkScale)
+                                                      .value())
+                                : Result<int64_t>(Status::Error(
+                                      SqlState::NUMERIC_OUT_OF_RANGE,
+                                      "integer out of range")))
+                      : scalar_cast::NumericToInt8(dec.raw, kWorkScale);
               if (!ir.ok()) {
                 if (opts_.silent) {
                   continue;
@@ -2076,8 +2079,9 @@ class JsonPathEvaluator {
 
           if (n.op == JsonPathOp::METHOD_DECIMAL && n.has_dec_prec) {
             const uint8_t prec = static_cast<uint8_t>(n.dec_prec);
-            const uint8_t scale =
-                n.has_dec_scale ? static_cast<uint8_t>(n.dec_scale) : uint8_t{0};
+            const uint8_t scale = n.has_dec_scale
+                                      ? static_cast<uint8_t>(n.dec_scale)
+                                      : uint8_t{0};
             auto raw_res = scalar_cast::ParseNumericRaw(
                 LogicalType::Numeric(prec, scale), num_txt);
             if (!raw_res.ok()) {
@@ -2167,8 +2171,7 @@ JsonPathQueryResult EvalJsonPathQueryCore(std::string_view target_jsonb,
   }
 
   std::vector<EvalItem> items;
-  Status st =
-      ev.EvalNode(path.impl().root_idx, &items, opts.stop_after_first);
+  Status st = ev.EvalNode(path.impl().root_idx, &items, opts.stop_after_first);
   if (!st.ok()) {
     out.outcome = JsonPathOutcome::ERROR;
     out.error_status = std::move(st);
@@ -2201,8 +2204,7 @@ Result<bool> EvalJsonPathExists(std::string_view target_jsonb,
   std::vector<EvalItem> items;
   Status st = ev.EvalNode(path.impl().root_idx, &items, /*stop_early=*/true);
   if (!st.ok()) {
-    if (opts.silent &&
-        st.sql_state() != SqlState::QUERY_CANCELED &&
+    if (opts.silent && st.sql_state() != SqlState::QUERY_CANCELED &&
         st.sql_state() != SqlState::ADMIN_SHUTDOWN &&
         st.sql_state() != SqlState::PROGRAM_LIMIT_EXCEEDED &&
         st.sql_state() != SqlState::INVALID_PARAMETER_VALUE) {
@@ -2213,9 +2215,9 @@ Result<bool> EvalJsonPathExists(std::string_view target_jsonb,
   return !items.empty();
 }
 
-Result<std::optional<bool>> EvalJsonPathMatch(
-    std::string_view target_jsonb, const CompiledJsonPath& path,
-    const JsonPathEvalOptions& opts) {
+Result<std::optional<bool>> EvalJsonPathMatch(std::string_view target_jsonb,
+                                              const CompiledJsonPath& path,
+                                              const JsonPathEvalOptions& opts) {
   JsonPathEvaluator ev(target_jsonb, path.impl(), opts);
   if (Status st = ev.ValidateVars(); !st.ok()) {
     return st;
@@ -2241,8 +2243,7 @@ Result<std::optional<bool>> EvalJsonPathMatch(
   // otherwise, or SQL NULL when `silent == true`).
   std::vector<EvalItem> items;
   if (Status st = ev.EvalNode(path.impl().root_idx, &items); !st.ok()) {
-    if (opts.silent &&
-        st.sql_state() != SqlState::QUERY_CANCELED &&
+    if (opts.silent && st.sql_state() != SqlState::QUERY_CANCELED &&
         st.sql_state() != SqlState::ADMIN_SHUTDOWN &&
         st.sql_state() != SqlState::PROGRAM_LIMIT_EXCEEDED &&
         st.sql_state() != SqlState::INVALID_PARAMETER_VALUE) {

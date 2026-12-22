@@ -849,9 +849,9 @@ Status EvalJsonbSetRow(const LogicalType& /*return_type*/,
   const bool create_if_missing =
       (arg_vecs.size() >= 4) ? arg_vecs[3].GetBool(in_idx) : true;
 
-  auto res = jsonb::BinaryJsonbSet(arg_vecs[0].GetJsonb(in_idx), path,
-                                   arg_vecs[2].GetJsonb(in_idx),
-                                   create_if_missing);
+  auto res =
+      jsonb::BinaryJsonbSet(arg_vecs[0].GetJsonb(in_idx), path,
+                            arg_vecs[2].GetJsonb(in_idx), create_if_missing);
   if (!res.ok()) {
     return res.status();
   }
@@ -941,9 +941,9 @@ Status EvalJsonbInsertRow(const LogicalType& /*return_type*/,
   const bool insert_after =
       (arg_vecs.size() >= 4) ? arg_vecs[3].GetBool(in_idx) : false;
 
-  auto res = jsonb::BinaryJsonbInsert(arg_vecs[0].GetJsonb(in_idx), path,
-                                      arg_vecs[2].GetJsonb(in_idx),
-                                      insert_after);
+  auto res =
+      jsonb::BinaryJsonbInsert(arg_vecs[0].GetJsonb(in_idx), path,
+                               arg_vecs[2].GetJsonb(in_idx), insert_after);
   if (!res.ok()) {
     return res.status();
   }
@@ -1126,7 +1126,8 @@ Status EvalJsonbSubscriptRow(const LogicalType& /*return_type*/,
     } else if (idx_tid == TypeId::TEXT) {
       const std::string_view sv = arg_vecs[1].GetText(in_idx);
       int64_t parsed = 0;
-      auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
+      auto [ptr, ec] =
+          std::from_chars(sv.data(), sv.data() + sv.size(), parsed);
       if (ec == std::errc{} && ptr == sv.data() + sv.size() && !sv.empty()) {
         found = jsonb::BinaryGetIndex(doc, parsed);
       }
@@ -1307,9 +1308,8 @@ Status EvalJsonbObjectRow(const LogicalType& /*return_type*/,
     }
 
     if (elems.size() % 2u != 0u) {
-      return Status::Error(
-          SqlState::ARRAY_SUBSCRIPT_ERROR,
-          "array must have even number of elements");
+      return Status::Error(SqlState::ARRAY_SUBSCRIPT_ERROR,
+                           "array must have even number of elements");
     }
 
     entries.reserve(elems.size() / 2u);

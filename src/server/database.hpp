@@ -175,9 +175,8 @@ class Database final : public EngineTelemetryProvider {
   // Executes one synchronous `APPEND_ONLY` staging-flush & compaction pass,
   // serialized with the background `append_only_maint_thread_` via
   // `resource_scheduler_`.
-  [[nodiscard]] Result<AppendOnlyMaintenanceStats>
-  RunAppendOnlyMaintenanceNow(bool force_flush = false,
-                              bool force_compact = false);
+  [[nodiscard]] Result<AppendOnlyMaintenanceStats> RunAppendOnlyMaintenanceNow(
+      bool force_flush = false, bool force_compact = false);
 
   // Executes one synchronous Continuous Aggregate background refresh sweep
   // serialized with `cagg_refresh_thread_` via `resource_scheduler_`.

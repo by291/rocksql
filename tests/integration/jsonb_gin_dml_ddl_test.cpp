@@ -188,12 +188,11 @@ TEST_F(JsonbGinDmlDdlTest, CreateIndexValidationBackfillRollbackAndIndexDef) {
   EXPECT_EQ(ExecErr(*s, "CREATE INDEX bad_desc ON docs USING gin (doc DESC)")
                 .sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(
-      ExecErr(*s,
-              "CREATE INDEX bad_with ON docs USING gin (doc) "
-              "WITH (fastupdate = off)")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecErr(*s,
+                    "CREATE INDEX bad_with ON docs USING gin (doc) "
+                    "WITH (fastupdate = off)")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 
   // Create default jsonb_ops, jsonb_path_ops, expression GIN, and partial GIN.
   ExecOk(*s, "CREATE INDEX idx_doc_ops ON docs USING gin (doc)");
@@ -206,18 +205,18 @@ TEST_F(JsonbGinDmlDdlTest, CreateIndexValidationBackfillRollbackAndIndexDef) {
 
   // Verify `pg_get_indexdef` output omits default `jsonb_ops` and emits
   // `jsonb_path_ops`.
-  auto def_ops = ExecOk(
-      *s,
-      "SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = "
-      "'idx_doc_ops'");
+  auto def_ops =
+      ExecOk(*s,
+             "SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = "
+             "'idx_doc_ops'");
   ASSERT_EQ(def_ops.rows.size(), 1u);
   EXPECT_NE(def_ops.rows[0][0].GetText().find("USING gin (doc)"),
             std::string::npos);
 
-  auto def_path = ExecOk(
-      *s,
-      "SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = "
-      "'idx_doc_path'");
+  auto def_path =
+      ExecOk(*s,
+             "SELECT pg_get_indexdef(oid) FROM pg_class WHERE relname = "
+             "'idx_doc_path'");
   ASSERT_EQ(def_path.rows.size(), 1u);
   EXPECT_NE(
       def_path.rows[0][0].GetText().find("USING gin (doc jsonb_path_ops)"),
@@ -262,9 +261,10 @@ TEST_F(JsonbGinDmlDdlTest, InsertUpsertDeleteCopyAndTwoPhasePkSwapSpill) {
   EXPECT_EQ(ScanTermKeys("docs", "idx_doc_gin", k_shared).size(), 2u);
   EXPECT_EQ(ScanTermKeys("docs", "idx_doc_gin", k_only1).size(), 1u);
 
-  ExecOk(*s,
-         "INSERT INTO docs VALUES (1, 10, '{\"shared\": \"keep\", \"added\": 9}') "
-         "ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc");
+  ExecOk(
+      *s,
+      "INSERT INTO docs VALUES (1, 10, '{\"shared\": \"keep\", \"added\": 9}') "
+      "ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc");
   EXPECT_EQ(ScanTermKeys("docs", "idx_doc_gin", k_shared).size(), 2u);
   EXPECT_EQ(ScanTermKeys("docs", "idx_doc_gin", k_only1).size(), 0u);
   EXPECT_EQ(ScanTermKeys("docs", "idx_doc_gin", k_added).size(), 1u);
@@ -305,12 +305,13 @@ TEST_F(JsonbGinDmlDdlTest, InsertUpsertDeleteCopyAndTwoPhasePkSwapSpill) {
 TEST_F(JsonbGinDmlDdlTest, FkCascadesAlterTableAndTruncateCleanup) {
   auto s = db_->CreateSession();
   ExecOk(*s, "CREATE TABLE parents (pid INT PRIMARY KEY)");
-  ExecOk(*s,
-         "CREATE TABLE children ("
-         "  cid INT PRIMARY KEY,"
-         "  pid INT REFERENCES parents(pid) ON DELETE CASCADE ON UPDATE CASCADE,"
-         "  doc JSONB"
-         ")");
+  ExecOk(
+      *s,
+      "CREATE TABLE children ("
+      "  cid INT PRIMARY KEY,"
+      "  pid INT REFERENCES parents(pid) ON DELETE CASCADE ON UPDATE CASCADE,"
+      "  doc JSONB"
+      ")");
   ExecOk(*s, "CREATE INDEX idx_child_gin ON children USING gin (doc)");
   ExecOk(*s,
          "CREATE INDEX idx_child_partial ON children USING gin (doc) "
@@ -336,9 +337,9 @@ TEST_F(JsonbGinDmlDdlTest, FkCascadesAlterTableAndTruncateCleanup) {
   EXPECT_EQ(ScanTermKeys("children", "idx_child_partial", k_key).size(), 1u);
 
   // ALTER COLUMN TYPE to incompatible type is rejected cleanly (`42704`).
-  EXPECT_EQ(
-      ExecErr(*s, "ALTER TABLE children ALTER COLUMN doc TYPE TEXT").sql_state(),
-      SqlState::UNDEFINED_OBJECT);
+  EXPECT_EQ(ExecErr(*s, "ALTER TABLE children ALTER COLUMN doc TYPE TEXT")
+                .sql_state(),
+            SqlState::UNDEFINED_OBJECT);
 
   // ALTER TABLE ADD COLUMN / RENAME COLUMN / TRUNCATE maintain & reclaim GIN.
   ExecOk(*s, "ALTER TABLE children ADD COLUMN note TEXT DEFAULT 'hi'");

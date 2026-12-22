@@ -84,12 +84,15 @@ constexpr int kToastDocCount = 2000;
 constexpr size_t kToastBodyPadBytes = 24000;
 
 constexpr std::array<std::string_view, 8> kRegions = {
-    "us-east", "us-west", "eu-west", "eu-central",
+    "us-east", "us-west",  "eu-west", "eu-central",
     "ap-east", "ap-south", "sa-east", "me-central",
 };
 
 constexpr std::array<std::string_view, 4> kTiers = {
-    "free", "standard", "pro", "vip",
+    "free",
+    "standard",
+    "pro",
+    "vip",
 };
 
 constexpr std::array<std::string_view, 6> kCities = {
@@ -144,10 +147,12 @@ std::string MakeRealisticLargePayload(size_t target_len, uint64_t seed) {
 
 // Builds a ~1 KB realistic e-commerce JSON order document.
 std::string MakeOrderJsonText(int id) {
-  const std::string_view region = kRegions[static_cast<size_t>(id) % kRegions.size()];
+  const std::string_view region =
+      kRegions[static_cast<size_t>(id) % kRegions.size()];
   const std::string_view tier =
       ((id % 20) == 0) ? "vip" : kTiers[static_cast<size_t>(id) % 3u];
-  const std::string_view city = kCities[static_cast<size_t>(id) % kCities.size()];
+  const std::string_view city =
+      kCities[static_cast<size_t>(id) % kCities.size()];
   const int sku_bucket = id % 100;
   const bool has_vip_code = (id % 100) == 0;
   const int p1 = 20 + (id % 90);
@@ -265,12 +270,15 @@ struct DocumentBenchEnv {
     auto sess = db->CreateSession();
 
     // --- Dataset A: 10,000 JSONB order docs for GIN / JSONPath / SQL/JSON ---
+    MustExec(
+        sess.get(),
+        "CREATE TABLE orders_gin_ops (id INT PRIMARY KEY, doc JSONB NOT NULL)");
     MustExec(sess.get(),
-             "CREATE TABLE orders_gin_ops (id INT PRIMARY KEY, doc JSONB NOT NULL)");
-    MustExec(sess.get(),
-             "CREATE TABLE orders_gin_path (id INT PRIMARY KEY, doc JSONB NOT NULL)");
-    MustExec(sess.get(),
-             "CREATE TABLE orders_no_gin (id INT PRIMARY KEY, doc JSONB NOT NULL)");
+             "CREATE TABLE orders_gin_path (id INT PRIMARY KEY, doc JSONB NOT "
+             "NULL)");
+    MustExec(
+        sess.get(),
+        "CREATE TABLE orders_no_gin (id INT PRIMARY KEY, doc JSONB NOT NULL)");
 
     constexpr int kBatch = 250;
     for (int base = 1; base <= kGinDocCount; base += kBatch) {
@@ -281,15 +289,17 @@ struct DocumentBenchEnv {
         if (id > base) {
           values_sql += ',';
         }
-        values_sql += fmt::format("({},'{}'::jsonb)", id, MakeOrderJsonText(id));
+        values_sql +=
+            fmt::format("({},'{}'::jsonb)", id, MakeOrderJsonText(id));
       }
       MustExec(sess.get(), "INSERT INTO orders_gin_ops VALUES " + values_sql);
       MustExec(sess.get(), "INSERT INTO orders_gin_path VALUES " + values_sql);
       MustExec(sess.get(), "INSERT INTO orders_no_gin VALUES " + values_sql);
     }
 
-    MustExec(sess.get(),
-             "CREATE INDEX idx_orders_gin_ops ON orders_gin_ops USING gin (doc)");
+    MustExec(
+        sess.get(),
+        "CREATE INDEX idx_orders_gin_ops ON orders_gin_ops USING gin (doc)");
     MustExec(sess.get(),
              "CREATE INDEX idx_orders_gin_path ON orders_gin_path "
              "USING gin (doc jsonb_path_ops)");
@@ -686,11 +696,11 @@ BENCHMARK(BM_SqlJsonTableLateralExpand);
 void BM_ToastCodecRoundTrip_LZ4_24KB(benchmark::State& state) {
   const std::string& raw = Env().toast_raw_24kb;
   for (auto _ : state) {
-    auto comp = ToastCodec::CompressBounded(raw, ToastCompression::LZ4,
-                                            raw.size());
-    auto restored = ToastCodec::DecompressPayload(
-        *comp.value(), ToastCompression::LZ4,
-        static_cast<uint32_t>(raw.size()));
+    auto comp =
+        ToastCodec::CompressBounded(raw, ToastCompression::LZ4, raw.size());
+    auto restored =
+        ToastCodec::DecompressPayload(*comp.value(), ToastCompression::LZ4,
+                                      static_cast<uint32_t>(raw.size()));
     benchmark::DoNotOptimize(restored);
   }
   state.SetBytesProcessed(state.iterations() *
@@ -701,11 +711,11 @@ BENCHMARK(BM_ToastCodecRoundTrip_LZ4_24KB);
 void BM_ToastCodecRoundTrip_ZSTD_24KB(benchmark::State& state) {
   const std::string& raw = Env().toast_raw_24kb;
   for (auto _ : state) {
-    auto comp = ToastCodec::CompressBounded(raw, ToastCompression::ZSTD,
-                                            raw.size());
-    auto restored = ToastCodec::DecompressPayload(
-        *comp.value(), ToastCompression::ZSTD,
-        static_cast<uint32_t>(raw.size()));
+    auto comp =
+        ToastCodec::CompressBounded(raw, ToastCompression::ZSTD, raw.size());
+    auto restored =
+        ToastCodec::DecompressPayload(*comp.value(), ToastCompression::ZSTD,
+                                      static_cast<uint32_t>(raw.size()));
     benchmark::DoNotOptimize(restored);
   }
   state.SetBytesProcessed(state.iterations() *

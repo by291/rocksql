@@ -55,9 +55,9 @@ Status ValidateRegularColumnBehavior(JsonBehaviorKind beh,
     case JsonBehaviorKind::DEFAULT_EXPR:
       return Status::Ok();
     default:
-      return Status::Errorf(
-          SqlState::SYNTAX_ERROR,
-          "invalid {} behavior for regular JSON_TABLE column", clause_label);
+      return Status::Errorf(SqlState::SYNTAX_ERROR,
+                            "invalid {} behavior for regular JSON_TABLE column",
+                            clause_label);
   }
 }
 
@@ -202,13 +202,13 @@ Result<std::unique_ptr<BoundJsonTablePlanNode>> BindJsonTablePlanLevel(
             bound_col.type.Name(), col.name);
       }
 
-      if (Status st = ValidateRegularColumnBehavior(col.on_empty.kind,
-                                                    "ON EMPTY");
+      if (Status st =
+              ValidateRegularColumnBehavior(col.on_empty.kind, "ON EMPTY");
           !st.ok()) {
         return st;
       }
-      if (Status st = ValidateRegularColumnBehavior(col.on_error.kind,
-                                                    "ON ERROR");
+      if (Status st =
+              ValidateRegularColumnBehavior(col.on_error.kind, "ON ERROR");
           !st.ok()) {
         return st;
       }
@@ -220,13 +220,13 @@ Result<std::unique_ptr<BoundJsonTablePlanNode>> BindJsonTablePlanLevel(
                                ? JsonBehaviorKind::NULL_VAL
                                : col.on_error.kind;
 
-      auto empty_def = BindJsonDefaultExpr(col.on_empty, bound_col.type,
-                                           arg_ctx);
+      auto empty_def =
+          BindJsonDefaultExpr(col.on_empty, bound_col.type, arg_ctx);
       if (!empty_def.ok()) {
         return empty_def.status();
       }
-      auto error_def = BindJsonDefaultExpr(col.on_error, bound_col.type,
-                                           arg_ctx);
+      auto error_def =
+          BindJsonDefaultExpr(col.on_error, bound_col.type, arg_ctx);
       if (!error_def.ok()) {
         return error_def.status();
       }
@@ -275,13 +275,13 @@ Result<std::unique_ptr<BoundJsonTablePlanNode>> BindJsonTablePlanLevel(
                                ? JsonBehaviorKind::NULL_VAL
                                : col.on_error.kind;
 
-      auto empty_def = BindJsonDefaultExpr(col.on_empty, bound_col.type,
-                                           arg_ctx);
+      auto empty_def =
+          BindJsonDefaultExpr(col.on_empty, bound_col.type, arg_ctx);
       if (!empty_def.ok()) {
         return empty_def.status();
       }
-      auto error_def = BindJsonDefaultExpr(col.on_error, bound_col.type,
-                                           arg_ctx);
+      auto error_def =
+          BindJsonDefaultExpr(col.on_error, bound_col.type, arg_ctx);
       if (!error_def.ok()) {
         return error_def.status();
       }
@@ -376,9 +376,8 @@ Result<std::unique_ptr<BoundTableRef>> BindJsonTableExpr(
   }
   if (jt.on_error != JsonBehaviorKind::EMPTY_ARRAY &&
       jt.on_error != JsonBehaviorKind::ERROR_VAL) {
-    return Status::Error(
-        SqlState::SYNTAX_ERROR,
-        "invalid top-level ON ERROR behavior for JSON_TABLE");
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "invalid top-level ON ERROR behavior for JSON_TABLE");
   }
 
   auto bind_payload =
@@ -389,8 +388,8 @@ Result<std::unique_ptr<BoundTableRef>> BindJsonTableExpr(
       return ctx_res.status();
     }
 
-    auto passing_res = BindJsonPassingArgs(jt.passing, "JSON_TABLE",
-                                           target_ctx);
+    auto passing_res =
+        BindJsonPassingArgs(jt.passing, "JSON_TABLE", target_ctx);
     if (!passing_res.ok()) {
       return passing_res.status();
     }
@@ -504,12 +503,12 @@ Result<std::unique_ptr<BoundTableRef>> BindJsonTableExpr(
       !jt.alias.empty() ? jt.alias : std::string("json_table");
 
   if (jt.col_aliases.size() > payload.flat_columns.size()) {
-    return Status::Error(
-        SqlState::SYNTAX_ERROR,
-        "table \"" + eff_alias + "\" has " +
-            std::to_string(payload.flat_columns.size()) +
-            " columns available but " + std::to_string(jt.col_aliases.size()) +
-            " columns specified");
+    return Status::Error(SqlState::SYNTAX_ERROR,
+                         "table \"" + eff_alias + "\" has " +
+                             std::to_string(payload.flat_columns.size()) +
+                             " columns available but " +
+                             std::to_string(jt.col_aliases.size()) +
+                             " columns specified");
   }
 
   // Apply explicit `AS alias(c1, c2, ...)` column renames and ensure the final
@@ -539,11 +538,7 @@ Result<std::unique_ptr<BoundTableRef>> BindJsonTableExpr(
 
   const uint64_t table_index = AllocateTableIndex();
   TableBinding binding{
-      "",
-      "json_table",
-      eff_alias,
-      std::move(rel_cols),
-      table_index,
+      "", "json_table", eff_alias, std::move(rel_cols), table_index,
   };
   if (Status st = AddRelationBinding(out_ctx, std::move(binding)); !st.ok()) {
     return st;

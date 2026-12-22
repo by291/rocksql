@@ -55,9 +55,8 @@ uint64_t ComputeItemsByteSize(const std::vector<std::string>& items) noexcept {
 }  // namespace
 
 PhysicalJsonTableSource::PhysicalJsonTableSource(
-    const PhysicalJsonTableNode* jt_node,
-    std::vector<LogicalType> output_types, const ExecContext* exec_ctx,
-    detail::PipelineTelemetryTable* telemetry)
+    const PhysicalJsonTableNode* jt_node, std::vector<LogicalType> output_types,
+    const ExecContext* exec_ctx, detail::PipelineTelemetryTable* telemetry)
     : tracker_(MakeOperatorPool(
           exec_ctx,
           (exec_ctx != nullptr) ? exec_ctx->config.work_mem_bytes : 0u,

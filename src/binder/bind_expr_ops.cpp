@@ -374,10 +374,10 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
       }
       if (rhs->return_type.id != TypeId::JSONPATH &&
           rhs->return_type.id != TypeId::SQL_NULL) {
-        return Status::Error(
-            SqlState::UNDEFINED_FUNCTION,
-            "operator does not exist: JSONB " + BinaryOpSymbol(bin.op) + " " +
-                rhs->return_type.Name());
+        return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                             "operator does not exist: JSONB " +
+                                 BinaryOpSymbol(bin.op) + " " +
+                                 rhs->return_type.Name());
       }
       rhs = EnsureCast(std::move(rhs), jsonpath_t);
       return std::make_unique<BoundBinaryExpr>(TranslateBinaryOp(bin.op),
@@ -917,10 +917,10 @@ Result<std::unique_ptr<BoundExpr>> BindGeometryBinaryScalarOp(
       side = EnsureCast(std::move(side), geom_type);
       return Status::Ok();
     }
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "operator does not exist: " + orig_lhs_type.Name() + " " +
-            BinaryOpSymbol(bin.op) + " " + orig_rhs_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "operator does not exist: " + orig_lhs_type.Name() +
+                             " " + BinaryOpSymbol(bin.op) + " " +
+                             orig_rhs_type.Name());
   };
 
   if (Status st = coerce_geom_side(lhs, *bin.left); !st.ok()) {
@@ -930,8 +930,7 @@ Result<std::unique_ptr<BoundExpr>> BindGeometryBinaryScalarOp(
     return st;
   }
 
-  const ScalarFunction* fn =
-      FunctionRegistry::Instance().LookupScalar(fn_name);
+  const ScalarFunction* fn = FunctionRegistry::Instance().LookupScalar(fn_name);
   if (fn == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "missing scalar function: " + std::string(fn_name));
@@ -981,14 +980,14 @@ Result<std::unique_ptr<BoundExpr>> BindArrayOverlapOp(
   args.reserve(2);
   args.push_back(std::move(lhs));
   args.push_back(std::move(rhs));
-  if (Status st = ApplyBoundArgActions(&args, resolved.value().arg_actions,
-                                       ctx.params);
+  if (Status st =
+          ApplyBoundArgActions(&args, resolved.value().arg_actions, ctx.params);
       !st.ok()) {
     return st;
   }
 
-  return std::make_unique<BoundScalarFuncExpr>(
-      fn, resolved.value().return_type, std::move(args));
+  return std::make_unique<BoundScalarFuncExpr>(fn, resolved.value().return_type,
+                                               std::move(args));
 }
 
 }  // namespace
@@ -1076,10 +1075,9 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     // Mirror `array_overlap`'s `HintArrayOfArg0` pre-bind hint so
     // `ARRAY[1, 2] && ARRAY[]`, `ARRAY[1, 2] && ARRAY[$1]`, and `ARRAY && $1`
     // retain identical right-hand inference.
-    const LogicalType rhs_expected =
-        (lhs->return_type.id == TypeId::ARRAY)
-            ? lhs->return_type
-            : LogicalType{TypeId::SQL_NULL};
+    const LogicalType rhs_expected = (lhs->return_type.id == TypeId::ARRAY)
+                                         ? lhs->return_type
+                                         : LogicalType{TypeId::SQL_NULL};
     auto bound_rhs = BindExpr(*bin.right, ctx, rhs_expected);
     if (!bound_rhs.ok())
       return bound_rhs.status();
@@ -1155,13 +1153,12 @@ Result<std::unique_ptr<BoundExpr>> BindBinaryOpExpr(
     }
     if (lt == TypeId::GEOMETRY || rt == TypeId::GEOMETRY) {
       return BindGeometryBinaryScalarOp(
-          bin, "st_bbox_overlaps", LogicalType{TypeId::BOOLEAN},
-          std::move(lhs), std::move(rhs), ctx.params);
+          bin, "st_bbox_overlaps", LogicalType{TypeId::BOOLEAN}, std::move(lhs),
+          std::move(rhs), ctx.params);
     }
-    return Status::Error(
-        SqlState::UNDEFINED_FUNCTION,
-        "operator does not exist: " + lhs->return_type.Name() + " && " +
-            rhs->return_type.Name());
+    return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                         "operator does not exist: " + lhs->return_type.Name() +
+                             " && " + rhs->return_type.Name());
   }
 
   // Spatial Euclidean distance (`<->`) dispatches to `st_distance` when either

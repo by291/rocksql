@@ -186,8 +186,7 @@ struct PhysicalGapfillNode : PhysicalPlanNode {
   std::vector<PhysicalGapfillFillSpec> fill_specs;
   uint32_t num_passthrough_cols = 0;
 
-  PhysicalGapfillNode(uint32_t bucket_col,
-                      std::vector<uint32_t> group_key_cols,
+  PhysicalGapfillNode(uint32_t bucket_col, std::vector<uint32_t> group_key_cols,
                       std::unique_ptr<PhysicalExpr> width,
                       std::unique_ptr<PhysicalExpr> start,
                       std::unique_ptr<PhysicalExpr> finish,
@@ -210,9 +209,9 @@ struct PhysicalGapfillNode : PhysicalPlanNode {
         start_exclusive(start_excl),
         finish_inclusive(finish_incl),
         fill_specs(std::move(fills)),
-        num_passthrough_cols(
-            child != nullptr ? static_cast<uint32_t>(child->schema.size())
-                             : 0u) {
+        num_passthrough_cols(child != nullptr
+                                 ? static_cast<uint32_t>(child->schema.size())
+                                 : 0u) {
     children.push_back(std::move(child));
   }
 };

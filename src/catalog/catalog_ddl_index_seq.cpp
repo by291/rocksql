@@ -78,10 +78,10 @@ namespace {
   for (const IndexColumnDef& kc : key_columns) {
     if (kc.is_expression) {
       if (kc.expr_sql.empty() || kc.expr_type.id == TypeId::INVALID) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "expression key in index \"" + std::string(index_name) +
-                "\" is missing SQL or return type");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "expression key in index \"" +
+                                 std::string(index_name) +
+                                 "\" is missing SQL or return type");
       }
       for (uint32_t ref_cid : kc.referenced_col_ids) {
         const auto ref_idx = table.FindColumnIndexById(ref_cid);
@@ -115,10 +115,10 @@ namespace {
     const auto ref_idx = table.FindColumnIndexById(ref_cid);
     if (!ref_idx.has_value() ||
         catalog_detail::IsHiddenRowIdColumn(table, *ref_idx)) {
-      return Status::Error(
-          SqlState::UNDEFINED_COLUMN,
-          "predicate in index \"" + std::string(index_name) +
-              "\" references unknown column id " + std::to_string(ref_cid));
+      return Status::Error(SqlState::UNDEFINED_COLUMN,
+                           "predicate in index \"" + std::string(index_name) +
+                               "\" references unknown column id " +
+                               std::to_string(ref_cid));
     }
   }
   return Status::Ok();
@@ -209,9 +209,9 @@ Result<IndexCatalogEntry> CatalogStore::CreateIndexInTxn(
                          "relation \"" + req.index_name + "\" already exists");
   }
 
-  if (Status st = ValidateIndexKeyColumns(*old_table_ptr, req.index_name,
-                                          req.key_columns,
-                                          req.predicate_ref_col_ids);
+  if (Status st =
+          ValidateIndexKeyColumns(*old_table_ptr, req.index_name,
+                                  req.key_columns, req.predicate_ref_col_ids);
       !st.ok()) {
     return st;
   }
@@ -611,8 +611,8 @@ Result<BackfillIndexReservation> CatalogStore::AllocateIndexIdForBackfill(
       const auto& owner = snap->tables_by_id.at(idx_it->second.table_id);
       for (const IndexCatalogEntry& existing : owner->indexes) {
         if (existing.index_id == idx_it->second.index_id) {
-          return BackfillIndexReservation{
-              /*already_exists=*/true, old_table_ptr, existing};
+          return BackfillIndexReservation{/*already_exists=*/true,
+                                          old_table_ptr, existing};
         }
       }
     }
@@ -625,9 +625,9 @@ Result<BackfillIndexReservation> CatalogStore::AllocateIndexIdForBackfill(
                          "relation \"" + req.index_name + "\" already exists");
   }
 
-  if (Status st = ValidateIndexKeyColumns(*old_table_ptr, req.index_name,
-                                          req.key_columns,
-                                          req.predicate_ref_col_ids);
+  if (Status st =
+          ValidateIndexKeyColumns(*old_table_ptr, req.index_name,
+                                  req.key_columns, req.predicate_ref_col_ids);
       !st.ok()) {
     return st;
   }
@@ -660,8 +660,8 @@ Result<BackfillIndexReservation> CatalogStore::AllocateIndexIdForBackfill(
   new_index.parent_index_id = req.parent_index_id;
   new_index.pending_commit_ts_stamp = true;
 
-  return BackfillIndexReservation{
-      /*already_exists=*/false, old_table_ptr, std::move(new_index)};
+  return BackfillIndexReservation{/*already_exists=*/false, old_table_ptr,
+                                  std::move(new_index)};
 }
 
 Result<IndexCatalogEntry> CatalogStore::CommitIndexMetadataInTxn(
@@ -687,9 +687,9 @@ Result<IndexCatalogEntry> CatalogStore::CommitIndexMetadataInTxn(
     return tbl_pb.status();
   }
 
-  if (Status st = txn->ApplyMetaPut(
-          KeyCodec::EncodeMetaTableKey(new_index.table_id),
-          std::move(tbl_pb).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaTableKey(new_index.table_id),
+                            std::move(tbl_pb).value());
       !st.ok()) {
     return st;
   }

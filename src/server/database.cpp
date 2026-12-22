@@ -208,31 +208,31 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       std::min(normalized.auto_analyze_interval_ms, kMaxMaintenanceIntervalMs);
   normalized.partition_maintenance_interval_ms = std::min(
       normalized.partition_maintenance_interval_ms, kMaxMaintenanceIntervalMs);
-  normalized.append_only_maintenance_interval_ms = std::min(
-      normalized.append_only_maintenance_interval_ms, kMaxMaintenanceIntervalMs);
-  normalized.cagg_refresh_interval_ms =
-      std::clamp<int64_t>(normalized.cagg_refresh_interval_ms, 0,
-                          kMaxCaggRefreshIntervalMs);
+  normalized.append_only_maintenance_interval_ms =
+      std::min(normalized.append_only_maintenance_interval_ms,
+               kMaxMaintenanceIntervalMs);
+  normalized.cagg_refresh_interval_ms = std::clamp<int64_t>(
+      normalized.cagg_refresh_interval_ms, 0, kMaxCaggRefreshIntervalMs);
   // Clamp `APPEND_ONLY` (`USING pax`) dual-path write, staging flush, and L2
   // compaction knobs so embedded C++ callers cannot pass degenerate bounds.
   normalized.pax_direct_write_min_rows = std::clamp<uint64_t>(
       normalized.pax_direct_write_min_rows, kMinPaxDirectWriteMinRows,
       kMaxPaxDirectWriteMinRows);
-  normalized.pax_staging_flush_rows = std::clamp<uint64_t>(
-      normalized.pax_staging_flush_rows, kMinPaxStagingFlushRows,
-      kMaxPaxStagingFlushRows);
-  normalized.pax_staging_flush_bytes = std::clamp<uint64_t>(
-      normalized.pax_staging_flush_bytes, kMinPaxStagingFlushBytes,
-      kMaxPaxStagingFlushBytes);
+  normalized.pax_staging_flush_rows =
+      std::clamp<uint64_t>(normalized.pax_staging_flush_rows,
+                           kMinPaxStagingFlushRows, kMaxPaxStagingFlushRows);
+  normalized.pax_staging_flush_bytes =
+      std::clamp<uint64_t>(normalized.pax_staging_flush_bytes,
+                           kMinPaxStagingFlushBytes, kMaxPaxStagingFlushBytes);
   normalized.pax_staging_flush_interval_ms = std::clamp<uint64_t>(
       normalized.pax_staging_flush_interval_ms, kMinPaxStagingFlushIntervalMs,
       kMaxPaxStagingFlushIntervalMs);
   normalized.pax_compaction_min_segments = std::clamp<uint64_t>(
       normalized.pax_compaction_min_segments, kMinPaxCompactionMinSegments,
       kMaxPaxCompactionMinSegments);
-  normalized.max_gapfill_buckets = std::clamp<uint64_t>(
-      normalized.max_gapfill_buckets, kMinMaxGapfillBuckets,
-      kMaxMaxGapfillBuckets);
+  normalized.max_gapfill_buckets =
+      std::clamp<uint64_t>(normalized.max_gapfill_buckets,
+                           kMinMaxGapfillBuckets, kMaxMaxGapfillBuckets);
   normalized.auto_analyze_threshold = std::clamp<uint64_t>(
       normalized.auto_analyze_threshold, 1, kMaxAutoAnalyzeThreshold);
   if (!std::isfinite(normalized.auto_analyze_scale_factor) ||
@@ -1027,8 +1027,8 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
         const std::string prefix =
             KeyCodec::EncodeTablePrefix(tbl->effective_storage_id());
         const std::string end_key = KeyCodec::PrefixUpperBound(prefix);
-        auto it = engine_->NewStorageIterator(
-            prefix, visible_ts, prefix, end_key, kOlapScanReadOptions);
+        auto it = engine_->NewStorageIterator(prefix, visible_ts, prefix,
+                                              end_key, kOlapScanReadOptions);
         if (it != nullptr) {
           for (it->Seek(prefix); it->Valid(); it->Next()) {
             const std::string_view k = it->Key();
@@ -1108,20 +1108,20 @@ std::vector<PaxEncodingTelemetryRow> Database::GetPaxEncodingStats() const {
     }
   }
 
-  std::sort(out.begin(), out.end(),
-            [](const PaxEncodingTelemetryRow& a,
-               const PaxEncodingTelemetryRow& b) {
-              if (a.schema_name != b.schema_name) {
-                return a.schema_name < b.schema_name;
-              }
-              if (a.table_name != b.table_name) {
-                return a.table_name < b.table_name;
-              }
-              if (a.column_name != b.column_name) {
-                return a.column_name < b.column_name;
-              }
-              return a.encoding < b.encoding;
-            });
+  std::sort(
+      out.begin(), out.end(),
+      [](const PaxEncodingTelemetryRow& a, const PaxEncodingTelemetryRow& b) {
+        if (a.schema_name != b.schema_name) {
+          return a.schema_name < b.schema_name;
+        }
+        if (a.table_name != b.table_name) {
+          return a.table_name < b.table_name;
+        }
+        if (a.column_name != b.column_name) {
+          return a.column_name < b.column_name;
+        }
+        return a.encoding < b.encoding;
+      });
   return out;
 }
 
@@ -1592,22 +1592,23 @@ Result<GcStats> Database::RunVacuumBody(std::string_view trigger) {
       catalog_->pax_segment_ledger() != nullptr) {
     ColumnarManager* col_mgr =
         (sidecars_ != nullptr) ? sidecars_->columnar_manager() : nullptr;
-    auto pax_reclaim_res = catalog_->pax_segment_ledger()->ReclaimRetiredSegments(
-        oldest_active_read_ts,
-        [col_mgr](uint64_t artifact_id, uint64_t segment_id,
-                  std::string_view pax_filename) {
-          if (col_mgr == nullptr) {
-            return;
-          }
-          col_mgr->EvictLedgerReader(artifact_id, segment_id);
-          const std::string dir = col_mgr->ReplicaDirPath(artifact_id);
-          if (dir.empty() || pax_filename.empty()) {
-            return;
-          }
-          std::error_code ec;
-          std::filesystem::remove(
-              std::filesystem::path(dir) / std::string(pax_filename), ec);
-        });
+    auto pax_reclaim_res =
+        catalog_->pax_segment_ledger()->ReclaimRetiredSegments(
+            oldest_active_read_ts,
+            [col_mgr](uint64_t artifact_id, uint64_t segment_id,
+                      std::string_view pax_filename) {
+              if (col_mgr == nullptr) {
+                return;
+              }
+              col_mgr->EvictLedgerReader(artifact_id, segment_id);
+              const std::string dir = col_mgr->ReplicaDirPath(artifact_id);
+              if (dir.empty() || pax_filename.empty()) {
+                return;
+              }
+              std::error_code ec;
+              std::filesystem::remove(
+                  std::filesystem::path(dir) / std::string(pax_filename), ec);
+            });
     if (!pax_reclaim_res.ok()) {
       RSQL_LOG(COLUMNAR, WARN, "pax_ledger_reclaim_failed",
                KV("trigger", trigger), KV("safe_gc_ts", oldest_active_read_ts),
@@ -1926,9 +1927,9 @@ Result<AutoAnalyzeStats> Database::RunAutoAnalyzeBody(
       continue;
     }
 
-    auto agg_res = AggregatePartitionParentStats(
-        *catalog_, *parent, /*force_bump_version=*/false,
-        /*caller_txn=*/nullptr);
+    auto agg_res = AggregatePartitionParentStats(*catalog_, *parent,
+                                                 /*force_bump_version=*/false,
+                                                 /*caller_txn=*/nullptr);
     if (!agg_res.ok()) {
       RSQL_LOG(GOVERNANCE, WARN, "auto_analyze_partition_parent_failed",
                KV("table_id", pid), KV("table", parent->table_name),

@@ -489,9 +489,9 @@ bool BoundTableRefEqualsImpl(const BoundTableRef* a, const BoundTableRef* b,
     case BoundTableRefKind::JSON_TABLE: {
       const auto& ja = static_cast<const BoundJsonTableRef&>(*a);
       const auto& jb = static_cast<const BoundJsonTableRef&>(*b);
-      if (ja.context_format != jb.context_format || ja.on_error != jb.on_error ||
-          ja.alias != jb.alias || ja.columns != jb.columns ||
-          ja.is_lateral != jb.is_lateral ||
+      if (ja.context_format != jb.context_format ||
+          ja.on_error != jb.on_error || ja.alias != jb.alias ||
+          ja.columns != jb.columns || ja.is_lateral != jb.is_lateral ||
           ja.passing.size() != jb.passing.size()) {
         return false;
       }
@@ -938,8 +938,7 @@ bool BoundExprEqualsImpl(const BoundExpr& a, const BoundExpr& b,
           (aa.func == ab.func) || (aa.func != nullptr && ab.func != nullptr &&
                                    aa.func->name == ab.func->name);
       if (!same_func || aa.is_star != ab.is_star ||
-          aa.is_distinct != ab.is_distinct ||
-          aa.agg_flags != ab.agg_flags ||
+          aa.is_distinct != ab.is_distinct || aa.agg_flags != ab.agg_flags ||
           aa.args.size() != ab.args.size() ||
           aa.order_by.size() != ab.order_by.size() ||
           !NullableBoundExprEqualsImpl(aa.filter_expr.get(),

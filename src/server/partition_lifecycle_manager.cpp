@@ -76,8 +76,8 @@ std::string PickUnusedAutoPartitionName(const Catalog& catalog,
                                         uint32_t start_suffix = 0) {
   for (uint32_t suffix = start_suffix; suffix < start_suffix + 10000u;
        ++suffix) {
-    std::string candidate = BuildAutoPartitionTableName(
-        parent.table_name, canonical_tag, suffix);
+    std::string candidate =
+        BuildAutoPartitionTableName(parent.table_name, canonical_tag, suffix);
     if (IsRelationNameUnusedInLatest(catalog, parent.schema_name, candidate)) {
       return candidate;
     }
@@ -120,10 +120,9 @@ std::vector<MdlLockTarget> BuildAutoCreateMdlTargets(
     targets.emplace_back(LockResourceKind::OBJECT, pidx.schema_name,
                          pidx.index_name, RowLockMode::ACCESS_EXCLUSIVE,
                          MdlObjectDomain::INDEX);
-    targets.emplace_back(
-        LockResourceKind::OBJECT, parent.schema_name,
-        std::string(child_name) + "_" + pidx.index_name,
-        RowLockMode::ACCESS_EXCLUSIVE, MdlObjectDomain::INDEX);
+    targets.emplace_back(LockResourceKind::OBJECT, parent.schema_name,
+                         std::string(child_name) + "_" + pidx.index_name,
+                         RowLockMode::ACCESS_EXCLUSIVE, MdlObjectDomain::INDEX);
   }
 
   CanonicalizeMdlTargets(&targets);
@@ -224,10 +223,9 @@ Result<CreateTableRequest> BuildAutoPartitionCreateRequest(
 
   // 1. Copy user columns preserving exact `col_id`s and clearing parent-only
   //    `IDENTITY` ownership.
-  const size_t user_cols =
-      parent.has_hidden_rowid && !parent.columns.empty()
-          ? (parent.columns.size() - 1u)
-          : parent.columns.size();
+  const size_t user_cols = parent.has_hidden_rowid && !parent.columns.empty()
+                               ? (parent.columns.size() - 1u)
+                               : parent.columns.size();
   req.columns.reserve(user_cols);
   for (size_t i = 0; i < user_cols; ++i) {
     ColumnDef col = parent.columns[i];
@@ -279,9 +277,8 @@ Result<CreateTableRequest> BuildAutoPartitionCreateRequest(
     for (uint32_t cid : pfk.col_ids) {
       auto cidx = parent.FindColumnIndexById(cid);
       if (!cidx.has_value()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "parent outgoing FK references missing column id");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "parent outgoing FK references missing column id");
       }
       fk_spec.col_names.push_back(parent.columns[*cidx].name);
     }
@@ -565,9 +562,9 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
 
       const std::string key = online_storage_ops::EncodeMdlKeyForTarget(target);
       auto acq = lock_mgr->Acquire(
-          auto_guard->txn_id(), session_pid, /*table_id=*/0, key,
-          target.mode, LockWaitPolicy::BLOCK, activity, lock_timeout_ms,
-          target.kind, /*delegating_owner_id=*/caller_txn->txn_id());
+          auto_guard->txn_id(), session_pid, /*table_id=*/0, key, target.mode,
+          LockWaitPolicy::BLOCK, activity, lock_timeout_ms, target.kind,
+          /*delegating_owner_id=*/caller_txn->txn_id());
       if (!acq.ok()) {
         mdl_st = acq.status();
         break;
@@ -643,8 +640,8 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
 
     // 7. Build complete inherited `CreateTableRequest` and execute child
     //    creation + parent index cloning inside `auto_txn`.
-    auto req_res = BuildAutoPartitionCreateRequest(
-        *catalog, *parent_ver, child_name, live_bucket);
+    auto req_res = BuildAutoPartitionCreateRequest(*catalog, *parent_ver,
+                                                   child_name, live_bucket);
     if (!req_res.ok()) {
       return req_res.status();
     }
@@ -666,9 +663,9 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     auto_exec_ctx.config.spill_dir = db_->spill_dir();
     auto_exec_ctx.config.lock_timeout_ms = lock_timeout_ms;
 
-    const ddl::DdlContext ddl_ctx = BuildAutonomousDdlContext(
-        db_, auto_guard.get(), &auto_exec_ctx, session_pid, lock_timeout_ms,
-        activity);
+    const ddl::DdlContext ddl_ctx =
+        BuildAutonomousDdlContext(db_, auto_guard.get(), &auto_exec_ctx,
+                                  session_pid, lock_timeout_ms, activity);
 
     auto ddl_res = ddl::ExecuteCreatePartitionChildInTxn(req, ddl_ctx);
     if (!ddl_res.ok()) {
@@ -908,8 +905,8 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
           continue;
         }
 
-        auto req_res = BuildAutoPartitionCreateRequest(
-            *catalog, *parent_ver, child_name, bucket);
+        auto req_res = BuildAutoPartitionCreateRequest(*catalog, *parent_ver,
+                                                       child_name, bucket);
         if (!req_res.ok()) {
           ++stats.errors;
           continue;
@@ -1030,24 +1027,20 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         // Guard 1: never drop a child partition referenced by an incoming FK.
         if (!catalog->ListReferencingForeignKeys(child_tid).empty()) {
           ++stats.partitions_skipped_fk;
-          RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 60000,
-                              "partition_ttl_skipped_referencing_fk",
-                              KV("parent_id", parent_tid),
-                              KV("parent", parent_now->table_name),
-                              KV("child_id", child_tid),
-                              KV("child", child_now->table_name));
+          RSQL_LOG_EVERY_N_MS(
+              GOVERNANCE, WARN, 60000, "partition_ttl_skipped_referencing_fk",
+              KV("parent_id", parent_tid), KV("parent", parent_now->table_name),
+              KV("child_id", child_tid), KV("child", child_now->table_name));
           continue;
         }
 
         // Guard 2: never drop a child partition referenced directly by a view.
         if (!catalog->ListDependentViewsOfTable(child_tid).empty()) {
           ++stats.partitions_skipped_views;
-          RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 60000,
-                              "partition_ttl_skipped_dependent_view",
-                              KV("parent_id", parent_tid),
-                              KV("parent", parent_now->table_name),
-                              KV("child_id", child_tid),
-                              KV("child", child_now->table_name));
+          RSQL_LOG_EVERY_N_MS(
+              GOVERNANCE, WARN, 60000, "partition_ttl_skipped_dependent_view",
+              KV("parent_id", parent_tid), KV("parent", parent_now->table_name),
+              KV("child_id", child_tid), KV("child", child_now->table_name));
           continue;
         }
 
@@ -1181,7 +1174,8 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         // protecting retained cold rollups against late stray writes.
         if (!parent_ver->is_internal_backing &&
             !child_ver->partition_bound->range_upper.empty() &&
-            child_ver->partition_bound->range_upper[0].typed_value.has_value()) {
+            child_ver->partition_bound->range_upper[0]
+                .typed_value.has_value()) {
           const Value& uval =
               *child_ver->partition_bound->range_upper[0].typed_value;
           std::optional<int64_t> upper_i64;
@@ -1204,9 +1198,8 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                 cur_res.ok() && cur_res.value().has_value()) {
               uint8_t prev_tag = 0;
               int64_t prev_upper = 0;
-              if (KeyCodec::DecodeTtlDroppedUpperValue(*cur_res.value(),
-                                                       &prev_tag,
-                                                       &prev_upper) &&
+              if (KeyCodec::DecodeTtlDroppedUpperValue(
+                      *cur_res.value(), &prev_tag, &prev_upper) &&
                   prev_tag == type_tag && prev_upper > next_upper) {
                 next_upper = prev_upper;
               }
@@ -1232,14 +1225,16 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         ++stats.partitions_dropped_ttl;
         std::string upper_text;
         if (!child_ver->partition_bound->range_upper.empty() &&
-            child_ver->partition_bound->range_upper[0].typed_value.has_value()) {
+            child_ver->partition_bound->range_upper[0]
+                .typed_value.has_value()) {
           upper_text = child_ver->partition_bound->range_upper[0]
                            .typed_value->ToPgText();
         }
         RSQL_LOG(AUDIT, INFO, "partition_ttl_dropped",
                  KV("parent_id", parent_ver->table_id),
-                 KV("parent", parent_ver->table_name), KV("child_id", child_tid),
-                 KV("child", child_ver->table_name), KV("upper", upper_text));
+                 KV("parent", parent_ver->table_name),
+                 KV("child_id", child_tid), KV("child", child_ver->table_name),
+                 KV("upper", upper_text));
       }
     }
 

@@ -161,31 +161,27 @@ TEST(TimeSeriesStage3AIntegrationTest,
      GapfillLocfInterpolateCoalesceHavingAndOracleEquivalence) {
   Stage3AEnv env("gapfill_oracle");
 
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "CREATE TABLE sensors ("
-              "  ts TIMESTAMPTZ NOT NULL,"
-              "  dev INT,"
-              "  temp DOUBLE PRECISION,"
-              "  press DOUBLE PRECISION"
-              ")")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("CREATE TABLE sensors ("
+                            "  ts TIMESTAMPTZ NOT NULL,"
+                            "  dev INT,"
+                            "  temp DOUBLE PRECISION,"
+                            "  press DOUBLE PRECISION"
+                            ")")
+                  .ok());
 
   // Device 1: buckets at 00:05 (temp=10, press=100), 00:15 (temp=NULL, press=NULL),
   //           00:20 (temp=25, press=160).
   //           Leading gap at 00:00, interior gap at 00:10, observed NULL at 00:15,
   //           trailing gap at 00:25!
   // Device 2: single observed point at 00:10 (temp=50, press=200).
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "INSERT INTO sensors VALUES "
-              "('2026-06-01 00:06:00+00', 1, 10.0, 100.0),"
-              "('2026-06-01 00:16:00+00', 1, NULL, NULL),"
-              "('2026-06-01 00:21:00+00', 1, 25.0, 160.0),"
-              "('2026-06-01 00:12:00+00', 2, 50.0, 200.0)")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("INSERT INTO sensors VALUES "
+                            "('2026-06-01 00:06:00+00', 1, 10.0, 100.0),"
+                            "('2026-06-01 00:16:00+00', 1, NULL, NULL),"
+                            "('2026-06-01 00:21:00+00', 1, 25.0, 160.0),"
+                            "('2026-06-01 00:12:00+00', 2, 50.0, 200.0)")
+                  .ok());
 
   auto res = env.session->Execute(
       "SELECT dev, "
@@ -279,16 +275,14 @@ TEST(TimeSeriesStage3AIntegrationTest,
      EmptyUngroupedSparseStreamingMaxBucketsPreparedParamsAndNumericInterp) {
   Stage3AEnv env("gapfill_edges");
 
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "CREATE TABLE sparse ("
-              "  ts TIMESTAMPTZ NOT NULL,"
-              "  v_int BIGINT,"
-              "  v_num NUMERIC(10, 2),"
-              "  v_dbl DOUBLE PRECISION"
-              ")")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("CREATE TABLE sparse ("
+                            "  ts TIMESTAMPTZ NOT NULL,"
+                            "  v_int BIGINT,"
+                            "  v_num NUMERIC(10, 2),"
+                            "  v_dbl DOUBLE PRECISION"
+                            ")")
+                  .ok());
 
   // 1. Ungrouped gapfill on EMPTY table still synthesizes the full grid!
   auto empty_gf = env.session->Execute(
@@ -298,9 +292,11 @@ TEST(TimeSeriesStage3AIntegrationTest,
       "FROM sparse GROUP BY b ORDER BY b");
   ASSERT_TRUE(empty_gf.ok()) << empty_gf.status().message();
   ASSERT_EQ(empty_gf.value()[0].rows.size(), 3u);
-  EXPECT_EQ(empty_gf.value()[0].rows[0][0].ToPgText(), "2026-06-01 00:00:00+00");
+  EXPECT_EQ(empty_gf.value()[0].rows[0][0].ToPgText(),
+            "2026-06-01 00:00:00+00");
   EXPECT_EQ(empty_gf.value()[0].rows[0][1].GetInt8(), 0);
-  EXPECT_EQ(empty_gf.value()[0].rows[2][0].ToPgText(), "2026-06-01 00:20:00+00");
+  EXPECT_EQ(empty_gf.value()[0].rows[2][0].ToPgText(),
+            "2026-06-01 00:20:00+00");
   EXPECT_EQ(empty_gf.value()[0].rows[2][1].GetInt8(), 0);
 
   // 2. Sparse 10,000-bucket gap between ONLY 2 observed rows under tight
@@ -308,10 +304,9 @@ TEST(TimeSeriesStage3AIntegrationTest,
   //    multi-chunk `HAVE_MORE_OUTPUT` + INT8/NUMERIC/FLOAT8 interpolation!
   ASSERT_TRUE(
       env.session
-          ->Execute(
-              "INSERT INTO sparse VALUES "
-              "('2026-06-01 00:00:00+00', 0, 0.00, 0.0),"
-              "('2026-06-01 02:46:40+00', 10000, 10000.00, 10000.0)")
+          ->Execute("INSERT INTO sparse VALUES "
+                    "('2026-06-01 00:00:00+00', 0, 0.00, 0.0),"
+                    "('2026-06-01 02:46:40+00', 10000, 10000.00, 10000.0)")
           .ok());
 
   ASSERT_TRUE(env.session->Execute("SET work_mem = '64kB'").ok());
@@ -340,8 +335,7 @@ TEST(TimeSeriesStage3AIntegrationTest,
       "       count(*) FROM sparse GROUP BY b");
   ASSERT_FALSE(limit_err.ok());
   EXPECT_EQ(limit_err.status().sql_state(), SqlState::PROGRAM_LIMIT_EXCEEDED);
-  ASSERT_TRUE(
-      env.session->Execute("RESET rocksql.max_gapfill_buckets").ok());
+  ASSERT_TRUE(env.session->Execute("RESET rocksql.max_gapfill_buckets").ok());
 
   // 4. Prepared statement (Parse/BindText/ExecutePortal) with WHERE-inferred
   //    strict `>` and inclusive `<=` bounds on `$1` / `$2`!
@@ -362,10 +356,8 @@ TEST(TimeSeriesStage3AIntegrationTest,
   // `ts <= 02:00` -> finish inclusive -> includes bucket 02:00
   // Buckets: 00:00, 01:00, 02:00 (3 buckets!).
   ASSERT_EQ(param_res.value().rows.size(), 3u);
-  EXPECT_EQ(param_res.value().rows[0][0].ToPgText(),
-            "2026-06-01 00:00:00+00");
-  EXPECT_EQ(param_res.value().rows[2][0].ToPgText(),
-            "2026-06-01 02:00:00+00");
+  EXPECT_EQ(param_res.value().rows[0][0].ToPgText(), "2026-06-01 00:00:00+00");
+  EXPECT_EQ(param_res.value().rows[2][0].ToPgText(), "2026-06-01 02:00:00+00");
 
   // 5. Calendar-month gapfill + integer-domain gapfill.
   ASSERT_TRUE(
@@ -373,13 +365,11 @@ TEST(TimeSeriesStage3AIntegrationTest,
           ->Execute(
               "CREATE TABLE monthly (ts TIMESTAMP NOT NULL, seq BIGINT, v INT)")
           .ok());
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "INSERT INTO monthly VALUES "
-              "('2026-01-15 00:00:00', 0, 10), "
-              "('2026-04-10 00:00:00', 30, 40)")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("INSERT INTO monthly VALUES "
+                            "('2026-01-15 00:00:00', 0, 10), "
+                            "('2026-04-10 00:00:00', 30, 40)")
+                  .ok());
 
   auto mon_res = env.session->Execute(
       "SELECT time_bucket_gapfill('1 month', ts, "
@@ -411,19 +401,17 @@ TEST(TimeSeriesStage3AIntegrationTest,
 TEST(TimeSeriesStage3AIntegrationTest, AdversarialReviewRegressions) {
   Stage3AEnv env("review_regressions");
 
-  ASSERT_TRUE(
-      env.session
-          ->Execute(
-              "CREATE TABLE adv ("
-              "  ts TIMESTAMP NOT NULL,"
-              "  d DATE NOT NULL,"
-              "  i INT NOT NULL,"
-              "  k INT NOT NULL,"
-              "  dev TEXT NOT NULL,"
-              "  val DOUBLE PRECISION,"
-              "  blob BYTEA"
-              ")")
-          .ok());
+  ASSERT_TRUE(env.session
+                  ->Execute("CREATE TABLE adv ("
+                            "  ts TIMESTAMP NOT NULL,"
+                            "  d DATE NOT NULL,"
+                            "  i INT NOT NULL,"
+                            "  k INT NOT NULL,"
+                            "  dev TEXT NOT NULL,"
+                            "  val DOUBLE PRECISION,"
+                            "  blob BYTEA"
+                            ")")
+                  .ok());
   ASSERT_TRUE(
       env.session
           ->Execute(

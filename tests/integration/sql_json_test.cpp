@@ -88,16 +88,15 @@ TEST_F(SqlJsonTest, ConstructorsAndJsonArraySubquery) {
   // 1. `JSON_OBJECT`: empty, NULL ON NULL (default), ABSENT ON NULL,
   //    FORMAT JSON, WITHOUT UNIQUE KEYS (last wins), RETURNING text/bytea.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  JSON_OBJECT()::text, "
-        "  JSON_OBJECT('a': 1, 'b': NULL)::text, "
-        "  JSON_OBJECT('a': 1, 'b': NULL ABSENT ON NULL)::text, "
-        "  JSON_OBJECT('k': '[1,2]' FORMAT JSON)::text, "
-        "  JSON_OBJECT('a': 1, 'a': 2 WITHOUT UNIQUE KEYS)::text, "
-        "  JSON_OBJECT('x': 'hi' RETURNING text), "
-        "  encode(JSON_OBJECT('x': 1 RETURNING bytea), 'escape')");
+    auto r = ExecOk(s,
+                    "SELECT "
+                    "  JSON_OBJECT()::text, "
+                    "  JSON_OBJECT('a': 1, 'b': NULL)::text, "
+                    "  JSON_OBJECT('a': 1, 'b': NULL ABSENT ON NULL)::text, "
+                    "  JSON_OBJECT('k': '[1,2]' FORMAT JSON)::text, "
+                    "  JSON_OBJECT('a': 1, 'a': 2 WITHOUT UNIQUE KEYS)::text, "
+                    "  JSON_OBJECT('x': 'hi' RETURNING text), "
+                    "  encode(JSON_OBJECT('x': 1 RETURNING bytea), 'escape')");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].ToPgText(), "{}");
     EXPECT_EQ(r.rows[0][1].ToPgText(), "{\"a\": 1, \"b\": null}");
@@ -119,15 +118,14 @@ TEST_F(SqlJsonTest, ConstructorsAndJsonArraySubquery) {
   // 2. `JSON_ARRAY` value-list form: empty, default ABSENT ON NULL, NULL ON
   //    NULL, FORMAT JSON, RETURNING text/bytea.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  JSON_ARRAY()::text, "
-        "  JSON_ARRAY(1, NULL, 'x')::text, "
-        "  JSON_ARRAY(1, NULL, 'x' NULL ON NULL)::text, "
-        "  JSON_ARRAY('{\"a\":1}' FORMAT JSON, 2)::text, "
-        "  JSON_ARRAY(1, 2 RETURNING text), "
-        "  encode(JSON_ARRAY(1, 2 RETURNING bytea), 'escape')");
+    auto r = ExecOk(s,
+                    "SELECT "
+                    "  JSON_ARRAY()::text, "
+                    "  JSON_ARRAY(1, NULL, 'x')::text, "
+                    "  JSON_ARRAY(1, NULL, 'x' NULL ON NULL)::text, "
+                    "  JSON_ARRAY('{\"a\":1}' FORMAT JSON, 2)::text, "
+                    "  JSON_ARRAY(1, 2 RETURNING text), "
+                    "  encode(JSON_ARRAY(1, 2 RETURNING bytea), 'escape')");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].ToPgText(), "[]");
     EXPECT_EQ(r.rows[0][1].ToPgText(), "[1, \"x\"]");
@@ -140,18 +138,18 @@ TEST_F(SqlJsonTest, ConstructorsAndJsonArraySubquery) {
 
   // 3. `JSON(...)`, `JSON_SCALAR(...)`, and `JSON_SERIALIZE(...)`.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  JSON('{\"a\": 1, \"a\": 2}')::text, "
-        "  JSON(NULL::text), "
-        "  JSON_SCALAR(42)::text, "
-        "  JSON_SCALAR('hello')::text, "
-        "  JSON_SCALAR(NULL::int4), "
-        "  JSON_SERIALIZE('{\"b\":1,\"a\":2}'::jsonb), "
-        "  encode(JSON_SERIALIZE('{\"a\":1}'::jsonb RETURNING bytea), "
-        "'escape'), "
-        "  JSON_SERIALIZE('{\"k\": 1}' FORMAT JSON RETURNING text)");
+    auto r =
+        ExecOk(s,
+               "SELECT "
+               "  JSON('{\"a\": 1, \"a\": 2}')::text, "
+               "  JSON(NULL::text), "
+               "  JSON_SCALAR(42)::text, "
+               "  JSON_SCALAR('hello')::text, "
+               "  JSON_SCALAR(NULL::int4), "
+               "  JSON_SERIALIZE('{\"b\":1,\"a\":2}'::jsonb), "
+               "  encode(JSON_SERIALIZE('{\"a\":1}'::jsonb RETURNING bytea), "
+               "'escape'), "
+               "  JSON_SERIALIZE('{\"k\": 1}' FORMAT JSON RETURNING text)");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].ToPgText(), "{\"a\": 2}");
     EXPECT_TRUE(r.rows[0][1].IsNull());
@@ -217,14 +215,14 @@ TEST_F(SqlJsonTest, IsJsonByteaAndDdlPersistenceAndImmutability) {
 
     // `IS JSON` on `BYTEA` (valid UTF-8 JSON, invalid UTF-8 -> false, invalid
     // JSON -> false, NULL -> NULL).
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  '{\"a\":1}'::bytea IS JSON OBJECT, "
-        "  '{\"a\":1,\"a\":2}'::bytea IS JSON OBJECT WITH UNIQUE KEYS, "
-        "  '\\xff'::bytea IS JSON, "
-        "  '\\xff'::bytea IS NOT JSON, "
-        "  NULL::bytea IS JSON");
+    auto r =
+        ExecOk(s,
+               "SELECT "
+               "  '{\"a\":1}'::bytea IS JSON OBJECT, "
+               "  '{\"a\":1,\"a\":2}'::bytea IS JSON OBJECT WITH UNIQUE KEYS, "
+               "  '\\xff'::bytea IS JSON, "
+               "  '\\xff'::bytea IS NOT JSON, "
+               "  NULL::bytea IS JSON");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_TRUE(r.rows[0][0].GetBool());
     EXPECT_FALSE(r.rows[0][1].GetBool());
@@ -245,9 +243,9 @@ TEST_F(SqlJsonTest, IsJsonByteaAndDdlPersistenceAndImmutability) {
            "CREATE INDEX idx_docs_ddl_valid ON docs_ddl (id) "
            "WHERE (raw IS JSON OBJECT)");
     ExecOk(s, "INSERT INTO docs_ddl (id, raw) VALUES (1, '{\"a\": 1}')");
-    ExpectError(s,
-                "INSERT INTO docs_ddl (id, raw) VALUES (2, '{\"a\":1,\"a\":2}')",
-                SqlState::CHECK_VIOLATION);
+    ExpectError(
+        s, "INSERT INTO docs_ddl (id, raw) VALUES (2, '{\"a\":1,\"a\":2}')",
+        SqlState::CHECK_VIOLATION);
 
     // Immutability rejection: `TIMESTAMPTZ` inside `JSON_OBJECT` /
     // `JSON_SCALAR` depends on session `TimeZone` (`STABLE`, not `IMMUTABLE`).
@@ -277,10 +275,10 @@ TEST_F(SqlJsonTest, IsJsonByteaAndDdlPersistenceAndImmutability) {
     ExpectError(s, "INSERT INTO docs_ddl (id, raw) VALUES (4, '[1, 2]')",
                 SqlState::CHECK_VIOLATION);
 
-    auto r2 = ExecOk(
-        s,
-        "SELECT id, meta::text, tag::text FROM docs_ddl WHERE raw IS JSON OBJECT "
-        "ORDER BY id");
+    auto r2 = ExecOk(s,
+                     "SELECT id, meta::text, tag::text FROM docs_ddl WHERE raw "
+                     "IS JSON OBJECT "
+                     "ORDER BY id");
     ASSERT_EQ(r2.rows.size(), 2u);
     EXPECT_EQ(r2.rows[1][0].GetInt4(), 3);
     EXPECT_EQ(r2.rows[1][1].GetText(), "{\"v\": 1}");
@@ -298,7 +296,8 @@ TEST_F(SqlJsonTest, JsonExistsValueQueryAndLazyDefaults) {
         "SELECT "
         "  JSON_EXISTS('{\"a\": 10}'::jsonb, '$.a'), "
         "  JSON_EXISTS('{\"a\": 10}'::jsonb, '$.b'), "
-        "  JSON_EXISTS('{\"a\": 10}'::jsonb, '$.a ? (@ == $v)' PASSING 10 AS v), "
+        "  JSON_EXISTS('{\"a\": 10}'::jsonb, '$.a ? (@ == $v)' PASSING 10 AS "
+        "v), "
         "  JSON_EXISTS('{\"a\": 10}'::jsonb, 'strict $.b'), "
         "  JSON_EXISTS('{\"a\": 10}'::jsonb, 'strict $.b' TRUE ON ERROR), "
         "  JSON_EXISTS('{\"a\": 10}'::jsonb, 'strict $.b' UNKNOWN ON ERROR), "
@@ -314,23 +313,27 @@ TEST_F(SqlJsonTest, JsonExistsValueQueryAndLazyDefaults) {
     EXPECT_TRUE(r.rows[0][6].IsNull());
     EXPECT_TRUE(r.rows[0][7].IsNull());
   }
-  ExpectError(s,
-              "SELECT JSON_EXISTS('{\"a\": 1}'::jsonb, 'strict $.b' ERROR ON ERROR)",
-              SqlState::SQL_JSON_MEMBER_NOT_FOUND);
+  ExpectError(
+      s, "SELECT JSON_EXISTS('{\"a\": 1}'::jsonb, 'strict $.b' ERROR ON ERROR)",
+      SqlState::SQL_JSON_MEMBER_NOT_FOUND);
 
   // 2. `JSON_VALUE`: scalar extraction, RETURNING types, JSON `null` -> SQL NULL
   //    (must NOT trigger ON EMPTY / ON ERROR), and error SQLSTATEs.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  JSON_VALUE('{\"email\": \"a@b.c\"}'::jsonb, '$.email'), "
-        "  JSON_VALUE('{\"n\": 42}'::jsonb, '$.n' RETURNING int4), "
-        "  JSON_VALUE('{\"p\": \"12.34\"}'::jsonb, '$.p' RETURNING numeric(10, 2)), "
-        "  JSON_VALUE('{\"x\": null}'::jsonb, '$.x' RETURNING int4 DEFAULT 99 ON EMPTY DEFAULT -1 ON ERROR), "
-        "  JSON_VALUE('{\"a\": 1}'::jsonb, '$.missing' RETURNING int4 DEFAULT 77 ON EMPTY), "
-        "  JSON_VALUE('{\"a\": \"oops\"}'::jsonb, '$.a' RETURNING int4 DEFAULT -5 ON ERROR), "
-        "  JSON_VALUE('{\"a\": 1}'::jsonb, '$.a' RETURNING int4 DEFAULT (1/0) ON EMPTY DEFAULT (1/0) ON ERROR)");
+    auto r = ExecOk(s,
+                    "SELECT "
+                    "  JSON_VALUE('{\"email\": \"a@b.c\"}'::jsonb, '$.email'), "
+                    "  JSON_VALUE('{\"n\": 42}'::jsonb, '$.n' RETURNING int4), "
+                    "  JSON_VALUE('{\"p\": \"12.34\"}'::jsonb, '$.p' RETURNING "
+                    "numeric(10, 2)), "
+                    "  JSON_VALUE('{\"x\": null}'::jsonb, '$.x' RETURNING int4 "
+                    "DEFAULT 99 ON EMPTY DEFAULT -1 ON ERROR), "
+                    "  JSON_VALUE('{\"a\": 1}'::jsonb, '$.missing' RETURNING "
+                    "int4 DEFAULT 77 ON EMPTY), "
+                    "  JSON_VALUE('{\"a\": \"oops\"}'::jsonb, '$.a' RETURNING "
+                    "int4 DEFAULT -5 ON ERROR), "
+                    "  JSON_VALUE('{\"a\": 1}'::jsonb, '$.a' RETURNING int4 "
+                    "DEFAULT (1/0) ON EMPTY DEFAULT (1/0) ON ERROR)");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].Type().id, TypeId::TEXT);
     EXPECT_EQ(r.rows[0][0].GetText(), "a@b.c");
@@ -345,32 +348,39 @@ TEST_F(SqlJsonTest, JsonExistsValueQueryAndLazyDefaults) {
               SqlState::NO_SQL_JSON_ITEM);
   ExpectError(s, "SELECT JSON_VALUE('[1, 2]'::jsonb, '$[*]' ERROR ON ERROR)",
               SqlState::MORE_THAN_ONE_SQL_JSON_ITEM);
-  ExpectError(s,
-              "SELECT JSON_VALUE('{\"a\": [1, 2]}'::jsonb, '$.a' ERROR ON ERROR)",
-              SqlState::SQL_JSON_SCALAR_REQUIRED);
+  ExpectError(
+      s, "SELECT JSON_VALUE('{\"a\": [1, 2]}'::jsonb, '$.a' ERROR ON ERROR)",
+      SqlState::SQL_JSON_SCALAR_REQUIRED);
   // Malformed `TEXT FORMAT JSON` context raises `22032`, NOT caught by ON ERROR.
   ExpectError(
-      s,
-      "SELECT JSON_VALUE('{bad' FORMAT JSON, '$.a' DEFAULT 'x' ON ERROR)",
+      s, "SELECT JSON_VALUE('{bad' FORMAT JSON, '$.a' DEFAULT 'x' ON ERROR)",
       SqlState::INVALID_JSON_TEXT);
 
   // 3. `JSON_QUERY`: WRAPPER, QUOTES, JSON `null` preserved as `'null'::jsonb`,
   //    EMPTY ARRAY / EMPTY OBJECT, and RETURNING array.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  JSON_QUERY('{\"a\": [1, 2]}'::jsonb, '$.a')::text, "
-        "  JSON_QUERY('{\"a\": null}'::jsonb, '$.a')::text, "
-        "  JSON_QUERY('[1, 2, 3]'::jsonb, '$[*]' WITH UNCONDITIONAL WRAPPER)::text, "
-        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' WITH UNCONDITIONAL WRAPPER)::text, "
-        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.a' WITH CONDITIONAL WRAPPER)::text, "
-        "  JSON_QUERY('{\"a\": [1, 2]}'::jsonb, '$.a' WITH CONDITIONAL WRAPPER)::text, "
-        "  JSON_QUERY('{\"s\": \"hi\"}'::jsonb, '$.s' RETURNING text KEEP QUOTES), "
-        "  JSON_QUERY('{\"s\": \"hi\"}'::jsonb, '$.s' RETURNING text OMIT QUOTES), "
-        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' EMPTY ARRAY ON EMPTY)::text, "
-        "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' EMPTY OBJECT ON EMPTY)::text, "
-        "  JSON_QUERY('{\"nums\": [10, 20]}'::jsonb, '$.nums' RETURNING int4[])::text");
+    auto r = ExecOk(s,
+                    "SELECT "
+                    "  JSON_QUERY('{\"a\": [1, 2]}'::jsonb, '$.a')::text, "
+                    "  JSON_QUERY('{\"a\": null}'::jsonb, '$.a')::text, "
+                    "  JSON_QUERY('[1, 2, 3]'::jsonb, '$[*]' WITH "
+                    "UNCONDITIONAL WRAPPER)::text, "
+                    "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' WITH "
+                    "UNCONDITIONAL WRAPPER)::text, "
+                    "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.a' WITH CONDITIONAL "
+                    "WRAPPER)::text, "
+                    "  JSON_QUERY('{\"a\": [1, 2]}'::jsonb, '$.a' WITH "
+                    "CONDITIONAL WRAPPER)::text, "
+                    "  JSON_QUERY('{\"s\": \"hi\"}'::jsonb, '$.s' RETURNING "
+                    "text KEEP QUOTES), "
+                    "  JSON_QUERY('{\"s\": \"hi\"}'::jsonb, '$.s' RETURNING "
+                    "text OMIT QUOTES), "
+                    "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' EMPTY ARRAY "
+                    "ON EMPTY)::text, "
+                    "  JSON_QUERY('{\"a\": 1}'::jsonb, '$.missing' EMPTY "
+                    "OBJECT ON EMPTY)::text, "
+                    "  JSON_QUERY('{\"nums\": [10, 20]}'::jsonb, '$.nums' "
+                    "RETURNING int4[])::text");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].ToPgText(), "[1, 2]");
     ASSERT_FALSE(r.rows[0][1].IsNull());
@@ -385,9 +395,10 @@ TEST_F(SqlJsonTest, JsonExistsValueQueryAndLazyDefaults) {
     EXPECT_EQ(r.rows[0][9].ToPgText(), "{}");
     EXPECT_EQ(r.rows[0][10].ToPgText(), "{10,20}");
   }
-  ExpectError(
-      s, "SELECT JSON_QUERY('{\"s\":\"a\"}'::jsonb, '$.s' RETURNING jsonb OMIT QUOTES)",
-      SqlState::SYNTAX_ERROR);
+  ExpectError(s,
+              "SELECT JSON_QUERY('{\"s\":\"a\"}'::jsonb, '$.s' RETURNING jsonb "
+              "OMIT QUOTES)",
+              SqlState::SYNTAX_ERROR);
 
   // 4. Mixed-chunk lazy `DEFAULT` evaluation: `on_empty_expr` ONLY runs on empty
   //    rows, and `on_error_expr` ONLY runs on error rows.
@@ -424,10 +435,9 @@ TEST_F(SqlJsonTest, JsonExistsValueQueryAndLazyDefaults) {
     ASSERT_EQ(desc.value().param_types.size(), 2u);
     EXPECT_EQ(desc.value().param_types[0].PgOid(), 4072u);
 
-    auto bind_st = s.BindText(
-        "port_json_q", "p_json_q",
-        {std::optional<std::string>("$.a ? (@ >= $lim)"),
-         std::optional<std::string>("5")});
+    auto bind_st = s.BindText("port_json_q", "p_json_q",
+                              {std::optional<std::string>("$.a ? (@ >= $lim)"),
+                               std::optional<std::string>("5")});
     ASSERT_TRUE(bind_st.ok()) << bind_st.message();
     auto exec_res = s.ExecutePortal("port_json_q", 0);
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
@@ -446,7 +456,8 @@ TEST_F(SqlJsonTest, JsonQueryExprDdlPersistenceAndImmutability) {
            "  id INT PRIMARY KEY, "
            "  doc JSONB CHECK (JSON_EXISTS(doc, '$.id')), "
            "  code INT GENERATED ALWAYS AS "
-           "    (JSON_VALUE(doc, '$.code' RETURNING int4 DEFAULT 0 ON EMPTY)) STORED, "
+           "    (JSON_VALUE(doc, '$.code' RETURNING int4 DEFAULT 0 ON EMPTY)) "
+           "STORED, "
            "  ts TIMESTAMPTZ, "
            "  p JSONPATH"
            ")");
@@ -457,33 +468,29 @@ TEST_F(SqlJsonTest, JsonQueryExprDdlPersistenceAndImmutability) {
            "INSERT INTO orders_json (id, doc) VALUES "
            "(1, '{\"id\": 1, \"code\": 42, \"email\": \"a@x.io\"}'), "
            "(2, '{\"id\": 2, \"email\": \"b@x.io\"}')");
-    ExpectError(s,
-                "INSERT INTO orders_json (id, doc) VALUES (3, '{\"no_id\": 1}')",
-                SqlState::CHECK_VIOLATION);
+    ExpectError(
+        s, "INSERT INTO orders_json (id, doc) VALUES (3, '{\"no_id\": 1}')",
+        SqlState::CHECK_VIOLATION);
 
     // Immutability rejections (`42P17` / `INVALID_OBJECT_DEFINITION`):
     // TIMESTAMPTZ returning, `.datetime()` in path, TIMESTAMPTZ in PASSING,
     // and non-constant path column.
-    ExpectError(
-        s,
-        "CREATE INDEX idx_bad_tz ON orders_json "
-        "((JSON_VALUE(doc, '$.ts' RETURNING timestamptz)))",
-        SqlState::INVALID_OBJECT_DEFINITION);
-    ExpectError(
-        s,
-        "CREATE INDEX idx_bad_dt ON orders_json "
-        "((JSON_EXISTS(doc, '$.d.datetime()')))",
-        SqlState::INVALID_OBJECT_DEFINITION);
-    ExpectError(
-        s,
-        "CREATE INDEX idx_bad_pass_tz ON orders_json "
-        "((JSON_EXISTS(doc, '$.a ? (@ == $v)' PASSING ts AS v)))",
-        SqlState::INVALID_OBJECT_DEFINITION);
-    ExpectError(
-        s,
-        "CREATE INDEX idx_bad_dyn_path ON orders_json "
-        "((JSON_VALUE(doc, p)))",
-        SqlState::INVALID_OBJECT_DEFINITION);
+    ExpectError(s,
+                "CREATE INDEX idx_bad_tz ON orders_json "
+                "((JSON_VALUE(doc, '$.ts' RETURNING timestamptz)))",
+                SqlState::INVALID_OBJECT_DEFINITION);
+    ExpectError(s,
+                "CREATE INDEX idx_bad_dt ON orders_json "
+                "((JSON_EXISTS(doc, '$.d.datetime()')))",
+                SqlState::INVALID_OBJECT_DEFINITION);
+    ExpectError(s,
+                "CREATE INDEX idx_bad_pass_tz ON orders_json "
+                "((JSON_EXISTS(doc, '$.a ? (@ == $v)' PASSING ts AS v)))",
+                SqlState::INVALID_OBJECT_DEFINITION);
+    ExpectError(s,
+                "CREATE INDEX idx_bad_dyn_path ON orders_json "
+                "((JSON_VALUE(doc, p)))",
+                SqlState::INVALID_OBJECT_DEFINITION);
   }
 
   // Reopen DB to verify persisted CHECK, GENERATED STORED, and expression index.
@@ -493,8 +500,7 @@ TEST_F(SqlJsonTest, JsonQueryExprDdlPersistenceAndImmutability) {
     ExecOk(s,
            "INSERT INTO orders_json (id, doc) VALUES "
            "(4, '{\"id\": 4, \"code\": 99, \"email\": \"c@x.io\"}')");
-    ExpectError(s,
-                "INSERT INTO orders_json (id, doc) VALUES (5, '{}')",
+    ExpectError(s, "INSERT INTO orders_json (id, doc) VALUES (5, '{}')",
                 SqlState::CHECK_VIOLATION);
     auto r = ExecOk(s,
                     "SELECT id, code FROM orders_json "
@@ -528,7 +534,8 @@ TEST_F(SqlJsonTest, JsonAggregatesAndGeneralAggregateOrderBy) {
         "SELECT grp, "
         "       JSON_ARRAYAGG(v ORDER BY ord DESC NULLS LAST)::text, "
         "       JSON_ARRAYAGG(v ORDER BY ord ASC NULL ON NULL)::text, "
-        "       JSON_ARRAYAGG(raw FORMAT JSON ORDER BY ord ASC RETURNING text), "
+        "       JSON_ARRAYAGG(raw FORMAT JSON ORDER BY ord ASC RETURNING "
+        "text), "
         "       JSON_ARRAYAGG(v ORDER BY ord ASC) FILTER (WHERE v > 15)::text "
         "FROM kv_agg GROUP BY grp ORDER BY grp");
     ASSERT_EQ(r.rows.size(), 3u);
@@ -555,10 +562,9 @@ TEST_F(SqlJsonTest, JsonAggregatesAndGeneralAggregateOrderBy) {
 
   // Empty table -> SQL NULL for both `JSON_ARRAYAGG` and `JSON_OBJECTAGG`.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT JSON_ARRAYAGG(v), JSON_OBJECTAGG(k: v) "
-        "FROM kv_agg WHERE grp = 999");
+    auto r = ExecOk(s,
+                    "SELECT JSON_ARRAYAGG(v), JSON_OBJECTAGG(k: v) "
+                    "FROM kv_agg WHERE grp = 999");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_TRUE(r.rows[0][0].IsNull());
     EXPECT_TRUE(r.rows[0][1].IsNull());
@@ -567,14 +573,16 @@ TEST_F(SqlJsonTest, JsonAggregatesAndGeneralAggregateOrderBy) {
   // 2. `JSON_OBJECTAGG`: NULL ON NULL (default), ABSENT ON NULL, WITHOUT/WITH
   //    UNIQUE KEYS (`22030`), NULL key (`22004`), FORMAT JSON, RETURNING bytea.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT grp, "
-        "       JSON_OBJECTAGG(k: v)::text, "
-        "       JSON_OBJECTAGG(k: v ABSENT ON NULL)::text, "
-        "       JSON_OBJECTAGG(k: raw FORMAT JSON ABSENT ON NULL RETURNING text), "
-        "       encode(JSON_OBJECTAGG(k: v ABSENT ON NULL RETURNING bytea), 'escape') "
-        "FROM kv_agg WHERE grp IN (1, 3) GROUP BY grp ORDER BY grp");
+    auto r =
+        ExecOk(s,
+               "SELECT grp, "
+               "       JSON_OBJECTAGG(k: v)::text, "
+               "       JSON_OBJECTAGG(k: v ABSENT ON NULL)::text, "
+               "       JSON_OBJECTAGG(k: raw FORMAT JSON ABSENT ON NULL "
+               "RETURNING text), "
+               "       encode(JSON_OBJECTAGG(k: v ABSENT ON NULL RETURNING "
+               "bytea), 'escape') "
+               "FROM kv_agg WHERE grp IN (1, 3) GROUP BY grp ORDER BY grp");
     ASSERT_EQ(r.rows.size(), 2u);
     EXPECT_EQ(r.rows[0][1].ToPgText(), "{\"a\": 10, \"b\": 20, \"c\": null}");
     EXPECT_EQ(r.rows[0][2].ToPgText(), "{\"a\": 10, \"b\": 20}");
@@ -587,13 +595,13 @@ TEST_F(SqlJsonTest, JsonAggregatesAndGeneralAggregateOrderBy) {
   }
 
   // Duplicate key with `WITH UNIQUE KEYS` raises `22030`.
-  ExpectError(s,
-              "SELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS) FROM kv_agg WHERE grp = 2",
-              SqlState::DUPLICATE_JSON_OBJECT_KEY_VALUE);
+  ExpectError(
+      s,
+      "SELECT JSON_OBJECTAGG(k: v WITH UNIQUE KEYS) FROM kv_agg WHERE grp = 2",
+      SqlState::DUPLICATE_JSON_OBJECT_KEY_VALUE);
 
   // NULL key raises `22004` even with `ABSENT ON NULL` and NULL value.
-  ExpectError(s,
-              "SELECT JSON_OBJECTAGG(NULL::text: NULL::int ABSENT ON NULL)",
+  ExpectError(s, "SELECT JSON_OBJECTAGG(NULL::text: NULL::int ABSENT ON NULL)",
               SqlState::NULL_VALUE_NOT_ALLOWED);
 
   // 3. `SET TimeZone` affects `TIMESTAMPTZ` inside `JSON_ARRAYAGG` & `jsonb_agg`.
@@ -628,14 +636,13 @@ TEST_F(SqlJsonTest, JsonAggregatesAndGeneralAggregateOrderBy) {
     ExecOk(s,
            "INSERT INTO ord_t VALUES "
            "(1, 1, 'b', 2), (2, 1, 'a', 1), (3, 1, 'b', 3), (4, 1, 'c', NULL)");
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  array_agg(v ORDER BY k DESC NULLS FIRST)::text, "
-        "  string_agg(v, '-' ORDER BY k ASC NULLS LAST, id DESC), "
-        "  array_agg(DISTINCT v ORDER BY v DESC)::text, "
-        "  jsonb_agg(v ORDER BY k ASC NULLS LAST)::text "
-        "FROM ord_t");
+    auto r = ExecOk(s,
+                    "SELECT "
+                    "  array_agg(v ORDER BY k DESC NULLS FIRST)::text, "
+                    "  string_agg(v, '-' ORDER BY k ASC NULLS LAST, id DESC), "
+                    "  array_agg(DISTINCT v ORDER BY v DESC)::text, "
+                    "  jsonb_agg(v ORDER BY k ASC NULLS LAST)::text "
+                    "FROM ord_t");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].ToPgText(), "{c,b,b,a}");
     EXPECT_EQ(r.rows[0][1].GetText(), "a-b-b-c");
@@ -676,12 +683,12 @@ TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
     ExecOk(s, sql);
   }
   {
-    auto r = ExecOk(
-        s,
-        "WITH agg AS ("
-        "  SELECT JSON_ARRAYAGG(v ORDER BY k DESC) AS arr FROM spill_u"
-        ") "
-        "SELECT jsonb_array_length(arr), arr->>0, arr->>1499 FROM agg");
+    auto r =
+        ExecOk(s,
+               "WITH agg AS ("
+               "  SELECT JSON_ARRAYAGG(v ORDER BY k DESC) AS arr FROM spill_u"
+               ") "
+               "SELECT jsonb_array_length(arr), arr->>0, arr->>1499 FROM agg");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].GetInt4(), 1500);
     EXPECT_EQ(r.rows[0][1].GetText(), std::string(96, 'x') + "_1500");
@@ -690,7 +697,8 @@ TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
 
   // (b) Skewed grouped `HashAgg` with tight `work_mem` (10 groups, group 1 has
   //     800 rows, groups 2..10 have 50 rows each).
-  ExecOk(s, "CREATE TABLE spill_g (id INT PRIMARY KEY, grp INT, k INT, v TEXT)");
+  ExecOk(s,
+         "CREATE TABLE spill_g (id INT PRIMARY KEY, grp INT, k INT, v TEXT)");
   {
     std::string sql = "INSERT INTO spill_g VALUES ";
     const std::string pad(96, 'y');
@@ -711,13 +719,12 @@ TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
     ExecOk(s, sql);
   }
   {
-    auto r = ExecOk(
-        s,
-        "SELECT grp, jsonb_array_length(arr), arr->>0, arr->>-1 "
-        "FROM ("
-        "  SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) AS arr "
-        "  FROM spill_g GROUP BY grp"
-        ") sub ORDER BY grp");
+    auto r = ExecOk(s,
+                    "SELECT grp, jsonb_array_length(arr), arr->>0, arr->>-1 "
+                    "FROM ("
+                    "  SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) AS arr "
+                    "  FROM spill_g GROUP BY grp"
+                    ") sub ORDER BY grp");
     ASSERT_EQ(r.rows.size(), 10u);
     EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(r.rows[0][1].GetInt4(), 800);
@@ -732,8 +739,9 @@ TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
   // (c) Index-ordered `StreamAgg` with tight `work_mem` (PK `(grp, k)` gives
   //     `StreamAgg` on `GROUP BY grp`, while `ORDER BY k DESC` reverses each
   //     large group via `OrderedAggTracker` external merge).
-  ExecOk(s,
-         "CREATE TABLE spill_sa (grp INT, k INT, v TEXT, PRIMARY KEY (grp, k))");
+  ExecOk(
+      s,
+      "CREATE TABLE spill_sa (grp INT, k INT, v TEXT, PRIMARY KEY (grp, k))");
   {
     std::string sql = "INSERT INTO spill_sa VALUES ";
     const std::string pad(96, 'z');
@@ -751,23 +759,21 @@ TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
     ExecOk(s, sql);
   }
   {
-    auto ex = ExecOk(
-        s,
-        "EXPLAIN SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) "
-        "FROM spill_sa GROUP BY grp");
+    auto ex = ExecOk(s,
+                     "EXPLAIN SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) "
+                     "FROM spill_sa GROUP BY grp");
     std::string plan;
     for (const auto& row : ex.rows) {
       plan += row[0].GetText() + "\n";
     }
     EXPECT_NE(plan.find("StreamAgg"), std::string::npos) << plan;
 
-    auto r = ExecOk(
-        s,
-        "SELECT grp, jsonb_array_length(arr), arr->>0, arr->>399 "
-        "FROM ("
-        "  SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) AS arr "
-        "  FROM spill_sa GROUP BY grp"
-        ") sub ORDER BY grp");
+    auto r = ExecOk(s,
+                    "SELECT grp, jsonb_array_length(arr), arr->>0, arr->>399 "
+                    "FROM ("
+                    "  SELECT grp, JSON_ARRAYAGG(v ORDER BY k DESC) AS arr "
+                    "  FROM spill_sa GROUP BY grp"
+                    ") sub ORDER BY grp");
     ASSERT_EQ(r.rows.size(), 4u);
     for (int g = 0; g < 4; ++g) {
       EXPECT_EQ(r.rows[g][0].GetInt4(), g + 1);
@@ -778,14 +784,16 @@ TEST_F(SqlJsonTest, OrderedAggExternalSpillUngroupedGroupedAndStreamAgg) {
   }
 }
 
-TEST_F(SqlJsonTest, ReviewHardeningCorrelatedOrderByCteConstFoldAndSafetyGates) {
+TEST_F(SqlJsonTest,
+       ReviewHardeningCorrelatedOrderByCteConstFoldAndSafetyGates) {
   Session s(db_.get());
 
   // 1. Correlated subqueries with outer refs inside aggregate `ORDER BY`
   //    (tests `logical_plan_visitor.hpp` + `dependent_join_pushdown.cpp`).
   ExecOk(s, "CREATE TABLE rh_orders (id INT PRIMARY KEY, grp INT, weight INT)");
-  ExecOk(s,
-         "CREATE TABLE rh_items (id INT PRIMARY KEY, grp INT, seq INT, v TEXT)");
+  ExecOk(
+      s,
+      "CREATE TABLE rh_items (id INT PRIMARY KEY, grp INT, seq INT, v TEXT)");
   ExecOk(s, "INSERT INTO rh_orders VALUES (1, 10, 1), (2, 10, -1), (3, 20, 1)");
   ExecOk(s,
          "INSERT INTO rh_items VALUES "
@@ -826,11 +834,13 @@ TEST_F(SqlJsonTest, ReviewHardeningCorrelatedOrderByCteConstFoldAndSafetyGates) 
   //    under UTC, and SHOULD fold timezone-independent constant `BoundJsonExpr`.
   {
     ExecOk(s, "SET TimeZone = 'Asia/Shanghai'");
-    auto r = ExecOk(
-        s,
-        "SELECT JSON_SCALAR(timezone('UTC', '2026-06-01 00:00:00'::timestamp))::text, "
-        "       JSON_ARRAY(timezone('UTC', '2026-06-01 00:00:00'::timestamp))::text, "
-        "       JSON_OBJECT('t': timezone('UTC', '2026-06-01 00:00:00'::timestamp))::text");
+    auto r = ExecOk(s,
+                    "SELECT JSON_SCALAR(timezone('UTC', '2026-06-01 "
+                    "00:00:00'::timestamp))::text, "
+                    "       JSON_ARRAY(timezone('UTC', '2026-06-01 "
+                    "00:00:00'::timestamp))::text, "
+                    "       JSON_OBJECT('t': timezone('UTC', '2026-06-01 "
+                    "00:00:00'::timestamp))::text");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_NE(r.rows[0][0].GetText().find("08:00:00+08"), std::string::npos)
         << r.rows[0][0].GetText();
@@ -840,11 +850,11 @@ TEST_F(SqlJsonTest, ReviewHardeningCorrelatedOrderByCteConstFoldAndSafetyGates) 
         << r.rows[0][2].GetText();
     ExecOk(s, "SET TimeZone = 'UTC'");
 
-    auto fold_r = ExecOk(
-        s,
-        "SELECT JSON_VALUE('{\"a\": 42}'::jsonb, '$.a' RETURNING INT), "
-        "       JSON_VALUE('{\"a\": 42}'::jsonb, '$.a' RETURNING INT "
-        "                  DEFAULT (1 / 0) ON EMPTY)");
+    auto fold_r =
+        ExecOk(s,
+               "SELECT JSON_VALUE('{\"a\": 42}'::jsonb, '$.a' RETURNING INT), "
+               "       JSON_VALUE('{\"a\": 42}'::jsonb, '$.a' RETURNING INT "
+               "                  DEFAULT (1 / 0) ON EMPTY)");
     ASSERT_EQ(fold_r.rows.size(), 1u);
     EXPECT_EQ(fold_r.rows[0][0].GetInt4(), 42);
     EXPECT_EQ(fold_r.rows[0][1].GetInt4(), 42);

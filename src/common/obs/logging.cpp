@@ -646,8 +646,10 @@ Result<std::vector<ComponentLevelOverride>> ParseComponentLogLevels(
           "invalid log_components entry '{}'; expected comp=level", item);
     }
 
-    const std::string_view comp_part = text_utils::TrimAscii(item.substr(0, eq));
-    const std::string_view lvl_part = text_utils::TrimAscii(item.substr(eq + 1));
+    const std::string_view comp_part =
+        text_utils::TrimAscii(item.substr(0, eq));
+    const std::string_view lvl_part =
+        text_utils::TrimAscii(item.substr(eq + 1));
 
     auto comp_res = ParseLogComp(comp_part);
     if (!comp_res.ok()) {

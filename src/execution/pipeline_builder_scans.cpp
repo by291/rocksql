@@ -178,7 +178,8 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
     }
 
     case PhysicalPlanKind::PARTITION_APPEND: {
-      const auto& append = static_cast<const PhysicalPartitionAppendNode&>(node);
+      const auto& append =
+          static_cast<const PhysicalPartitionAppendNode&>(node);
       LoweredChain out;
       AddRfProbeDeps(append.rf_probes, ctx.dag, &out.direct_deps);
 
@@ -200,9 +201,8 @@ Result<LoweredChain> LowerScanOrStreamingNode(const PhysicalPlanNode& node,
       const ExecContext* exec_ctx = ctx.exec_ctx;
       detail::PipelineTelemetryTable* telemetry = ctx.telemetry;
 
-      PartitionBranchFactory factory =
-          [txn, catalog, exec_ctx, telemetry](
-              const PhysicalPlanNode& child_plan)
+      PartitionBranchFactory factory = [txn, catalog, exec_ctx, telemetry](
+                                           const PhysicalPlanNode& child_plan)
           -> Result<BuiltPartitionBranch> {
         LowerChainContext local_ctx{
             .txn = txn,

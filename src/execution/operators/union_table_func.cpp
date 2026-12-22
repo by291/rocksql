@@ -206,9 +206,9 @@ Result<SourceResult> PhysicalTableFuncSource::GetData(DataChunk* chunk) {
       }
 
       const size_t base_cols = output_types_.size() - 1u;
-      std::vector<LogicalType> base_types(output_types_.begin(),
-                                          output_types_.begin() +
-                                              static_cast<ptrdiff_t>(base_cols));
+      std::vector<LogicalType> base_types(
+          output_types_.begin(),
+          output_types_.begin() + static_cast<ptrdiff_t>(base_cols));
       if (!projected_columns_.empty() &&
           projected_columns_.size() >= base_cols) {
         fctx.projected_columns =
@@ -574,9 +574,8 @@ Result<UnionState::BranchBuffer*> UnionSink::TargetBranch() {
   }
   if (branch_idx_ >= state_->branches.size() ||
       state_->branches[branch_idx_] == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "UnionSink: branch_idx out of bounds for UnionState");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "UnionSink: branch_idx out of bounds for UnionState");
   }
   return state_->branches[branch_idx_].get();
 }
@@ -669,8 +668,8 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
     }
   }
 
-  auto worker_branch = [](const UnionSink* w) noexcept
-      -> UnionState::BranchBuffer* {
+  auto worker_branch =
+      [](const UnionSink* w) noexcept -> UnionState::BranchBuffer* {
     if (w->state_ == nullptr || w->branch_idx_ >= w->state_->branches.size()) {
       return nullptr;
     }
@@ -687,8 +686,8 @@ Status UnionSink::CombineTypedWorkers(std::span<UnionSink*> worker_sinks) {
       if (state_->telemetry != nullptr && state_->plan_node != nullptr &&
           wbuf->tracker.PeakBytes() > 0) {
         std::lock_guard<std::mutex> lk(state_->tel_mu);
-        state_->telemetry->RecordMemoryStats(
-            state_->plan_node, wbuf->tracker.PeakBytes(), 0, 0);
+        state_->telemetry->RecordMemoryStats(state_->plan_node,
+                                             wbuf->tracker.PeakBytes(), 0, 0);
       }
     }
   }

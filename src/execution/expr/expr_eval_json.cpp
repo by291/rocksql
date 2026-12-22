@@ -141,9 +141,9 @@ Status EvalJsonExpr(const PhysicalJsonExpr& je, ExpressionState* state,
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "PhysicalJsonExpr missing PASSING expression");
     }
-    if (Status st = EvaluateNode(*je.passing[i].expr,
-                                 state->children[slot].get(), chunk,
-                                 &state->child_vecs[slot], ctx, nullptr);
+    if (Status st =
+            EvaluateNode(*je.passing[i].expr, state->children[slot].get(),
+                         chunk, &state->child_vecs[slot], ctx, nullptr);
         !st.ok()) {
       return st;
     }
@@ -377,13 +377,13 @@ Status EvalJsonExpr(const PhysicalJsonExpr& je, ExpressionState* state,
     return Status::Ok();
   };
 
-  if (Status st = eval_lazy_default(je.on_empty_expr.get(), empty_slot,
-                                    empty_rows);
+  if (Status st =
+          eval_lazy_default(je.on_empty_expr.get(), empty_slot, empty_rows);
       !st.ok()) {
     return st;
   }
-  if (Status st = eval_lazy_default(je.on_error_expr.get(), error_slot,
-                                    error_rows);
+  if (Status st =
+          eval_lazy_default(je.on_error_expr.get(), error_slot, error_rows);
       !st.ok()) {
     return st;
   }

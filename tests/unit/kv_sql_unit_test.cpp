@@ -107,10 +107,11 @@ TEST(KvSqlUnitTest, AllBuiltinsTvfsAndTelemetryView) {
                "SELECT rocksql_kv_put('sess', 'u:1', 'bob', 5000, 'NX')")
           .rows[0][0]
           .GetBool());
-  EXPECT_TRUE(MustExec(env.session.get(),
-                       "SELECT rocksql_kv_put('sess', 'u:1', 'bob', 10000, 'xx')")
-                  .rows[0][0]
-                  .GetBool());
+  EXPECT_TRUE(
+      MustExec(env.session.get(),
+               "SELECT rocksql_kv_put('sess', 'u:1', 'bob', 10000, 'xx')")
+          .rows[0][0]
+          .GetBool());
   EXPECT_EQ(MustExec(env.session.get(), "SELECT rocksql_kv_get('sess', 'u:1')")
                 .rows[0][0]
                 .GetText(),
@@ -130,10 +131,11 @@ TEST(KvSqlUnitTest, AllBuiltinsTvfsAndTelemetryView) {
                 .rows[0][0]
                 .GetInt8(),
             1);
-  EXPECT_EQ(MustExec(env.session.get(), "SELECT rocksql_kv_incr('cnt', 'k', -4)")
-                .rows[0][0]
-                .GetInt8(),
-            -3);
+  EXPECT_EQ(
+      MustExec(env.session.get(), "SELECT rocksql_kv_incr('cnt', 'k', -4)")
+          .rows[0][0]
+          .GetInt8(),
+      -3);
 
   EXPECT_TRUE(MustExec(env.session.get(),
                        "SELECT rocksql_kv_cas('lock', 'j1', NULL, 'w1', 5000)")
@@ -199,9 +201,9 @@ TEST(KvSqlUnitTest, AllBuiltinsTvfsAndTelemetryView) {
                 .rows[0][0]
                 .GetInt8(),
             1);
-  QueryResult bmget_res = MustExec(
-      env.session.get(),
-      "SELECT rocksql_kv_mget_bytes('bbatch', ARRAY['x', 'y'])");
+  QueryResult bmget_res =
+      MustExec(env.session.get(),
+               "SELECT rocksql_kv_mget_bytes('bbatch', ARRAY['x', 'y'])");
   ASSERT_EQ(bmget_res.rows.size(), 1u);
   const auto& bmget_arr = bmget_res.rows[0][0].GetArray();
   ASSERT_EQ(bmget_arr.size(), 2u);
@@ -219,10 +221,9 @@ TEST(KvSqlUnitTest, AllBuiltinsTvfsAndTelemetryView) {
   EXPECT_EQ(scan_page.rows[1][0].GetText(), "c");
 
   // NULL namespace in `rocksql_kv_scan` returns 0 rows cleanly.
-  EXPECT_EQ(
-      MustExec(env.session.get(), "SELECT * FROM rocksql_kv_scan(NULL)")
-          .rows.size(),
-      0u);
+  EXPECT_EQ(MustExec(env.session.get(), "SELECT * FROM rocksql_kv_scan(NULL)")
+                .rows.size(),
+            0u);
 
   // `rocksql_kv_scan_bytes` returns BYTEA value column.
   QueryResult bscan = MustExec(
@@ -237,11 +238,11 @@ TEST(KvSqlUnitTest, AllBuiltinsTvfsAndTelemetryView) {
       MustExec(env.session.get(), "SELECT rocksql_kv_del_prefix('batch', '')")
           .rows[0][0]
           .GetBool());
-  EXPECT_EQ(
-      MustExec(env.session.get(), "SELECT COUNT(*) FROM rocksql_kv_scan('batch')")
-          .rows[0][0]
-          .GetInt8(),
-      0);
+  EXPECT_EQ(MustExec(env.session.get(),
+                     "SELECT COUNT(*) FROM rocksql_kv_scan('batch')")
+                .rows[0][0]
+                .GetInt8(),
+            0);
 
   EXPECT_TRUE(MustExec(env.session.get(), "SELECT rocksql_kv_compact()")
                   .rows[0][0]
@@ -303,7 +304,8 @@ TEST(KvSqlUnitTest, ExtendedDirectPlanCacheDdlImmunityAndSqlFallbackParity) {
   ASSERT_TRUE(env.session->ClosePortal("p1").ok());
 
   // Run unrelated DDL — cached `KvDirectPlan` must NOT invalidate or fail!
-  MustExec(env.session.get(), "CREATE TABLE users (id INT PRIMARY KEY, k TEXT)");
+  MustExec(env.session.get(),
+           "CREATE TABLE users (id INT PRIMARY KEY, k TEXT)");
   MustExec(env.session.get(), "INSERT INTO users VALUES (1, 'k1'), (2, 'k2')");
   MustExec(env.session.get(), "ALTER TABLE users ADD COLUMN note TEXT");
 
@@ -323,9 +325,9 @@ TEST(KvSqlUnitTest, ExtendedDirectPlanCacheDdlImmunityAndSqlFallbackParity) {
 
   // Complex SQL query referencing table columns falls back cleanly to standard
   // SQL execution without incrementing `direct_plan_hits`.
-  QueryResult join_res = MustExec(
-      env.session.get(),
-      "SELECT id, rocksql_kv_get('app', k) FROM users ORDER BY id");
+  QueryResult join_res =
+      MustExec(env.session.get(),
+               "SELECT id, rocksql_kv_get('app', k) FROM users ORDER BY id");
   ASSERT_EQ(join_res.rows.size(), 2u);
   EXPECT_EQ(join_res.rows[0][1].GetText(), "v1");
   EXPECT_TRUE(join_res.rows[1][1].IsNull());
@@ -406,7 +408,8 @@ TEST(KvSqlUnitTest, TransactionGuardsAndSyncWalGuc) {
 
   // Same `25006` guard on cached Extended Protocol `KvDirectPlan`!
   ASSERT_TRUE(
-      env.session->Parse("ro_put", "SELECT rocksql_kv_put($1, $2, $3)", {}).ok());
+      env.session->Parse("ro_put", "SELECT rocksql_kv_put($1, $2, $3)", {})
+          .ok());
   MustExec(env.session.get(), "BEGIN READ ONLY");
   ASSERT_TRUE(env.session
                   ->BindValues("p_ro", "ro_put",
@@ -483,11 +486,10 @@ TEST(KvSqlUnitTest, AdversarialEdgeCasesAndParity) {
   MustExec(env.session.get(), "SELECT rocksql_kv_put('ns_b', 'b1', 'v3')");
   MustExec(env.session.get(), "SELECT rocksql_kv_compact()");
 
-  EXPECT_EQ(
-      MustExec(env.session.get(),
-               "SELECT * FROM rocksql_kv_scan('ns_a', 'a', 10, 'z')")
-          .rows.size(),
-      0u);
+  EXPECT_EQ(MustExec(env.session.get(),
+                     "SELECT * FROM rocksql_kv_scan('ns_a', 'a', 10, 'z')")
+                .rows.size(),
+            0u);
   QueryResult ns_a_all =
       MustExec(env.session.get(), "SELECT key FROM rocksql_kv_scan('ns_a')");
   ASSERT_EQ(ns_a_all.rows.size(), 2u);

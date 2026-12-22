@@ -1192,10 +1192,10 @@ Result<std::unique_ptr<BoundExpr>> BindComparisonPair(
   }
 
   if (common.id != TypeId::SQL_NULL) {
-    const bool is_eq_op = (bound_op == BinaryOp::EQ ||
-                           bound_op == BinaryOp::NEQ ||
-                           bound_op == BinaryOp::IS_DISTINCT_FROM ||
-                           bound_op == BinaryOp::IS_NOT_DISTINCT_FROM);
+    const bool is_eq_op =
+        (bound_op == BinaryOp::EQ || bound_op == BinaryOp::NEQ ||
+         bound_op == BinaryOp::IS_DISTINCT_FROM ||
+         bound_op == BinaryOp::IS_NOT_DISTINCT_FROM);
     if ((is_eq_op && !common.IsHashable()) ||
         (!is_eq_op && !common.IsOrderable())) {
       return Status::Error(

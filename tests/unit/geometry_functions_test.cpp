@@ -107,7 +107,8 @@ struct GeomFuncTestEnv {
     }
 
     std::vector<LogicalType> inferred;
-    auto bound = Binder::BindWithParams(stmt, catalog->View(), hints, &inferred);
+    auto bound =
+        Binder::BindWithParams(stmt, catalog->View(), hints, &inferred);
     if (!bound.ok()) {
       return bound.status();
     }
@@ -132,9 +133,9 @@ struct GeomFuncTestEnv {
     ExecContext ctx;
     ctx.config.params = &params;
 
-    auto exec_res = PipelineBuilder::BuildExecutor(
-        *phys.value(), txn.get(), catalog.get(), /*collect_telemetry=*/false,
-        &ctx);
+    auto exec_res =
+        PipelineBuilder::BuildExecutor(*phys.value(), txn.get(), catalog.get(),
+                                       /*collect_telemetry=*/false, &ctx);
     if (!exec_res.ok()) {
       txn->RollbackStatement();
       return exec_res.status();
@@ -182,18 +183,30 @@ TEST(GeometryFunctionsTest, RegistryMetadataVolatilityAndGeneratedStored) {
     size_t max_args;
   };
   const ExpectedFnSpec specs[] = {
-      {"st_geomfromtext", 1, 2},   {"st_geomfromewkt", 1, 1},
-      {"st_geomfromwkb", 1, 2},    {"st_geomfromgeojson", 1, 1},
-      {"st_astext", 1, 1},         {"st_asewkt", 1, 1},
-      {"st_asbinary", 1, 1},       {"st_asgeojson", 1, 1},
-      {"st_point", 2, 3},          {"st_makepoint", 2, 2},
-      {"st_makeenvelope", 4, 5},   {"st_srid", 1, 1},
-      {"st_setsrid", 2, 2},        {"st_geometrytype", 1, 1},
-      {"st_isempty", 1, 1},        {"st_isvalid", 1, 1},
-      {"st_x", 1, 1},              {"st_y", 1, 1},
-      {"st_xmin", 1, 1},           {"st_ymin", 1, 1},
-      {"st_xmax", 1, 1},           {"st_ymax", 1, 1},
-      {"st_envelope", 1, 1},       {"st_npoints", 1, 1},
+      {"st_geomfromtext", 1, 2},
+      {"st_geomfromewkt", 1, 1},
+      {"st_geomfromwkb", 1, 2},
+      {"st_geomfromgeojson", 1, 1},
+      {"st_astext", 1, 1},
+      {"st_asewkt", 1, 1},
+      {"st_asbinary", 1, 1},
+      {"st_asgeojson", 1, 1},
+      {"st_point", 2, 3},
+      {"st_makepoint", 2, 2},
+      {"st_makeenvelope", 4, 5},
+      {"st_srid", 1, 1},
+      {"st_setsrid", 2, 2},
+      {"st_geometrytype", 1, 1},
+      {"st_isempty", 1, 1},
+      {"st_isvalid", 1, 1},
+      {"st_x", 1, 1},
+      {"st_y", 1, 1},
+      {"st_xmin", 1, 1},
+      {"st_ymin", 1, 1},
+      {"st_xmax", 1, 1},
+      {"st_ymax", 1, 1},
+      {"st_envelope", 1, 1},
+      {"st_npoints", 1, 1},
   };
 
   for (const ExpectedFnSpec& s : specs) {
@@ -210,21 +223,19 @@ TEST(GeometryFunctionsTest, RegistryMetadataVolatilityAndGeneratedStored) {
   // `GENERATED ALWAYS AS (ST_Point(lon, lat, 4326)) STORED` must bind,
   // validate immutability, store points, and propagate NULLs via strictness.
   GeomFuncTestEnv env("rocksql_geom_fn_gen_stored_test");
-  ASSERT_TRUE(
-      env.RunSql("CREATE TABLE places ("
-                 "  id INT PRIMARY KEY,"
-                 "  lon FLOAT8,"
-                 "  lat FLOAT8,"
-                 "  geom GEOMETRY(Point, 4326) GENERATED ALWAYS AS "
-                 "    (ST_Point(lon, lat, 4326)) STORED"
-                 ")")
-          .ok());
+  ASSERT_TRUE(env.RunSql("CREATE TABLE places ("
+                         "  id INT PRIMARY KEY,"
+                         "  lon FLOAT8,"
+                         "  lat FLOAT8,"
+                         "  geom GEOMETRY(Point, 4326) GENERATED ALWAYS AS "
+                         "    (ST_Point(lon, lat, 4326)) STORED"
+                         ")")
+                  .ok());
 
-  ASSERT_TRUE(
-      env.RunSql("INSERT INTO places (id, lon, lat) VALUES "
-                 "(1, 116.4, 39.9), "
-                 "(2, NULL, 39.9)")
-          .ok());
+  ASSERT_TRUE(env.RunSql("INSERT INTO places (id, lon, lat) VALUES "
+                         "(1, 116.4, 39.9), "
+                         "(2, NULL, 39.9)")
+                  .ok());
 
   auto rows = env.RunSql(
       "SELECT id, ST_AsEWKT(geom), ST_X(geom), ST_Y(geom), ST_SRID(geom) "
@@ -341,8 +352,10 @@ TEST(GeometryFunctionsTest, ConstructorsAndIoFormatters) {
     EXPECT_EQ(lit_wkb.value().GetText(), "POINT (1 2)");
 
     for (const char* bad_wkb_srid : {
-             "ST_GeomFromWKB('\\x0101000000000000000000f03f0000000000000040'::bytea, -1)",
-             "ST_GeomFromWKB('\\x0101000000000000000000f03f0000000000000040'::bytea, 1000000)",
+             "ST_GeomFromWKB('\\x0101000000000000000000f03f0000000000000040'::"
+             "bytea, -1)",
+             "ST_GeomFromWKB('\\x0101000000000000000000f03f0000000000000040'::"
+             "bytea, 1000000)",
          }) {
       auto bad = env.EvalScalar(bad_wkb_srid);
       EXPECT_FALSE(bad.ok()) << bad_wkb_srid;
@@ -376,7 +389,8 @@ TEST(GeometryFunctionsTest, ConstructorsAndIoFormatters) {
 
     // Verify 3D GeoJSON raises 0A000 and malformed GeoJSON raises 22023.
     auto gj_3d = env.EvalScalar(
-        "ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[1,2,3]}'::jsonb)");
+        "ST_GeomFromGeoJSON('{\"type\":\"Point\",\"coordinates\":[1,2,3]}'::"
+        "jsonb)");
     ASSERT_FALSE(gj_3d.ok());
     EXPECT_EQ(gj_3d.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 
@@ -449,7 +463,8 @@ TEST(GeometryFunctionsTest, ConstructorsAndIoFormatters) {
     EXPECT_EQ(deg_line.value().GetText(), "LINESTRING (1 2, 3 2)");
 
     auto env_poly = env.EvalScalar(
-        "ST_AsEWKT(ST_MakeEnvelope(0::int4, 0::int8, 10::numeric, 20.0, 4326))");
+        "ST_AsEWKT(ST_MakeEnvelope(0::int4, 0::int8, 10::numeric, 20.0, "
+        "4326))");
     ASSERT_TRUE(env_poly.ok()) << env_poly.status().message();
     EXPECT_EQ(env_poly.value().GetText(),
               "SRID=4326;POLYGON ((0 0, 10 0, 10 20, 0 20, 0 0))");
@@ -474,7 +489,8 @@ TEST(GeometryFunctionsTest, MetadataAccessorsEmptyAndValidation) {
     ASSERT_TRUE(is_empty_pt.ok()) << is_empty_pt.status().message();
     EXPECT_TRUE(is_empty_pt.value().GetBool());
 
-    auto is_empty_poly = env.EvalScalar("ST_IsEmpty('POLYGON EMPTY'::geometry)");
+    auto is_empty_poly =
+        env.EvalScalar("ST_IsEmpty('POLYGON EMPTY'::geometry)");
     ASSERT_TRUE(is_empty_poly.ok()) << is_empty_poly.status().message();
     EXPECT_TRUE(is_empty_poly.value().GetBool());
 
@@ -515,8 +531,8 @@ TEST(GeometryFunctionsTest, MetadataAccessorsEmptyAndValidation) {
     ASSERT_TRUE(empty_type.ok()) << empty_type.status().message();
     EXPECT_EQ(empty_type.value().GetText(), "ST_Point");
 
-    auto empty_env =
-        env.EvalScalar("ST_AsEWKT(ST_Envelope('SRID=4326;POLYGON EMPTY'::geometry))");
+    auto empty_env = env.EvalScalar(
+        "ST_AsEWKT(ST_Envelope('SRID=4326;POLYGON EMPTY'::geometry))");
     ASSERT_TRUE(empty_env.ok()) << empty_env.status().message();
     EXPECT_EQ(empty_env.value().GetText(), "SRID=4326;POLYGON EMPTY");
   }
@@ -530,8 +546,9 @@ TEST(GeometryFunctionsTest, MetadataAccessorsEmptyAndValidation) {
   for (const NonPointCase& tc : {
            NonPointCase{"ST_X(ST_GeomFromText('LINESTRING(0 0, 1 1)'))",
                         "Argument to ST_X() must be a Point"},
-           NonPointCase{"ST_Y(ST_GeomFromText('POLYGON((0 0, 1 0, 1 1, 0 0))'))",
-                        "Argument to ST_Y() must be a Point"},
+           NonPointCase{
+               "ST_Y(ST_GeomFromText('POLYGON((0 0, 1 0, 1 1, 0 0))'))",
+               "Argument to ST_Y() must be a Point"},
            NonPointCase{"ST_X('MULTIPOINT((1 2))'::geometry)",
                         "Argument to ST_X() must be a Point"},
            NonPointCase{"ST_Y('MULTIPOINT EMPTY'::geometry)",
@@ -593,7 +610,8 @@ TEST(GeometryFunctionsTest, MetadataAccessorsEmptyAndValidation) {
     auto row = env.RunSql(
         "SELECT ST_XMin(g), ST_YMin(g), ST_XMax(g), ST_YMax(g), "
         "       ST_AsEWKT(ST_Envelope(g)), ST_NPoints(g) "
-        "FROM (VALUES (ST_GeomFromText('SRID=3857;LINESTRING(-5 2, 10 -3, 4 7)'))) "
+        "FROM (VALUES (ST_GeomFromText('SRID=3857;LINESTRING(-5 2, 10 -3, 4 "
+        "7)'))) "
         "AS t(g)");
     ASSERT_TRUE(row.ok()) << row.status().message();
     ASSERT_EQ(row.value().size(), 1u);
@@ -639,7 +657,8 @@ TEST(GeometryFunctionsTest, StrictnessOverloadsParamsAndVectorBatches) {
            "ST_GeomFromText(NULL, 4326)",
            "ST_GeomFromEWKT(NULL)",
            "ST_GeomFromWKB(NULL)",
-           "ST_GeomFromWKB('\\x010100000000000000000000000000000000000000'::bytea, NULL)",
+           "ST_GeomFromWKB('\\x010100000000000000000000000000000000000000'::"
+           "bytea, NULL)",
            "ST_GeomFromGeoJSON(NULL)",
            "ST_GeomFromGeoJSON(NULL::jsonb)",
            "ST_AsText(NULL)",
@@ -674,14 +693,13 @@ TEST(GeometryFunctionsTest, StrictnessOverloadsParamsAndVectorBatches) {
 
   // Create table with typed columns to test overload rejection, JSONB/TEXT
   // GeoJSON table evaluation, and multi-row non-constant vectorized loops.
-  ASSERT_TRUE(
-      env.RunSql("CREATE TABLE shapes ("
-                 "  id INT PRIMARY KEY,"
-                 "  txt TEXT,"
-                 "  gj_doc JSONB,"
-                 "  g GEOMETRY"
-                 ")")
-          .ok());
+  ASSERT_TRUE(env.RunSql("CREATE TABLE shapes ("
+                         "  id INT PRIMARY KEY,"
+                         "  txt TEXT,"
+                         "  gj_doc JSONB,"
+                         "  g GEOMETRY"
+                         ")")
+                  .ok());
 
   // Wrong argument types and arities fail with 42883 UNDEFINED_FUNCTION.
   for (const char* bad_bind_sql : {
@@ -710,10 +728,10 @@ TEST(GeometryFunctionsTest, StrictnessOverloadsParamsAndVectorBatches) {
   // Positional parameter inference (`$1..$n`) without explicit type hints.
   {
     std::vector<LogicalType> inferred;
-    auto r = env.RunSql(
-        "SELECT ST_AsEWKT(ST_Point($1, $2, $3))", {},
-        {Value::MakeFloat8(12.5), Value::MakeFloat8(-4.25), Value::MakeInt4(4326)},
-        &inferred);
+    auto r = env.RunSql("SELECT ST_AsEWKT(ST_Point($1, $2, $3))", {},
+                        {Value::MakeFloat8(12.5), Value::MakeFloat8(-4.25),
+                         Value::MakeInt4(4326)},
+                        &inferred);
     ASSERT_TRUE(r.ok()) << r.status().message();
     ASSERT_EQ(inferred.size(), 3u);
     EXPECT_EQ(inferred[0], LogicalType{TypeId::FLOAT8});
@@ -734,9 +752,10 @@ TEST(GeometryFunctionsTest, StrictnessOverloadsParamsAndVectorBatches) {
   }
   {
     std::vector<LogicalType> inferred;
-    auto r = env.RunSql("SELECT ST_AsText(ST_GeomFromGeoJSON($1))", {},
-                        {Value::MakeText(R"({"type":"Point","coordinates":[5,6]})")},
-                        &inferred);
+    auto r =
+        env.RunSql("SELECT ST_AsText(ST_GeomFromGeoJSON($1))", {},
+                   {Value::MakeText(R"({"type":"Point","coordinates":[5,6]})")},
+                   &inferred);
     ASSERT_TRUE(r.ok()) << r.status().message();
     ASSERT_EQ(inferred.size(), 1u);
     EXPECT_EQ(inferred[0], LogicalType{TypeId::TEXT});
@@ -744,8 +763,8 @@ TEST(GeometryFunctionsTest, StrictnessOverloadsParamsAndVectorBatches) {
   }
   {
     std::vector<LogicalType> inferred;
-    auto jb = Value::ParseFromText(
-                  TypeId::JSONB, R"({"type":"Point","coordinates":[9,10]})")
+    auto jb = Value::ParseFromText(TypeId::JSONB,
+                                   R"({"type":"Point","coordinates":[9,10]})")
                   .value();
     auto r = env.RunSql("SELECT ST_AsText(ST_GeomFromGeoJSON($1))",
                         {LogicalType{TypeId::JSONB}}, {jb}, &inferred);
@@ -766,7 +785,9 @@ TEST(GeometryFunctionsTest, StrictnessOverloadsParamsAndVectorBatches) {
              "    NULL, "
              "    'SRID=4326;POINT EMPTY'), "
              "(3, NULL, "
-             "    '{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[2,0],[2,2],[0,2],[0,0]]]}'::jsonb, "
+             "    "
+             "'{\"type\":\"Polygon\",\"coordinates\":[[[0,0],[2,0],[2,2],[0,2],"
+             "[0,0]]]}'::jsonb, "
              "    NULL), "
              "(4, '{\"type\":\"Point\",\"coordinates\":[5,6]}', "
              "    '{\"type\":\"Point\",\"coordinates\":[7,8]}'::jsonb, "

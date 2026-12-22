@@ -102,9 +102,9 @@ std::filesystem::path ManifestFilePath(
 Status WriteSpatialManifestAtomic(const std::filesystem::path& dir,
                                   const SpatialManifest& manifest) {
   if (!IsValidPlainFilename(manifest.tree_filename)) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "SpatialManifest: invalid tree_filename '{}'", manifest.tree_filename);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "SpatialManifest: invalid tree_filename '{}'",
+                          manifest.tree_filename);
   }
 
   // Manifest payload layout inside `SidecarBinaryFrame` v2:
@@ -148,10 +148,9 @@ Result<SpatialManifest> LoadSpatialManifest(const std::filesystem::path& dir) {
 
   const std::span<const uint8_t> payload = view.payload();
   if (payload.size() < kManifestFixedPayloadBytes) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "SpatialManifest: truncated payload '{}' ({} bytes)", path.string(),
-        payload.size());
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "SpatialManifest: truncated payload '{}' ({} bytes)",
+                          path.string(), payload.size());
   }
 
   const uint8_t* p = payload.data();
@@ -230,9 +229,9 @@ Result<std::shared_ptr<SpatialSegment>> SpatialSegment::BuildFromEntries(
     return tree_res.status();
   }
 
-  return std::shared_ptr<SpatialSegment>(new SpatialSegment(
-      std::move(tree_res).value(), std::move(pk_offsets), std::move(pk_bytes),
-      empty_count, uniform_srid));
+  return std::shared_ptr<SpatialSegment>(
+      new SpatialSegment(std::move(tree_res).value(), std::move(pk_offsets),
+                         std::move(pk_bytes), empty_count, uniform_srid));
 }
 
 Status SpatialSegment::SaveToFile(const std::filesystem::path& path) const {
@@ -401,17 +400,17 @@ Result<std::shared_ptr<SpatialSegment>> SpatialSegment::LoadFromFile(
     cur += sizeof(StrTreeItem);
   }
 
-  auto tree_res =
-      StrTree::FromRawBuffers(node_capacity, std::move(nodes), std::move(items));
+  auto tree_res = StrTree::FromRawBuffers(node_capacity, std::move(nodes),
+                                          std::move(items));
   if (!tree_res.ok()) {
     return tree_res.status();
   }
   StrTree tree = std::move(tree_res).value();
 
   if (!BBoxBitsEqual(hdr_extent, tree.extent_bbox())) {
-    return Status::Errorf(
-        SqlState::INTERNAL_ERROR,
-        "SpatialSegment: header extent_bbox mismatch in '{}'", path.string());
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "SpatialSegment: header extent_bbox mismatch in '{}'",
+                          path.string());
   }
 
   std::vector<uint32_t> pk_offsets(static_cast<size_t>(item_count) + 1u);
@@ -436,9 +435,9 @@ Result<std::shared_ptr<SpatialSegment>> SpatialSegment::LoadFromFile(
   std::string pk_bytes(reinterpret_cast<const char*>(cur),
                        static_cast<size_t>(pk_blob_bytes));
 
-  return std::shared_ptr<SpatialSegment>(new SpatialSegment(
-      std::move(tree), std::move(pk_offsets), std::move(pk_bytes), empty_count,
-      uniform_srid));
+  return std::shared_ptr<SpatialSegment>(
+      new SpatialSegment(std::move(tree), std::move(pk_offsets),
+                         std::move(pk_bytes), empty_count, uniform_srid));
 }
 
 std::string_view SpatialSegment::GetPk(uint64_t payload_id) const noexcept {

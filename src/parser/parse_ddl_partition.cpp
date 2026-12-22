@@ -79,7 +79,8 @@ Result<ast::PartitionBoundDatumAst> ParseRangeDatumNode(
       node->column_ref->fields[0] != nullptr &&
       node->column_ref->fields[0]->node_case == PG_QUERY__NODE__NODE_STRING &&
       node->column_ref->fields[0]->string != nullptr) {
-    const std::string_view ident = PbStr(node->column_ref->fields[0]->string->sval);
+    const std::string_view ident =
+        PbStr(node->column_ref->fields[0]->string->sval);
     if (ident == "minvalue") {
       out.kind = PartitionBoundKind::MINVALUE;
       return out;

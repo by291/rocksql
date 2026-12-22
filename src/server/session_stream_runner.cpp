@@ -936,9 +936,9 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
               : (s->config_.default_txn_chars().access_mode ==
                  AccessMode::READ_ONLY);
 
-      auto kv_res = ExecuteKvDirectPlan(*kv_plan, {}, s->db_->kv(),
-                                        is_read_only,
-                                        s->config_.effective().kv_sync_wal);
+      auto kv_res =
+          ExecuteKvDirectPlan(*kv_plan, {}, s->db_->kv(), is_read_only,
+                              s->config_.effective().kv_sync_wal);
       if (!kv_res.ok()) {
         return fail_stmt(s->FailInTxn(std::move(kv_res.status())));
       }

@@ -1499,7 +1499,8 @@ TEST(DmlIndexParserBinderTest,
       test_helpers::TestCreateTable(env.catalog.get(), env.engine.get(), treq)
           .ok());
 
-  auto bind_sql = [&](const char* sql) -> Result<std::unique_ptr<BoundStatement>> {
+  auto bind_sql =
+      [&](const char* sql) -> Result<std::unique_ptr<BoundStatement>> {
     auto p = Parser::Parse(sql);
     if (!p.ok()) {
       return p.status();
@@ -1509,8 +1510,7 @@ TEST(DmlIndexParserBinderTest,
 
   // 1. Valid USING gist (default opclass & default node_capacity = 16).
   {
-    auto res =
-        bind_sql("CREATE INDEX idx_s1 ON places USING gist (geom)");
+    auto res = bind_sql("CREATE INDEX idx_s1 ON places USING gist (geom)");
     ASSERT_TRUE(res.ok()) << res.status().message();
     auto* ci = static_cast<BoundCreateIndex*>(res.value().get());
     EXPECT_EQ(ci->request.access_method, IndexAccessMethod::GIST);
@@ -1541,7 +1541,8 @@ TEST(DmlIndexParserBinderTest,
   // 3. Valid pg_catalog-qualified opclass & node_capacity boundary values 4 / 64.
   {
     auto r4 = bind_sql(
-        "CREATE INDEX idx_s4 ON places USING gist (geom pg_catalog.gist_geometry_ops_2d) "
+        "CREATE INDEX idx_s4 ON places USING gist (geom "
+        "pg_catalog.gist_geometry_ops_2d) "
         "WITH (node_capacity = 4)");
     ASSERT_TRUE(r4.ok()) << r4.status().message();
     EXPECT_EQ(static_cast<BoundCreateIndex*>(r4.value().get())
@@ -1587,8 +1588,9 @@ TEST(DmlIndexParserBinderTest,
   expect_err(
       "CREATE INDEX idx_bad_expr ON places USING gist ((ST_Centroid(geom)))",
       SqlState::FEATURE_NOT_SUPPORTED);
-  expect_err("CREATE INDEX idx_bad_where ON places USING gist (geom) WHERE id > 0",
-             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err(
+      "CREATE INDEX idx_bad_where ON places USING gist (geom) WHERE id > 0",
+      SqlState::FEATURE_NOT_SUPPORTED);
   expect_err("CREATE INDEX idx_bad_2col ON places USING gist (geom, pt)",
              SqlState::FEATURE_NOT_SUPPORTED);
   expect_err("CREATE INDEX idx_bad_opc ON places USING gist (geom bad_opclass)",

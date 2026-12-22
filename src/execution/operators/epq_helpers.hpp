@@ -191,8 +191,8 @@ void PopulateOneRowChunk(std::span<const LogicalType> schema_types,
 [[nodiscard]] Result<bool> FetchColdRowForPostLockUpdate(
     const TableCatalogEntry& table, const Transaction* txn,
     const ExecContext* exec_ctx, std::string_view logical_pk_key,
-    std::span<const uint32_t> all_col_indices,
-    std::vector<Value>* out_full_row, std::string* out_raw_row);
+    std::span<const uint32_t> all_col_indices, std::vector<Value>* out_full_row,
+    std::string* out_raw_row);
 
 }  // namespace detail
 }  // namespace rocksql

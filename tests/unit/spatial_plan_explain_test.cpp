@@ -226,17 +226,16 @@ TEST(SpatialPlanExplainTest, ExplainFormattingAndBuffersTelemetry) {
     atom.kind = SpatialPredKind::DWITHIN_SPHERE;
     atom.query_geom_expr =
         std::make_unique<PhysicalParamExpr>(p, LogicalType{TypeId::GEOMETRY});
-    atom.radius_expr = std::make_unique<PhysicalConstantExpr>(
-        Value::MakeFloat8(1000.0));
+    atom.radius_expr =
+        std::make_unique<PhysicalConstantExpr>(Value::MakeFloat8(1000.0));
     std::vector<SpatialPredicateAtom> branch;
     branch.push_back(std::move(atom));
     dnf_node->predicate_dnf.push_back(std::move(branch));
   }
   const std::string dnf_explain = FormatExplainTree(*dnf_node);
-  EXPECT_NE(
-      dnf_explain.find("SpatialIndexScan on places using idx_places_geom "
-                       "(mode=filter, pred=dnf(2), cols=[id])"),
-      std::string::npos)
+  EXPECT_NE(dnf_explain.find("SpatialIndexScan on places using idx_places_geom "
+                             "(mode=filter, pred=dnf(2), cols=[id])"),
+            std::string::npos)
       << dnf_explain;
 
   // 3. KNN_TOPK Euclidean (without offset, emit_dist, or filter).
@@ -249,11 +248,10 @@ TEST(SpatialPlanExplainTest, ExplainFormattingAndBuffersTelemetry) {
       std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::GEOMETRY});
 
   const std::string euc_explain = FormatExplainTree(*knn_euc);
-  EXPECT_NE(
-      euc_explain.find("SpatialIndexScan on places using idx_places_geom "
-                       "(mode=knn, metric=euclidean, limit=10, cols=[id, "
-                       "geom])"),
-      std::string::npos)
+  EXPECT_NE(euc_explain.find("SpatialIndexScan on places using idx_places_geom "
+                             "(mode=knn, metric=euclidean, limit=10, cols=[id, "
+                             "geom])"),
+            std::string::npos)
       << euc_explain;
 
   // 4. KNN_TOPK Spherical with offset, emit_dist=true, and filter=...
@@ -273,11 +271,10 @@ TEST(SpatialPlanExplainTest, ExplainFormattingAndBuffersTelemetry) {
       std::make_unique<PhysicalParamExpr>(1, LogicalType{TypeId::GEOMETRY});
 
   const std::string sph_explain = FormatExplainTree(*knn_sph);
-  EXPECT_NE(
-      sph_explain.find("SpatialIndexScan on places using idx_places_geom "
-                       "(mode=knn, metric=spherical, limit=5, offset=3, "
-                       "cols=[id, name], emit_dist=true, filter=id > 5)"),
-      std::string::npos)
+  EXPECT_NE(sph_explain.find("SpatialIndexScan on places using idx_places_geom "
+                             "(mode=knn, metric=spherical, limit=5, offset=3, "
+                             "cols=[id, name], emit_dist=true, filter=id > 5)"),
+            std::string::npos)
       << sph_explain;
 
   // 5. EXPLAIN (ANALYZE, BUFFERS) telemetry via `PipelineTelemetryTable`.
@@ -300,10 +297,9 @@ TEST(SpatialPlanExplainTest, ExplainFormattingAndBuffersTelemetry) {
   const std::string analyze_out = FormatExplainTree(
       *pred_node, &telemetry.records, /*total_elapsed_ms=*/1.80,
       /*show_buffers=*/true);
-  EXPECT_NE(
-      analyze_out.find("(storage: cache_hit=15 cache_miss=3 read=4kB "
-                       "multiget=2/120 toast_fetches=1 toast_bytes=2kB)"),
-      std::string::npos)
+  EXPECT_NE(analyze_out.find("(storage: cache_hit=15 cache_miss=3 read=4kB "
+                             "multiget=2/120 toast_fetches=1 toast_bytes=2kB)"),
+            std::string::npos)
       << analyze_out;
   EXPECT_NE(
       analyze_out.find("(spatial: rtree_nodes=7 bbox_candidates=120 "
@@ -336,9 +332,9 @@ TEST(SpatialPlanExplainTest, CostModelAndPhysicalWiring) {
   // 1. Selective PREDICATE_FILTER (sel = 0.05) beats SeqScan (serial and
   //    parallel), and exact_bbox_only costs less than GEOS Refine.
   const double seq_serial = CostModel::EstimateSeqScanCost(kTableRows);
-  const double seq_parallel = CostModel::EstimateSeqScanCost(
-      kTableRows, kDefaultCostParameters, 64.0,
-      kDefaultMaxParallelWorkersPerGather);
+  const double seq_parallel =
+      CostModel::EstimateSeqScanCost(kTableRows, kDefaultCostParameters, 64.0,
+                                     kDefaultMaxParallelWorkersPerGather);
 
   const CostEstimate pred_bbox = CostModel::EstimateSpatialIndexScanCost(
       kTableRows, SpatialScanMode::PREDICATE_FILTER, /*k=*/0, kNodeCap,
@@ -573,8 +569,7 @@ TEST(SpatialPlanExplainTest, SpatialJoinExplainAndTelemetryFormatting) {
   // Verify `ForEachPhysicalNodeExpr` visits all 4 child expressions.
   size_t visited_expr_count = 0;
   ForEachPhysicalNodeExpr(
-      dwithin_node,
-      [&](const PhysicalExpr&) { ++visited_expr_count; },
+      dwithin_node, [&](const PhysicalExpr&) { ++visited_expr_count; },
       /*include_epq_predicates=*/false);
   EXPECT_EQ(visited_expr_count, 4u);
 

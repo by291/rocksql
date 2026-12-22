@@ -179,8 +179,10 @@ TryExtractPricingSpatialJoinSpec(
       continue;
     }
 
-    const BoundExpr* arg0 = StripIdentityGeometryCastForPricing(sf.args[0].get());
-    const BoundExpr* arg1 = StripIdentityGeometryCastForPricing(sf.args[1].get());
+    const BoundExpr* arg0 =
+        StripIdentityGeometryCastForPricing(sf.args[0].get());
+    const BoundExpr* arg1 =
+        StripIdentityGeometryCastForPricing(sf.args[1].get());
     if (arg0 == nullptr || arg1 == nullptr ||
         arg0->return_type.id != TypeId::GEOMETRY ||
         arg1->return_type.id != TypeId::GEOMETRY ||
@@ -242,11 +244,11 @@ TryExtractPricingSpatialJoinSpec(
         CostModel::EstimateLogicalSelectivity(pred, combined_stats, sel_cfg);
     PricingSpatialJoinSpec cand{allow_left_build, allow_right_build, a0_left,
                                 spec->fwd_kind,   spec->rev_kind,    est_sel};
-    const bool better =
-        !best.has_value() || cand.est_sel + 1e-12 < best->est_sel ||
-        (std::abs(cand.est_sel - best->est_sel) <= 1e-12 &&
-         best->fwd_kind == SpatialPredKind::BBOX_OVERLAPS &&
-         cand.fwd_kind != SpatialPredKind::BBOX_OVERLAPS);
+    const bool better = !best.has_value() ||
+                        cand.est_sel + 1e-12 < best->est_sel ||
+                        (std::abs(cand.est_sel - best->est_sel) <= 1e-12 &&
+                         best->fwd_kind == SpatialPredKind::BBOX_OVERLAPS &&
+                         cand.fwd_kind != SpatialPredKind::BBOX_OVERLAPS);
     if (better) {
       best = cand;
     }
@@ -971,9 +973,9 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
   std::optional<PricingSpatialJoinSpec> spatial_spec;
   if (!any_equi && ctx.config.toggles.enable_spatial_join &&
       split.join_type != JoinType::CROSS) {
-    spatial_spec = TryExtractPricingSpatialJoinSpec(
-        split.join_type, cond_exprs, hg, left_vis, right_vis, combined_stats,
-        sel_cfg);
+    spatial_spec = TryExtractPricingSpatialJoinSpec(split.join_type, cond_exprs,
+                                                    hg, left_vis, right_vis,
+                                                    combined_stats, sel_cfg);
   }
 
   auto combined_cond = CombineAndConjuncts(std::move(cond_exprs));
@@ -1160,10 +1162,10 @@ void HypergraphDpSolver::ApplySplitOrientation(NodeSet s1, NodeSet s2,
         }
         const CostEstimate& b_est = cand_build_left ? l_best.est : r_best.est;
         const CostEstimate& p_est = cand_build_left ? r_best.est : l_best.est;
-        const double b_w = cand_build_left ? l_best.row_width_bytes
-                                           : r_best.row_width_bytes;
-        const double p_w = cand_build_left ? r_best.row_width_bytes
-                                           : l_best.row_width_bytes;
+        const double b_w =
+            cand_build_left ? l_best.row_width_bytes : r_best.row_width_bytes;
+        const double p_w =
+            cand_build_left ? r_best.row_width_bytes : l_best.row_width_bytes;
         const bool build_outer =
             (split.join_type == JoinType::FULL) ||
             (split.join_type == JoinType::LEFT && cand_build_left) ||

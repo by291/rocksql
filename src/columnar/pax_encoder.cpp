@@ -614,12 +614,12 @@ void EncodeSpatialZoneMapFields(const SpatialZoneMap& zm,
     const double max_x = pb_zm.max_x();
     const double max_y = pb_zm.max_y();
     if (!std::isfinite(min_x) || !std::isfinite(min_y) ||
-        !std::isfinite(max_x) || !std::isfinite(max_y) ||
-        min_x > max_x || min_y > max_y) {
+        !std::isfinite(max_x) || !std::isfinite(max_y) || min_x > max_x ||
+        min_y > max_y) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
-          "PAX footer: invalid spatial bbox in {} ([{}, {}] x [{}, {}])",
-          label, min_x, max_x, min_y, max_y);
+          "PAX footer: invalid spatial bbox in {} ([{}, {}] x [{}, {}])", label,
+          min_x, max_x, min_y, max_y);
     }
     out_zm->bbox = BBox2D{min_x, min_y, max_x, max_y};
   }
@@ -868,9 +868,8 @@ Result<EncodedMiniBlock> EncodePaxMiniBlock(
 
     const bool need_dod =
         (n >= pax_ts::kDeltaOfDeltaMinRows) &&
-        (enable_ts_codecs ||
-         (forced_encoding.has_value() &&
-          *forced_encoding == PaxEncoding::DELTA_OF_DELTA));
+        (enable_ts_codecs || (forced_encoding.has_value() &&
+                              *forced_encoding == PaxEncoding::DELTA_OF_DELTA));
     if (need_dod) {
       dense_int_u64.resize(n);
     }
@@ -1363,7 +1362,8 @@ Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
   out.min_commit_ts = msg.min_commit_ts();
   out.max_commit_ts = msg.max_commit_ts();
 
-  out.order_by_col_ids.reserve(static_cast<size_t>(msg.order_by_col_ids_size()));
+  out.order_by_col_ids.reserve(
+      static_cast<size_t>(msg.order_by_col_ids_size()));
   for (uint32_t col_id : msg.order_by_col_ids()) {
     out.order_by_col_ids.push_back(col_id);
   }
@@ -1546,9 +1546,9 @@ ZoneMapPruneResult EvaluateZoneMapPruning(
   if (TwoPhaseSpatialPrune(pushed_spatial_predicates,
                            [&](uint32_t col_id, SpatialZoneMap* out_zm,
                                bool* out_has_zm, uint32_t* out_null_count) {
-                             ResolveRowGroupSpatialZoneMap(
-                                 rg, col_id, table, out_zm, out_has_zm,
-                                 out_null_count);
+                             ResolveRowGroupSpatialZoneMap(rg, col_id, table,
+                                                           out_zm, out_has_zm,
+                                                           out_null_count);
                            })) {
     return ZoneMapPruneResult::PRUNED_BY_PREDICATE;
   }

@@ -124,9 +124,10 @@ void RemoveTreeFileQuietly(const std::filesystem::path& dir,
   }
 }
 
-[[nodiscard]] Status SaveSegmentAndManifest(
-    const std::filesystem::path& dir, const SpatialSegment& seg, uint64_t gen,
-    uint64_t applied_ts, uint64_t min_visible_snapshot_ts) {
+[[nodiscard]] Status SaveSegmentAndManifest(const std::filesystem::path& dir,
+                                            const SpatialSegment& seg,
+                                            uint64_t gen, uint64_t applied_ts,
+                                            uint64_t min_visible_snapshot_ts) {
   if (Status st = seg.SaveToFile(spatial_format::TreeFilePath(dir, gen));
       !st.ok()) {
     return st;
@@ -179,8 +180,7 @@ struct LoadedDiskSnapshot {
   }
 
   auto seg_res = SpatialSegment::LoadFromFile(dir / man.tree_filename);
-  if (seg_res.ok() &&
-      seg_res.value()->node_capacity() == spec.node_capacity &&
+  if (seg_res.ok() && seg_res.value()->node_capacity() == spec.node_capacity &&
       seg_res.value()->item_count() == man.item_count &&
       seg_res.value()->empty_count() == man.empty_count) {
     out.segment = std::move(seg_res).value();
@@ -259,8 +259,7 @@ void SpatialIndexManager::DoRefreshTableSchema(
 
   for (const IndexCatalogEntry& e : latest_table->indexes) {
     if (e.index_id == idx->index_id() && e.IsGist() &&
-        e.sidecar_artifact_id == idx->artifact_id() &&
-        !e.key_columns.empty()) {
+        e.sidecar_artifact_id == idx->artifact_id() && !e.key_columns.empty()) {
       const uint32_t col_idx = e.key_columns[0].col_idx;
       idx->RefreshTable(std::move(latest_table), col_idx);
       return;
@@ -293,9 +292,9 @@ Status SpatialIndexManager::DoCompactOne(
     bool force) {
   uint64_t compact_ts = idx->visible_ts();
   if (!force) {
-    const uint64_t oldest_active =
-        (txn_mgr_ != nullptr) ? txn_mgr_->OldestActiveReadTs()
-                              : std::numeric_limits<uint64_t>::max();
+    const uint64_t oldest_active = (txn_mgr_ != nullptr)
+                                       ? txn_mgr_->OldestActiveReadTs()
+                                       : std::numeric_limits<uint64_t>::max();
     compact_ts = std::min(compact_ts, oldest_active);
     if (compact_ts <= idx->applied_ts()) {
       return Status::Ok();
@@ -612,9 +611,9 @@ Status SpatialIndexManager::DoPrebuildSnapshotToDir(
   }
   ScopedSidecarReservation guard(memory_pool_, seg_bytes);
 
-  if (Status st = SaveSegmentAndManifest(
-          dir, *built.value(), /*gen=*/1u, snapshot_ts,
-          /*min_visible_snapshot_ts=*/snapshot_ts);
+  if (Status st =
+          SaveSegmentAndManifest(dir, *built.value(), /*gen=*/1u, snapshot_ts,
+                                 /*min_visible_snapshot_ts=*/snapshot_ts);
       !st.ok()) {
     cleanup_dir();
     return st;
@@ -662,8 +661,7 @@ Result<std::shared_ptr<SpatialIndex>> SpatialIndexManager::RecoverSingleIndex(
   uint64_t active_gen = (disk.disk_gen > 0u) ? disk.disk_gen : 1u;
 
   if (!disk.loaded) {
-    const uint64_t next_gen =
-        (disk.disk_gen > 0u) ? (disk.disk_gen + 1u) : 1u;
+    const uint64_t next_gen = (disk.disk_gen > 0u) ? (disk.disk_gen + 1u) : 1u;
     min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
     bool io_retired = false;
     auto built = BuildAndPersistNextGenSegment(
@@ -687,13 +685,13 @@ Result<std::shared_ptr<SpatialIndex>> SpatialIndexManager::RecoverSingleIndex(
   }
 
   bool reserved = false;
-  auto sidx = ReserveAndCreateIndex(
-      table, index_entry, dir, std::move(seg_ptr), applied_ts, active_gen,
-      std::move(sub), min_vis_snap_ts, &reserved);
+  auto sidx = ReserveAndCreateIndex(table, index_entry, dir, std::move(seg_ptr),
+                                    applied_ts, active_gen, std::move(sub),
+                                    min_vis_snap_ts, &reserved);
 
   if (reserved && disk.loaded && applied_ts < recovered_ts) {
-    Status st = ReplayDeltaTailIntoIndex(sidx, table, applied_ts + 1u,
-                                         recovered_ts);
+    Status st =
+        ReplayDeltaTailIntoIndex(sidx, table, applied_ts + 1u, recovered_ts);
     if (!st.ok()) {
       if (ToastCodec::IsMissingBlobError(st)) {
         // Release the partial pre-rebuild index before rebuilding cleanly from
@@ -825,8 +823,8 @@ SpatialIndexManager::ActivatePrebuiltInternal(
             "spatial activation tail history pruned; caller must fall back to "
             "post-commit rebuild");
       }
-      if (Status st = ReplayDeltaTailIntoIndex(
-              sidx, replay_tbl, backfill_read_ts + 1u, tail_end);
+      if (Status st = ReplayDeltaTailIntoIndex(sidx, replay_tbl,
+                                               backfill_read_ts + 1u, tail_end);
           !st.ok()) {
         slk.unlock();
         sidx->MarkDroppingAndClose();
@@ -870,11 +868,10 @@ Result<std::shared_ptr<SpatialIndex>> SpatialIndexManager::DoBuildFreshIndex(
     return std::shared_ptr<SpatialIndex>{};
   }
 
-  return ReserveAndCreateIndex(table, index_entry,
-                               std::filesystem::path(artifact_dir),
-                               std::move(built).value(), snap_ts,
-                               /*active_gen=*/1u, std::move(sub), snap_ts,
-                               nullptr);
+  return ReserveAndCreateIndex(
+      table, index_entry, std::filesystem::path(artifact_dir),
+      std::move(built).value(), snap_ts,
+      /*active_gen=*/1u, std::move(sub), snap_ts, nullptr);
 }
 
 // =============================================================================
@@ -1020,10 +1017,10 @@ Status SpatialIndexManager::DoReloadOne(
   const uint64_t artifact_id = entry->sidecar_artifact_id;
   const std::filesystem::path& dir = idx->artifact_dir();
 
-  LoadedDiskSnapshot disk = TryLoadValidDiskSnapshot(
-      dir, artifact_id, idx->index_id(), *spec, recovered_ts,
-      storage_->FullHistoryTsLow(),
-      "spatial_index_reload_corrupt_snapshot_rebuild");
+  LoadedDiskSnapshot disk =
+      TryLoadValidDiskSnapshot(dir, artifact_id, idx->index_id(), *spec,
+                               recovered_ts, storage_->FullHistoryTsLow(),
+                               "spatial_index_reload_corrupt_snapshot_rebuild");
 
   std::shared_ptr<const SpatialSegment> seg_ptr = std::move(disk.segment);
   uint64_t disk_applied_ts = disk.applied_ts;

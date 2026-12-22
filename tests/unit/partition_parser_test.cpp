@@ -49,8 +49,8 @@ TEST(PartitionParserTest, ParsesRangeListHashParentsAndUsingClause) {
   }
 
   {
-    auto res = ParseSingle(
-        "CREATE TABLE sess (uid BIGINT) PARTITION BY HASH (uid)");
+    auto res =
+        ParseSingle("CREATE TABLE sess (uid BIGINT) PARTITION BY HASH (uid)");
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto& ct = static_cast<const ast::CreateTableStmt&>(*res.value());
     ASSERT_TRUE(ct.partition_spec.has_value());
@@ -137,9 +137,8 @@ TEST(PartitionParserTest, ParsesAttachAndDetachAndRejectsUnsupportedForms) {
   }
 
   // Unsupported forms return 0A000 cleanly.
-  EXPECT_EQ(ParseSingle(
-                "CREATE TABLE c PARTITION OF p FOR VALUES IN ('a') "
-                "PARTITION BY HASH (id)")
+  EXPECT_EQ(ParseSingle("CREATE TABLE c PARTITION OF p FOR VALUES IN ('a') "
+                        "PARTITION BY HASH (id)")
                 .status()
                 .sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
@@ -151,10 +150,9 @@ TEST(PartitionParserTest, ParsesAttachAndDetachAndRejectsUnsupportedForms) {
                 .status()
                 .sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(ParseSingle("CREATE TABLE c (x INT) INHERITS (p)")
-                .status()
-                .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      ParseSingle("CREATE TABLE c (x INT) INHERITS (p)").status().sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
 }
 
 }  // namespace

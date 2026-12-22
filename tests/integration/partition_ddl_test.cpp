@@ -59,9 +59,9 @@ struct PartitionTestDb {
 
   explicit PartitionTestDb(std::string_view suffix) {
     const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_part_ddl_" + std::string(suffix) + "_" +
-           std::to_string(ts));
+    dir =
+        std::filesystem::temp_directory_path() /
+        ("rocksql_part_ddl_" + std::string(suffix) + "_" + std::to_string(ts));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     Open();
@@ -130,10 +130,9 @@ TEST(PartitionDdlTest, RangeListHashCreatePartitionAndDirectBoundEnforcement) {
       t.ExecStatus("INSERT INTO events_p1 VALUES (100, 50, 'oob')").sql_state(),
       SqlState::CHECK_VIOLATION);
   // Row belonging to `p1` inserted into `DEFAULT` -> `23514`!
-  EXPECT_EQ(
-      t.ExecStatus("INSERT INTO events_def VALUES (50, 10, 'belongs_p1')")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(t.ExecStatus("INSERT INTO events_def VALUES (50, 10, 'belongs_p1')")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
   // `UPDATE` moving a row out of `p1`'s bound -> `23514`.
   EXPECT_EQ(
       t.ExecStatus("UPDATE events_p1 SET ts = 150 WHERE ts = 50").sql_state(),
@@ -146,8 +145,7 @@ TEST(PartitionDdlTest, RangeListHashCreatePartitionAndDirectBoundEnforcement) {
   // 2. `LIST` parent with `NULL` bucket.
   t.MustExec(
       "CREATE TABLE reg (region TEXT, id INT) PARTITION BY LIST (region)");
-  t.MustExec(
-      "CREATE TABLE reg_us PARTITION OF reg FOR VALUES IN ('us', NULL)");
+  t.MustExec("CREATE TABLE reg_us PARTITION OF reg FOR VALUES IN ('us', NULL)");
   t.MustExec("CREATE TABLE reg_def PARTITION OF reg DEFAULT");
 
   t.MustExec("INSERT INTO reg_us VALUES ('us', 1), (NULL, 2)");
@@ -294,7 +292,8 @@ TEST(PartitionDdlTest, AttachShiftedColIdAndAlterParent) {
   t.MustExec("ALTER TABLE orders ALTER COLUMN extra TYPE BIGINT");
   t.MustExec("CREATE INDEX idx_orders_note ON orders (note)");
 
-  t.MustExec("INSERT INTO orders_stage VALUES (40, 2, 'beta', 9999999999, 'v2')");
+  t.MustExec(
+      "INSERT INTO orders_stage VALUES (40, 2, 'beta', 9999999999, 'v2')");
   auto qr = t.MustExec(
       "SELECT ts, tid, note, extra, tag FROM orders_stage ORDER BY ts");
   ASSERT_EQ(qr.rows.size(), 2u);
@@ -347,7 +346,8 @@ TEST(PartitionDdlTest, PartitionedParentZeroPhysicalStorageAndReplica) {
       "WITH (columnar_mode = 'replica', columnar_compression = 'lz4')");
   t.MustExec(
       "CREATE TABLE docs_p1 PARTITION OF docs FOR VALUES FROM (0) TO (100)");
-  t.MustExec("INSERT INTO docs_p1 VALUES (10, 'hello', 'rocksql partitioning')");
+  t.MustExec(
+      "INSERT INTO docs_p1 VALUES (10, 'hello', 'rocksql partitioning')");
 
   // Create both B-Tree and BM25 sidecar indexes on parent.
   t.MustExec("CREATE INDEX idx_docs_title ON docs (title)");
@@ -380,13 +380,14 @@ TEST(PartitionDdlTest, PartitionedParentZeroPhysicalStorageAndReplica) {
   EXPECT_NE(child->indexes[1].sidecar_artifact_id, 0u);
 
   // Linked child index cannot be dropped directly (`2BP01`).
-  EXPECT_EQ(t.ExecStatus("DROP INDEX " + child->indexes[0].index_name)
-                .sql_state(),
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  EXPECT_EQ(
+      t.ExecStatus("DROP INDEX " + child->indexes[0].index_name).sql_state(),
+      SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
   // Dropping parent index cascades to all linked child indexes!
   t.MustExec("DROP INDEX idx_docs_title");
-  auto child_after_drop = t.db->catalog()->GetTable("public", "docs_p1").value();
+  auto child_after_drop =
+      t.db->catalog()->GetTable("public", "docs_p1").value();
   ASSERT_EQ(child_after_drop->indexes.size(), 1u);
 
   // `TRUNCATE TABLE parent` clears all children cleanly!
@@ -411,13 +412,12 @@ TEST(PartitionDdlTest, ChildGuardsDetachUnlinkingAndSidecarTxnBlockGuard) {
   // Sidecar `CREATE INDEX ON parent` inside explicit txn rejects `25001` even
   // when parent has 0 children!
   t.MustExec("BEGIN");
-  EXPECT_EQ(t.ExecStatus("CREATE INDEX idx_tx ON t_p USING bm25 (doc)")
-                .sql_state(),
-            SqlState::ACTIVE_SQL_TRANSACTION);
+  EXPECT_EQ(
+      t.ExecStatus("CREATE INDEX idx_tx ON t_p USING bm25 (doc)").sql_state(),
+      SqlState::ACTIVE_SQL_TRANSACTION);
   t.MustExec("ROLLBACK");
 
-  t.MustExec(
-      "CREATE TABLE t_c PARTITION OF t_p FOR VALUES FROM (0) TO (100)");
+  t.MustExec("CREATE TABLE t_c PARTITION OF t_p FOR VALUES FROM (0) TO (100)");
 
   // Child structural ALTER & inherited CHECK drop rejected (`42809`).
   EXPECT_EQ(t.ExecStatus("ALTER TABLE t_c ADD COLUMN x INT").sql_state(),
@@ -427,9 +427,8 @@ TEST(PartitionDdlTest, ChildGuardsDetachUnlinkingAndSidecarTxnBlockGuard) {
 
   // Parent `ADD PRIMARY KEY` and `DROP COLUMN` on partition key rejected
   // (`0A000`).
-  EXPECT_EQ(
-      t.ExecStatus("ALTER TABLE t_p ADD PRIMARY KEY (ts)").sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(t.ExecStatus("ALTER TABLE t_p ADD PRIMARY KEY (ts)").sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(t.ExecStatus("ALTER TABLE t_p DROP COLUMN ts").sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
 
@@ -741,10 +740,9 @@ TEST(PartitionDdlTest, ConcurrentTopologyDdlAndRepeatableReadSiblingDml) {
         other_errors.fetch_add(1);
         continue;
       }
-      auto ins = s->Execute("INSERT INTO stream_hot VALUES (" +
-                            std::to_string(seq % 900) + ", " +
-                            std::to_string(seq) + ", 'w" +
-                            std::to_string(worker_id) + "')");
+      auto ins = s->Execute(
+          "INSERT INTO stream_hot VALUES (" + std::to_string(seq % 900) + ", " +
+          std::to_string(seq) + ", 'w" + std::to_string(worker_id) + "')");
       if (!ins.ok()) {
         if (ins.status().sql_state() == SqlState::SERIALIZATION_FAILURE) {
           spurious_40001.fetch_add(1);
@@ -786,20 +784,20 @@ TEST(PartitionDdlTest, ConcurrentTopologyDdlAndRepeatableReadSiblingDml) {
     const int lo = k * 1000;
     const int hi = (k + 1) * 1000;
 
-    auto s1 = ddl_sess->Execute("CREATE TABLE " + pname +
-                                " PARTITION OF stream_events FOR VALUES FROM (" +
-                                std::to_string(lo) + ") TO (" +
-                                std::to_string(hi) + ")");
+    auto s1 = ddl_sess->Execute(
+        "CREATE TABLE " + pname +
+        " PARTITION OF stream_events FOR VALUES FROM (" + std::to_string(lo) +
+        ") TO (" + std::to_string(hi) + ")");
     EXPECT_TRUE(s1.ok()) << s1.status().message();
 
-    auto s2 = ddl_sess->Execute(
-        "ALTER TABLE stream_events DETACH PARTITION " + pname);
+    auto s2 = ddl_sess->Execute("ALTER TABLE stream_events DETACH PARTITION " +
+                                pname);
     EXPECT_TRUE(s2.ok()) << s2.status().message();
 
-    auto s3 = ddl_sess->Execute(
-        "ALTER TABLE stream_events ATTACH PARTITION " + pname +
-        " FOR VALUES FROM (" + std::to_string(lo) + ") TO (" +
-        std::to_string(hi) + ")");
+    auto s3 =
+        ddl_sess->Execute("ALTER TABLE stream_events ATTACH PARTITION " +
+                          pname + " FOR VALUES FROM (" + std::to_string(lo) +
+                          ") TO (" + std::to_string(hi) + ")");
     EXPECT_TRUE(s3.ok()) << s3.status().message();
 
     auto s4 = ddl_sess->Execute("DROP TABLE " + pname);
@@ -884,14 +882,12 @@ TEST(PartitionDdlTest,
   t.MustExec("INSERT INTO orders_p1 VALUES (10, 50), (20, 60)");
 
   // Inline `PRIMARY KEY` and `UNIQUE` on `ADD COLUMN` must reject (`0A000`).
-  EXPECT_EQ(
-      t.ExecStatus("ALTER TABLE orders ADD COLUMN bad_pk INT PRIMARY KEY")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(
-      t.ExecStatus("ALTER TABLE orders ADD COLUMN bad_uq INT UNIQUE")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(t.ExecStatus("ALTER TABLE orders ADD COLUMN bad_pk INT PRIMARY KEY")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(t.ExecStatus("ALTER TABLE orders ADD COLUMN bad_uq INT UNIQUE")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 
   // `ADD COLUMN ... GENERATED ALWAYS AS IDENTITY`: parent owns the sequence,
   // existing child rows are backfilled from parent's sequence, and child
@@ -918,8 +914,7 @@ TEST(PartitionDdlTest,
   // `ADD COLUMN ... SERIAL`: child shares parent's sequence (no duplicate
   // per-child sequence created).
   t.MustExec("ALTER TABLE orders ADD COLUMN seq_no SERIAL");
-  EXPECT_TRUE(
-      t.db->catalog()->ListOwnedSequences(child_tbl->table_id).empty());
+  EXPECT_TRUE(t.db->catalog()->ListOwnedSequences(child_tbl->table_id).empty());
 
   // Unnamed `ADD CHECK` and `ATTACH` with standalone unique index both drop
   // cleanly via parent `ALTER TABLE ... DROP CONSTRAINT`!
@@ -932,8 +927,7 @@ TEST(PartitionDdlTest,
       "CREATE TABLE orders_stage ("
       "ts INT NOT NULL, amt INT, id INT NOT NULL, seq_no INT NOT NULL, "
       "PRIMARY KEY (ts))");
-  t.MustExec(
-      "CREATE UNIQUE INDEX idx_stage_ts_amt ON orders_stage (ts, amt)");
+  t.MustExec("CREATE UNIQUE INDEX idx_stage_ts_amt ON orders_stage (ts, amt)");
   t.MustExec(
       "ALTER TABLE orders ATTACH PARTITION orders_stage "
       "FOR VALUES FROM (100) TO (200)");

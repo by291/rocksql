@@ -90,9 +90,8 @@ struct KvStoreOptions {
 // materialization when consumed by `rocksql_kv_scan` TVFs.
 class KvPrefixScanCursor {
  public:
-  KvPrefixScanCursor(std::unique_ptr<StorageIterator> iter,
-                     std::string_view ns, std::string lower_bound,
-                     int64_t now_unix_us,
+  KvPrefixScanCursor(std::unique_ptr<StorageIterator> iter, std::string_view ns,
+                     std::string lower_bound, int64_t now_unix_us,
                      std::atomic<uint64_t>* ttl_expired_counter,
                      std::string after_key);
   ~KvPrefixScanCursor() = default;
@@ -210,8 +209,8 @@ class KvStore final {
   [[nodiscard]] Status ForEachPrefix(
       std::string_view ns, std::string_view prefix, std::string_view after_key,
       const std::function<Result<bool>(std::string_view key,
-                                       std::string_view value,
-                                       int64_t ttl_ms)>& visitor) const;
+                                       std::string_view value, int64_t ttl_ms)>&
+          visitor) const;
 
   // Opens a streaming cursor for incremental chunked scans (used by SQL TVFs).
   [[nodiscard]] Result<std::unique_ptr<KvPrefixScanCursor>> NewPrefixScanCursor(

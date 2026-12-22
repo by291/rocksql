@@ -211,14 +211,14 @@ std::optional<ToastCompression> ToastCodec::ParseCompressionName(
 
 Result<std::optional<std::string>> ToastCodec::CompressBounded(
     std::string_view raw, ToastCompression codec, size_t max_output_bytes) {
-  if (codec == ToastCompression::NONE || raw.empty() ||
-      max_output_bytes == 0) {
+  if (codec == ToastCompression::NONE || raw.empty() || max_output_bytes == 0) {
     return std::optional<std::string>{std::nullopt};
   }
 
   if (codec == ToastCompression::LZ4) {
     if (raw.size() > static_cast<size_t>(LZ4_MAX_INPUT_SIZE) ||
-        max_output_bytes > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        max_output_bytes >
+            static_cast<size_t>(std::numeric_limits<int>::max())) {
       return std::optional<std::string>{std::nullopt};
     }
 
@@ -235,9 +235,8 @@ Result<std::optional<std::string>> ToastCodec::CompressBounded(
 
   if (codec == ToastCompression::ZSTD) {
     std::string comp(max_output_bytes, '\0');
-    const size_t written = ZSTD_compress(comp.data(), max_output_bytes,
-                                         raw.data(), raw.size(),
-                                         kZstdToastLevel);
+    const size_t written = ZSTD_compress(
+        comp.data(), max_output_bytes, raw.data(), raw.size(), kZstdToastLevel);
     if (ZSTD_isError(written)) {
       // Treat destination-too-small as incompressible; surface genuine errors
       // only if something unexpected happens, otherwise fall back cleanly.
@@ -267,10 +266,10 @@ Result<std::string> ToastCodec::DecompressPayload(std::string_view compressed,
 
   if (codec == ToastCompression::NONE) {
     if (compressed.size() != raw_size) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "ToastCodec::DecompressPayload: uncompressed size mismatch ({} != {})",
-          compressed.size(), raw_size);
+      return Status::Errorf(SqlState::INTERNAL_ERROR,
+                            "ToastCodec::DecompressPayload: uncompressed size "
+                            "mismatch ({} != {})",
+                            compressed.size(), raw_size);
     }
     return std::string(compressed);
   }
@@ -295,9 +294,9 @@ Result<std::string> ToastCodec::DecompressPayload(std::string_view compressed,
           "ToastCodec::DecompressPayload: LZ4 buffer exceeds INT_MAX");
     }
 
-    const int decoded = LZ4_decompress_safe(
-        compressed.data(), out.data(), static_cast<int>(compressed.size()),
-        static_cast<int>(raw_size));
+    const int decoded = LZ4_decompress_safe(compressed.data(), out.data(),
+                                            static_cast<int>(compressed.size()),
+                                            static_cast<int>(raw_size));
     if (decoded < 0 || static_cast<uint32_t>(decoded) != raw_size) {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
@@ -360,8 +359,7 @@ Result<ToastEncodedCell> ToastCodec::EncodeCell(
 
   // Case 1: Small value strictly below both inline compression and
   // externalization thresholds — store raw inline with zero TOAST overhead.
-  if (raw_size < eff_inline_min &&
-      (threshold == 0 || raw_size < threshold)) {
+  if (raw_size < eff_inline_min && (threshold == 0 || raw_size < threshold)) {
     result.is_toasted = false;
     result.cell_bytes.assign(raw_bytes.data(), raw_size);
     return result;
@@ -449,9 +447,11 @@ Result<ToastEncodedCell> ToastCodec::EncodeCell(
   return result;
 }
 
-Result<ToastEncodedCell> ToastCodec::EncodeCell(
-    std::string_view raw_bytes, uint32_t storage_id, uint32_t col_id,
-    const ToastStorageOptions& opts, StorageAccess* storage) {
+Result<ToastEncodedCell> ToastCodec::EncodeCell(std::string_view raw_bytes,
+                                                uint32_t storage_id,
+                                                uint32_t col_id,
+                                                const ToastStorageOptions& opts,
+                                                StorageAccess* storage) {
   if (storage == nullptr) {
     return EncodeCell(raw_bytes, storage_id, col_id, opts,
                       std::function<Result<uint64_t>()>{});
@@ -547,14 +547,14 @@ Result<std::string> ToastCodec::ResolveCellBytes(
     return ResolveExternalBlob(ptr, stored);
   }
 
-  return Status::Errorf(SqlState::INTERNAL_ERROR,
-                        "ToastCodec::ResolveCellBytes: unknown TOAST tag 0x{:02x}",
-                        tag);
+  return Status::Errorf(
+      SqlState::INTERNAL_ERROR,
+      "ToastCodec::ResolveCellBytes: unknown TOAST tag 0x{:02x}", tag);
 }
 
-Result<Value> ToastCodec::DecodeToastedCellValue(const LogicalType& type,
-                                                 std::string_view cell_bytes,
-                                                 const ToastResolver* resolver) {
+Result<Value> ToastCodec::DecodeToastedCellValue(
+    const LogicalType& type, std::string_view cell_bytes,
+    const ToastResolver* resolver) {
   auto raw_res = ResolveCellBytes(cell_bytes, resolver);
   if (!raw_res.ok()) {
     return raw_res.status();
@@ -568,8 +568,8 @@ Result<Value> ToastCodec::DecodeToastedCellValue(const LogicalType& type,
     case TypeId::JSONB:
       return Value::MakeJsonb(std::move(raw_res).value());
     case TypeId::GEOMETRY:
-      return Value::MakeGeometry(std::move(raw_res).value(),
-                                 type.GeomSubtype(), type.GeomSrid());
+      return Value::MakeGeometry(std::move(raw_res).value(), type.GeomSubtype(),
+                                 type.GeomSrid());
     default:
       return DecodeCellPayload(type, raw_res.value());
   }
@@ -610,9 +610,8 @@ Status ToastCodec::ExtractExternalToastPointers(
 
     const uint32_t start_off =
         (i == 0) ? 0u
-                 : binary_codec::DecodeU32Le(
-                       raw_row.data() + offsets_pos +
-                       static_cast<size_t>(i - 1u) * 4u);
+                 : binary_codec::DecodeU32Le(raw_row.data() + offsets_pos +
+                                             static_cast<size_t>(i - 1u) * 4u);
     const uint32_t end_off = binary_codec::DecodeU32Le(
         raw_row.data() + offsets_pos + static_cast<size_t>(i) * 4u);
     if (start_off > end_off || end_off > payload_size) {
@@ -703,8 +702,8 @@ Result<ToastEncodedRow> ToastCodec::EncodeRowWithToast(
 
     if (IsToastEligibleType(val.Type().id)) {
       const std::string_view raw_bytes = ExtractToastEligibleBytes(val);
-      auto enc_res = EncodeCell(raw_bytes, storage_id, col_ids[i], opts,
-                                storage);
+      auto enc_res =
+          EncodeCell(raw_bytes, storage_id, col_ids[i], opts, storage);
       if (!enc_res.ok()) {
         return enc_res.status();
       }

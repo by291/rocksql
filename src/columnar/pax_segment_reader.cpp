@@ -331,8 +331,8 @@ PaxSegmentReader::PaxSegmentReader(std::string file_path, int fd,
       continue;
     }
 
-    const ColumnChunkMeta* pk_col = FindColumn(static_cast<uint32_t>(rg_idx),
-                                               kSystemPkColId);
+    const ColumnChunkMeta* pk_col =
+        FindColumn(static_cast<uint32_t>(rg_idx), kSystemPkColId);
     if (pk_col == nullptr || !pk_col->zone_map.has_zone_map ||
         !pk_col->zone_map.has_non_null) {
       all_rgs_have_pk_zm = false;
@@ -443,9 +443,9 @@ ZoneMapPruneResult PaxSegmentReader::CanPruneSortedSegmentByLedgerBounds(
     const PaxLedgerEntry& entry,
     std::span<const PushedColumnPredicate> pushed_predicates,
     std::span<const PushedRuntimeFilter> pushed_rfs) {
-  return EvaluateLedgerBoundsPruning(
-      entry.is_sorted, entry.order_by_col_id, entry.min_order_key,
-      entry.max_order_key, pushed_predicates, pushed_rfs);
+  return EvaluateLedgerBoundsPruning(entry.is_sorted, entry.order_by_col_id,
+                                     entry.min_order_key, entry.max_order_key,
+                                     pushed_predicates, pushed_rfs);
 }
 
 ZoneMapPruneResult PaxSegmentReader::CanPruneRowGroup(
@@ -837,8 +837,8 @@ Result<PaxPkLookupMatch> PaxSegmentReader::LookupRowByPk(
       if (ts_col != nullptr && ts_col->zone_map.has_zone_map &&
           ts_col->zone_map.has_non_null &&
           ts_col->zone_map.min_encoded_key.size() == sizeof(uint64_t)) {
-        const uint64_t rg_min_ts = binary_codec::DecodeU64Be(
-            ts_col->zone_map.min_encoded_key.data());
+        const uint64_t rg_min_ts =
+            binary_codec::DecodeU64Be(ts_col->zone_map.min_encoded_key.data());
         if (rg_min_ts > read_ts) {
           continue;
         }

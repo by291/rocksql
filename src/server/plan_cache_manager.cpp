@@ -758,8 +758,8 @@ class AstDependencyCollector {
     for (uint32_t mvid : matview_ids_) {
       const MatviewEpochState epochs = cat_.GetMatviewEpochs(mvid);
       if (epochs.schema_epoch != 0) {
-        deps.matviews.push_back(MatviewEpochDep{mvid, epochs.schema_epoch,
-                                                epochs.watermark_epoch});
+        deps.matviews.push_back(
+            MatviewEpochDep{mvid, epochs.schema_epoch, epochs.watermark_epoch});
       }
     }
     std::sort(deps.matviews.begin(), deps.matviews.end(),
@@ -875,9 +875,9 @@ class AstDependencyCollector {
         for (const ast::JsonPassingArg& p : jt.passing) {
           WalkExpr(p.expr.get(), active_ctes);
         }
-        auto walk_cols = [&](auto& self,
-                             const std::vector<ast::JsonTableColumnDef>& cols)
-            -> void {
+        auto walk_cols =
+            [&](auto& self,
+                const std::vector<ast::JsonTableColumnDef>& cols) -> void {
           for (const ast::JsonTableColumnDef& col : cols) {
             WalkExpr(col.on_empty.default_expr.get(), active_ctes);
             WalkExpr(col.on_error.default_expr.get(), active_ctes);
@@ -1752,8 +1752,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       return seq_mdl_st;
     }
 
-    const auto bound_tables =
-        ExpandPartitionedBoundTables(CollectBoundStatementTables(bound), cat_view);
+    const auto bound_tables = ExpandPartitionedBoundTables(
+        CollectBoundStatementTables(bound), cat_view);
     const bool any_hidden =
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());
 
@@ -1818,8 +1818,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
     // parameter substitution & constant folding so tables eliminated by
     // dead-branch folding during warmup still trigger invalidation on DDL or
     // `ANALYZE`.
-    const auto bound_tables =
-        ExpandPartitionedBoundTables(CollectBoundStatementTables(*bound), cat_view);
+    const auto bound_tables = ExpandPartitionedBoundTables(
+        CollectBoundStatementTables(*bound), cat_view);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
     PlanDependencySet deps =
         BuildPlanDependencySet(stmt, bound.get(), cat_view);
@@ -1922,8 +1922,8 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       return seq_mdl_st;
     }
 
-    const auto bound_tables =
-        ExpandPartitionedBoundTables(CollectBoundStatementTables(*bound), cat_view);
+    const auto bound_tables = ExpandPartitionedBoundTables(
+        CollectBoundStatementTables(*bound), cat_view);
     auto stats_versions = CollectTableStatsVersions(bound_tables, catalog);
     const bool any_hidden =
         AnyMetadataHiddenBySnapshot(bound_tables, txn->read_ts());

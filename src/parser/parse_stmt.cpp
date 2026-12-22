@@ -196,8 +196,8 @@ Result<std::unique_ptr<ast::TableExpr>> ParseRangeFunction(
     if (!type_ref.ok()) {
       return type_ref.status();
     }
-    col_defs.push_back(
-        ast::TableFuncColDef{std::string(col_name), std::move(type_ref.value())});
+    col_defs.push_back(ast::TableFuncColDef{std::string(col_name),
+                                            std::move(type_ref.value())});
   }
 
   // Leave `alias_name` empty when no explicit `AS alias` clause was written so

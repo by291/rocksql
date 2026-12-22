@@ -160,14 +160,14 @@ namespace {
   }
   if (mutating) {
     if (ctx->is_read_only_txn) {
-      return Status::Errorf(
-          SqlState::READ_ONLY_SQL_TRANSACTION,
-          "cannot execute {} in a read-only transaction", fn_name);
+      return Status::Errorf(SqlState::READ_ONLY_SQL_TRANSACTION,
+                            "cannot execute {} in a read-only transaction",
+                            fn_name);
     }
     if (ctx->is_parallel_worker) {
-      return Status::Errorf(
-          SqlState::FEATURE_NOT_SUPPORTED,
-          "cannot execute {} inside a parallel worker", fn_name);
+      return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                            "cannot execute {} inside a parallel worker",
+                            fn_name);
     }
   }
   return ctx->kv_store;
@@ -308,8 +308,8 @@ LogicalType HintScanArgs(size_t arg_idx, size_t /*total_args*/,
 // -----------------------------------------------------------------------------
 
 template <TypeId kRetId>
-Result<FunctionBindResult> ResolveTwoTextArgs(
-    const ScalarFunction& /*self*/, const FunctionBindInput& input) {
+Result<FunctionBindResult> ResolveTwoTextArgs(const ScalarFunction& /*self*/,
+                                              const FunctionBindInput& input) {
   auto a0 = CoerceToTextArg(input.func_name, input.args[0]);
   if (!a0.ok()) {
     return a0.status();
@@ -326,7 +326,7 @@ Result<FunctionBindResult> ResolveTwoTextArgs(
 
 template <bool kAsBytes>
 Result<FunctionBindResult> ResolvePut(const ScalarFunction& /*self*/,
-                                           const FunctionBindInput& input) {
+                                      const FunctionBindInput& input) {
   std::vector<BoundArgAction> actions;
   actions.reserve(input.args.size());
 
@@ -405,7 +405,7 @@ Result<FunctionBindResult> ResolveTwoTextOptInt8(
 
 template <bool kAsBytes>
 Result<FunctionBindResult> ResolveCas(const ScalarFunction& /*self*/,
-                                           const FunctionBindInput& input) {
+                                      const FunctionBindInput& input) {
   std::vector<BoundArgAction> actions;
   actions.reserve(input.args.size());
 
@@ -451,7 +451,7 @@ Result<FunctionBindResult> ResolveCas(const ScalarFunction& /*self*/,
 
 template <TypeId kRetElemId>
 Result<FunctionBindResult> ResolveMget(const ScalarFunction& /*self*/,
-                                            const FunctionBindInput& input) {
+                                       const FunctionBindInput& input) {
   auto a0 = CoerceToTextArg(input.func_name, input.args[0]);
   if (!a0.ok()) {
     return a0.status();
@@ -468,7 +468,7 @@ Result<FunctionBindResult> ResolveMget(const ScalarFunction& /*self*/,
 
 template <TypeId kValElemId>
 Result<FunctionBindResult> ResolveMput(const ScalarFunction& /*self*/,
-                                            const FunctionBindInput& input) {
+                                       const FunctionBindInput& input) {
   std::vector<BoundArgAction> actions;
   actions.reserve(input.args.size());
 
@@ -504,8 +504,8 @@ Result<FunctionBindResult> ResolveMput(const ScalarFunction& /*self*/,
   };
 }
 
-Result<FunctionBindResult> ResolveCompact(
-    const ScalarFunction& /*self*/, const FunctionBindInput& /*input*/) {
+Result<FunctionBindResult> ResolveCompact(const ScalarFunction& /*self*/,
+                                          const FunctionBindInput& /*input*/) {
   return FunctionBindResult{
       .return_type = LogicalType{TypeId::BOOLEAN},
       .arg_actions = {},
@@ -525,9 +525,9 @@ Status EvalGetRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  auto kv_res = RequireKvStore(
-      ctx, kAsBytes ? "rocksql_kv_get_bytes" : "rocksql_kv_get",
-      /*mutating=*/false);
+  auto kv_res =
+      RequireKvStore(ctx, kAsBytes ? "rocksql_kv_get_bytes" : "rocksql_kv_get",
+                     /*mutating=*/false);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -554,9 +554,9 @@ template <bool kAsBytes>
 Status EvalPutRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvStore(
-      ctx, kAsBytes ? "rocksql_kv_put_bytes" : "rocksql_kv_put",
-      /*mutating=*/true);
+  auto kv_res =
+      RequireKvStore(ctx, kAsBytes ? "rocksql_kv_put_bytes" : "rocksql_kv_put",
+                     /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -586,13 +586,12 @@ Status EvalPutRow(const LogicalType& /*return_type*/,
     condition = mode_res.value();
   }
 
-  auto res = kv_res.value()->Put(
-      ns, key, val,
-      KvWriteOptions{
-          .ttl_ms = ttl_ms,
-          .condition = condition,
-          .sync_wal = ctx->kv_sync_wal,
-      });
+  auto res = kv_res.value()->Put(ns, key, val,
+                                 KvWriteOptions{
+                                     .ttl_ms = ttl_ms,
+                                     .condition = condition,
+                                     .sync_wal = ctx->kv_sync_wal,
+                                 });
   if (!res.ok()) {
     return res.status();
   }
@@ -614,9 +613,9 @@ Status EvalDelRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  auto res = kv_res.value()->Delete(arg_vecs[0].GetText(in_idx),
-                                    arg_vecs[1].GetText(in_idx),
-                                    ctx->kv_sync_wal);
+  auto res =
+      kv_res.value()->Delete(arg_vecs[0].GetText(in_idx),
+                             arg_vecs[1].GetText(in_idx), ctx->kv_sync_wal);
   if (!res.ok()) {
     return res.status();
   }
@@ -629,8 +628,7 @@ Status EvalDelPrefixRow(const LogicalType& /*return_type*/,
                         const std::vector<Vector>& arg_vecs, size_t in_idx,
                         Vector* dst, size_t out_idx,
                         const FunctionContext* ctx) {
-  auto kv_res =
-      RequireKvStore(ctx, "rocksql_kv_del_prefix", /*mutating=*/true);
+  auto kv_res = RequireKvStore(ctx, "rocksql_kv_del_prefix", /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -711,10 +709,9 @@ Status EvalExpireRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  auto res = kv_res.value()->Expire(arg_vecs[0].GetText(in_idx),
-                                    arg_vecs[1].GetText(in_idx),
-                                    arg_vecs[2].GetInt8(in_idx),
-                                    ctx->kv_sync_wal);
+  auto res = kv_res.value()->Expire(
+      arg_vecs[0].GetText(in_idx), arg_vecs[1].GetText(in_idx),
+      arg_vecs[2].GetInt8(in_idx), ctx->kv_sync_wal);
   if (!res.ok()) {
     return res.status();
   }
@@ -757,9 +754,9 @@ template <bool kAsBytes>
 Status EvalCasRow(const LogicalType& /*return_type*/,
                   const std::vector<Vector>& arg_vecs, size_t in_idx,
                   Vector* dst, size_t out_idx, const FunctionContext* ctx) {
-  auto kv_res = RequireKvStore(
-      ctx, kAsBytes ? "rocksql_kv_cas_bytes" : "rocksql_kv_cas",
-      /*mutating=*/true);
+  auto kv_res =
+      RequireKvStore(ctx, kAsBytes ? "rocksql_kv_cas_bytes" : "rocksql_kv_cas",
+                     /*mutating=*/true);
   if (!kv_res.ok()) {
     return kv_res.status();
   }
@@ -894,14 +891,13 @@ Status EvalMputRow(const LogicalType& /*return_type*/,
       return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                            "KV mput array elements cannot be NULL");
     }
-    const std::string_view kv_v =
-        kAsBytes ? std::string_view(v_elems[i].GetBytea())
-                 : std::string_view(v_elems[i].GetText());
+    const std::string_view kv_v = kAsBytes
+                                      ? std::string_view(v_elems[i].GetBytea())
+                                      : std::string_view(v_elems[i].GetText());
     pairs.emplace_back(k_elems[i].GetText(), kv_v);
   }
 
-  auto res =
-      kv_res.value()->MultiPut(ns, pairs, ttl_ms, ctx->kv_sync_wal);
+  auto res = kv_res.value()->MultiPut(ns, pairs, ttl_ms, ctx->kv_sync_wal);
   if (!res.ok()) {
     return res.status();
   }
@@ -940,8 +936,8 @@ Status EvalCompactRow(const LogicalType& /*return_type*/,
     }
   }
 
-  Status st = kv_res.value()->Compact(guard.activity != nullptr ? &canceled
-                                                                : nullptr);
+  Status st =
+      kv_res.value()->Compact(guard.activity != nullptr ? &canceled : nullptr);
   if (!st.ok()) {
     if (guard.activity != nullptr) {
       if (Status cancel_st = guard.activity->CheckCancelled();
@@ -1036,10 +1032,9 @@ Result<std::unique_ptr<TableFuncState>> InitKvScan(
   state->activity = ctx->activity;
 
   const std::string_view ns = args[0].GetText();
-  const std::string_view prefix =
-      (args.size() >= 2u && !args[1].IsNull())
-          ? std::string_view(args[1].GetText())
-          : std::string_view();
+  const std::string_view prefix = (args.size() >= 2u && !args[1].IsNull())
+                                      ? std::string_view(args[1].GetText())
+                                      : std::string_view();
   if (args.size() >= 3u && !args[2].IsNull()) {
     const int64_t lim = args[2].GetInt8();
     if (lim < 0) {
@@ -1050,10 +1045,9 @@ Result<std::unique_ptr<TableFuncState>> InitKvScan(
     state->limit_rows = lim;
   }
 
-  const std::string_view after_key =
-      (args.size() >= 4u && !args[3].IsNull())
-          ? std::string_view(args[3].GetText())
-          : std::string_view();
+  const std::string_view after_key = (args.size() >= 4u && !args[3].IsNull())
+                                         ? std::string_view(args[3].GetText())
+                                         : std::string_view();
 
   if (!ctx->projected_columns.empty() && ctx->projected_columns.size() >= 3u) {
     state->project_key = (ctx->projected_columns[0] != 0u);

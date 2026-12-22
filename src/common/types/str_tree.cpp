@@ -51,8 +51,7 @@ constexpr size_t kMaxStrTreeItems = static_cast<size_t>(1u) << 30;
   size_t total = 0;
   size_t level_count = item_count;
   while (level_count > 0u) {
-    const size_t parents =
-        (level_count + node_capacity - 1u) / node_capacity;
+    const size_t parents = (level_count + node_capacity - 1u) / node_capacity;
     total += parents;
     if (parents <= 1u) {
       break;
@@ -66,9 +65,7 @@ constexpr size_t kMaxStrTreeItems = static_cast<size_t>(1u) << 30;
 // `[data, data + count)`: sorts globally by X-center, then sorts each vertical
 // slice of up to `ceil(sqrt(L)) * node_capacity` elements by Y-center.
 template <typename ElemT, typename TieKeyFn>
-void SortLevelStr2D(ElemT* data,
-                    size_t count,
-                    uint16_t node_capacity,
+void SortLevelStr2D(ElemT* data, size_t count, uint16_t node_capacity,
                     TieKeyFn&& tie_key) {
   if (count <= 1u) {
     return;
@@ -112,8 +109,7 @@ void SortLevelStr2D(ElemT* data,
 }
 
 template <typename ElemT>
-[[nodiscard]] StrTreeNode PackChildGroup(const ElemT* children,
-                                         uint32_t offset,
+[[nodiscard]] StrTreeNode PackChildGroup(const ElemT* children, uint32_t offset,
                                          uint32_t count,
                                          bool is_leaf) noexcept {
   BBox2D mbr = children[offset].bbox;
@@ -192,8 +188,8 @@ Result<StrTree> StrTree::Build(std::vector<StrTreeItem> items,
   for (size_t offset = 0; offset < items.size(); offset += node_capacity) {
     const uint32_t count = static_cast<uint32_t>(
         std::min<size_t>(node_capacity, items.size() - offset));
-    nodes.push_back(PackChildGroup(
-        items.data(), static_cast<uint32_t>(offset), count, /*is_leaf=*/true));
+    nodes.push_back(PackChildGroup(items.data(), static_cast<uint32_t>(offset),
+                                   count, /*is_leaf=*/true));
   }
 
   // 2. Pack upper levels bottom-up. Reordering `[level_start, level_end)` in
@@ -217,9 +213,9 @@ Result<StrTree> StrTree::Build(std::vector<StrTreeItem> items,
          offset += node_capacity) {
       const uint32_t count = static_cast<uint32_t>(
           std::min<size_t>(node_capacity, level_end - offset));
-      nodes.push_back(PackChildGroup(
-          nodes.data(), static_cast<uint32_t>(offset), count,
-          /*is_leaf=*/false));
+      nodes.push_back(PackChildGroup(nodes.data(),
+                                     static_cast<uint32_t>(offset), count,
+                                     /*is_leaf=*/false));
     }
     level_start = next_level_start;
     level_end = nodes.size();
@@ -244,10 +240,10 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
   }
   if (items.size() > kMaxStrTreeItems ||
       nodes.size() >= static_cast<size_t>(kStrTreeEmptyRoot)) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "STR-Tree buffer sizes exceed uint32 indexing bounds (nodes={}, items={})",
-        nodes.size(), items.size());
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "STR-Tree buffer sizes exceed uint32 indexing bounds "
+                          "(nodes={}, items={})",
+                          nodes.size(), items.size());
   }
   if (items.empty() && nodes.empty()) {
     StrTree empty_tree;
@@ -281,12 +277,9 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
   std::vector<uint8_t> item_parents(items.size(), 0u);
   std::vector<uint8_t> node_parents(nodes.size(), 0u);
 
-  auto validate_children = [&](size_t parent_idx,
-                               const StrTreeNode& parent,
-                               uint32_t count,
-                               size_t bound,
-                               const char* child_kind,
-                               const auto& child_vec,
+  auto validate_children = [&](size_t parent_idx, const StrTreeNode& parent,
+                               uint32_t count, size_t bound,
+                               const char* child_kind, const auto& child_vec,
                                std::vector<uint8_t>& parent_counts) -> Status {
     const uint64_t child_end = static_cast<uint64_t>(parent.child_offset) +
                                static_cast<uint64_t>(count);
@@ -300,20 +293,18 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
     for (uint32_t k = 0; k < count; ++k) {
       const uint32_t child_idx = parent.child_offset + k;
       if (parent_counts[child_idx] != 0u) {
-        return Status::Errorf(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "STR-Tree {} node {} re-references {} {} "
-            "(overlapping slice / diamond DAG)",
-            parent.is_leaf() ? "leaf" : "internal", parent_idx, child_kind,
-            child_idx);
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "STR-Tree {} node {} re-references {} {} "
+                              "(overlapping slice / diamond DAG)",
+                              parent.is_leaf() ? "leaf" : "internal",
+                              parent_idx, child_kind, child_idx);
       }
       parent_counts[child_idx] = 1u;
       if (!BBoxContains(parent.bbox, child_vec[child_idx].bbox)) {
-        return Status::Errorf(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "STR-Tree {} node {} bbox does not enclose {} {}",
-            parent.is_leaf() ? "leaf" : "internal", parent_idx, child_kind,
-            child_idx);
+        return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                              "STR-Tree {} node {} bbox does not enclose {} {}",
+                              parent.is_leaf() ? "leaf" : "internal",
+                              parent_idx, child_kind, child_idx);
       }
     }
     return Status::Ok();
@@ -336,8 +327,8 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
     }
 
     if (node.is_leaf()) {
-      Status st = validate_children(i, node, count, items.size(), "item",
-                                    items, item_parents);
+      Status st = validate_children(i, node, count, items.size(), "item", items,
+                                    item_parents);
       if (!st.ok()) {
         return st;
       }
@@ -351,24 +342,21 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
     }
 
     if (!BBoxContains(root_bbox, node.bbox)) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "STR-Tree root bbox does not enclose node {}", i);
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "STR-Tree root bbox does not enclose node {}", i);
     }
   }
 
   // Enforce a complete, disjoint rooted tree partition (no orphan items/nodes).
   for (size_t j = 0; j < items.size(); ++j) {
     if (item_parents[j] != 1u) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "STR-Tree item {} has parent count {} (expected 1)", j,
-          item_parents[j]);
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "STR-Tree item {} has parent count {} (expected 1)",
+                            j, item_parents[j]);
     }
     if (!BBoxContains(root_bbox, items[j].bbox)) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "STR-Tree root bbox does not enclose item {}", j);
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "STR-Tree root bbox does not enclose item {}", j);
     }
   }
 
@@ -400,8 +388,7 @@ Result<StrTree> StrTree::FromRawBuffers(uint16_t node_capacity,
 // StrTreeKnnCursor
 // -----------------------------------------------------------------------------
 
-StrTreeKnnCursor::StrTreeKnnCursor(const StrTree* tree,
-                                   BBox2D query_bbox,
+StrTreeKnnCursor::StrTreeKnnCursor(const StrTree* tree, BBox2D query_bbox,
                                    StrTreeDistanceMetric metric,
                                    std::optional<BBox2D> clip_bbox)
     : tree_(tree),
@@ -426,8 +413,7 @@ StrTreeKnnCursor::StrTreeKnnCursor(const StrTree* tree,
   heap_.push(HeapEntry{root_dist, root_idx, /*is_item=*/false});
 }
 
-bool StrTreeKnnCursor::Next(uint64_t* out_payload_id,
-                            double* out_min_dist,
+bool StrTreeKnnCursor::Next(uint64_t* out_payload_id, double* out_min_dist,
                             uint64_t* nodes_visited) {
   if (heap_.empty() || tree_ == nullptr) {
     return false;

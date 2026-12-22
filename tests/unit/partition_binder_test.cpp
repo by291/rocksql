@@ -267,11 +267,12 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
             SqlState::INVALID_PARAMETER_VALUE);
 
   // Unknown column -> 42703 (`UNDEFINED_COLUMN`).
-  EXPECT_EQ(BindSql("CREATE TABLE t_unk (a INT) "
-                    "WITH (columnar_mode = 'replica', columnar_order_by = 'nope')")
-                .status()
-                .sql_state(),
-            SqlState::UNDEFINED_COLUMN);
+  EXPECT_EQ(
+      BindSql("CREATE TABLE t_unk (a INT) "
+              "WITH (columnar_mode = 'replica', columnar_order_by = 'nope')")
+          .status()
+          .sql_state(),
+      SqlState::UNDEFINED_COLUMN);
 
   // Duplicate column -> 22023.
   EXPECT_EQ(BindSql("CREATE TABLE t_dup (a INT, b INT) "
@@ -287,16 +288,18 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(BindSql("CREATE TABLE t_e2 (a INT) "
-                    "WITH (columnar_mode = 'replica', columnar_order_by = '   ')")
-                .status()
-                .sql_state(),
-            SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(BindSql("CREATE TABLE t_e3 (a INT) "
-                    "WITH (columnar_mode = 'replica', columnar_order_by = 'a, ')")
-                .status()
-                .sql_state(),
-            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      BindSql("CREATE TABLE t_e2 (a INT) "
+              "WITH (columnar_mode = 'replica', columnar_order_by = '   ')")
+          .status()
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      BindSql("CREATE TABLE t_e3 (a INT) "
+              "WITH (columnar_mode = 'replica', columnar_order_by = 'a, ')")
+          .status()
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_e4 (a INT) "
                     "WITH (columnar_mode = 'replica', "
                     "columnar_order_by = 'a DESC NULLS FIRST')")
@@ -338,12 +341,13 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
       cols_sql += "c" + std::to_string(i) + " INT";
       ob_sql += "c" + std::to_string(i);
     }
-    EXPECT_EQ(BindSql("CREATE TABLE t_33 (" + cols_sql +
-                      ") WITH (columnar_mode = 'replica', columnar_order_by = '" +
-                      ob_sql + "')")
-                  .status()
-                  .sql_state(),
-              SqlState::INVALID_PARAMETER_VALUE);
+    EXPECT_EQ(
+        BindSql("CREATE TABLE t_33 (" + cols_sql +
+                ") WITH (columnar_mode = 'replica', columnar_order_by = '" +
+                ob_sql + "')")
+            .status()
+            .sql_state(),
+        SqlState::INVALID_PARAMETER_VALUE);
   }
 }
 
@@ -392,12 +396,11 @@ TEST_F(PartitionBinderTest, ValidatesPartitionByKeyRulesAndConstraints) {
   // Incoming FK referencing partitioned parent -> 0A000.
   auto parent = CreatePersistedRangeParent("p_parent");
   ASSERT_NE(parent, nullptr);
-  EXPECT_EQ(
-      BindSql("CREATE TABLE child_ref (ts INT, id INT, "
-              "FOREIGN KEY (ts, id) REFERENCES p_parent (ts, id))")
-          .status()
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(BindSql("CREATE TABLE child_ref (ts INT, id INT, "
+                    "FOREIGN KEY (ts, id) REFERENCES p_parent (ts, id))")
+                .status()
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 }
 
 TEST_F(PartitionBinderTest,
@@ -462,7 +465,8 @@ TEST_F(PartitionBinderTest,
   // Cross-schema partition rejected (`0A000`).
   {
     auto txn = txn_mgr_->Begin(IsolationLevel::READ_COMMITTED);
-    ASSERT_TRUE(catalog_->CreateSchemaInTxn("other_sch", false, txn.get()).ok());
+    ASSERT_TRUE(
+        catalog_->CreateSchemaInTxn("other_sch", false, txn.get()).ok());
     ASSERT_TRUE(txn_mgr_->Commit(txn.get(), catalog_.get()).ok());
   }
   EXPECT_EQ(BindSql("CREATE TABLE other_sch.events_x PARTITION OF events "
@@ -558,10 +562,10 @@ TEST_F(PartitionBinderTest,
   auto child_now = catalog_->GetTable("public", "metrics_stage").value();
   auto alter_child = ParseOne("ALTER TABLE metrics_stage ADD COLUMN z INT");
   ASSERT_TRUE(alter_child.ok());
-  const auto& ac = static_cast<const ast::AlterTableStmt&>(*alter_child.value());
-  EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(*child_now,
-                                                        ac.actions[0],
-                                                        catalog_->View())
+  const auto& ac =
+      static_cast<const ast::AlterTableStmt&>(*alter_child.value());
+  EXPECT_EQ(Binder::ValidateAlterPartitionedTableAction(
+                *child_now, ac.actions[0], catalog_->View())
                 .sql_state(),
             SqlState::WRONG_OBJECT_TYPE);
 
@@ -590,8 +594,8 @@ TEST_F(PartitionBinderTest, ValidatesStage1CPartitionLifecyclePolicyOptions) {
     EXPECT_TRUE(ct.request.partition_policy->partition_interval.is_set);
     EXPECT_TRUE(
         ct.request.partition_policy->partition_interval.is_time_interval);
-    EXPECT_EQ(ct.request.partition_policy->partition_interval.time_interval.days,
-              1);
+    EXPECT_EQ(
+        ct.request.partition_policy->partition_interval.time_interval.days, 1);
     EXPECT_TRUE(ct.request.partition_policy->retention.is_set);
     EXPECT_EQ(ct.request.partition_policy->retention.time_interval.days, 30);
     EXPECT_EQ(ct.request.partition_policy->auto_create_lookahead, 4u);
@@ -860,8 +864,10 @@ TEST_F(PartitionBinderTest, ValidatesTieredStorageModeOptionsAndErrorMatrix) {
     CreateTableRequest stage_req;
     stage_req.table_name = "tiered_attach_stage";
     stage_req.columns = {
-        ColumnDef(0, "device_id", LogicalType{TypeId::INT4}, /*nullable=*/false),
-        ColumnDef(1, "ts", LogicalType{TypeId::TIMESTAMPTZ}, /*nullable=*/false),
+        ColumnDef(0, "device_id", LogicalType{TypeId::INT4},
+                  /*nullable=*/false),
+        ColumnDef(1, "ts", LogicalType{TypeId::TIMESTAMPTZ},
+                  /*nullable=*/false),
         ColumnDef(2, "val", LogicalType{TypeId::FLOAT8}, /*nullable=*/true),
     };
     stage_req.pk_column_names = {"ts", "device_id"};
@@ -986,13 +992,13 @@ TEST_F(PartitionBinderTest, AppendOnlyValidationMatrixAndAttachDetach) {
         "00:00:00+00')");
     ASSERT_TRUE(p.ok()) << p.status().message();
     const auto& alt = static_cast<const ast::AlterTableStmt&>(*p.value()[0]);
-    EXPECT_TRUE(Binder::ValidateAttachPartition(
-                    *ao_parent, *ao_child, *alt.actions[0].partition_bound,
-                    catalog_->View())
+    EXPECT_TRUE(Binder::ValidateAttachPartition(*ao_parent, *ao_child,
+                                                *alt.actions[0].partition_bound,
+                                                catalog_->View())
                     .ok());
-    EXPECT_EQ(Binder::ValidateAttachPartition(
-                  *ao_parent, *heap_child, *alt.actions[0].partition_bound,
-                  catalog_->View())
+    EXPECT_EQ(Binder::ValidateAttachPartition(*ao_parent, *heap_child,
+                                              *alt.actions[0].partition_bound,
+                                              catalog_->View())
                   .status()
                   .sql_state(),
               SqlState::FEATURE_NOT_SUPPORTED);
@@ -1003,7 +1009,8 @@ TEST_F(PartitionBinderTest, AppendOnlyValidationMatrixAndAttachDetach) {
         "FOR VALUES FROM ('2026-06-01 00:00:00+00') TO ('2026-06-02 "
         "00:00:00+00')");
     EXPECT_TRUE(ao_part_child->IsAppendOnly());
-    EXPECT_TRUE(Binder::ValidateDetachPartition(*ao_parent, *ao_part_child).ok());
+    EXPECT_TRUE(
+        Binder::ValidateDetachPartition(*ao_parent, *ao_part_child).ok());
   }
 }
 

@@ -61,11 +61,9 @@ namespace rocksql {
           result.push_back(Value::Null(col_type));
           return Status::Ok();
         }
-        auto decoded =
-            is_toasted
-                ? ToastCodec::DecodeToastedCellValue(col_type, cell,
-                                                     toast_resolver)
-                : RowCodec::DecodeCellValue(col_type, cell);
+        auto decoded = is_toasted ? ToastCodec::DecodeToastedCellValue(
+                                        col_type, cell, toast_resolver)
+                                  : RowCodec::DecodeCellValue(col_type, cell);
         if (!decoded.ok()) {
           return decoded.status();
         }

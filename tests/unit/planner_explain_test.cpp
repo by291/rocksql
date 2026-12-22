@@ -82,8 +82,7 @@ struct TempPlanEnv {
     EXPECT_TRUE(logical.ok()) << sql << ": " << logical.status().message();
     auto optimized = Planner::OptimizeLogicalPlan(std::move(logical).value(),
                                                   OptimizerContext{});
-    auto physical =
-        Planner::CreatePhysicalPlan(*optimized, OptimizerContext{});
+    auto physical = Planner::CreatePhysicalPlan(*optimized, OptimizerContext{});
     EXPECT_TRUE(physical.ok()) << sql << ": " << physical.status().message();
     return std::move(physical).value();
   }

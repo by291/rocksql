@@ -115,9 +115,10 @@ TEST_F(JsonbGinCboTest, AnalyzeCollectsWideJsonbStatsPersistsAndDrivesCbo) {
       const bool rare = (i <= 8);
       std::string json;
       if (rare) {
-        json = "{\"common\": 1, \"rare\": 1, \"tag\": \"vip\", \"code\": 42, "
-               "\"ok\": true, \"nested\": {\"deep_only\": 1}, \"pad\": \"" +
-               pad + "\"}";
+        json =
+            "{\"common\": 1, \"rare\": 1, \"tag\": \"vip\", \"code\": 42, "
+            "\"ok\": true, \"nested\": {\"deep_only\": 1}, \"pad\": \"" +
+            pad + "\"}";
       } else if (i <= 380) {
         json = "{\"common\": 1, \"tag\": \"std\", \"code\": " +
                std::to_string(100 + (i % 50)) +
@@ -187,8 +188,8 @@ TEST_F(JsonbGinCboTest, AnalyzeCollectsWideJsonbStatsPersistsAndDrivesCbo) {
   // 3. `jsonb_path_ops` beats `jsonb_ops` on `@>` queries when both exist!
   ExecOk(*s,
          "CREATE INDEX idx_ev_path ON events USING gin (doc jsonb_path_ops)");
-  const std::string path_plan =
-      ExplainText(*s, "SELECT id FROM events WHERE doc @> '{\"tag\": \"vip\"}'");
+  const std::string path_plan = ExplainText(
+      *s, "SELECT id FROM events WHERE doc @> '{\"tag\": \"vip\"}'");
   EXPECT_NE(path_plan.find("using idx_ev_path"), std::string::npos)
       << "Expected jsonb_path_ops to beat jsonb_ops on @>:\n"
       << path_plan;

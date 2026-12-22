@@ -25,7 +25,8 @@ Value MustParse(LogicalType type, std::string_view text) {
 
 TEST(PartitionIntervalMathTest, ParsePartitionIntervalValidationMatrix) {
   // Valid temporal intervals (fixed duration and pure calendar months/years).
-  auto day_iv = ParsePartitionIntervalOption("1 day", LogicalType{TypeId::DATE});
+  auto day_iv =
+      ParsePartitionIntervalOption("1 day", LogicalType{TypeId::DATE});
   ASSERT_TRUE(day_iv.ok()) << day_iv.status().message();
   EXPECT_TRUE(day_iv.value().is_set);
   EXPECT_TRUE(day_iv.value().is_time_interval);
@@ -110,9 +111,9 @@ TEST(PartitionIntervalMathTest, TemporalFixedAndCalendarBucketAlignment) {
   // DATE with 1-day interval.
   auto day_iv =
       ParsePartitionIntervalOption("1 day", LogicalType{TypeId::DATE}).value();
-  auto b_day = ComputePartitionBucket(
-      MustParse(LogicalType{TypeId::DATE}, "2026-03-15"),
-      LogicalType{TypeId::DATE}, day_iv);
+  auto b_day =
+      ComputePartitionBucket(MustParse(LogicalType{TypeId::DATE}, "2026-03-15"),
+                             LogicalType{TypeId::DATE}, day_iv);
   ASSERT_TRUE(b_day.ok()) << b_day.status().message();
   EXPECT_EQ(b_day.value().lower_val.ToPgText(), "2026-03-15");
   EXPECT_EQ(b_day.value().upper_val.ToPgText(), "2026-03-16");
@@ -122,9 +123,9 @@ TEST(PartitionIntervalMathTest, TemporalFixedAndCalendarBucketAlignment) {
   auto mon_iv =
       ParsePartitionIntervalOption("1 month", LogicalType{TypeId::DATE})
           .value();
-  auto b_leap = ComputePartitionBucket(
-      MustParse(LogicalType{TypeId::DATE}, "2024-02-29"),
-      LogicalType{TypeId::DATE}, mon_iv);
+  auto b_leap =
+      ComputePartitionBucket(MustParse(LogicalType{TypeId::DATE}, "2024-02-29"),
+                             LogicalType{TypeId::DATE}, mon_iv);
   ASSERT_TRUE(b_leap.ok());
   EXPECT_EQ(b_leap.value().lower_val.ToPgText(), "2024-02-01");
   EXPECT_EQ(b_leap.value().upper_val.ToPgText(), "2024-03-01");
@@ -133,9 +134,9 @@ TEST(PartitionIntervalMathTest, TemporalFixedAndCalendarBucketAlignment) {
   // DATE with 1-year calendar interval before PG epoch (1999).
   auto yr_iv =
       ParsePartitionIntervalOption("1 year", LogicalType{TypeId::DATE}).value();
-  auto b_1999 = ComputePartitionBucket(
-      MustParse(LogicalType{TypeId::DATE}, "1999-11-30"),
-      LogicalType{TypeId::DATE}, yr_iv);
+  auto b_1999 =
+      ComputePartitionBucket(MustParse(LogicalType{TypeId::DATE}, "1999-11-30"),
+                             LogicalType{TypeId::DATE}, yr_iv);
   ASSERT_TRUE(b_1999.ok());
   EXPECT_EQ(b_1999.value().lower_val.ToPgText(), "1999-01-01");
   EXPECT_EQ(b_1999.value().upper_val.ToPgText(), "2000-01-01");
@@ -238,20 +239,22 @@ TEST(PartitionIntervalMathTest, RetentionExpirationExactBoundaries) {
           .value();
 
   // Bucket `[2026-03-07, 2026-03-08)` has `upper == now - 7d` -> expired!
-  auto b_exact = ComputePartitionBucket(
-      MustParse(LogicalType{TypeId::TIMESTAMPTZ}, "2026-03-07 12:00:00+00"),
-      LogicalType{TypeId::TIMESTAMPTZ}, day_iv)
-                     .value();
+  auto b_exact =
+      ComputePartitionBucket(
+          MustParse(LogicalType{TypeId::TIMESTAMPTZ}, "2026-03-07 12:00:00+00"),
+          LogicalType{TypeId::TIMESTAMPTZ}, day_iv)
+          .value();
   auto exp_exact = IsPartitionExpiredByRetention(
       b_exact.bound_spec, LogicalType{TypeId::TIMESTAMPTZ}, ret_7d, now_utc);
   ASSERT_TRUE(exp_exact.ok());
   EXPECT_TRUE(exp_exact.value());
 
   // Bucket `[2026-03-08, 2026-03-09)` has `upper > now - 7d` -> retained!
-  auto b_keep = ComputePartitionBucket(
-      MustParse(LogicalType{TypeId::TIMESTAMPTZ}, "2026-03-08 00:00:00+00"),
-      LogicalType{TypeId::TIMESTAMPTZ}, day_iv)
-                    .value();
+  auto b_keep =
+      ComputePartitionBucket(
+          MustParse(LogicalType{TypeId::TIMESTAMPTZ}, "2026-03-08 00:00:00+00"),
+          LogicalType{TypeId::TIMESTAMPTZ}, day_iv)
+          .value();
   auto exp_keep = IsPartitionExpiredByRetention(
       b_keep.bound_spec, LogicalType{TypeId::TIMESTAMPTZ}, ret_7d, now_utc);
   ASSERT_TRUE(exp_keep.ok());
@@ -260,19 +263,17 @@ TEST(PartitionIntervalMathTest, RetentionExpirationExactBoundaries) {
   // DEFAULT partition never expires.
   PartitionBoundSpec def_bound;
   def_bound.is_default = true;
-  EXPECT_FALSE(
-      IsPartitionExpiredByRetention(def_bound, LogicalType{TypeId::TIMESTAMPTZ},
-                                    ret_7d, now_utc)
-          .value());
+  EXPECT_FALSE(IsPartitionExpiredByRetention(
+                   def_bound, LogicalType{TypeId::TIMESTAMPTZ}, ret_7d, now_utc)
+                   .value());
 
   // MAXVALUE upper bound never expires.
   PartitionBoundSpec max_bound = b_exact.bound_spec;
   max_bound.range_upper[0].kind = PartitionBoundKind::MAXVALUE;
   max_bound.range_upper[0].typed_value.reset();
-  EXPECT_FALSE(
-      IsPartitionExpiredByRetention(max_bound, LogicalType{TypeId::TIMESTAMPTZ},
-                                    ret_7d, now_utc)
-          .value());
+  EXPECT_FALSE(IsPartitionExpiredByRetention(
+                   max_bound, LogicalType{TypeId::TIMESTAMPTZ}, ret_7d, now_utc)
+                   .value());
 }
 
 TEST(PartitionIntervalMathTest, NamingCapAndCollisionSafety) {

@@ -265,7 +265,8 @@ bool SubtreeMayThrowWhenNotSilent(const CompiledJsonPath::Impl& impl,
 
 struct ResolvedScalar {
   BinaryTag tag = BinaryTag::kNull;
-  std::string string_or_bin;  // UTF-8 bytes for `kString`, Binary JSONB for `kNumber`
+  std::string
+      string_or_bin;  // UTF-8 bytes for `kString`, Binary JSONB for `kNumber`
 };
 
 std::optional<ResolvedScalar> TryResolveConstantScalar(
@@ -494,8 +495,8 @@ class GinExtractor {
     const JsonPathNode& n = impl_.nodes[pred_idx];
     switch (n.op) {
       case JsonPathOp::AND: {
-        GinQueryNode l = ExtractPredicate(n.left, ctx_path, ctx_exact,
-                                          ctx_after_array_step);
+        GinQueryNode l =
+            ExtractPredicate(n.left, ctx_path, ctx_exact, ctx_after_array_step);
         GinQueryNode r = ExtractPredicate(n.right, ctx_path, ctx_exact,
                                           ctx_after_array_step);
         if (l.kind == GinQueryNodeKind::FULL_SCAN_REQUIRED) {
@@ -508,8 +509,8 @@ class GinExtractor {
       }
 
       case JsonPathOp::OR: {
-        GinQueryNode l = ExtractPredicate(n.left, ctx_path, ctx_exact,
-                                          ctx_after_array_step);
+        GinQueryNode l =
+            ExtractPredicate(n.left, ctx_path, ctx_exact, ctx_after_array_step);
         GinQueryNode r = ExtractPredicate(n.right, ctx_path, ctx_exact,
                                           ctx_after_array_step);
         if (l.kind == GinQueryNodeKind::FULL_SCAN_REQUIRED ||
@@ -537,8 +538,8 @@ class GinExtractor {
       case JsonPathOp::STARTS_WITH:
       case JsonPathOp::LIKE_REGEX: {
         std::vector<GinQueryNode> terms;
-        GinQueryNode l = ExtractPathExpr(n.left, ctx_path, ctx_exact,
-                                         ctx_after_array_step);
+        GinQueryNode l =
+            ExtractPathExpr(n.left, ctx_path, ctx_exact, ctx_after_array_step);
         if (l.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
           terms.push_back(std::move(l));
         }
@@ -584,10 +585,10 @@ class GinExtractor {
       // Path-to-path equality (`$.a == $.b`): still extract key presence on
       // both sides under `jsonb_ops`.
       std::vector<GinQueryNode> terms;
-      GinQueryNode l = ExtractPathExpr(lhs_idx, ctx_path, ctx_exact,
-                                       ctx_after_array_step);
-      GinQueryNode r = ExtractPathExpr(rhs_idx, ctx_path, ctx_exact,
-                                       ctx_after_array_step);
+      GinQueryNode l =
+          ExtractPathExpr(lhs_idx, ctx_path, ctx_exact, ctx_after_array_step);
+      GinQueryNode r =
+          ExtractPathExpr(rhs_idx, ctx_path, ctx_exact, ctx_after_array_step);
       if (l.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
         terms.push_back(std::move(l));
       }
@@ -621,8 +622,8 @@ class GinExtractor {
     std::vector<GinQueryNode> terms;
 
     // Include any nested filter predicates along `path_idx`.
-    GinQueryNode path_terms = ExtractPathExpr(path_idx, ctx_path, ctx_exact,
-                                              ctx_after_array_step);
+    GinQueryNode path_terms =
+        ExtractPathExpr(path_idx, ctx_path, ctx_exact, ctx_after_array_step);
     if (path_terms.kind != GinQueryNodeKind::FULL_SCAN_REQUIRED) {
       terms.push_back(std::move(path_terms));
     }
@@ -631,12 +632,11 @@ class GinExtractor {
       if (full_exact) {
         std::optional<uint64_t> leaf_h;
         if (scalar->tag == BinaryTag::kNull) {
-          leaf_h = jsonb::ComputeJsonbPathLeafHash(full_path, BinaryTag::kNull,
-                                                   {});
+          leaf_h =
+              jsonb::ComputeJsonbPathLeafHash(full_path, BinaryTag::kNull, {});
         } else if (scalar->tag == BinaryTag::kBoolFalse ||
                    scalar->tag == BinaryTag::kBoolTrue) {
-          leaf_h =
-              jsonb::ComputeJsonbPathLeafHash(full_path, scalar->tag, {});
+          leaf_h = jsonb::ComputeJsonbPathLeafHash(full_path, scalar->tag, {});
         } else if (scalar->tag == BinaryTag::kString) {
           leaf_h = jsonb::ComputeJsonbPathLeafHash(
               full_path, BinaryTag::kString, scalar->string_or_bin);
@@ -681,12 +681,12 @@ class GinExtractor {
           // In `strict` mode ending directly at `.key` (with no trailing array
           // step), ONLY `kValString` can match; in `lax` mode (auto-unwrap of
           // `{"a": ["x"]}`), emit the sound 2-term `OR(kValString, kKeyOrElem)`.
-          const bool strict_direct_member =
-              impl_.is_strict && !full_path.empty() && !full_after_array &&
-              full_exact;
+          const bool strict_direct_member = impl_.is_strict &&
+                                            !full_path.empty() &&
+                                            !full_after_array && full_exact;
           if (strict_direct_member) {
-            terms.push_back(
-                MakeTerm(jsonb::EncodeGinObjectValueString(scalar->string_or_bin)));
+            terms.push_back(MakeTerm(
+                jsonb::EncodeGinObjectValueString(scalar->string_or_bin)));
           } else {
             terms.push_back(MakeOr({
                 MakeTerm(
@@ -873,10 +873,10 @@ class CboProbeExtractor {
           return JsonPathCboProbeNode{};
         }
         JsonPathCboProbeNode out;
-        out.kind = (n.op == JsonPathOp::STARTS_WITH ||
-                    n.op == JsonPathOp::LIKE_REGEX)
-                       ? JsonPathCboProbeKind::REGEX_ON_KEY
-                       : JsonPathCboProbeKind::RANGE_ON_KEY;
+        out.kind =
+            (n.op == JsonPathOp::STARTS_WITH || n.op == JsonPathOp::LIKE_REGEX)
+                ? JsonPathCboProbeKind::REGEX_ON_KEY
+                : JsonPathCboProbeKind::RANGE_ON_KEY;
         out.top_key = std::string(full[0]);
         return out;
       }
@@ -923,8 +923,9 @@ jsonb::GinQueryNode ExtractJsonPathGinQueryPlan(
     if (is_match && !impl.is_predicate_root) {
       return MakeFullScan();
     }
-    if (SubtreeMayThrowWhenNotSilent(impl, impl.root_idx, vars_jsonb,
-                                     /*inside_predicate=*/impl.is_predicate_root)) {
+    if (SubtreeMayThrowWhenNotSilent(
+            impl, impl.root_idx, vars_jsonb,
+            /*inside_predicate=*/impl.is_predicate_root)) {
       return MakeFullScan();
     }
   }
@@ -937,10 +938,9 @@ jsonb::GinQueryNode ExtractJsonPathGinQueryPlan(
   }
 
   GinExtractor ex(opclass, impl, vars_jsonb);
-  GinQueryNode raw =
-      impl.is_predicate_root
-          ? ex.ExtractPredicate(impl.root_idx, {}, true, false)
-          : ex.ExtractPathExpr(impl.root_idx, {}, true, false);
+  GinQueryNode raw = impl.is_predicate_root
+                         ? ex.ExtractPredicate(impl.root_idx, {}, true, false)
+                         : ex.ExtractPathExpr(impl.root_idx, {}, true, false);
   return jsonb::SimplifyGinQueryNode(std::move(raw));
 }
 
@@ -960,9 +960,8 @@ JsonPathCboProbeNode ExtractJsonPathCboProbes(
     std::optional<std::string_view> vars_jsonb) {
   const CompiledJsonPath::Impl& impl = path.impl();
   CboProbeExtractor ex(impl, vars_jsonb);
-  return impl.is_predicate_root
-             ? ex.ExtractPredicate(impl.root_idx, {}, true)
-             : ex.ExtractPathExpr(impl.root_idx, {}, true);
+  return impl.is_predicate_root ? ex.ExtractPredicate(impl.root_idx, {}, true)
+                                : ex.ExtractPathExpr(impl.root_idx, {}, true);
 }
 
 }  // namespace rocksql::jsonpath

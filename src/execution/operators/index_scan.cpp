@@ -354,12 +354,18 @@ Status PhysicalIndexScan::BatchPointLookup(
   TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
                                   eff_read_opts);
   const IndexDecodeContext decode_ctx{
-      table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
-      spec_.is_covering,  projected_col_indices_,
-      full_schema_types_, pk_types_,
-      idx_types_,         &idx_is_desc_,
-      covering_slots_,    txn_,
-      eff_read_opts,      &toast_resolver,
+      table_.get(),
+      spec_.index.has_value() ? &(*spec_.index) : nullptr,
+      spec_.is_covering,
+      projected_col_indices_,
+      full_schema_types_,
+      pk_types_,
+      idx_types_,
+      &idx_is_desc_,
+      covering_slots_,
+      txn_,
+      eff_read_opts,
+      &toast_resolver,
       skip_detoast_columns_,
   };
 
@@ -709,10 +715,10 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
             "row");
       }
 
-      Status st = DecodeLiveRowToChunk(
-          *base_res.value(), *table_, full_schema_types_,
-          projected_col_indices_, chunk, row_count, &toast_resolver,
-          skip_detoast_columns_);
+      Status st =
+          DecodeLiveRowToChunk(*base_res.value(), *table_, full_schema_types_,
+                               projected_col_indices_, chunk, row_count,
+                               &toast_resolver, skip_detoast_columns_);
       toast_fetches_ += toast_resolver.toast_fetches();
       toast_bytes_read_ += toast_resolver.toast_bytes();
       if (!st.ok()) {
@@ -731,12 +737,18 @@ Result<SourceResult> PhysicalIndexScan::GetDataPointLookup(DataChunk* chunk) {
     TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
                                     eff_read_opts);
     const IndexDecodeContext decode_ctx{
-        table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
-        spec_.is_covering,  projected_col_indices_,
-        full_schema_types_, pk_types_,
-        idx_types_,         &idx_is_desc_,
-        covering_slots_,    txn_,
-        eff_read_opts,      &toast_resolver,
+        table_.get(),
+        spec_.index.has_value() ? &(*spec_.index) : nullptr,
+        spec_.is_covering,
+        projected_col_indices_,
+        full_schema_types_,
+        pk_types_,
+        idx_types_,
+        &idx_is_desc_,
+        covering_slots_,
+        txn_,
+        eff_read_opts,
+        &toast_resolver,
         skip_detoast_columns_,
     };
     Status batch_st = ExecuteMultiKeyPointBatch(
@@ -838,12 +850,18 @@ Result<SourceResult> PhysicalIndexScan::GetDataRangeScan(DataChunk* chunk) {
   TxnToastResolver toast_resolver(txn_, /*include_statement=*/false,
                                   read_opts_);
   const IndexDecodeContext decode_ctx{
-      table_.get(),       spec_.index.has_value() ? &(*spec_.index) : nullptr,
-      spec_.is_covering,  projected_col_indices_,
-      full_schema_types_, pk_types_,
-      idx_types_,         &idx_is_desc_,
-      covering_slots_,    txn_,
-      read_opts_,         &toast_resolver,
+      table_.get(),
+      spec_.index.has_value() ? &(*spec_.index) : nullptr,
+      spec_.is_covering,
+      projected_col_indices_,
+      full_schema_types_,
+      pk_types_,
+      idx_types_,
+      &idx_is_desc_,
+      covering_slots_,
+      txn_,
+      read_opts_,
+      &toast_resolver,
       skip_detoast_columns_,
   };
 

@@ -110,8 +110,8 @@ TEST_F(ExprPartialIndexOptTest,
     const std::string name = "User_" + std::to_string(i);
     const std::string sql =
         "INSERT INTO docs VALUES (" + std::to_string(i) + ", " +
-        std::to_string(tenant) + ", '" + name + "', " +
-        "'{\"email\":\"" + email + "\",\"age\":" + std::to_string(age) +
+        std::to_string(tenant) + ", '" + name + "', " + "'{\"email\":\"" +
+        email + "\",\"age\":" + std::to_string(age) +
         ",\"profile\":{\"email\":\"" + email + "\"}}'::jsonb)";
     ExecOk(*sess, sql);
   }
@@ -269,8 +269,7 @@ TEST_F(ExprPartialIndexOptTest, PartialIndexImplicationPositiveAndNegative) {
 
   // Negative 2: missing `status = 'open'` -> MUST NOT use partial index!
   {
-    const std::string q =
-        "SELECT count(*) FROM orders WHERE customer_id = 7";
+    const std::string q = "SELECT count(*) FROM orders WHERE customer_id = 7";
     const std::string plan = ExplainText(*sess, q);
     EXPECT_EQ(plan.find("idx_open_high_cust"), std::string::npos) << plan;
     QueryResult qr = ExecOk(*sess, q);
@@ -337,7 +336,8 @@ TEST_F(ExprPartialIndexOptTest, LocalizedExpressionOrderBySortElision) {
   //     ASC index).
   {
     const std::string q =
-        "SELECT id FROM events ORDER BY CAST(doc->>'score' AS INT) DESC LIMIT 5";
+        "SELECT id FROM events ORDER BY CAST(doc->>'score' AS INT) DESC LIMIT "
+        "5";
     const std::string plan = ExplainText(*sess, q);
     EXPECT_NE(plan.find("idx_all_score"), std::string::npos) << plan;
     EXPECT_EQ(plan.find("Sort"), std::string::npos) << plan;
@@ -392,8 +392,8 @@ TEST_F(ExprPartialIndexOptTest,
   // 4a. SELECT * WHERE code = 'DUP' must NOT use PointPlan / partial unique
   //     index; must return ALL 3 rows (ids 1, 2, 3)!
   {
-    QueryResult qr = ExecOk(
-        *sess, "SELECT id FROM items WHERE code = 'DUP' ORDER BY id");
+    QueryResult qr =
+        ExecOk(*sess, "SELECT id FROM items WHERE code = 'DUP' ORDER BY id");
     ASSERT_EQ(qr.rows.size(), 3u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(qr.rows[1][0].GetInt4(), 2);
@@ -402,8 +402,8 @@ TEST_F(ExprPartialIndexOptTest,
 
   // 4b. SELECT DISTINCT code must NOT eliminate Distinct via UniqueKey!
   {
-    QueryResult qr = ExecOk(
-        *sess, "SELECT DISTINCT code FROM items ORDER BY code");
+    QueryResult qr =
+        ExecOk(*sess, "SELECT DISTINCT code FROM items ORDER BY code");
     ASSERT_EQ(qr.rows.size(), 3u);
     EXPECT_EQ(qr.rows[0][0].GetText(), "AAA");
     EXPECT_EQ(qr.rows[1][0].GetText(), "DUP");
@@ -421,8 +421,7 @@ TEST_F(ExprPartialIndexOptTest,
   //     3*3 + 1 + 1 = 11 join pairs)!
   {
     QueryResult qr = ExecOk(
-        *sess,
-        "SELECT count(*) FROM items a JOIN items b ON a.code = b.code");
+        *sess, "SELECT count(*) FROM items a JOIN items b ON a.code = b.code");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetInt8(), 11);
   }
@@ -447,7 +446,8 @@ TEST_F(ExprPartialIndexOptTest,
          "  (2, '{\"0\": \"obj_zero\", \"email\": \"a@b.com\"}'::jsonb)");
   ExecOk(*sess, "CREATE INDEX idx_json_str0 ON mixed_docs ((doc -> '0'))");
   ExecOk(*sess, "CREATE INDEX idx_json_int0 ON mixed_docs ((doc -> 0))");
-  ExecOk(*sess, "CREATE INDEX idx_json_email ON mixed_docs ((doc ->> 'email'))");
+  ExecOk(*sess,
+         "CREATE INDEX idx_json_email ON mixed_docs ((doc ->> 'email'))");
 
   // `doc['0']` on a JSONB array accesses element 0 (`"arr_zero"`), whereas
   // `doc -> '0'` returns NULL on arrays. Must NOT falsely use `idx_json_str0`

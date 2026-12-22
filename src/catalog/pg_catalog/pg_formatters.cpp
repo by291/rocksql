@@ -550,17 +550,16 @@ std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
                                           : std::string{};
       std::string def =
           with_clause.empty()
-              ? fmt::format("{} {} ON {}.{} USING {} ({})",
-                            idx.is_unique ? "CREATE UNIQUE INDEX"
-                                          : "CREATE INDEX",
-                            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
-                            am.sql_name, fmt::join(key_parts, ", "))
-              : fmt::format("{} {} ON {}.{} USING {} ({}) WITH ({})",
-                            idx.is_unique ? "CREATE UNIQUE INDEX"
-                                          : "CREATE INDEX",
-                            QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
-                            am.sql_name, fmt::join(key_parts, ", "),
-                            with_clause);
+              ? fmt::format(
+                    "{} {} ON {}.{} USING {} ({})",
+                    idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
+                    QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
+                    am.sql_name, fmt::join(key_parts, ", "))
+              : fmt::format(
+                    "{} {} ON {}.{} USING {} ({}) WITH ({})",
+                    idx.is_unique ? "CREATE UNIQUE INDEX" : "CREATE INDEX",
+                    QuotePgIdentIfNeeded(idx.index_name), schema, q_tbl,
+                    am.sql_name, fmt::join(key_parts, ", "), with_clause);
 
       if (idx.predicate_sql.has_value()) {
         def += fmt::format(" WHERE ({})", *idx.predicate_sql);
@@ -792,9 +791,9 @@ std::optional<std::string> FormatPgPartitionConstraintDef(
         sib_res.value()->partition_bound->is_default) {
       continue;
     }
-    if (auto pred = FormatPartitionBoundPredicate(
-            spec.strategy, parent_oid, *key_cols,
-            *sib_res.value()->partition_bound);
+    if (auto pred =
+            FormatPartitionBoundPredicate(spec.strategy, parent_oid, *key_cols,
+                                          *sib_res.value()->partition_bound);
         pred.has_value()) {
       sibling_preds.push_back(std::move(*pred));
     }

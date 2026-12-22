@@ -86,8 +86,8 @@ void BuildGapfillStage(const BoundSelect& sel,
       }
 
       const LogicalGapfillFillSpec& fs = fill_specs[slot];
-      node = std::make_unique<BoundColumnRefExpr>(
-          fs.output_binding, gf.return_type, fs.col_name);
+      node = std::make_unique<BoundColumnRefExpr>(fs.output_binding,
+                                                  gf.return_type, fs.col_name);
       return VisitControl::SKIP_CHILDREN;
     });
   };

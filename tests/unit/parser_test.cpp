@@ -912,9 +912,8 @@ TEST(ParserTest, GeometryTypeParsing) {
       EXPECT_EQ(ast::FormatExpr(*p2.value()), formatted);
       ASSERT_EQ(p1.value()->kind, ast::ExprKind::TYPE_CAST);
       ASSERT_EQ(p2.value()->kind, ast::ExprKind::TYPE_CAST);
-      EXPECT_EQ(
-          static_cast<const ast::TypeCastExpr&>(*p1.value()).target_type,
-          static_cast<const ast::TypeCastExpr&>(*p2.value()).target_type);
+      EXPECT_EQ(static_cast<const ast::TypeCastExpr&>(*p1.value()).target_type,
+                static_cast<const ast::TypeCastExpr&>(*p2.value()).target_type);
     }
 
     // Typed NULL geometry literal formatting round-trip.
@@ -926,10 +925,9 @@ TEST(ParserTest, GeometryTypeParsing) {
     auto reparsed_null = Parser::ParseExpr(null_sql);
     ASSERT_TRUE(reparsed_null.ok()) << reparsed_null.status().message();
     ASSERT_EQ(reparsed_null.value()->kind, ast::ExprKind::TYPE_CAST);
-    EXPECT_EQ(
-        static_cast<const ast::TypeCastExpr&>(*reparsed_null.value())
-            .target_type,
-        pt4326);
+    EXPECT_EQ(static_cast<const ast::TypeCastExpr&>(*reparsed_null.value())
+                  .target_type,
+              pt4326);
   }
 
   // 3. Invalid GEOMETRY type modifiers -> SQLSTATE 22023.
@@ -1004,8 +1002,7 @@ TEST(ParserTest, OverlapAndDistanceOperatorParsing) {
   auto rt_gen = Parser::ParseExpr(ct.columns[2].generated_expr_sql);
   ASSERT_TRUE(rt_gen.ok()) << rt_gen.status().message();
   EXPECT_EQ(rt_gen.value()->kind, ast::ExprKind::BINARY_OP);
-  EXPECT_EQ(ast::FormatExpr(*rt_gen.value()),
-            ct.columns[2].generated_expr_sql);
+  EXPECT_EQ(ast::FormatExpr(*rt_gen.value()), ct.columns[2].generated_expr_sql);
 }
 
 TEST(ParserTest, ColumnRefExprPartsAccessorsAndEmptySafety) {

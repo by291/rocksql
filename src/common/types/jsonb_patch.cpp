@@ -92,8 +92,8 @@ struct ObjectFindResult {
   uint32_t slot = 0;
 };
 
-[[nodiscard]] ObjectFindResult FindObjectSlot(const detail::BinaryObjectView& obj,
-                                              std::string_view key) noexcept {
+[[nodiscard]] ObjectFindResult FindObjectSlot(
+    const detail::BinaryObjectView& obj, std::string_view key) noexcept {
   uint32_t lo = 0;
   uint32_t hi = obj.count;
 
@@ -302,13 +302,12 @@ struct ObjectFindResult {
 
   // Value end offsets before `slot` are unchanged; offsets at/after `slot`
   // shift by `delta`.
-  out.append(obj.bin.data() + obj.val_offs_pos,
-             static_cast<size_t>(slot) * 4u);
+  out.append(obj.bin.data() + obj.val_offs_pos, static_cast<size_t>(slot) * 4u);
   for (uint32_t i = slot; i < obj.count; ++i) {
     const uint32_t old_end = binary_codec::DecodeU32Le(
         obj.bin.data() + obj.val_offs_pos + static_cast<size_t>(i) * 4u);
-    const auto shifted = static_cast<uint32_t>(
-        static_cast<int64_t>(old_end) + delta);
+    const auto shifted =
+        static_cast<uint32_t>(static_cast<int64_t>(old_end) + delta);
     binary_codec::AppendU32Le(&out, shifted);
   }
 
@@ -332,15 +331,15 @@ struct ObjectFindResult {
   const size_t old_key_bytes = obj.vals_start - obj.keys_start;
   const size_t old_val_bytes = obj.bin.size() - obj.vals_start;
   const size_t key_split =
-      (pos == 0) ? 0u
-                 : static_cast<size_t>(binary_codec::DecodeU32Le(
-                       obj.bin.data() + 5u +
-                       static_cast<size_t>(pos - 1u) * 4u));
-  const size_t val_split =
-      (pos == 0) ? 0u
-                 : static_cast<size_t>(binary_codec::DecodeU32Le(
-                       obj.bin.data() + obj.val_offs_pos +
-                       static_cast<size_t>(pos - 1u) * 4u));
+      (pos == 0)
+          ? 0u
+          : static_cast<size_t>(binary_codec::DecodeU32Le(
+                obj.bin.data() + 5u + static_cast<size_t>(pos - 1u) * 4u));
+  const size_t val_split = (pos == 0)
+                               ? 0u
+                               : static_cast<size_t>(binary_codec::DecodeU32Le(
+                                     obj.bin.data() + obj.val_offs_pos +
+                                     static_cast<size_t>(pos - 1u) * 4u));
 
   std::string out;
   out.reserve(5u + static_cast<size_t>(new_count) * 8u + old_key_bytes +
@@ -395,19 +394,19 @@ struct ObjectFindResult {
 
   const uint32_t new_count = obj.count - 1u;
   const size_t key_start =
-      (slot == 0) ? 0u
-                  : static_cast<size_t>(binary_codec::DecodeU32Le(
-                        obj.bin.data() + 5u +
-                        static_cast<size_t>(slot - 1u) * 4u));
+      (slot == 0)
+          ? 0u
+          : static_cast<size_t>(binary_codec::DecodeU32Le(
+                obj.bin.data() + 5u + static_cast<size_t>(slot - 1u) * 4u));
   const size_t key_end = static_cast<size_t>(binary_codec::DecodeU32Le(
       obj.bin.data() + 5u + static_cast<size_t>(slot) * 4u));
   const size_t key_len = key_end - key_start;
 
-  const size_t val_start =
-      (slot == 0) ? 0u
-                  : static_cast<size_t>(binary_codec::DecodeU32Le(
-                        obj.bin.data() + obj.val_offs_pos +
-                        static_cast<size_t>(slot - 1u) * 4u));
+  const size_t val_start = (slot == 0)
+                               ? 0u
+                               : static_cast<size_t>(binary_codec::DecodeU32Le(
+                                     obj.bin.data() + obj.val_offs_pos +
+                                     static_cast<size_t>(slot - 1u) * 4u));
   const size_t val_end = static_cast<size_t>(binary_codec::DecodeU32Le(
       obj.bin.data() + obj.val_offs_pos + static_cast<size_t>(slot) * 4u));
   const size_t val_len = val_end - val_start;
@@ -452,10 +451,10 @@ struct ObjectFindResult {
     const detail::BinaryArrayView& arr, uint32_t slot,
     std::string_view new_elem) {
   const size_t old_start =
-      (slot == 0) ? 0u
-                  : static_cast<size_t>(binary_codec::DecodeU32Le(
-                        arr.bin.data() + 5u +
-                        static_cast<size_t>(slot - 1u) * 4u));
+      (slot == 0)
+          ? 0u
+          : static_cast<size_t>(binary_codec::DecodeU32Le(
+                arr.bin.data() + 5u + static_cast<size_t>(slot - 1u) * 4u));
   const size_t old_end = static_cast<size_t>(binary_codec::DecodeU32Le(
       arr.bin.data() + 5u + static_cast<size_t>(slot) * 4u));
   const size_t old_len = old_end - old_start;
@@ -470,8 +469,8 @@ struct ObjectFindResult {
   for (uint32_t i = slot; i < arr.count; ++i) {
     const uint32_t prev_end = binary_codec::DecodeU32Le(
         arr.bin.data() + 5u + static_cast<size_t>(i) * 4u);
-    const auto shifted = static_cast<uint32_t>(
-        static_cast<int64_t>(prev_end) + delta);
+    const auto shifted =
+        static_cast<uint32_t>(static_cast<int64_t>(prev_end) + delta);
     binary_codec::AppendU32Le(&out, shifted);
   }
 
@@ -489,10 +488,10 @@ struct ObjectFindResult {
   const uint32_t new_count = arr.count + 1u;
   const size_t old_payload = arr.bin.size() - arr.payload_start;
   const size_t split =
-      (pos == 0) ? 0u
-                 : static_cast<size_t>(binary_codec::DecodeU32Le(
-                       arr.bin.data() + 5u +
-                       static_cast<size_t>(pos - 1u) * 4u));
+      (pos == 0)
+          ? 0u
+          : static_cast<size_t>(binary_codec::DecodeU32Le(
+                arr.bin.data() + 5u + static_cast<size_t>(pos - 1u) * 4u));
 
   std::string out;
   out.reserve(5u + static_cast<size_t>(new_count) * 4u + old_payload +
@@ -526,10 +525,10 @@ struct ObjectFindResult {
 
   const uint32_t new_count = arr.count - 1u;
   const size_t start =
-      (slot == 0) ? 0u
-                  : static_cast<size_t>(binary_codec::DecodeU32Le(
-                        arr.bin.data() + 5u +
-                        static_cast<size_t>(slot - 1u) * 4u));
+      (slot == 0)
+          ? 0u
+          : static_cast<size_t>(binary_codec::DecodeU32Le(
+                arr.bin.data() + 5u + static_cast<size_t>(slot - 1u) * 4u));
   const size_t end = static_cast<size_t>(binary_codec::DecodeU32Le(
       arr.bin.data() + 5u + static_cast<size_t>(slot) * 4u));
   const size_t elem_len = end - start;
@@ -791,7 +790,8 @@ enum class SinglePathMode : uint8_t {
     }
 
     if (is_leaf) {
-      return std::optional<std::string>(RebuildObjectDeleteSlot(ov, found.slot));
+      return std::optional<std::string>(
+          RebuildObjectDeleteSlot(ov, found.slot));
     }
 
     std::string_view child_slice;
@@ -992,8 +992,8 @@ struct ActiveSubscriptPatch {
             }
             child_bin = existing_val;
           }
-          auto validate_res = ApplySubscriptBatchRec(
-              child_bin, target.sub_patches, depth + 1u);
+          auto validate_res =
+              ApplySubscriptBatchRec(child_bin, target.sub_patches, depth + 1u);
           if (!validate_res.ok()) {
             return validate_res.status();
           }
@@ -1255,7 +1255,8 @@ struct ActiveSubscriptPatch {
       if (!child_res.ok()) {
         return child_res.status();
       }
-      arena.push_back(std::make_unique<std::string>(std::move(child_res.value())));
+      arena.push_back(
+          std::make_unique<std::string>(std::move(child_res.value())));
       new_elem = *arena.back();
     }
 
@@ -1285,10 +1286,9 @@ Result<uint32_t> BinaryArrayCount(std::string_view bin) {
 
   const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]));
   if (tag != BinaryTag::kArray) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "cannot extract elements from a {}",
-        (tag == BinaryTag::kObject) ? "object" : "scalar");
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "cannot extract elements from a {}",
+                          (tag == BinaryTag::kObject) ? "object" : "scalar");
   }
 
   detail::BinaryArrayView av;
@@ -1319,10 +1319,9 @@ Result<uint32_t> BinaryObjectCount(std::string_view bin) {
 
   const auto tag = static_cast<BinaryTag>(static_cast<uint8_t>(bin[0]));
   if (tag != BinaryTag::kObject) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "cannot deconstruct a {}",
-        (tag == BinaryTag::kArray) ? "array" : "scalar");
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "cannot deconstruct a {}",
+                          (tag == BinaryTag::kArray) ? "array" : "scalar");
   }
 
   detail::BinaryObjectView ov;
@@ -1392,9 +1391,8 @@ Result<std::string> BinaryJsonbSetLax(
                             create_if_missing);
 
     case JsonbNullTreatment::kRaiseException:
-      return Status::Error(
-          SqlState::NULL_VALUE_NOT_ALLOWED,
-          "JSON value must not be null");
+      return Status::Error(SqlState::NULL_VALUE_NOT_ALLOWED,
+                           "JSON value must not be null");
 
     case JsonbNullTreatment::kReturnTarget:
       return std::string(target_bin);
@@ -1993,8 +1991,8 @@ Result<Value> ConvertJsonbSliceToValue(std::string_view bin,
             return Status::Error(SqlState::INTERNAL_ERROR,
                                  "corrupt binary JSONB array element");
           }
-          auto f_val =
-              ConvertJsonbSliceToValue(elem_bin, LogicalType{TypeId::FLOAT8}, tz);
+          auto f_val = ConvertJsonbSliceToValue(
+              elem_bin, LogicalType{TypeId::FLOAT8}, tz);
           if (!f_val.ok()) {
             return f_val.status();
           }
@@ -2082,9 +2080,8 @@ Result<Value> PopulateStructFromJsonb(const Value& base_struct,
     return Value::MakeStruct(struct_type, std::move(fields));
   }
   if (tag != BinaryTag::kObject) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "cannot call jsonb_populate_record on a non-object");
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "cannot call jsonb_populate_record on a non-object");
   }
 
   detail::BinaryObjectView ov;

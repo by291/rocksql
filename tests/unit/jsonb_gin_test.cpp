@@ -96,10 +96,8 @@ TEST(JsonbGinTest, ExtractedKeysAreSortedUniqueAndPrefixFree) {
 
 TEST(JsonbGinTest, CanonicalNumberEquivalenceAcrossFormats) {
   const std::vector<std::string> equiv_one = {
-      MustParseJsonb(R"({"n": 1})"),
-      MustParseJsonb(R"({"n": 1.0})"),
-      MustParseJsonb(R"({"n": 1.000})"),
-      MustParseJsonb(R"({"n": 1e0})"),
+      MustParseJsonb(R"({"n": 1})"),     MustParseJsonb(R"({"n": 1.0})"),
+      MustParseJsonb(R"({"n": 1.000})"), MustParseJsonb(R"({"n": 1e0})"),
       MustParseJsonb(R"({"n": 10e-1})"),
   };
 
@@ -200,8 +198,7 @@ TEST(JsonbGinTest, ContainmentSoundnessMatrix) {
         std::vector<std::string> q_keys;
         jsonb::ExtractGinKeys(opclass, q, &q_keys);
         EXPECT_TRUE(IsSubset(q_keys, doc_keys))
-            << "Soundness violation for opclass="
-            << static_cast<int>(opclass);
+            << "Soundness violation for opclass=" << static_cast<int>(opclass);
       }
     }
   }
@@ -226,13 +223,13 @@ TEST(JsonbGinTest, JsonbPathOpsFixedWidthKeysAndLeafHelperMatch) {
   ASSERT_EQ(hashes.size(), 4u);
 
   const std::string_view path_b[] = {"a", "b"};
-  const uint64_t h_str = jsonb::ComputeJsonbPathLeafHash(
-      path_b, jsonb::BinaryTag::kString, "val");
+  const uint64_t h_str =
+      jsonb::ComputeJsonbPathLeafHash(path_b, jsonb::BinaryTag::kString, "val");
   EXPECT_TRUE(std::binary_search(hashes.begin(), hashes.end(), h_str));
 
   const std::string_view path_t[] = {"a", "t"};
-  const uint64_t h_true = jsonb::ComputeJsonbPathLeafHash(
-      path_t, jsonb::BinaryTag::kBoolTrue, {});
+  const uint64_t h_true =
+      jsonb::ComputeJsonbPathLeafHash(path_t, jsonb::BinaryTag::kBoolTrue, {});
   EXPECT_TRUE(std::binary_search(hashes.begin(), hashes.end(), h_true));
 }
 
@@ -280,11 +277,11 @@ TEST(JsonbGinTest, ExtractGinQueryPlanCoversAllOperatorsAndEdgeCases) {
             jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
 
   // jsonb_path_ops rejects ? / ?| / ?& with FULL_SCAN_REQUIRED.
-  EXPECT_EQ(jsonb::ExtractGinQueryPlan(GinOpClassKind::JSONB_PATH_OPS,
-                                       BinaryOp::JSON_EXISTS,
-                                       Value::MakeText("k"))
-                .kind,
-            jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
+  EXPECT_EQ(
+      jsonb::ExtractGinQueryPlan(GinOpClassKind::JSONB_PATH_OPS,
+                                 BinaryOp::JSON_EXISTS, Value::MakeText("k"))
+          .kind,
+      jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
 
   // ?| accepts only native ARRAY<TEXT>; raw TEXT values degrade to
   // FULL_SCAN_REQUIRED because bind-time coercion rejects non-literal TEXT
@@ -295,18 +292,17 @@ TEST(JsonbGinTest, ExtractGinQueryPlanCoversAllOperatorsAndEdgeCases) {
   EXPECT_EQ(any_arr.kind, jsonb::GinQueryNodeKind::OR);
   EXPECT_EQ(any_arr.children.size(), 2u);
 
-  const auto any_text = jsonb::ExtractGinQueryPlan(
-      GinOpClassKind::JSONB_OPS, BinaryOp::JSON_EXISTS_ANY,
-      Value::MakeText("{a,b}"));
+  const auto any_text = jsonb::ExtractGinQueryPlan(GinOpClassKind::JSONB_OPS,
+                                                   BinaryOp::JSON_EXISTS_ANY,
+                                                   Value::MakeText("{a,b}"));
   EXPECT_EQ(any_text.kind, jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
 
   // ?| with only NULL elements or empty array -> EMPTY_MATCH.
-  EXPECT_EQ(
-      jsonb::ExtractGinQueryPlan(
-          GinOpClassKind::JSONB_OPS, BinaryOp::JSON_EXISTS_ANY,
-          MakeTextArrayValue({Value::Null(LogicalType{TypeId::TEXT})}))
-          .kind,
-      jsonb::GinQueryNodeKind::EMPTY_MATCH);
+  EXPECT_EQ(jsonb::ExtractGinQueryPlan(
+                GinOpClassKind::JSONB_OPS, BinaryOp::JSON_EXISTS_ANY,
+                MakeTextArrayValue({Value::Null(LogicalType{TypeId::TEXT})}))
+                .kind,
+            jsonb::GinQueryNodeKind::EMPTY_MATCH);
   EXPECT_EQ(jsonb::ExtractGinQueryPlan(GinOpClassKind::JSONB_OPS,
                                        BinaryOp::JSON_EXISTS_ANY,
                                        MakeTextArrayValue({}))

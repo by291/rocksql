@@ -81,7 +81,8 @@ struct ValidatorTestEnv {
   }
 };
 
-TEST(ExprImmutabilityAndImplicationTest, RejectsVolatileStableAndTimezoneCasts) {
+TEST(ExprImmutabilityAndImplicationTest,
+     RejectsVolatileStableAndTimezoneCasts) {
   ValidatorTestEnv env("rocksql_expr_immut_test_1");
 
   // STABLE / VOLATILE functions must fail with 42P17.
@@ -108,7 +109,8 @@ TEST(ExprImmutabilityAndImplicationTest, RejectsVolatileStableAndTimezoneCasts) 
     auto res = ValidateImmutableTableExpr(
         *expr, *env.table, ExprConstraintContext::INDEX_KEY_EXPR);
     ASSERT_FALSE(res.ok()) << "Expected non-immutable failure for: " << sql;
-    EXPECT_EQ(res.status().sql_state(), SqlState::INVALID_OBJECT_DEFINITION) << sql;
+    EXPECT_EQ(res.status().sql_state(), SqlState::INVALID_OBJECT_DEFINITION)
+        << sql;
   }
 
   // Deterministic JSONB extraction, integer cast, and string lower() succeed.
@@ -177,17 +179,17 @@ TEST(ExprImmutabilityAndImplicationTest,
   auto* sel = static_cast<BoundSelect*>(bound.value().get());
   ASSERT_EQ(sel->select_list.size(), 6u);
 
-  EXPECT_TRUE(
-      BoundExprEquals(*CanonicalizeExprForIndexMatch(*sel->select_list[0].expr),
-                      *CanonicalizeExprForIndexMatch(*sel->select_list[1].expr)));
+  EXPECT_TRUE(BoundExprEquals(
+      *CanonicalizeExprForIndexMatch(*sel->select_list[0].expr),
+      *CanonicalizeExprForIndexMatch(*sel->select_list[1].expr)));
 
-  EXPECT_TRUE(
-      BoundExprEquals(*CanonicalizeExprForIndexMatch(*sel->select_list[2].expr),
-                      *CanonicalizeExprForIndexMatch(*sel->select_list[3].expr)));
+  EXPECT_TRUE(BoundExprEquals(
+      *CanonicalizeExprForIndexMatch(*sel->select_list[2].expr),
+      *CanonicalizeExprForIndexMatch(*sel->select_list[3].expr)));
 
-  EXPECT_TRUE(
-      BoundExprEquals(*CanonicalizeExprForIndexMatch(*sel->select_list[4].expr),
-                      *CanonicalizeExprForIndexMatch(*sel->select_list[5].expr)));
+  EXPECT_TRUE(BoundExprEquals(
+      *CanonicalizeExprForIndexMatch(*sel->select_list[4].expr),
+      *CanonicalizeExprForIndexMatch(*sel->select_list[5].expr)));
 
   // Semantic-drift safety: integer subscripts (`doc[0]`), numeric-string
   // subscripts (`doc['0']`, `doc['-1']`), and dynamic key subscripts MUST NOT

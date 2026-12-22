@@ -231,7 +231,8 @@ TEST(PartitionCodecTest, EnforcesColumnarOptionsAndReplicaRuntimeInvariants) {
     TableCatalogEntry rep = make_base();
     rep.columnar_mode = ColumnarStorageMode::REPLICA;
     rep.columnar_options = ColumnarStorageOptions{};
-    rep.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    rep.columnar_replica =
+        ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
     auto raw = catalog_detail::SerializeTableProto(rep);
     ASSERT_TRUE(raw.ok()) << raw.status().message();
     auto dec = catalog_detail::DeserializeTableProto(raw.value(), 15);
@@ -256,7 +257,8 @@ TEST(PartitionCodecTest, EnforcesColumnarOptionsAndReplicaRuntimeInvariants) {
     TableCatalogEntry tiered_no_hot = make_base();
     tiered_no_hot.columnar_mode = ColumnarStorageMode::TIERED;
     tiered_no_hot.storage_tier = PartitionStorageTier::HOT;
-    tiered_no_hot.columnar_options = ColumnarStorageOptions{.hot_replica = false};
+    tiered_no_hot.columnar_options =
+        ColumnarStorageOptions{.hot_replica = false};
     auto raw = catalog_detail::SerializeTableProto(tiered_no_hot);
     ASSERT_TRUE(raw.ok()) << raw.status().message();
     auto dec = catalog_detail::DeserializeTableProto(raw.value(), 15);
@@ -305,9 +307,9 @@ TEST(PartitionCodecTest, EnforcesColumnarOptionsAndReplicaRuntimeInvariants) {
   }
 
   // Invalid 4: `columnar_options` missing when `columnar_mode != NONE`.
-  for (ColumnarStorageMode mode : {ColumnarStorageMode::REPLICA,
-                                   ColumnarStorageMode::TIERED,
-                                   ColumnarStorageMode::APPEND_ONLY}) {
+  for (ColumnarStorageMode mode :
+       {ColumnarStorageMode::REPLICA, ColumnarStorageMode::TIERED,
+        ColumnarStorageMode::APPEND_ONLY}) {
     TableCatalogEntry t = make_base();
     t.columnar_mode = mode;
     if (mode == ColumnarStorageMode::REPLICA) {
@@ -463,11 +465,11 @@ TEST(PartitionCodecTest, EnforcesColumnarOptionsAndReplicaRuntimeInvariants) {
 // -----------------------------------------------------------------------------
 
 TEST(PartitionDirectoryTest, RangeMultiColumnRoutingOverlapAndDefault) {
-  TableCatalogEntry parent = MakeParentTable(
-      1, PartitionStrategy::RANGE,
-      {ColumnDef(0, "a", LogicalType{TypeId::INT4}, true),
-       ColumnDef(1, "b", LogicalType{TypeId::TEXT}, true)},
-      {0, 1});
+  TableCatalogEntry parent =
+      MakeParentTable(1, PartitionStrategy::RANGE,
+                      {ColumnDef(0, "a", LogicalType{TypeId::INT4}, true),
+                       ColumnDef(1, "b", LogicalType{TypeId::TEXT}, true)},
+                      {0, 1});
 
   PartitionBoundSpec b1;
   b1.range_lower = {MakeMinDatum(), MakeMinDatum()};

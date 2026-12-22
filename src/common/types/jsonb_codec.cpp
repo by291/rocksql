@@ -274,8 +274,8 @@ Status EncodeOnDemandArray(simdjson::ondemand::array& arr, size_t depth,
       return MapSimdjsonError(ec);
     }
 
-    if (Status st = EncodeOnDemandValue(elem, depth + 1, check_unique_keys,
-                                        &elems_buf);
+    if (Status st =
+            EncodeOnDemandValue(elem, depth + 1, check_unique_keys, &elems_buf);
         !st.ok()) {
       return st;
     }
@@ -1381,9 +1381,8 @@ Status ValidateUtf8Bytes(std::string_view bytes) noexcept {
   while (i < n) {
     const uint8_t b0 = static_cast<uint8_t>(bytes[i]);
     if (b0 == 0x00u) {
-      return Status::Error(
-          SqlState::UNTRANSLATABLE_CHARACTER,
-          "invalid byte sequence for encoding \"UTF8\": 0x00");
+      return Status::Error(SqlState::UNTRANSLATABLE_CHARACTER,
+                           "invalid byte sequence for encoding \"UTF8\": 0x00");
     }
     if (b0 < 0x80u) {
       ++i;
@@ -1483,7 +1482,8 @@ Result<std::string> BuildBinaryJsonbObject(
   size_t keys_bytes = 0;
   size_t vals_bytes = 0;
   for (size_t idx : order) {
-    if (!selected.empty() && entries[selected.back()].first == entries[idx].first) {
+    if (!selected.empty() &&
+        entries[selected.back()].first == entries[idx].first) {
       if (check_unique_keys) {
         return Status::Errorf(SqlState::DUPLICATE_JSON_OBJECT_KEY_VALUE,
                               "duplicate JSON object key value: \"{}\"",
@@ -1511,16 +1511,16 @@ Result<std::string> BuildBinaryJsonbObject(
   for (uint32_t i = 0; i < count; ++i) {
     out.append(entries[selected[i]].first);
     const uint32_t key_end = static_cast<uint32_t>(out.size() - keys_start);
-    binary_codec::EncodeU32Le(
-        key_end, &out[key_offs_pos + static_cast<size_t>(i) * 4u]);
+    binary_codec::EncodeU32Le(key_end,
+                              &out[key_offs_pos + static_cast<size_t>(i) * 4u]);
   }
 
   const size_t vals_start = out.size();
   for (uint32_t i = 0; i < count; ++i) {
     out.append(entries[selected[i]].second);
     const uint32_t val_end = static_cast<uint32_t>(out.size() - vals_start);
-    binary_codec::EncodeU32Le(
-        val_end, &out[val_offs_pos + static_cast<size_t>(i) * 4u]);
+    binary_codec::EncodeU32Le(val_end,
+                              &out[val_offs_pos + static_cast<size_t>(i) * 4u]);
   }
 
   if (Status st = CheckBinaryJsonbMaxDepth(out, kMaxNestingDepth); !st.ok()) {

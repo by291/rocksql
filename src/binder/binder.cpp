@@ -372,10 +372,10 @@ Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
     if (!allow_internal_backing &&
         (rel.table->is_internal_backing ||
          rel.table->schema_name == Catalog::kInternalSchemaName)) {
-      return Status::Error(
-          SqlState::INSUFFICIENT_PRIVILEGE,
-          "permission denied for internal relation \"" +
-              rel.table->schema_name + "." + rel.table->table_name + "\"");
+      return Status::Error(SqlState::INSUFFICIENT_PRIVILEGE,
+                           "permission denied for internal relation \"" +
+                               rel.table->schema_name + "." +
+                               rel.table->table_name + "\"");
     }
     return rel.table;
   }
@@ -387,8 +387,8 @@ Result<std::shared_ptr<const TableCatalogEntry>> ResolveDmlTargetTable(
   if (rel.kind == ResolvedRelationKind::MATVIEW) {
     return Status::Error(SqlState::WRONG_OBJECT_TYPE,
                          "cannot " + std::string(action) +
-                             " materialized view \"" +
-                             std::string(table_name) + "\"");
+                             " materialized view \"" + std::string(table_name) +
+                             "\"");
   }
   if (rel.kind == ResolvedRelationKind::SEQUENCE) {
     return Status::Error(SqlState::WRONG_OBJECT_TYPE,

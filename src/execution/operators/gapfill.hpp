@@ -43,17 +43,19 @@ namespace rocksql {
 
 class PhysicalGapfillOperator final : public PhysicalOperator {
  public:
-  PhysicalGapfillOperator(
-      uint32_t bucket_col_idx, std::vector<uint32_t> group_key_col_indices,
-      std::unique_ptr<PhysicalExpr> width_expr,
-      std::unique_ptr<PhysicalExpr> start_expr,
-      std::unique_ptr<PhysicalExpr> finish_expr,
-      std::unique_ptr<PhysicalExpr> origin_expr,
-      std::unique_ptr<PhysicalExpr> offset_expr,
-      std::unique_ptr<PhysicalExpr> timezone_expr, bool start_exclusive,
-      bool finish_inclusive, std::vector<PhysicalGapfillFillSpec> fill_specs,
-      std::vector<LogicalType> child_types, std::vector<LogicalType> out_types,
-      const ExecContext* exec_ctx);
+  PhysicalGapfillOperator(uint32_t bucket_col_idx,
+                          std::vector<uint32_t> group_key_col_indices,
+                          std::unique_ptr<PhysicalExpr> width_expr,
+                          std::unique_ptr<PhysicalExpr> start_expr,
+                          std::unique_ptr<PhysicalExpr> finish_expr,
+                          std::unique_ptr<PhysicalExpr> origin_expr,
+                          std::unique_ptr<PhysicalExpr> offset_expr,
+                          std::unique_ptr<PhysicalExpr> timezone_expr,
+                          bool start_exclusive, bool finish_inclusive,
+                          std::vector<PhysicalGapfillFillSpec> fill_specs,
+                          std::vector<LogicalType> child_types,
+                          std::vector<LogicalType> out_types,
+                          const ExecContext* exec_ctx);
 
   ~PhysicalGapfillOperator() override;
 

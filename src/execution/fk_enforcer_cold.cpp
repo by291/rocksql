@@ -137,8 +137,8 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
           fk.name, fk.col_ids[i], child_table.table_name);
     }
     const ColumnDef& col = child_table.columns[*cidx_opt];
-    auto conv_res = TryConvertForFkLookup(parent_key_vals[i], col.type,
-                                          exec_ctx_);
+    auto conv_res =
+        TryConvertForFkLookup(parent_key_vals[i], col.type, exec_ctx_);
     if (!conv_res.ok()) {
       return conv_res.status();
     }
@@ -171,8 +171,8 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
     req.txn = txn_;
     req.memory_pool =
         (exec_ctx_ != nullptr) ? exec_ctx_->services.memory_pool : nullptr;
-    req.activity = (exec_ctx_ != nullptr) ? exec_ctx_->services.activity
-                                          : nullptr;
+    req.activity =
+        (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
 
     req.pushed_predicates.reserve(child_fk_indices.size());
     for (size_t i = 0; i < child_fk_indices.size(); ++i) {
@@ -231,15 +231,17 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
                 fk_detail::MakeRowToken(child_table.table_id, pk_key))) {
           continue;
         }
-        auto [it, inserted] =
-            pk_to_match_idx.emplace(pk_key, matches.size());
+        auto [it, inserted] = pk_to_match_idx.emplace(pk_key, matches.size());
         if (!inserted) {
           continue;
         }
 
         MatchedChildRow match{
-            pk_key, std::move(row_vals), expected_child_vals,
-            /*from_post_snapshot_commit=*/false, /*commit_ts=*/0,
+            pk_key,
+            std::move(row_vals),
+            expected_child_vals,
+            /*from_post_snapshot_commit=*/false,
+            /*commit_ts=*/0,
         };
         if (match_res != nullptr) {
           const uint64_t est = EstimateColdRowBytes(
@@ -269,7 +271,8 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
       prefix,
       [&](const Transaction::LatestMergedEntryView& entry) -> Result<bool> {
         const std::string key_str(entry.logical_key);
-        auto pending_res = txn_->GetPendingStatementWriteState(entry.logical_key);
+        auto pending_res =
+            txn_->GetPendingStatementWriteState(entry.logical_key);
         if (!pending_res.ok()) {
           return pending_res.status();
         }
@@ -338,8 +341,11 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
           matches[it->second].commit_ts = entry.commit_ts;
         } else {
           MatchedChildRow match{
-              key_str, std::move(dec_res).value(), expected_child_vals,
-              entry.from_post_snapshot_commit, entry.commit_ts,
+              key_str,
+              std::move(dec_res).value(),
+              expected_child_vals,
+              entry.from_post_snapshot_commit,
+              entry.commit_ts,
           };
           if (match_res != nullptr) {
             const uint64_t est = EstimateColdRowBytes(
@@ -377,13 +383,10 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
   return matches;
 }
 
-Result<FkEnforcer::ColdChildPostLockResult>
-FkEnforcer::VerifyColdChildPostLock(const TableCatalogEntry& child_table,
-                                    const ForeignKeyConstraintDef& fk,
-                                    const MatchedChildRow& match,
-                                    std::span<const LogicalType> full_types,
-                                    std::span<const uint32_t> all_indices,
-                                    bool for_delete) {
+Result<FkEnforcer::ColdChildPostLockResult> FkEnforcer::VerifyColdChildPostLock(
+    const TableCatalogEntry& child_table, const ForeignKeyConstraintDef& fk,
+    const MatchedChildRow& match, std::span<const LogicalType> full_types,
+    std::span<const uint32_t> all_indices, bool for_delete) {
   ColdChildPostLockResult out;
   out.eff_row = match.row_values;
 
@@ -500,8 +503,8 @@ Status FkEnforcer::CheckColdChildDestPkUnique(
 
   if (cur_is_tombstone && cur.commit_ts > txn_->read_ts()) {
     if (txn_->isolation_level() != IsolationLevel::READ_COMMITTED) {
-      auto snap_exists = detail::ColdPkExistsAtSnapshot(child_table, txn_,
-                                                        exec_ctx_, key);
+      auto snap_exists =
+          detail::ColdPkExistsAtSnapshot(child_table, txn_, exec_ctx_, key);
       if (!snap_exists.ok()) {
         return snap_exists.status();
       }

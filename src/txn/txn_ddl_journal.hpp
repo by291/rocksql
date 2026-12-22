@@ -206,8 +206,8 @@ class TxnDdlJournal {
         return;
       }
     }
-    dropped_data_prefixes_.push_back(DroppedDataPrefix{
-        storage_id, col_id, DroppedPrefixKind::BLOB_COLUMN});
+    dropped_data_prefixes_.push_back(
+        DroppedDataPrefix{storage_id, col_id, DroppedPrefixKind::BLOB_COLUMN});
   }
 
   void RecordTableWriteEffect(uint32_t table_id, bool clear_stats,
@@ -239,9 +239,9 @@ class TxnDdlJournal {
                                 bool topology_mutated = false,
                                 bool storage_gen_mutated = false,
                                 bool cagg_mutated = false) {
-    if (table_id == 0 || (!schema_mutated && !replica_mutated &&
-                          !topology_mutated && !storage_gen_mutated &&
-                          !cagg_mutated)) {
+    if (table_id == 0 ||
+        (!schema_mutated && !replica_mutated && !topology_mutated &&
+         !storage_gen_mutated && !cagg_mutated)) {
       return;
     }
     const size_t floor =
@@ -544,8 +544,7 @@ class TxnDdlJournal {
   }
 
   void RollbackToSavepoint(
-      size_t sp_idx,
-      std::vector<std::string>* orphan_pax_paths_out = nullptr) {
+      size_t sp_idx, std::vector<std::string>* orphan_pax_paths_out = nullptr) {
     if (sp_idx >= savepoints_.size()) {
       return;
     }

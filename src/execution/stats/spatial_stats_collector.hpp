@@ -41,8 +41,7 @@ inline constexpr size_t kMaxSpatialStatsReservoir = 8192;
 // Streaming Phase 1 accumulator for one `TypeId::GEOMETRY` column.
 class SpatialStatsAccumulator {
  public:
-  explicit SpatialStatsAccumulator(uint32_t table_id,
-                                   uint32_t col_id) noexcept;
+  explicit SpatialStatsAccumulator(uint32_t table_id, uint32_t col_id) noexcept;
 
   // Inspects one non-NULL `RSG1` geometry payload in O(1) via
   // `geometry_codec::ReadHeader`, updating exact counters/extents/SRID and

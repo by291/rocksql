@@ -173,20 +173,18 @@ Status KvStore::ValidateNamespace(std::string_view ns) const {
 
 Status KvStore::ValidateKey(std::string_view key) const {
   if (key.size() > opts_.max_key_bytes) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "KV key size {} exceeds maximum allowed {} bytes", key.size(),
-        opts_.max_key_bytes);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "KV key size {} exceeds maximum allowed {} bytes",
+                          key.size(), opts_.max_key_bytes);
   }
   return Status::Ok();
 }
 
 Status KvStore::ValidateValue(std::string_view value) const {
   if (value.size() > opts_.max_value_bytes) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "KV value size {} exceeds maximum allowed {} bytes", value.size(),
-        opts_.max_value_bytes);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "KV value size {} exceeds maximum allowed {} bytes",
+                          value.size(), opts_.max_value_bytes);
   }
   return Status::Ok();
 }
@@ -216,8 +214,8 @@ Result<int64_t> KvStore::ComputeExpireAtUs(int64_t ttl_ms,
 }
 
 size_t KvStore::StripeIndex(std::string_view encoded_key) const noexcept {
-  const uint64_t h = ankerl::unordered_dense::hash<std::string_view>{}(
-      encoded_key);
+  const uint64_t h =
+      ankerl::unordered_dense::hash<std::string_view>{}(encoded_key);
   return static_cast<size_t>(h & (kNumRmwStripes - 1u));
 }
 
@@ -467,8 +465,8 @@ Result<bool> KvStore::Put(std::string_view ns, std::string_view key,
   }
 
   const std::string enc_val = kv_codec::EncodeKvValue(value, exp_res.value());
-  if (Status st = engine_->PutKv(enc_key, enc_val,
-                                 EffectiveSyncWal(opts.sync_wal));
+  if (Status st =
+          engine_->PutKv(enc_key, enc_val, EffectiveSyncWal(opts.sync_wal));
       !st.ok()) {
     return st;
   }
@@ -741,11 +739,11 @@ Result<int64_t> KvStore::IncrBy(std::string_view ns, std::string_view key,
   return next_val;
 }
 
-Result<bool> KvStore::CompareAndSwap(
-    std::string_view ns, std::string_view key,
-    std::optional<std::string_view> expected,
-    std::optional<std::string_view> new_value, int64_t ttl_ms,
-    std::optional<bool> sync_wal) {
+Result<bool> KvStore::CompareAndSwap(std::string_view ns, std::string_view key,
+                                     std::optional<std::string_view> expected,
+                                     std::optional<std::string_view> new_value,
+                                     int64_t ttl_ms,
+                                     std::optional<bool> sync_wal) {
   if (engine_ == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "KvStore is not attached to a RocksEngine");
@@ -896,8 +894,8 @@ Result<std::unique_ptr<KvPrefixScanCursor>> KvStore::NewPrefixScanCursor(
 Status KvStore::ForEachPrefix(
     std::string_view ns, std::string_view prefix, std::string_view after_key,
     const std::function<Result<bool>(std::string_view key,
-                                     std::string_view value,
-                                     int64_t ttl_ms)>& visitor) const {
+                                     std::string_view value, int64_t ttl_ms)>&
+        visitor) const {
   auto cur_res = NewPrefixScanCursor(ns, prefix, after_key);
   if (!cur_res.ok()) {
     return cur_res.status();
@@ -934,22 +932,21 @@ Result<std::vector<KvEntry>> KvStore::PrefixScan(
     out.reserve(std::min<size_t>(opts.limit, 1024u));
   }
 
-  Status st = ForEachPrefix(
-      ns, prefix, opts.after_key,
-      [&](std::string_view k, std::string_view v,
-          int64_t ttl_ms) -> Result<bool> {
-        KvEntry entry;
-        entry.key.assign(k);
-        if (opts.include_values) {
-          entry.value.assign(v);
-        }
-        entry.ttl_ms = ttl_ms;
-        out.push_back(std::move(entry));
-        if (opts.limit > 0u && out.size() >= opts.limit) {
-          return false;
-        }
-        return true;
-      });
+  Status st = ForEachPrefix(ns, prefix, opts.after_key,
+                            [&](std::string_view k, std::string_view v,
+                                int64_t ttl_ms) -> Result<bool> {
+                              KvEntry entry;
+                              entry.key.assign(k);
+                              if (opts.include_values) {
+                                entry.value.assign(v);
+                              }
+                              entry.ttl_ms = ttl_ms;
+                              out.push_back(std::move(entry));
+                              if (opts.limit > 0u && out.size() >= opts.limit) {
+                                return false;
+                              }
+                              return true;
+                            });
   if (!st.ok()) {
     return st;
   }

@@ -355,8 +355,8 @@ Status BindUpdateAssignments(
         if (ktid == TypeId::SQL_NULL) {
           PropagateParamType(bound_key.get(), LogicalType{TypeId::TEXT},
                              ctx.params, /*allow_widen=*/false);
-          bound_key = EnsureCast(std::move(bound_key),
-                                 LogicalType{TypeId::TEXT});
+          bound_key =
+              EnsureCast(std::move(bound_key), LogicalType{TypeId::TEXT});
         } else if (ktid != TypeId::TEXT && ktid != TypeId::INT4 &&
                    ktid != TypeId::INT8) {
           return Status::Errorf(SqlState::DATATYPE_MISMATCH,
@@ -366,13 +366,13 @@ Status BindUpdateAssignments(
         batch_args.push_back(std::move(bound_key));
       }
 
-      auto rhs_res =
-          BindExpr(*assign->value, ctx, LogicalType{TypeId::JSONB});
+      auto rhs_res = BindExpr(*assign->value, ctx, LogicalType{TypeId::JSONB});
       if (!rhs_res.ok()) {
         return rhs_res.status();
       }
-      auto coerced_rhs = CoerceForAssignment(
-          std::move(rhs_res.value()), *assign->value, LogicalType{TypeId::JSONB});
+      auto coerced_rhs =
+          CoerceForAssignment(std::move(rhs_res.value()), *assign->value,
+                              LogicalType{TypeId::JSONB});
       if (!coerced_rhs.ok()) {
         return coerced_rhs.status();
       }
@@ -457,9 +457,9 @@ Result<BoundOnConflict> BindOnConflictClause(
     for (const ast::OnConflictArbiterElem& elem : oc.arbiter_elems) {
       if (elem.expr != nullptr) {
         has_expr_arbiter = true;
-        auto bound_res = Binder::BindTableIndexExpr(
-            table, target_table_index, *elem.expr, catalog,
-            /*require_boolean=*/false);
+        auto bound_res = Binder::BindTableIndexExpr(table, target_table_index,
+                                                    *elem.expr, catalog,
+                                                    /*require_boolean=*/false);
         if (!bound_res.ok()) {
           return bound_res.status();
         }
@@ -487,9 +487,9 @@ Result<BoundOnConflict> BindOnConflictClause(
 
     std::unique_ptr<BoundExpr> bound_arbiter_where;
     if (oc.arbiter_where != nullptr) {
-      auto aw_res = Binder::BindTableIndexExpr(
-          table, target_table_index, *oc.arbiter_where, catalog,
-          /*require_boolean=*/true);
+      auto aw_res = Binder::BindTableIndexExpr(table, target_table_index,
+                                               *oc.arbiter_where, catalog,
+                                               /*require_boolean=*/true);
       if (!aw_res.ok()) {
         return aw_res.status();
       }
@@ -635,9 +635,9 @@ Result<BoundOnConflict> BindOnConflictClause(
     return st;
   }
 
-  if (Status st = BindUpdateAssignments(table, target_table_index,
-                                        oc.assignments, conflict_ctx, catalog,
-                                        &out.assignments);
+  if (Status st =
+          BindUpdateAssignments(table, target_table_index, oc.assignments,
+                                conflict_ctx, catalog, &out.assignments);
       !st.ok()) {
     return st;
   }
@@ -657,8 +657,9 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
     ParamBindState* params, binder_detail::ViewExpandState* view_state) {
   const bool allow_internal =
       (view_state != nullptr && view_state->allow_internal_backing_access);
-  auto table_res = ResolveDmlTargetTable(
-      catalog, stmt.schema_name, stmt.table_name, "insert into", allow_internal);
+  auto table_res =
+      ResolveDmlTargetTable(catalog, stmt.schema_name, stmt.table_name,
+                            "insert into", allow_internal);
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -1025,9 +1026,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
 
   const bool allow_internal =
       (view_state != nullptr && view_state->allow_internal_backing_access);
-  auto table_res = ResolveDmlTargetTable(catalog, stmt.target.schema_name,
-                                         stmt.target.table_name, "update",
-                                         allow_internal);
+  auto table_res =
+      ResolveDmlTargetTable(catalog, stmt.target.schema_name,
+                            stmt.target.table_name, "update", allow_internal);
   if (!table_res.ok()) {
     return table_res.status();
   }
@@ -1097,9 +1098,9 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     }
   }
 
-  if (Status st = BindUpdateAssignments(*table, bound->table_index,
-                                        stmt.assignments, ctx, catalog,
-                                        &bound->assignments);
+  if (Status st =
+          BindUpdateAssignments(*table, bound->table_index, stmt.assignments,
+                                ctx, catalog, &bound->assignments);
       !st.ok()) {
     return st;
   }

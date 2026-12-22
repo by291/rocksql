@@ -65,14 +65,16 @@ struct SpatialScanExecutionAccess {
       int32_t combined_uniform_srid, const BBox2D& combined_extent,
       RocksPerfAccum* perf);
 
-  static Status RunKnnTopK(
-      PhysicalSpatialIndexScan& op, const sidecar_scan::SidecarTablePrefix& pfx,
-      const SpatialSearchSnapshot& snapshot,
-      const std::vector<SpatialDeltaLiveEntry>& ryow_live,
-      const SpatialDeltaPkSet& ryow_superseded, bool ryow_has_empty,
-      int32_t combined_uniform_srid, const BBox2D& combined_extent,
-      std::string_view knn_query_rsg1, const GeometryHeader& knn_query_hdr,
-      RocksPerfAccum* perf);
+  static Status RunKnnTopK(PhysicalSpatialIndexScan& op,
+                           const sidecar_scan::SidecarTablePrefix& pfx,
+                           const SpatialSearchSnapshot& snapshot,
+                           const std::vector<SpatialDeltaLiveEntry>& ryow_live,
+                           const SpatialDeltaPkSet& ryow_superseded,
+                           bool ryow_has_empty, int32_t combined_uniform_srid,
+                           const BBox2D& combined_extent,
+                           std::string_view knn_query_rsg1,
+                           const GeometryHeader& knn_query_hdr,
+                           RocksPerfAccum* perf);
 };
 
 namespace {
@@ -272,7 +274,8 @@ struct LeafTightnessCheck {
 };
 
 struct AtomBoxFilter {
-  std::vector<BBox2D> boxes;  // 1 box, or 2 boxes for antimeridian DWITHIN_SPHERE
+  std::vector<BBox2D>
+      boxes;  // 1 box, or 2 boxes for antimeridian DWITHIN_SPHERE
 };
 
 struct CompiledBranch {
@@ -539,7 +542,8 @@ struct BranchCompileOutcome {
   return out;
 }
 
-[[nodiscard]] Result<std::shared_ptr<const geometry_geos::PreparedGeometryHandle>>
+[[nodiscard]] Result<
+    std::shared_ptr<const geometry_geos::PreparedGeometryHandle>>
 MaybePrepareQueryHandle(const GeometryHeader& hdr, std::string_view rsg1) {
   if (hdr.is_empty() || hdr.subtype == GeometrySubtype::POINT) {
     return std::shared_ptr<const geometry_geos::PreparedGeometryHandle>{};
@@ -608,11 +612,11 @@ struct RyowOverlayState {
 // each visited `StrTreeItem::bbox` (note `item.payload_id` indexes the external
 // PK arena, not the STR-sorted `tree.items()` array).
 template <typename EmitFn>
-void QueryStrTreeWithTightness(
-    const StrTree& tree, const BBox2D& query_bbox,
-    std::span<const AtomBoxFilter> atom_filters,
-    std::span<const LeafTightnessCheck> tightness, EmitFn&& emit_payload_id,
-    uint64_t* nodes_visited) {
+void QueryStrTreeWithTightness(const StrTree& tree, const BBox2D& query_bbox,
+                               std::span<const AtomBoxFilter> atom_filters,
+                               std::span<const LeafTightnessCheck> tightness,
+                               EmitFn&& emit_payload_id,
+                               uint64_t* nodes_visited) {
   if (tree.empty() || !(query_bbox.min_x <= query_bbox.max_x &&
                         query_bbox.min_y <= query_bbox.max_y)) {
     return;
@@ -1332,10 +1336,10 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
                                  : kDefaultSpatialKnnBatchSize;
   const uint64_t clamped_target_2x =
       std::min<uint64_t>(target, kMaxAdaptiveKnnBatchSize / 2u) * 2u;
-  size_t batch_size = std::max<size_t>(
-      std::max<uint32_t>(cfg_batch, 1u),
-      static_cast<size_t>(
-          std::min<uint64_t>(clamped_target_2x, kMaxAdaptiveKnnBatchSize)));
+  size_t batch_size =
+      std::max<size_t>(std::max<uint32_t>(cfg_batch, 1u),
+                       static_cast<size_t>(std::min<uint64_t>(
+                           clamped_target_2x, kMaxAdaptiveKnnBatchSize)));
 
   // Bounded max-heap holding at most `target` best rows under `ResultRowLess`
   // (`accepted.front()` is the worst of the current top `target`).
@@ -1347,9 +1351,8 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
       accepted.push_back(std::move(cand));
       std::push_heap(accepted.begin(), accepted.end(),
                      PhysicalSpatialIndexScan::ResultRowLess);
-    } else if (!accepted.empty() &&
-               PhysicalSpatialIndexScan::ResultRowLess(cand,
-                                                       accepted.front())) {
+    } else if (!accepted.empty() && PhysicalSpatialIndexScan::ResultRowLess(
+                                        cand, accepted.front())) {
       std::pop_heap(accepted.begin(), accepted.end(),
                     PhysicalSpatialIndexScan::ResultRowLess);
       accepted.back() = std::move(cand);
@@ -1401,8 +1404,8 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
     if (!seg_has_buffered && overlay_heap.empty()) {
       return false;
     }
-    *out_dist = choose_seg_over_overlay() ? seg_buf_dist
-                                          : overlay_heap.top().min_dist;
+    *out_dist =
+        choose_seg_over_overlay() ? seg_buf_dist : overlay_heap.top().min_dist;
     return true;
   };
 
@@ -1526,8 +1529,7 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
     }
 
     if (verified.candidate_indices.size() * 4u < batch_pks.size()) {
-      batch_size =
-          std::min<size_t>(batch_size * 2u, kMaxAdaptiveKnnBatchSize);
+      batch_size = std::min<size_t>(batch_size * 2u, kMaxAdaptiveKnnBatchSize);
     }
   }
 
@@ -1536,8 +1538,7 @@ Status SpatialScanExecutionAccess::RunKnnTopK(
   // or `EMPTY` rows not excluded by the filter, fall back cleanly so trailing
   // `NULL`-distance rows match `SeqScan + TopN` 100%.
   const bool may_have_null_dist_rows =
-      (!op.col_is_not_null_) ||
-      (!op.filter_excludes_empty_ && any_empty);
+      (!op.col_is_not_null_) || (!op.filter_excludes_empty_ && any_empty);
   if (accepted.size() < target && may_have_null_dist_rows) {
     return op.ExecuteExactFallback(/*query_is_null=*/false, knn_query_rsg1);
   }
@@ -1634,12 +1635,11 @@ Status PhysicalSpatialIndexScan::ExecuteExactFallback(
             } else {
               const std::string_view row_rsg1 =
                   row[indexed_col_idx_].GetGeometryBytes();
-              auto dist_res =
-                  (knn_metric_ == SpatialKnnMetric::SPHERICAL)
-                      ? geometry_ops::EvalDistanceSphere(row_rsg1, query_rsg1,
-                                                         prep_view)
-                      : geometry_ops::EvalDistance(row_rsg1, query_rsg1,
-                                                   prep_view);
+              auto dist_res = (knn_metric_ == SpatialKnnMetric::SPHERICAL)
+                                  ? geometry_ops::EvalDistanceSphere(
+                                        row_rsg1, query_rsg1, prep_view)
+                                  : geometry_ops::EvalDistance(
+                                        row_rsg1, query_rsg1, prep_view);
               if (!dist_res.ok()) {
                 return dist_res.status();
               }
@@ -1737,16 +1737,16 @@ Status PhysicalSpatialIndexScan::ExecuteSearch() {
     }
   }
 
-  SpatialIndexManager* sim =
-      (exec_ctx_ != nullptr) ? exec_ctx_->services.spatial_index_manager
-                             : nullptr;
+  SpatialIndexManager* sim = (exec_ctx_ != nullptr)
+                                 ? exec_ctx_->services.spatial_index_manager
+                                 : nullptr;
   if (sim == nullptr) {
     return ExecuteExactFallback(knn_query_is_null, knn_query_rsg1);
   }
 
-  const uint64_t timeout_ms =
-      (exec_ctx_ != nullptr) ? exec_ctx_->config.spatial_catchup_timeout_ms
-                             : kDefaultSpatialCatchupTimeoutMs;
+  const uint64_t timeout_ms = (exec_ctx_ != nullptr)
+                                  ? exec_ctx_->config.spatial_catchup_timeout_ms
+                                  : kDefaultSpatialCatchupTimeoutMs;
   const SessionActivity* activity =
       (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
 
@@ -1779,9 +1779,9 @@ Status PhysicalSpatialIndexScan::ExecuteSearch() {
                                &perf_storage_bytes_read_};
 
   RyowOverlayState ryow;
-  if (Status ryow_st = BuildRyowOverlay(
-          *txn_, *table_, prefix, full_schema_types_, indexed_col_idx_,
-          telemetry_ != nullptr, &perf, &ryow);
+  if (Status ryow_st = BuildRyowOverlay(*txn_, *table_, prefix,
+                                        full_schema_types_, indexed_col_idx_,
+                                        telemetry_ != nullptr, &perf, &ryow);
       !ryow_st.ok()) {
     return ryow_st;
   }
@@ -1811,10 +1811,9 @@ void PhysicalSpatialIndexScan::FlushTelemetry() noexcept {
     return;
   }
   telemetry_flushed_ = true;
-  telemetry_->AddSpatialIndexStats(plan_node_, rtree_nodes_visited_,
-                                   bbox_candidates_, delta_scanned_,
-                                   mvcc_filtered_, refine_rejected_,
-                                   fallback_exact_);
+  telemetry_->AddSpatialIndexStats(
+      plan_node_, rtree_nodes_visited_, bbox_candidates_, delta_scanned_,
+      mvcc_filtered_, refine_rejected_, fallback_exact_);
   if (perf_io_wait_ms_ > 0.0 || perf_multiget_calls_ > 0u ||
       perf_multiget_keys_ > 0u || perf_block_cache_hits_ > 0u ||
       perf_block_cache_misses_ > 0u || perf_storage_bytes_read_ > 0u) {
@@ -1843,8 +1842,8 @@ Result<SourceResult> PhysicalSpatialIndexScan::GetData(DataChunk* chunk) {
   const bool emit_metric =
       (mode_ == SpatialScanMode::KNN_TOPK) && emit_distance_col_;
   return sidecar_scan::EmitSidecarResultBatch<ResultRow>(
-      results_, output_types_, projected_col_indices_, emit_metric,
-      &emit_pos_, chunk);
+      results_, output_types_, projected_col_indices_, emit_metric, &emit_pos_,
+      chunk);
 }
 
 void PhysicalSpatialIndexScan::Close() noexcept {

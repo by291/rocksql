@@ -454,9 +454,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
               }
             }
             seen_pks.insert(child_pk_key);
-            if (deleted_row_tokens_.contains(
-                    fk_detail::MakeRowToken(child_table.table_id,
-                                            child_pk_key))) {
+            if (deleted_row_tokens_.contains(fk_detail::MakeRowToken(
+                    child_table.table_id, child_pk_key))) {
               return true;
             }
 
@@ -488,8 +487,8 @@ FkEnforcer::FindMatchingChildRows(const TableCatalogEntry& child_table,
             Result<std::vector<Value>> dec_row = Status::Ok();
             if (post_snap) {
               SnapshotToastResolver snap_resolver(
-                  txn_->storage_access(),
-                  std::max(row_cts, txn_->read_ts()), kOltpScanReadOptions);
+                  txn_->storage_access(), std::max(row_cts, txn_->read_ts()),
+                  kOltpScanReadOptions);
               dec_row = DecodeTableRow(child_table, *row_bytes, full_types,
                                        all_indices, &snap_resolver);
             } else {
@@ -809,9 +808,9 @@ Status FkEnforcer::VerifyChildRowOutgoingFks(
         SnapshotToastResolver snap_resolver(
             txn_->storage_access(),
             std::max(latest.value().commit_ts, txn_->read_ts()));
-        auto fresh_parent = DecodeTableRow(parent_table, latest.value().value,
-                                           p_full_types, p_all_indices,
-                                           &snap_resolver);
+        auto fresh_parent =
+            DecodeTableRow(parent_table, latest.value().value, p_full_types,
+                           p_all_indices, &snap_resolver);
         if (!fresh_parent.ok()) {
           return fresh_parent.status();
         }

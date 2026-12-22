@@ -206,9 +206,9 @@ Result<int64_t> ParseRefreshIntervalMs(std::string_view raw) {
   }
   const int64_t ms = std::max<int64_t>(1, us / kUsecsPerMs);
   if (ms > kMaxCaggRefreshIntervalMs) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "refresh_interval exceeds maximum of {} ms", kMaxCaggRefreshIntervalMs);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "refresh_interval exceeds maximum of {} ms",
+                          kMaxCaggRefreshIntervalMs);
   }
   return ms;
 }
@@ -233,9 +233,9 @@ Status ValidateCaggExprAndCollectCols(const BoundExpr* expr,
 
     switch (node.kind) {
       case BoundExprKind::SUBQUERY:
-        failure = Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "continuous aggregates do not support subqueries");
+        failure =
+            Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                          "continuous aggregates do not support subqueries");
         return VisitControl::STOP;
 
       case BoundExprKind::WINDOW:
@@ -252,9 +252,9 @@ Status ValidateCaggExprAndCollectCols(const BoundExpr* expr,
         return VisitControl::STOP;
 
       case BoundExprKind::GROUPING_FUNC:
-        failure = Status::Error(
-            SqlState::FEATURE_NOT_SUPPORTED,
-            "continuous aggregates do not support GROUPING()");
+        failure =
+            Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
+                          "continuous aggregates do not support GROUPING()");
         return VisitControl::STOP;
 
       case BoundExprKind::PARAM:
@@ -463,10 +463,10 @@ Result<CaggBucketSpec> ExtractBucketSpec(
             "time_bucket offset cannot contain calendar months");
       }
       spec.has_offset = true;
-      spec.offset_micros = static_cast<int64_t>(
-          static_cast<__int128>(off_iv.days) *
-              static_cast<__int128>(kUsecsPerDay) +
-          static_cast<__int128>(off_iv.usecs));
+      spec.offset_micros =
+          static_cast<int64_t>(static_cast<__int128>(off_iv.days) *
+                                   static_cast<__int128>(kUsecsPerDay) +
+                               static_cast<__int128>(off_iv.usecs));
     } else if (atid == TypeId::TEXT) {
       const std::string tz_name = val_res.value().GetText();
       auto tz_res = ResolveTimeZone(tz_name);
@@ -523,16 +523,16 @@ Status ValidateAndApplyPartitionInterval(const CaggBucketSpec& bucket,
   // Temporal (`TIMESTAMP` / `TIMESTAMPTZ`).
   if (!raw_pi.has_value()) {
     if (bucket.stride_months > 0) {
-      pol->partition_interval_months = std::max<int32_t>(bucket.stride_months, 1);
+      pol->partition_interval_months =
+          std::max<int32_t>(bucket.stride_months, 1);
       pol->partition_interval_days = 0;
       pol->partition_interval_micros = 0;
       return Status::Ok();
     }
 
-    const __int128 stride_us =
-        static_cast<__int128>(bucket.stride_days) *
-            static_cast<__int128>(kUsecsPerDay) +
-        static_cast<__int128>(bucket.stride_micros);
+    const __int128 stride_us = static_cast<__int128>(bucket.stride_days) *
+                                   static_cast<__int128>(kUsecsPerDay) +
+                               static_cast<__int128>(bucket.stride_micros);
     const __int128 min_target =
         std::max<__int128>(stride_us * 7, static_cast<__int128>(kUsecsPerDay));
     const __int128 aligned =
@@ -560,10 +560,9 @@ Status ValidateAndApplyPartitionInterval(const CaggBucketSpec& bucket,
           "bucket width");
     }
   } else {
-    const __int128 stride_us =
-        static_cast<__int128>(bucket.stride_days) *
-            static_cast<__int128>(kUsecsPerDay) +
-        static_cast<__int128>(bucket.stride_micros);
+    const __int128 stride_us = static_cast<__int128>(bucket.stride_days) *
+                                   static_cast<__int128>(kUsecsPerDay) +
+                               static_cast<__int128>(bucket.stride_micros);
     if (pi.months > 0) {
       if (pi.days != 0 || pi.usecs != 0 ||
           (static_cast<__int128>(kUsecsPerDay) % stride_us) != 0) {
@@ -678,8 +677,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateMaterializedView(
                          "continuous aggregates do not support WITH CTEs");
   }
   if (q.distinct) {
-    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                         "continuous aggregates do not support SELECT DISTINCT");
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "continuous aggregates do not support SELECT DISTINCT");
   }
   if (q.having != nullptr) {
     return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
@@ -852,9 +852,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreateMaterializedView(
         "GROUP BY");
   }
 
-  auto bucket_spec_res = ExtractBucketSpec(
-      static_cast<const BoundScalarFuncExpr&>(bucket_expr), *bucket_col_idx,
-      base_ref.table_index, source_table);
+  auto bucket_spec_res =
+      ExtractBucketSpec(static_cast<const BoundScalarFuncExpr&>(bucket_expr),
+                        *bucket_col_idx, base_ref.table_index, source_table);
   if (!bucket_spec_res.ok()) {
     return bucket_spec_res.status();
   }
@@ -1115,8 +1115,9 @@ Result<std::unique_ptr<BoundStatement>> BindAlterMaterializedView(
       req.tier_after_micros = iv.value().time_interval.usecs;
     } else if (k == "retention") {
       if (!mv.bucket_spec.IsTemporal()) {
-        return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                             "retention requires a temporal time_bucket column");
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "retention requires a temporal time_bucket column");
       }
       auto iv = ParseTemporalPolicyIntervalOption(
           v, LogicalType{mv.bucket_spec.ts_type_id}, k);

@@ -37,10 +37,10 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "common/base/atomic_file.hpp"
 #include "catalog/pax_segment_ledger.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
+#include "common/base/atomic_file.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -123,9 +123,9 @@ Result<bool> HasAnyPatchRowAtTimestamp(RocksEngine* engine,
                                        uint64_t read_ts) {
   const std::string prefix = KeyCodec::EncodeTablePrefix(patch_storage_id);
   const std::string end_key = KeyCodec::PrefixUpperBound(prefix);
-  auto iter = engine->NewStorageIterator(prefix, read_ts, prefix, end_key,
-                                         kOltpScanReadOptions,
-                                         ScanDirection::FORWARD);
+  auto iter =
+      engine->NewStorageIterator(prefix, read_ts, prefix, end_key,
+                                 kOltpScanReadOptions, ScanDirection::FORWARD);
   if (iter == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -317,9 +317,8 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
       built_segments = std::move(built_res).value();
 
       if (!built_segments.empty()) {
-        if (Status sync_st =
-                atomic_file::FsyncDirectory(
-                    col_mgr->ReplicaDirPath(artifact_id));
+        if (Status sync_st = atomic_file::FsyncDirectory(
+                col_mgr->ReplicaDirPath(artifact_id));
             !sync_st.ok()) {
           online_storage_ops::UnlinkBuiltSegments(built_segments);
           return sync_st;
@@ -329,8 +328,8 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
 
     // Fault-injection point: simulate `SIGKILL` after Phase-1 `.pax` files are
     // durable on disk but BEFORE Phase-2 WAL switchover commits.
-    online_storage_ops::MaybeTriggerTestCrashPoint(
-        kTieredCrashPointEnvVar, "seal_phase1_before_commit");
+    online_storage_ops::MaybeTriggerTestCrashPoint(kTieredCrashPointEnvVar,
+                                                   "seal_phase1_before_commit");
     phase1_hook_.InvokeIfSet("seal");
 
     // -------------------------------------------------------------------------
@@ -345,9 +344,9 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
         parent_peek_res.value();
 
     online_storage_ops::ScopedTxnAbortGuard switch_guard{
-        txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
-                                AccessMode::READ_WRITE, /*deferrable=*/false,
-                                session_pid)};
+        txn_mgr,
+        txn_mgr->Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+                       /*deferrable=*/false, session_pid)};
     if (!switch_guard) {
       online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
@@ -430,7 +429,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
               tail_patch_bytes += patch_key.size() + tomb.size();
               ++tail_deltas_replayed;
               return switch_guard->BufferPut(patch_key, std::string(tomb),
-                                               WriteIntent::UPDATE_OR_DELETE);
+                                             WriteIntent::UPDATE_OR_DELETE);
             }
 
             std::string encoded_row;
@@ -449,7 +448,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
             // original concurrent transaction already accounted for its row
             // delta against the previous storage generation.
             return switch_guard->BufferPut(patch_key, std::move(encoded_row),
-                                             WriteIntent::UPDATE_OR_DELETE);
+                                           WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
         online_storage_ops::UnlinkBuiltSegments(built_segments);
@@ -527,13 +526,12 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
     catalog->SubtractColdPatchCounters(child_table_id, pre_patch_writes,
                                        pre_patch_bytes);
 
-    RSQL_LOG(AUDIT, INFO, "partition_tiered_sealed",
-             KV("table_id", child_table_id), KV("table", child_v2->table_name),
-             KV("old_storage_id", s_old), KV("new_storage_id", s_patch),
-             KV("artifact_id", artifact_id),
-             KV("segments", built_segments.size()),
-             KV("rows", total_rows_sealed),
-             KV("tail_deltas", tail_deltas_replayed));
+    RSQL_LOG(
+        AUDIT, INFO, "partition_tiered_sealed", KV("table_id", child_table_id),
+        KV("table", child_v2->table_name), KV("old_storage_id", s_old),
+        KV("new_storage_id", s_patch), KV("artifact_id", artifact_id),
+        KV("segments", built_segments.size()), KV("rows", total_rows_sealed),
+        KV("tail_deltas", tail_deltas_replayed));
 
     return TierTransitionResult{
         .transitioned = true,
@@ -712,9 +710,8 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
       built_segments = std::move(built_res).value();
 
       if (!built_segments.empty()) {
-        if (Status sync_st =
-                atomic_file::FsyncDirectory(
-                    col_mgr->ReplicaDirPath(artifact_id));
+        if (Status sync_st = atomic_file::FsyncDirectory(
+                col_mgr->ReplicaDirPath(artifact_id));
             !sync_st.ok()) {
           online_storage_ops::UnlinkBuiltSegments(built_segments);
           return sync_st;
@@ -736,9 +733,9 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
         parent_peek_res.value();
 
     online_storage_ops::ScopedTxnAbortGuard switch_guard{
-        txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
-                                AccessMode::READ_WRITE, /*deferrable=*/false,
-                                session_pid)};
+        txn_mgr,
+        txn_mgr->Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+                       /*deferrable=*/false, session_pid)};
     if (!switch_guard) {
       online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
@@ -837,7 +834,7 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
               tail_patch_bytes += patch_key.size() + tomb.size();
               ++tail_deltas_replayed;
               return switch_guard->BufferPut(patch_key, std::string(tomb),
-                                               WriteIntent::UPDATE_OR_DELETE);
+                                             WriteIntent::UPDATE_OR_DELETE);
             }
 
             std::string encoded_row;
@@ -856,7 +853,7 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
             // original concurrent transaction already accounted for its row
             // delta against the previous storage generation.
             return switch_guard->BufferPut(patch_key, std::move(encoded_row),
-                                             WriteIntent::UPDATE_OR_DELETE);
+                                           WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
         online_storage_ops::UnlinkBuiltSegments(built_segments);
@@ -1087,8 +1084,8 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
       // `0x04[S_hot]` so startup orphan sweep always deletes at `ts >= t0`.
       const std::string staging_key =
           std::string(Catalog::kThawStagingKeyPrefix) + std::to_string(s_hot);
-      if (Status st =
-              engine->PutSys(staging_key, std::to_string(t0), /*sync_wal=*/true);
+      if (Status st = engine->PutSys(staging_key, std::to_string(t0),
+                                     /*sync_wal=*/true);
           !st.ok()) {
         return st;
       }
@@ -1204,8 +1201,8 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     // Fault-injection point: simulate `SIGKILL` after Phase-1 wrote
     // `thaw_staging:<S_hot>` + partial/full `S_hot` rows, BEFORE Phase-2 WAL
     // commit. Reopening MUST sweep `thaw_staging:<S_hot>` cleanly!
-    online_storage_ops::MaybeTriggerTestCrashPoint(
-        kTieredCrashPointEnvVar, "thaw_phase1_before_commit");
+    online_storage_ops::MaybeTriggerTestCrashPoint(kTieredCrashPointEnvVar,
+                                                   "thaw_phase1_before_commit");
     phase1_hook_.InvokeIfSet("thaw");
 
     // -------------------------------------------------------------------------
@@ -1221,9 +1218,9 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
         parent_peek_res.value();
 
     online_storage_ops::ScopedTxnAbortGuard switch_guard{
-        txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
-                                AccessMode::READ_WRITE, /*deferrable=*/false,
-                                session_pid)};
+        txn_mgr,
+        txn_mgr->Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+                       /*deferrable=*/false, session_pid)};
     if (!switch_guard) {
       CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                 db_->config().sync_wal);
@@ -1320,8 +1317,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
                   return ptr_st;
                 }
                 for (const ExternalToastPointer& ptr : old_ptrs) {
-                  if (Status del_st =
-                          switch_guard->BufferDelete(ptr.BlobKey());
+                  if (Status del_st = switch_guard->BufferDelete(ptr.BlobKey());
                       !del_st.ok()) {
                     return del_st;
                   }
@@ -1345,7 +1341,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
             }
             tail_hot_bytes += hot_key.size() + encoded_row.size();
             return switch_guard->BufferPut(hot_key, std::move(encoded_row),
-                                             WriteIntent::UPDATE_OR_DELETE);
+                                           WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
         CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),

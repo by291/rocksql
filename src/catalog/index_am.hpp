@@ -260,9 +260,8 @@ struct SpatialIndexSpec final : public IndexAmSpec {
   uint16_t node_capacity = kDefaultSpatialNodeCapacity;
 
   SpatialIndexSpec() = default;
-  explicit SpatialIndexSpec(
-      SpatialOpClassKind op,
-      uint16_t cap = kDefaultSpatialNodeCapacity) noexcept
+  explicit SpatialIndexSpec(SpatialOpClassKind op,
+                            uint16_t cap = kDefaultSpatialNodeCapacity) noexcept
       : opclass(op), node_capacity(cap) {}
 
   [[nodiscard]] IndexAccessMethod method() const noexcept override {

@@ -148,7 +148,8 @@ class SnapshotToastResolver final : public ToastResolver {
   [[nodiscard]] Result<std::vector<std::optional<std::string>>> MultiGetBlobs(
       std::span<const std::string_view> blob_keys) const override;
 
-  void RecordToastFetch(uint64_t fetches, uint64_t bytes) const noexcept override {
+  void RecordToastFetch(uint64_t fetches,
+                        uint64_t bytes) const noexcept override {
     toast_fetches_ += fetches;
     toast_bytes_ += bytes;
   }

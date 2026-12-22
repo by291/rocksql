@@ -42,9 +42,9 @@ struct PartExecTestDb {
 
   explicit PartExecTestDb(std::string_view suffix) {
     const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_part_exec_" + std::string(suffix) + "_" +
-           std::to_string(ts));
+    dir =
+        std::filesystem::temp_directory_path() /
+        ("rocksql_part_exec_" + std::string(suffix) + "_" + std::to_string(ts));
     copy_dir = dir / "copy_out";
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -188,7 +188,8 @@ TEST(PartitionExecutionDmlTest, RangeListHashParentSelectAndStaticPruning) {
       ") PARTITION BY LIST (region)");
   // Note: PK columns are NOT NULL, so test LIST + NULL on a keyless table.
   t.MustExec(
-      "CREATE TABLE reg_items (region TEXT, id INT) PARTITION BY LIST (region)");
+      "CREATE TABLE reg_items (region TEXT, id INT) PARTITION BY LIST "
+      "(region)");
   t.MustExec(
       "CREATE TABLE reg_us PARTITION OF reg_items FOR VALUES IN ('us', 'ca')");
   t.MustExec(
@@ -200,8 +201,8 @@ TEST(PartitionExecutionDmlTest, RangeListHashParentSelectAndStaticPruning) {
   t.MustExec("INSERT INTO reg_def VALUES ('jp', 5)");
 
   {
-    auto qr = t.MustExec(
-        "SELECT id FROM reg_items WHERE region IS NULL ORDER BY id");
+    auto qr =
+        t.MustExec("SELECT id FROM reg_items WHERE region IS NULL ORDER BY id");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 4);
   }
@@ -231,9 +232,9 @@ TEST(PartitionExecutionDmlTest, RangeListHashParentSelectAndStaticPruning) {
   for (int i = 1; i <= 15; ++i) {
     // Route into whichever hash child accepts `i`.
     for (int r = 0; r < 3; ++r) {
-      Status st = t.ExecStatus(
-          "INSERT INTO sessions_" + std::to_string(r) + " VALUES (" +
-          std::to_string(i) + ", 'u" + std::to_string(i) + "')");
+      Status st = t.ExecStatus("INSERT INTO sessions_" + std::to_string(r) +
+                               " VALUES (" + std::to_string(i) + ", 'u" +
+                               std::to_string(i) + "')");
       if (st.ok()) {
         break;
       }
@@ -447,8 +448,7 @@ TEST(PartitionExecutionDmlTest,
   for (int workers : {0, 4}) {
     t.MustExec("SET max_parallel_workers_per_gather = " +
                std::to_string(workers));
-    auto qr = t.MustExec(
-        "SELECT ts, tag, amount FROM metrics ORDER BY ts ASC");
+    auto qr = t.MustExec("SELECT ts, tag, amount FROM metrics ORDER BY ts ASC");
     ASSERT_EQ(qr.rows.size(), 6u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 10);
     EXPECT_EQ(qr.rows[0][1].GetText(), "alpha");
@@ -460,8 +460,8 @@ TEST(PartitionExecutionDmlTest,
     EXPECT_EQ(qr.rows[5][1].GetText(), "delta");
     EXPECT_EQ(qr.rows[5][2].GetInt4(), 400);
 
-    auto sum_qr = t.MustExec(
-        "SELECT SUM(amount) FROM metrics WHERE tag = 'alpha'");
+    auto sum_qr =
+        t.MustExec("SELECT SUM(amount) FROM metrics WHERE tag = 'alpha'");
     ASSERT_EQ(sum_qr.rows.size(), 1u);
     EXPECT_EQ(sum_qr.rows[0][0].GetInt8(), 250);
   }
@@ -470,8 +470,8 @@ TEST(PartitionExecutionDmlTest,
   // partitions!
   {
     const std::filesystem::path out_file = t.copy_dir / "metrics_export.csv";
-    auto qr = t.MustExec("COPY metrics TO '" + out_file.string() +
-                         "' (FORMAT csv)");
+    auto qr =
+        t.MustExec("COPY metrics TO '" + out_file.string() + "' (FORMAT csv)");
     EXPECT_EQ(qr.rows_affected, 6u);
     std::ifstream ifs(out_file);
     ASSERT_TRUE(ifs.good());
@@ -497,9 +497,11 @@ TEST(PartitionExecutionDmlTest,
       "  PRIMARY KEY (ts, id)"
       ") PARTITION BY RANGE (ts)");
   t.MustExec(
-      "CREATE TABLE orders_p1 PARTITION OF orders FOR VALUES FROM (0) TO (100)");
+      "CREATE TABLE orders_p1 PARTITION OF orders FOR VALUES FROM (0) TO "
+      "(100)");
   t.MustExec(
-      "CREATE TABLE orders_p2 PARTITION OF orders FOR VALUES FROM (100) TO (200)");
+      "CREATE TABLE orders_p2 PARTITION OF orders FOR VALUES FROM (100) TO "
+      "(200)");
   t.MustExec("CREATE UNIQUE INDEX uq_orders_ts_code ON orders (ts, code)");
   // Child-local plain B-Tree index on `orders_p1` to verify DML maintenance.
   t.MustExec("CREATE INDEX idx_orders_p1_note ON orders_p1 (note)");
@@ -509,7 +511,8 @@ TEST(PartitionExecutionDmlTest,
   {
     auto qr = t.MustExec(
         "INSERT INTO orders (ts, code, note) VALUES "
-        "(150, 'c1', 'n1'), (20, 'c2', 'n2'), (180, 'c3', 'n3'), (40, 'c4', 'n4') "
+        "(150, 'c1', 'n1'), (20, 'c2', 'n2'), (180, 'c3', 'n3'), (40, 'c4', "
+        "'n4') "
         "RETURNING ts, id, code");
     ASSERT_EQ(qr.rows.size(), 4u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 150);
@@ -523,14 +526,16 @@ TEST(PartitionExecutionDmlTest,
   }
 
   // Verify rows actually landed in their concrete child partitions!
-  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(), 2);
-  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p2").rows[0][0].GetInt8(), 2);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(),
+            2);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p2").rows[0][0].GetInt8(),
+            2);
 
   // Out-of-bounds parent `INSERT` -> `23514` (`CHECK_VIOLATION`).
-  EXPECT_EQ(
-      t.ExecStatus("INSERT INTO orders (ts, code, note) VALUES (500, 'oob', 'x')")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(t.ExecStatus(
+                 "INSERT INTO orders (ts, code, note) VALUES (500, 'oob', 'x')")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
 
   // 2. `COPY orders FROM '<file>'` routes rows across both partitions!
   {
@@ -605,14 +610,14 @@ TEST(PartitionExecutionDmlTest,
   {
     auto s2 = t.db->CreateSession();
     t.MustExec("BEGIN");
-    auto locked_s1 = t.MustExec(
-        "SELECT ts, code FROM orders WHERE ts = 150 FOR UPDATE");
+    auto locked_s1 =
+        t.MustExec("SELECT ts, code FROM orders WHERE ts = 150 FOR UPDATE");
     ASSERT_EQ(locked_s1.rows.size(), 1u);
     EXPECT_EQ(locked_s1.rows[0][1].GetText(), "c1");
 
     // Session 2 with `NOWAIT` on same row -> `55P03` (`LOCK_NOT_AVAILABLE`)!
-    auto nowait_res =
-        s2->Execute("SELECT ts, code FROM orders WHERE ts = 150 FOR UPDATE NOWAIT");
+    auto nowait_res = s2->Execute(
+        "SELECT ts, code FROM orders WHERE ts = 150 FOR UPDATE NOWAIT");
     ASSERT_FALSE(nowait_res.ok());
     EXPECT_EQ(nowait_res.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
 
@@ -645,7 +650,8 @@ TEST(PartitionExecutionDmlTest,
     auto qr = t.MustExec("DELETE FROM orders WHERE ts < 100 RETURNING code");
     ASSERT_EQ(qr.rows.size(), 2u);  // `c4`(40) and `c7`(60)
   }
-  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(), 0);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders_p1").rows[0][0].GetInt8(),
+            0);
   EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM orders").rows[0][0].GetInt8(), 4);
 }
 
@@ -676,13 +682,14 @@ TEST(PartitionExecutionDmlTest,
   t.MustExec("CREATE INDEX idx_logs_tag ON logs (tag)");
   // Child-local partial index on `logs_p1` (maintained seamlessly via parent
   // DML!).
-  t.MustExec(
-      "CREATE INDEX idx_logs_p1_hot ON logs_p1 (id) WHERE tag = 'hot'");
+  t.MustExec("CREATE INDEX idx_logs_p1_hot ON logs_p1 (id) WHERE tag = 'hot'");
 
   const std::string big_blob(6000, 'Z');
   t.MustExec(
       "INSERT INTO logs VALUES "
-      "(10, 1, 1, 'hot', '" + big_blob + "'), "
+      "(10, 1, 1, 'hot', '" +
+      big_blob +
+      "'), "
       "(20, 2, 1, 'warm', 'small_2'), "
       "(110, 1, 2, 'cold', 'small_110')");
 
@@ -710,11 +717,10 @@ TEST(PartitionExecutionDmlTest,
   }
   EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p1").rows[0][0].GetInt8(), 1);
   EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p2").rows[0][0].GetInt8(), 2);
-  EXPECT_EQ(
-      t.MustExec("SELECT COUNT(*) FROM logs_p1 WHERE tag = 'hot'")
-          .rows[0][0]
-          .GetInt8(),
-      0);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p1 WHERE tag = 'hot'")
+                .rows[0][0]
+                .GetInt8(),
+            0);
 
   // 4. CRITICAL TOAST INVARIANT: drop source partition `logs_p1` AFTER moving
   //    its TOASTed row to `logs_p2`, then verify the moved row in `logs_p2`
@@ -722,8 +728,7 @@ TEST(PartitionExecutionDmlTest,
   //    `cf_blob` allocation and zero cross-partition TOAST pointer sharing)!
   t.MustExec("DROP TABLE logs_p1");
   {
-    auto qr = t.MustExec(
-        "SELECT payload FROM logs WHERE ts = 150 AND id = 1");
+    auto qr = t.MustExec("SELECT payload FROM logs WHERE ts = 150 AND id = 1");
     ASSERT_EQ(qr.rows.size(), 1u);
     EXPECT_EQ(qr.rows[0][0].GetText(), big_blob);
   }
@@ -743,16 +748,14 @@ TEST(PartitionExecutionDmlTest,
         "WHERE id = 10 RETURNING ts, tag");
     ASSERT_EQ(qr.rows.size(), 2u);
   }
-  EXPECT_EQ(
-      t.MustExec("SELECT tag FROM logs_p1 WHERE ts = 50 AND id = 10")
-          .rows[0][0]
-          .GetText(),
-      "swap_b");
-  EXPECT_EQ(
-      t.MustExec("SELECT tag FROM logs_p2 WHERE ts = 150 AND id = 10")
-          .rows[0][0]
-          .GetText(),
-      "swap_a");
+  EXPECT_EQ(t.MustExec("SELECT tag FROM logs_p1 WHERE ts = 50 AND id = 10")
+                .rows[0][0]
+                .GetText(),
+            "swap_b");
+  EXPECT_EQ(t.MustExec("SELECT tag FROM logs_p2 WHERE ts = 150 AND id = 10")
+                .rows[0][0]
+                .GetText(),
+            "swap_a");
 
   // 6. Halloween protection: shifting rows forward (`p1 -> p2`, `p2 -> p3`) in
   //    one `UPDATE` must move each row ONCE, never re-scanning Phase-2 inserts!
@@ -765,22 +768,21 @@ TEST(PartitionExecutionDmlTest,
                 .rows[0][0]
                 .GetInt8(),
             0);
-  EXPECT_EQ(
-      t.MustExec("SELECT tag FROM logs_p2 WHERE ts = 150 AND id = 10")
-          .rows[0][0]
-          .GetText(),
-      "swap_b");
-  EXPECT_EQ(
-      t.MustExec("SELECT tag FROM logs_p3 WHERE ts = 250 AND id = 10")
-          .rows[0][0]
-          .GetText(),
-      "swap_a");
+  EXPECT_EQ(t.MustExec("SELECT tag FROM logs_p2 WHERE ts = 150 AND id = 10")
+                .rows[0][0]
+                .GetText(),
+            "swap_b");
+  EXPECT_EQ(t.MustExec("SELECT tag FROM logs_p3 WHERE ts = 250 AND id = 10")
+                .rows[0][0]
+                .GetText(),
+            "swap_a");
 
   // 7. `UPDATE ... FROM ... RETURNING` with cross-partition move AND
   //    multi-match deduplication!
   t.MustExec("CREATE TABLE shifts (id INT, delta INT, label TEXT)");
-  t.MustExec("INSERT INTO shifts VALUES (10, -200, 'first_match'), "
-             "(10, -100, 'dup_match')");
+  t.MustExec(
+      "INSERT INTO shifts VALUES (10, -200, 'first_match'), "
+      "(10, -100, 'dup_match')");
   {
     auto qr = t.MustExec(
         "UPDATE logs SET ts = logs.ts + s.delta, tag = s.label "
@@ -791,11 +793,10 @@ TEST(PartitionExecutionDmlTest,
     EXPECT_EQ(qr.rows[0][1].GetText(), "first_match");
     EXPECT_EQ(qr.rows[0][2].GetText(), "first_match");
   }
-  EXPECT_EQ(
-      t.MustExec("SELECT tag FROM logs_p1 WHERE ts = 50 AND id = 10")
-          .rows[0][0]
-          .GetText(),
-      "first_match");
+  EXPECT_EQ(t.MustExec("SELECT tag FROM logs_p1 WHERE ts = 50 AND id = 10")
+                .rows[0][0]
+                .GetText(),
+            "first_match");
 
   // 8. Outgoing FK enforcement on cross-partition `UPDATE` (`23503`) + missing
   //    destination partition (`23514`)!
@@ -804,10 +805,9 @@ TEST(PartitionExecutionDmlTest,
            "UPDATE logs SET ts = 260, tid = 999 WHERE ts = 50 AND id = 10")
           .sql_state(),
       SqlState::FOREIGN_KEY_VIOLATION);
-  EXPECT_EQ(
-      t.ExecStatus("UPDATE logs SET ts = 999 WHERE ts = 50 AND id = 10")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(t.ExecStatus("UPDATE logs SET ts = 999 WHERE ts = 50 AND id = 10")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
   // Original row remains intact after failed statements.
   EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM logs_p1 WHERE ts = 50 AND id = 10")
                 .rows[0][0]
@@ -826,14 +826,14 @@ TEST(PartitionExecutionDmlTest,
       "FOR VALUES FROM (100) TO (200)");
   t.MustExec("INSERT INTO keyless_part VALUES (10, 'a'), (20, 'b')");
   {
-    auto qr = t.MustExec(
-        "UPDATE keyless_part SET ts = ts + 100 RETURNING ts, msg");
+    auto qr =
+        t.MustExec("UPDATE keyless_part SET ts = ts + 100 RETURNING ts, msg");
     ASSERT_EQ(qr.rows.size(), 2u);
   }
-  EXPECT_EQ(
-      t.MustExec("SELECT COUNT(*) FROM keyless_p1").rows[0][0].GetInt8(), 0);
-  EXPECT_EQ(
-      t.MustExec("SELECT COUNT(*) FROM keyless_p2").rows[0][0].GetInt8(), 2);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM keyless_p1").rows[0][0].GetInt8(),
+            0);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM keyless_p2").rows[0][0].GetInt8(),
+            2);
 
   // 10. Concurrent `REPEATABLE READ` `40001` conflict AND `READ COMMITTED` EPQ
   //     refresh on partitioned cross-partition `UPDATE`!
@@ -846,10 +846,11 @@ TEST(PartitionExecutionDmlTest,
     ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
     ASSERT_TRUE(s1->Execute("SELECT COUNT(*) FROM logs").ok());
     ASSERT_TRUE(
-        s2->Execute("UPDATE logs SET tag = 'rr_other' WHERE ts = 50 AND id = 10")
+        s2->Execute(
+              "UPDATE logs SET tag = 'rr_other' WHERE ts = 50 AND id = 10")
             .ok());
-    auto rr_res = s1->Execute(
-        "UPDATE logs SET ts = 260 WHERE ts = 50 AND id = 10");
+    auto rr_res =
+        s1->Execute("UPDATE logs SET ts = 260 WHERE ts = 50 AND id = 10");
     ASSERT_FALSE(rr_res.ok());
     EXPECT_EQ(rr_res.status().sql_state(), SqlState::SERIALIZATION_FAILURE);
     ASSERT_TRUE(s1->Execute("ROLLBACK").ok());
@@ -860,15 +861,16 @@ TEST(PartitionExecutionDmlTest,
     //     FRESH `'rc_fresh'` tag across partitions to `logs_p3`!
     ASSERT_TRUE(s2->Execute("BEGIN").ok());
     ASSERT_TRUE(
-        s2->Execute("UPDATE logs SET tag = 'rc_fresh' WHERE ts = 50 AND id = 10")
+        s2->Execute(
+              "UPDATE logs SET tag = 'rc_fresh' WHERE ts = 50 AND id = 10")
             .ok());
     ASSERT_TRUE(s1->Execute("BEGIN ISOLATION LEVEL READ COMMITTED").ok());
 
     std::atomic<bool> s1_done{false};
     Status s1_status = Status::Ok();
     std::thread worker([&]() {
-      auto res = s1->Execute(
-          "UPDATE logs SET ts = 260 WHERE ts = 50 AND id = 10");
+      auto res =
+          s1->Execute("UPDATE logs SET ts = 260 WHERE ts = 50 AND id = 10");
       if (res.ok()) {
         auto cm = s1->Execute("COMMIT");
         s1_status = cm.status();
@@ -884,8 +886,8 @@ TEST(PartitionExecutionDmlTest,
     worker.join();
     ASSERT_TRUE(s1_status.ok()) << s1_status.message();
 
-    auto moved_qr = t.MustExec(
-        "SELECT tag FROM logs_p3 WHERE ts = 260 AND id = 10");
+    auto moved_qr =
+        t.MustExec("SELECT tag FROM logs_p3 WHERE ts = 260 AND id = 10");
     ASSERT_EQ(moved_qr.rows.size(), 1u);
     EXPECT_EQ(moved_qr.rows[0][0].GetText(), "rc_fresh");
   }
@@ -906,7 +908,8 @@ TEST(PartitionExecutionDmlTest,
   t.MustExec(
       "CREATE TABLE sales_p1 PARTITION OF sales FOR VALUES FROM (0) TO (100)");
   t.MustExec(
-      "CREATE TABLE sales_p3 PARTITION OF sales FOR VALUES FROM (200) TO (300)");
+      "CREATE TABLE sales_p3 PARTITION OF sales FOR VALUES FROM (200) TO "
+      "(300)");
 
   // Build a standalone table with shifted `col_id`s (by adding and dropping a
   // column before `ATTACH PARTITION`) to prove `AggregatePartitionParentStats`
@@ -968,8 +971,8 @@ TEST(PartitionExecutionDmlTest,
     EXPECT_EQ(amt_cs->max_val->GetInt4(), 300);
 
     // `pg_class.reltuples` reflects aggregated parent `TableStats::row_count`.
-    auto pg_class_qr = t.MustExec(
-        "SELECT reltuples FROM pg_class WHERE relname = 'sales'");
+    auto pg_class_qr =
+        t.MustExec("SELECT reltuples FROM pg_class WHERE relname = 'sales'");
     ASSERT_EQ(pg_class_qr.rows.size(), 1u);
     EXPECT_DOUBLE_EQ(pg_class_qr.rows[0][0].GetFloat8(), 7.0);
   }
@@ -1167,8 +1170,8 @@ TEST(PartitionExecutionDmlTest,
   EXPECT_EQ(unexpected_errors.load(), 0);
   // Total row count MUST remain strictly 30 across all concurrent cross-
   // partition moves, parallel scans, `ANALYZE`, and sibling partition DDL!
-  EXPECT_EQ(
-      t.MustExec("SELECT COUNT(*) FROM telemetry").rows[0][0].GetInt8(), 30);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM telemetry").rows[0][0].GetInt8(),
+            30);
 }
 
 TEST(PartitionExecutionDmlTest,
@@ -1207,19 +1210,18 @@ TEST(PartitionExecutionDmlTest,
   t.MustExec(
       "CREATE TABLE chk_p1 PARTITION OF chk_part FOR VALUES FROM (0) TO (100)");
   t.MustExec(
-      "CREATE TABLE chk_p2 PARTITION OF chk_part FOR VALUES FROM (100) TO (200)");
+      "CREATE TABLE chk_p2 PARTITION OF chk_part FOR VALUES FROM (100) TO "
+      "(200)");
   t.MustExec("ALTER TABLE chk_p1 ADD CONSTRAINT chk_p1_pos CHECK (amount > 0)");
 
-  EXPECT_EQ(
-      t.ExecStatus("INSERT INTO chk_part VALUES (10, 1, -5)").sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(t.ExecStatus("INSERT INTO chk_part VALUES (10, 1, -5)").sql_state(),
+            SqlState::CHECK_VIOLATION);
   t.MustExec("INSERT INTO chk_part VALUES (10, 1, 50), (110, 2, -5)");
   // `SELECT` on parent with `amount < 0` MUST still find `(110, 2, -5)` in `p2`!
-  EXPECT_EQ(
-      t.MustExec("SELECT COUNT(*) FROM chk_part WHERE amount < 0")
-          .rows[0][0]
-          .GetInt8(),
-      1);
+  EXPECT_EQ(t.MustExec("SELECT COUNT(*) FROM chk_part WHERE amount < 0")
+                .rows[0][0]
+                .GetInt8(),
+            1);
   // Cross-partition `UPDATE` moving negative-amount row from `p2` into `p1`
   // MUST fail with `23514`!
   EXPECT_EQ(
@@ -1238,11 +1240,10 @@ TEST(PartitionExecutionDmlTest,
   t.MustExec(
       "UPDATE chk_part SET ts = ts + 1, amount = nextval('vol_seq')::int "
       "WHERE ts = 10 AND id = 1");
-  EXPECT_EQ(
-      t.MustExec("SELECT amount FROM chk_part WHERE ts = 11 AND id = 1")
-          .rows[0][0]
-          .GetInt4(),
-      1);
+  EXPECT_EQ(t.MustExec("SELECT amount FROM chk_part WHERE ts = 11 AND id = 1")
+                .rows[0][0]
+                .GetInt4(),
+            1);
   EXPECT_EQ(t.MustExec("SELECT nextval('vol_seq')").rows[0][0].GetInt8(), 2);
 
   // 4. Multi-column `RANGE (a, b)` with shared boundary `a = 10` across
@@ -1280,8 +1281,8 @@ TEST(PartitionExecutionDmlTest,
   // 5. `EXPLAIN ANALYZE` on fused `Filter(SeqScan)` children under
   //    `PARTITION_APPEND` reports `loops=1` (NOT `(never executed)`).
   {
-    auto qr = t.MustExec(
-        "EXPLAIN ANALYZE SELECT * FROM chk_part WHERE amount = 1");
+    auto qr =
+        t.MustExec("EXPLAIN ANALYZE SELECT * FROM chk_part WHERE amount = 1");
     std::string plan_text;
     for (const auto& r : qr.rows) {
       plan_text += r[0].GetText();
@@ -1297,14 +1298,16 @@ TEST(PartitionExecutionDmlTest,
   //    == true`) — verifies `kPartitionTableIdColIdx` projection safety!
   t.MustExec(
       "CREATE TABLE docs_part ("
-      "ts INT NOT NULL, id INT NOT NULL, body TEXT NOT NULL, flag INT NOT NULL, "
+      "ts INT NOT NULL, id INT NOT NULL, body TEXT NOT NULL, flag INT NOT "
+      "NULL, "
       "PRIMARY KEY (ts, id)) PARTITION BY RANGE (ts)");
   t.MustExec(
-      "CREATE TABLE docs_p1 PARTITION OF docs_part FOR VALUES FROM (0) TO (100)");
+      "CREATE TABLE docs_p1 PARTITION OF docs_part FOR VALUES FROM (0) TO "
+      "(100)");
   t.MustExec(
-      "CREATE TABLE docs_p2 PARTITION OF docs_part FOR VALUES FROM (100) TO (200)");
-  t.MustExec(
-      "CREATE INDEX idx_docs_p1_tri ON docs_p1 USING trigram (body)");
+      "CREATE TABLE docs_p2 PARTITION OF docs_part FOR VALUES FROM (100) TO "
+      "(200)");
+  t.MustExec("CREATE INDEX idx_docs_p1_tri ON docs_p1 USING trigram (body)");
   t.MustExec(
       "INSERT INTO docs_part VALUES "
       "(10, 1, 'hello partitioned world', 1), "

@@ -171,7 +171,8 @@ bool SingleAtomImplies(const BoundExpr& q, const BoundExpr& p) {
       if (q.kind == BoundExprKind::BINARY) {
         const auto& q_bin = static_cast<const BoundBinaryExpr&>(q);
         if (IsStrictBinaryPredicateOp(q_bin.op)) {
-          if (q_bin.left != nullptr && BoundExprEquals(*q_bin.left, *p_nt.arg)) {
+          if (q_bin.left != nullptr &&
+              BoundExprEquals(*q_bin.left, *p_nt.arg)) {
             return true;
           }
           if (q_bin.right != nullptr &&
@@ -207,7 +208,8 @@ bool SingleAtomImplies(const BoundExpr& q, const BoundExpr& p) {
         }
       }
       // `E = true` / bare boolean column `E` implies `E IS NOT NULL`.
-      if (q.return_type.id == TypeId::BOOLEAN && BoundExprEquals(q, *p_nt.arg)) {
+      if (q.return_type.id == TypeId::BOOLEAN &&
+          BoundExprEquals(q, *p_nt.arg)) {
         return true;
       }
     }
@@ -404,7 +406,8 @@ bool ConjunctsImplyExpr(const std::vector<const BoundExpr*>& q_conjuncts,
       // Also allow exact match against the full OR expression (or an OR in Q
       // whose every branch implies the OR in P).
       for (const BoundExpr* q : q_conjuncts) {
-        if (q != nullptr && SingleQueryConjunctImpliesAtom(*q, p_expr, depth + 1)) {
+        if (q != nullptr &&
+            SingleQueryConjunctImpliesAtom(*q, p_expr, depth + 1)) {
           return true;
         }
       }

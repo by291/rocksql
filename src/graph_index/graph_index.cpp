@@ -21,13 +21,13 @@
 #include <vector>
 
 #include "catalog/table_row_codec.hpp"
-#include "storage/storage_access.hpp"
-#include "storage/toast_codec.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "graph_index/graph_format.hpp"
 #include "runtime/memory_pool.hpp"
+#include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 
 namespace rocksql {
 namespace {

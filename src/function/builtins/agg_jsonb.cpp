@@ -125,8 +125,8 @@ Status UpdateJsonbAggState(const AggregateExecSpec& spec,
     return Status::Ok();
   }
 
-  auto bin_res = jsonb::ValueToJsonbBinary(arg_vecs[0]->GetValue(row_idx),
-                                           spec.timezone);
+  auto bin_res =
+      jsonb::ValueToJsonbBinary(arg_vecs[0]->GetValue(row_idx), spec.timezone);
   if (!bin_res.ok()) {
     return bin_res.status();
   }

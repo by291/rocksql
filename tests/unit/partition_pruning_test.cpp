@@ -117,8 +117,9 @@ class PartitionPruningTest : public ::testing::Test {
   }
 
   std::shared_ptr<const TableCatalogEntry> CreateParent(
-      std::string name, std::vector<ColumnDef> cols, std::vector<std::string> pk,
-      PartitionStrategy strategy, std::vector<uint32_t> key_col_ids) {
+      std::string name, std::vector<ColumnDef> cols,
+      std::vector<std::string> pk, PartitionStrategy strategy,
+      std::vector<uint32_t> key_col_ids) {
     CreateTableRequest req;
     req.table_name = std::move(name);
     req.columns = std::move(cols);
@@ -160,11 +161,11 @@ class PartitionPruningTest : public ::testing::Test {
 
 TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
   // Single-column RANGE `[0, 100)`, `[100, 200)`, `[300, 400)` + `DEFAULT`.
-  auto parent = CreateParent(
-      "events",
-      {ColumnDef(0, "ts", LogicalType{TypeId::INT4}, false),
-       ColumnDef(1, "id", LogicalType{TypeId::INT4}, false)},
-      {"ts", "id"}, PartitionStrategy::RANGE, {0});
+  auto parent =
+      CreateParent("events",
+                   {ColumnDef(0, "ts", LogicalType{TypeId::INT4}, false),
+                    ColumnDef(1, "id", LogicalType{TypeId::INT4}, false)},
+                   {"ts", "id"}, PartitionStrategy::RANGE, {0});
 
   PartitionBoundSpec b1;
   b1.range_lower = {MakeIntBound(0)};
@@ -192,7 +193,8 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
   {
     auto pred = Cmp(BinaryOp::EQ, ColRef(kTidx, 0, TypeId::INT4), IntLit(150));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
+    auto info =
+        EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
     EXPECT_TRUE(info.static_pruning_applied);
     EXPECT_EQ(info.total_partition_count, 4u);
     EXPECT_EQ(info.surviving_child_ids, std::vector<uint32_t>{p2->table_id});
@@ -205,7 +207,8 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
         And(Cmp(BinaryOp::GTE, ColRef(kTidx, 0, TypeId::INT4), IntLit(50)),
             Cmp(BinaryOp::LT, ColRef(kTidx, 0, TypeId::INT4), IntLit(180)));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
+    auto info =
+        EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
     EXPECT_EQ(info.surviving_child_ids,
               (std::vector<uint32_t>{p1->table_id, p2->table_id}));
   }
@@ -217,10 +220,11 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
         And(Cmp(BinaryOp::GTE, ColRef(kTidx, 0, TypeId::INT4), IntLit(150)),
             Cmp(BinaryOp::LT, ColRef(kTidx, 0, TypeId::INT4), IntLit(350)));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
-    EXPECT_EQ(info.surviving_child_ids,
-              (std::vector<uint32_t>{p2->table_id, p3->table_id,
-                                     pdef->table_id}));
+    auto info =
+        EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
+    EXPECT_EQ(
+        info.surviving_child_ids,
+        (std::vector<uint32_t>{p2->table_id, p3->table_id, pdef->table_id}));
   }
 
   // 4. `ts IS NULL` -> `RANGE` routes NULL strictly to `{pdef}`.
@@ -228,7 +232,8 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
     auto pred = std::make_unique<BoundNullTestExpr>(
         NullTestOp::IS_NULL, ColRef(kTidx, 0, TypeId::INT4));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
+    auto info =
+        EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
     EXPECT_EQ(info.surviving_child_ids, std::vector<uint32_t>{pdef->table_id});
   }
 
@@ -239,7 +244,8 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
                Cmp(BinaryOp::LT, ColRef(kTidx, 0, TypeId::INT4), IntLit(20))),
            Cmp(BinaryOp::EQ, ColRef(kTidx, 0, TypeId::INT4), IntLit(350)));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
+    auto info =
+        EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
     EXPECT_EQ(info.surviving_child_ids,
               (std::vector<uint32_t>{p1->table_id, p3->table_id}));
   }
@@ -250,17 +256,19 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
         And(Cmp(BinaryOp::GT, ColRef(kTidx, 0, TypeId::INT4), IntLit(100)),
             Cmp(BinaryOp::LT, ColRef(kTidx, 0, TypeId::INT4), IntLit(50)));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
+    auto info =
+        EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
     EXPECT_TRUE(info.all_children_pruned());
   }
 
   // 7. Parameterized `$1` predicate extracted for init-time dynamic pruning.
   {
-    auto pred = Cmp(BinaryOp::EQ, ColRef(kTidx, 0, TypeId::INT4),
-                    std::make_unique<BoundParamExpr>(
-                        1u, LogicalType{TypeId::INT4}));
+    auto pred =
+        Cmp(BinaryOp::EQ, ColRef(kTidx, 0, TypeId::INT4),
+            std::make_unique<BoundParamExpr>(1u, LogicalType{TypeId::INT4}));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
+    auto info =
+        EvaluatePartitionPruningForPredicates(*parent, kTidx, conjs, cat);
     EXPECT_EQ(info.surviving_child_ids.size(), 4u);
     EXPECT_EQ(info.dynamic_prune_predicates.size(), 1u);
   }
@@ -268,8 +276,7 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
   // 8. Unbounded `MINVALUE` / `MAXVALUE` range bounds.
   {
     auto ub_parent = CreateParent(
-        "unbounded_rng",
-        {ColumnDef(0, "k", LogicalType{TypeId::INT4}, false)},
+        "unbounded_rng", {ColumnDef(0, "k", LogicalType{TypeId::INT4}, false)},
         {"k"}, PartitionStrategy::RANGE, {0});
 
     PartitionBoundSpec lo_spec;
@@ -299,11 +306,11 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
 
   // 9. Multi-column `RANGE (region, ts)` lexicographic prefix pruning.
   {
-    auto mc_parent = CreateParent(
-        "mc_rng",
-        {ColumnDef(0, "region", LogicalType{TypeId::INT4}, false),
-         ColumnDef(1, "ts", LogicalType{TypeId::INT4}, false)},
-        {"region", "ts"}, PartitionStrategy::RANGE, {0, 1});
+    auto mc_parent =
+        CreateParent("mc_rng",
+                     {ColumnDef(0, "region", LogicalType{TypeId::INT4}, false),
+                      ColumnDef(1, "ts", LogicalType{TypeId::INT4}, false)},
+                     {"region", "ts"}, PartitionStrategy::RANGE, {0, 1});
 
     PartitionBoundSpec mc1;
     mc1.range_lower = {MakeIntBound(1), MakeIntBound(0)};
@@ -325,27 +332,28 @@ TEST_F(PartitionPruningTest, RangeSingleAndMultiColumnGapFreeDefaultAndOr) {
         And(Cmp(BinaryOp::EQ, ColRef(6u, 0, TypeId::INT4), IntLit(1)),
             Cmp(BinaryOp::GTE, ColRef(6u, 1, TypeId::INT4), IntLit(120)));
     const BoundExpr* conjs[] = {pred.get()};
-    auto info = EvaluatePartitionPruningForPredicates(
-        *mc_parent, 6u, conjs, catalog_->View());
+    auto info = EvaluatePartitionPruningForPredicates(*mc_parent, 6u, conjs,
+                                                      catalog_->View());
     EXPECT_EQ(info.surviving_child_ids, std::vector<uint32_t>{mc_c2->table_id});
 
     // Leading key `region = 2` alone -> `{mc_c3}`.
     auto pred2 = Cmp(BinaryOp::EQ, ColRef(6u, 0, TypeId::INT4), IntLit(2));
     const BoundExpr* conjs2[] = {pred2.get()};
-    auto info2 = EvaluatePartitionPruningForPredicates(
-        *mc_parent, 6u, conjs2, catalog_->View());
-    EXPECT_EQ(info2.surviving_child_ids, std::vector<uint32_t>{mc_c3->table_id});
+    auto info2 = EvaluatePartitionPruningForPredicates(*mc_parent, 6u, conjs2,
+                                                       catalog_->View());
+    EXPECT_EQ(info2.surviving_child_ids,
+              std::vector<uint32_t>{mc_c3->table_id});
     (void)mc_c1;
   }
 }
 
 TEST_F(PartitionPruningTest, ListHashPruningPostPruningStatsAndPointPlanner) {
   // 1. LIST partitioning with explicit NULL bucket + `DEFAULT`.
-  auto reg = CreateParent(
-      "reg",
-      {ColumnDef(0, "region", LogicalType{TypeId::TEXT}, true),
-       ColumnDef(1, "id", LogicalType{TypeId::INT4}, false)},
-      {"id"}, PartitionStrategy::LIST, {0});
+  auto reg =
+      CreateParent("reg",
+                   {ColumnDef(0, "region", LogicalType{TypeId::TEXT}, true),
+                    ColumnDef(1, "id", LogicalType{TypeId::INT4}, false)},
+                   {"id"}, PartitionStrategy::LIST, {0});
 
   PartitionBoundSpec lus;
   lus.list_values = {MakeTextBound("us"), MakeTextBound("ca")};
@@ -361,11 +369,11 @@ TEST_F(PartitionPruningTest, ListHashPruningPostPruningStatsAndPointPlanner) {
   auto reg_def = CreateChild(*reg, "reg_def", ldef);
 
   // 2. HASH partitioning (modulus 2: rem 0, rem 1).
-  auto sess = CreateParent(
-      "sess",
-      {ColumnDef(0, "sid", LogicalType{TypeId::INT4}, false),
-       ColumnDef(1, "val", LogicalType{TypeId::INT4}, true)},
-      {"sid"}, PartitionStrategy::HASH, {0});
+  auto sess =
+      CreateParent("sess",
+                   {ColumnDef(0, "sid", LogicalType{TypeId::INT4}, false),
+                    ColumnDef(1, "val", LogicalType{TypeId::INT4}, true)},
+                   {"sid"}, PartitionStrategy::HASH, {0});
   PartitionBoundSpec h0;
   h0.hash_modulus = 2;
   h0.hash_remainder = 0;
@@ -380,29 +388,24 @@ TEST_F(PartitionPruningTest, ListHashPruningPostPruningStatsAndPointPlanner) {
   // LIST equality `'us'` -> `{reg_us}`, `IS NULL` -> `{reg_eu}`, `'jp'` ->
   // `{reg_def}`.
   {
-    auto p_us =
-        Cmp(BinaryOp::EQ, ColRef(1, 0, TypeId::TEXT), TextLit("us"));
+    auto p_us = Cmp(BinaryOp::EQ, ColRef(1, 0, TypeId::TEXT), TextLit("us"));
     const BoundExpr* c1[] = {p_us.get()};
-    EXPECT_EQ(
-        EvaluatePartitionPruningForPredicates(*reg, 1, c1, cat)
-            .surviving_child_ids,
-        std::vector<uint32_t>{reg_us->table_id});
+    EXPECT_EQ(EvaluatePartitionPruningForPredicates(*reg, 1, c1, cat)
+                  .surviving_child_ids,
+              std::vector<uint32_t>{reg_us->table_id});
 
     auto p_null = std::make_unique<BoundNullTestExpr>(
         NullTestOp::IS_NULL, ColRef(1, 0, TypeId::TEXT));
     const BoundExpr* c2[] = {p_null.get()};
-    EXPECT_EQ(
-        EvaluatePartitionPruningForPredicates(*reg, 1, c2, cat)
-            .surviving_child_ids,
-        std::vector<uint32_t>{reg_eu->table_id});
+    EXPECT_EQ(EvaluatePartitionPruningForPredicates(*reg, 1, c2, cat)
+                  .surviving_child_ids,
+              std::vector<uint32_t>{reg_eu->table_id});
 
-    auto p_jp =
-        Cmp(BinaryOp::EQ, ColRef(1, 0, TypeId::TEXT), TextLit("jp"));
+    auto p_jp = Cmp(BinaryOp::EQ, ColRef(1, 0, TypeId::TEXT), TextLit("jp"));
     const BoundExpr* c3[] = {p_jp.get()};
-    EXPECT_EQ(
-        EvaluatePartitionPruningForPredicates(*reg, 1, c3, cat)
-            .surviving_child_ids,
-        std::vector<uint32_t>{reg_def->table_id});
+    EXPECT_EQ(EvaluatePartitionPruningForPredicates(*reg, 1, c3, cat)
+                  .surviving_child_ids,
+              std::vector<uint32_t>{reg_def->table_id});
   }
 
   // HASH equality `sid = 42` prunes to exactly 1 partition; inequality `sid > 0`
@@ -476,8 +479,8 @@ TEST_F(PartitionPruningTest, ListHashPruningPostPruningStatsAndPointPlanner) {
     EXPECT_TRUE(pt_const.value()->table->IsPartitionChild());
     EXPECT_EQ(pt_const.value()->table->parent_table_id, sess->table_id);
 
-    auto sel_param = make_select(std::make_unique<BoundParamExpr>(
-        1u, LogicalType{TypeId::INT4}));
+    auto sel_param = make_select(
+        std::make_unique<BoundParamExpr>(1u, LogicalType{TypeId::INT4}));
     auto pt_param = PointPlanner::TryBuildPointSelectPlan(*sel_param, opt_ctx);
     ASSERT_TRUE(pt_param.ok());
     EXPECT_EQ(pt_param.value(), nullptr);
@@ -488,12 +491,12 @@ TEST_F(PartitionPruningTest,
        PhysicalLoweringDegenerationOrderedRangeAndDeduplicatedRfPushdown) {
   // Parent `events(ts INT4, id INT4, payload TEXT)` with PK `(ts, id)` and 3
   // disjoint RANGE partitions `[0,100)`, `[100,200)`, `[200,300)`.
-  auto parent = CreateParent(
-      "phys_events",
-      {ColumnDef(0, "ts", LogicalType{TypeId::INT4}, false),
-       ColumnDef(1, "id", LogicalType{TypeId::INT4}, false),
-       ColumnDef(2, "payload", LogicalType{TypeId::TEXT}, true)},
-      {"ts", "id"}, PartitionStrategy::RANGE, {0});
+  auto parent =
+      CreateParent("phys_events",
+                   {ColumnDef(0, "ts", LogicalType{TypeId::INT4}, false),
+                    ColumnDef(1, "id", LogicalType{TypeId::INT4}, false),
+                    ColumnDef(2, "payload", LogicalType{TypeId::TEXT}, true)},
+                   {"ts", "id"}, PartitionStrategy::RANGE, {0});
 
   PartitionBoundSpec b1;
   b1.range_lower = {MakeIntBound(0)};
@@ -525,8 +528,8 @@ TEST_F(PartitionPruningTest,
   OptimizerContext opt_ctx;
   opt_ctx.catalog = catalog_->View();
 
-  auto plan_select = [&](const BoundSelect& sel)
-      -> Result<std::unique_ptr<PhysicalPlanNode>> {
+  auto plan_select =
+      [&](const BoundSelect& sel) -> Result<std::unique_ptr<PhysicalPlanNode>> {
     auto log_res = Planner::CreateLogicalPlan(sel);
     if (!log_res.ok()) {
       return log_res.status();
@@ -540,8 +543,10 @@ TEST_F(PartitionPruningTest,
     BoundSelect sel;
     sel.table = parent;
     sel.from_ref = std::make_unique<BoundBaseTableRef>(parent, "e", 1u);
-    sel.where_expr = Cmp(BinaryOp::GT, ColRef(1u, 0, TypeId::INT4), IntLit(500));
-    sel.select_list.push_back(BoundSelectItem{"id", ColRef(1u, 1, TypeId::INT4)});
+    sel.where_expr =
+        Cmp(BinaryOp::GT, ColRef(1u, 0, TypeId::INT4), IntLit(500));
+    sel.select_list.push_back(
+        BoundSelectItem{"id", ColRef(1u, 1, TypeId::INT4)});
     auto phys_res = plan_select(sel);
     ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
     const PhysicalPlanNode* leaf = phys_res.value().get();
@@ -558,8 +563,10 @@ TEST_F(PartitionPruningTest,
     BoundSelect sel;
     sel.table = parent;
     sel.from_ref = std::make_unique<BoundBaseTableRef>(parent, "e", 2u);
-    sel.where_expr = Cmp(BinaryOp::EQ, ColRef(2u, 0, TypeId::INT4), IntLit(150));
-    sel.select_list.push_back(BoundSelectItem{"id", ColRef(2u, 1, TypeId::INT4)});
+    sel.where_expr =
+        Cmp(BinaryOp::EQ, ColRef(2u, 0, TypeId::INT4), IntLit(150));
+    sel.select_list.push_back(
+        BoundSelectItem{"id", ColRef(2u, 1, TypeId::INT4)});
     auto phys_res = plan_select(sel);
     ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
     bool saw_append = false;
@@ -599,11 +606,13 @@ TEST_F(PartitionPruningTest,
     BoundSelect sel;
     sel.table = parent;
     sel.from_ref = std::make_unique<BoundBaseTableRef>(parent, "e", 3u);
-    sel.where_expr = Cmp(
-        BinaryOp::GTE, ColRef(3u, 0, TypeId::INT4),
-        std::make_unique<BoundParamExpr>(1u, LogicalType{TypeId::INT4}));
-    sel.select_list.push_back(BoundSelectItem{"ts", ColRef(3u, 0, TypeId::INT4)});
-    sel.select_list.push_back(BoundSelectItem{"id", ColRef(3u, 1, TypeId::INT4)});
+    sel.where_expr =
+        Cmp(BinaryOp::GTE, ColRef(3u, 0, TypeId::INT4),
+            std::make_unique<BoundParamExpr>(1u, LogicalType{TypeId::INT4}));
+    sel.select_list.push_back(
+        BoundSelectItem{"ts", ColRef(3u, 0, TypeId::INT4)});
+    sel.select_list.push_back(
+        BoundSelectItem{"id", ColRef(3u, 1, TypeId::INT4)});
     sel.order_by.push_back(BoundOrderByItem{ColRef(3u, 0, TypeId::INT4),
                                             /*is_desc=*/false,
                                             /*nulls_first=*/false});
@@ -634,8 +643,9 @@ TEST_F(PartitionPruningTest,
     EXPECT_FALSE(saw_sort_or_topn);
     ASSERT_NE(append_node, nullptr);
     EXPECT_EQ(append_node->children.size(), 3u);
-    EXPECT_EQ(append_node->child_table_ids,
-              (std::vector<uint32_t>{p1->table_id, p2->table_id, p3->table_id}));
+    EXPECT_EQ(
+        append_node->child_table_ids,
+        (std::vector<uint32_t>{p1->table_id, p2->table_id, p3->table_id}));
     EXPECT_TRUE(append_node->preserve_order);
     EXPECT_EQ(append_node->dynamic_prune_clauses.size(), 1u);
     EXPECT_EQ(append_node->row_limit_hint, 10u);
@@ -724,7 +734,8 @@ TEST_F(PartitionPruningTest,
     auto phys_res = Planner::CreatePhysicalPlan(*opt, opt_ctx);
     ASSERT_TRUE(phys_res.ok()) << phys_res.status().message();
     ASSERT_EQ(phys_res.value()->kind, PhysicalPlanKind::DELETE);
-    const auto& pdel = static_cast<const PhysicalDeleteNode&>(*phys_res.value());
+    const auto& pdel =
+        static_cast<const PhysicalDeleteNode&>(*phys_res.value());
     EXPECT_EQ(pdel.partition_id_col_slot, 3u);
   }
 }

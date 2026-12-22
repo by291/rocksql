@@ -32,9 +32,8 @@ struct TempTxnEnv {
 
   explicit TempTxnEnv(std::string_view tag, GroupCommitConfig gc_cfg = {},
                       TxnBufferConfig buf_cfg = {}, bool sync_wal = false) {
-    const auto now_ns = std::chrono::steady_clock::now()
-                            .time_since_epoch()
-                            .count();
+    const auto now_ns =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     dir = fs::temp_directory_path() /
           ("rocksql_txn_pax_test_" + std::string(tag) + "_" +
            std::to_string(now_ns));
@@ -145,8 +144,8 @@ TEST(TxnPaxWriteBufferTest, ReadOnlyRejectedAndNonBarrierGroupCommitCoalesces) {
 
   // READ_ONLY transaction must reject StagePaxSegmentOp with 25006.
   {
-    auto ro_txn =
-        env.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY);
+    auto ro_txn = env.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+                                     AccessMode::READ_ONLY);
     Status st = ro_txn->StagePaxSegmentOp(MakeRegisterOp(1, 1, 10, ""));
     ASSERT_FALSE(st.ok());
     EXPECT_EQ(st.sql_state(), SqlState::READ_ONLY_SQL_TRANSACTION);
@@ -251,12 +250,14 @@ TEST(TxnPaxWriteBufferTest,
     const std::string p_keep2 = env.CreateDummyPaxFile("bar_keep2.pax");
     const std::string p_drop = env.CreateDummyPaxFile("bar_drop.pax");
 
-    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(1, 10, 50, p_keep1)).ok());
+    ASSERT_TRUE(
+        txn->StagePaxSegmentOp(MakeRegisterOp(1, 10, 50, p_keep1)).ok());
     ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(2, 11, 99, p_drop)).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
 
     txn->ddl_journal().RecordPaxSegmentOp(MakeRegisterOp(1, 12, 50, p_keep2));
-    txn->ddl_journal().RecordDeferredDrop({}, /*dropped_committed_table_id=*/99);
+    txn->ddl_journal().RecordDeferredDrop({},
+                                          /*dropped_committed_table_id=*/99);
 
     ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
     EXPECT_TRUE(fs::exists(p_keep1));
@@ -273,13 +274,13 @@ TEST(TxnPaxWriteBufferTest,
     auto txn = env.txn_mgr->Begin();
     for (int i = 0; i < 20; ++i) {
       std::string key = KeyCodec::EncodeTablePrefix(70) + std::to_string(i);
-      ASSERT_TRUE(
-          txn->BufferPut(std::move(key), std::string(100, 'x'),
-                         WriteIntent::INSERT)
-              .ok());
+      ASSERT_TRUE(txn->BufferPut(std::move(key), std::string(100, 'x'),
+                                 WriteIntent::INSERT)
+                      .ok());
     }
     const std::string p_chunk = env.CreateDummyPaxFile("chunked.pax");
-    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(3, 20, 71, p_chunk)).ok());
+    ASSERT_TRUE(
+        txn->StagePaxSegmentOp(MakeRegisterOp(3, 20, 71, p_chunk)).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
 
     ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
@@ -314,9 +315,9 @@ TEST(TxnPaxWriteBufferTest,
   {
     auto txn = env.txn_mgr->Begin();
     const std::string p_cancel = env.CreateDummyPaxFile("cancel_reg_ret.pax");
-    const std::string p_drop_pair =
-        env.CreateDummyPaxFile("drop_reg_ret.pax");
-    ASSERT_TRUE(txn->StagePaxSegmentOp(MakeRegisterOp(5, 40, 81, p_cancel)).ok());
+    const std::string p_drop_pair = env.CreateDummyPaxFile("drop_reg_ret.pax");
+    ASSERT_TRUE(
+        txn->StagePaxSegmentOp(MakeRegisterOp(5, 40, 81, p_cancel)).ok());
     ASSERT_TRUE(
         txn->StagePaxSegmentOp(MakeRegisterOp(6, 41, 82, p_drop_pair)).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
@@ -334,7 +335,8 @@ TEST(TxnPaxWriteBufferTest,
     ret_drop.segment_id = 41;
     ret_drop.table_id = 82;
     txn->ddl_journal().RecordPaxSegmentOp(ret_drop);
-    txn->ddl_journal().RecordDeferredDrop({}, /*dropped_committed_table_id=*/82);
+    txn->ddl_journal().RecordDeferredDrop({},
+                                          /*dropped_committed_table_id=*/82);
 
     const size_t before_cancel = published_ids.size();
     ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
@@ -399,7 +401,8 @@ TEST(TxnPaxWriteBufferTest, ColdPatchTombstoneIntentFcwAndNetRowDeltaParity) {
   const std::string live_row = RowCodec::EncodeLiveRow(
       /*schema_version=*/1, std::vector<Value>{Value::MakeInt4(7)});
   EXPECT_FALSE(RowCodec::IsColdPatchTombstone(live_row));
-  EXPECT_TRUE(RowCodec::IsColdPatchTombstone(RowCodec::ColdPatchTombstoneView()));
+  EXPECT_TRUE(
+      RowCodec::IsColdPatchTombstone(RowCodec::ColdPatchTombstoneView()));
 
   const std::string k1 = KeyCodec::EncodeTableLogicalKey(
       50, std::vector<Value>{Value::MakeInt4(1)});
@@ -413,10 +416,10 @@ TEST(TxnPaxWriteBufferTest, ColdPatchTombstoneIntentFcwAndNetRowDeltaParity) {
   //    `PendingWriteKind::DELETE`.
   {
     auto txn = env.txn_mgr->Begin();
-    ASSERT_TRUE(
-        txn->BufferPut(k1, std::string(RowCodec::ColdPatchTombstoneView()),
-                       WriteIntent::COLD_DELETE)
-            .ok());
+    ASSERT_TRUE(txn->BufferPut(k1,
+                               std::string(RowCodec::ColdPatchTombstoneView()),
+                               WriteIntent::COLD_DELETE)
+                    .ok());
     auto pending = txn->GetPendingStatementWriteState(k1);
     ASSERT_TRUE(pending.ok());
     EXPECT_EQ(pending.value(), PendingWriteKind::DELETE);
@@ -449,10 +452,10 @@ TEST(TxnPaxWriteBufferTest, ColdPatchTombstoneIntentFcwAndNetRowDeltaParity) {
   //    spurious `23505` (intent demoted to `UPDATE_OR_DELETE`).
   {
     auto txn = env.txn_mgr->Begin();
-    ASSERT_TRUE(
-        txn->BufferPut(k1, std::string(RowCodec::ColdPatchTombstoneView()),
-                       WriteIntent::COLD_DELETE)
-            .ok());
+    ASSERT_TRUE(txn->BufferPut(k1,
+                               std::string(RowCodec::ColdPatchTombstoneView()),
+                               WriteIntent::COLD_DELETE)
+                    .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(txn->BufferPut(k1, live_row, WriteIntent::INSERT).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
@@ -466,10 +469,10 @@ TEST(TxnPaxWriteBufferTest, ColdPatchTombstoneIntentFcwAndNetRowDeltaParity) {
     auto txn = env.txn_mgr->Begin();
     ASSERT_TRUE(txn->BufferPut(k2, live_row, WriteIntent::INSERT).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
-    ASSERT_TRUE(
-        txn->BufferPut(k2, std::string(RowCodec::ColdPatchTombstoneView()),
-                       WriteIntent::COLD_DELETE)
-            .ok());
+    ASSERT_TRUE(txn->BufferPut(k2,
+                               std::string(RowCodec::ColdPatchTombstoneView()),
+                               WriteIntent::COLD_DELETE)
+                    .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(env.txn_mgr->Commit(txn.get()).ok());
     EXPECT_EQ(net_deltas[50], delta_before_k2);
@@ -488,10 +491,10 @@ TEST(TxnPaxWriteBufferTest, ColdPatchTombstoneIntentFcwAndNetRowDeltaParity) {
     auto txn = env.txn_mgr->Begin();
     ASSERT_TRUE(txn->BufferPut(k3, live_row, WriteIntent::INSERT).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
-    ASSERT_TRUE(
-        txn->BufferPut(k3, std::string(RowCodec::ColdPatchTombstoneView()),
-                       WriteIntent::COLD_DELETE)
-            .ok());
+    ASSERT_TRUE(txn->BufferPut(k3,
+                               std::string(RowCodec::ColdPatchTombstoneView()),
+                               WriteIntent::COLD_DELETE)
+                    .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
     ASSERT_TRUE(txn->BufferPut(k3, live_row, WriteIntent::INSERT).ok());
     ASSERT_TRUE(txn->CommitStatement().ok());

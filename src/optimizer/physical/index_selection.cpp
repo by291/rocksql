@@ -190,9 +190,9 @@ std::optional<std::vector<IndexKeyTarget>> PrepareSecondaryIndexTargets(
     if (canon_filter_conjuncts.empty() || !catalog) {
       return std::nullopt;
     }
-    auto pred_res = Binder::BindTableIndexExprSql(
-        table, table_index, *idx.predicate_sql, catalog,
-        /*require_boolean=*/true);
+    auto pred_res = Binder::BindTableIndexExprSql(table, table_index,
+                                                  *idx.predicate_sql, catalog,
+                                                  /*require_boolean=*/true);
     if (!pred_res.ok()) {
       return std::nullopt;
     }
@@ -240,8 +240,8 @@ void ConsumeConjunctsImpliedByPartialIndex(
   }
   const BoundExpr* pred_arr[1] = {canon_index_pred};
   const std::span<const BoundExpr* const> pred_span(pred_arr, 1);
-  const size_t n =
-      std::min({conjuncts.size(), canon_conjunct_ptrs.size(), consumed->size()});
+  const size_t n = std::min(
+      {conjuncts.size(), canon_conjunct_ptrs.size(), consumed->size()});
   for (size_t i = 0; i < n; ++i) {
     if ((*consumed)[i] || conjuncts[i] == nullptr ||
         canon_conjunct_ptrs[i] == nullptr) {
@@ -450,8 +450,7 @@ std::optional<ExtractedPredicate> TryExtractKeyPredicate(
     }
 
     const auto& pat_const = static_cast<const BoundConstantExpr&>(*bin.right);
-    if (pat_const.value.IsNull() ||
-        pat_const.value.Type().id != TypeId::TEXT) {
+    if (pat_const.value.IsNull() || pat_const.value.Type().id != TypeId::TEXT) {
       return std::nullopt;
     }
 
@@ -1317,9 +1316,9 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
       continue;
     }
     std::unique_ptr<BoundExpr> canon_pred;
-    auto targets_opt = PrepareSecondaryIndexTargets(
-        *get.table, get.table_index, idx, canon_conjunct_ptrs, catalog,
-        &canon_pred);
+    auto targets_opt =
+        PrepareSecondaryIndexTargets(*get.table, get.table_index, idx,
+                                     canon_conjunct_ptrs, catalog, &canon_pred);
     if (!targets_opt.has_value()) {
       continue;
     }
@@ -1809,9 +1808,9 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
     }
     key_targets = MakePlainKeyTargets(get.table->pk_col_indices);
   } else {
-    auto targets_opt = PrepareSecondaryIndexTargets(
-        *get.table, get.table_index, *index, canon_conjunct_ptrs, catalog,
-        &canon_pred);
+    auto targets_opt =
+        PrepareSecondaryIndexTargets(*get.table, get.table_index, *index,
+                                     canon_conjunct_ptrs, catalog, &canon_pred);
     if (!targets_opt.has_value()) {
       return std::nullopt;
     }

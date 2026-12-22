@@ -387,8 +387,7 @@ std::shared_ptr<const KvDirectPlan> TryCompileKvDirectPlan(
   }
 
   const ast::TargetEntry& target = sel.targets[0];
-  if (target.expr == nullptr ||
-      target.expr->kind != ast::ExprKind::FUNC_CALL) {
+  if (target.expr == nullptr || target.expr->kind != ast::ExprKind::FUNC_CALL) {
     return nullptr;
   }
 
@@ -528,10 +527,9 @@ Result<Value> ExecuteKvDirectPlan(const KvDirectPlan& plan,
         }
       }
 
-      const std::string_view payload =
-          (plan.op == KvDirectOp::PUT_BYTES)
-              ? std::string_view(val_v.GetBytea())
-              : std::string_view(val_v.GetText());
+      const std::string_view payload = (plan.op == KvDirectOp::PUT_BYTES)
+                                           ? std::string_view(val_v.GetBytea())
+                                           : std::string_view(val_v.GetText());
       auto res = store->Put(ns, key_or_keys_v.GetText(), payload, opts);
       if (!res.ok()) {
         return res.status();
@@ -660,9 +658,9 @@ Result<Value> ExecuteKvDirectPlan(const KvDirectPlan& plan,
       const auto& fetched = res.value();
       for (size_t j = 0; j < live_positions.size(); ++j) {
         if (fetched[j].has_value()) {
-          out_elems[live_positions[j]] =
-              as_bytes ? Value::MakeBytea(*fetched[j])
-                       : Value::MakeText(*fetched[j]);
+          out_elems[live_positions[j]] = as_bytes
+                                             ? Value::MakeBytea(*fetched[j])
+                                             : Value::MakeText(*fetched[j]);
         }
       }
 

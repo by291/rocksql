@@ -47,12 +47,9 @@ namespace {
   return col_type.vector_dim;
 }
 
-[[nodiscard]] VectorIndexManifest MakeManifest(uint64_t artifact_id,
-                                               uint64_t active_gen,
-                                               uint64_t applied_ts,
-                                               uint64_t min_vis_ts,
-                                               uint16_t dim,
-                                               const HnswIndexSpec& spec) {
+[[nodiscard]] VectorIndexManifest MakeManifest(
+    uint64_t artifact_id, uint64_t active_gen, uint64_t applied_ts,
+    uint64_t min_vis_ts, uint16_t dim, const HnswIndexSpec& spec) {
   VectorIndexManifest man;
   man.artifact_id = artifact_id;
   man.active_gen = active_gen;
@@ -437,9 +434,9 @@ Status VectorIndexManager::DoPrebuildSnapshotToDir(
   }
   ScopedSidecarReservation guard(memory_pool_, graph_bytes);
 
-  if (Status st = SaveGraphAndManifest(dir, artifact_id, /*gen=*/1u,
-                                       snapshot_ts, snapshot_ts, dim, spec,
-                                       built.value());
+  if (Status st =
+          SaveGraphAndManifest(dir, artifact_id, /*gen=*/1u, snapshot_ts,
+                               snapshot_ts, dim, spec, built.value());
       !st.ok()) {
     cleanup_dir();
     return st;
@@ -499,10 +496,9 @@ Result<std::shared_ptr<VectorIndex>> VectorIndexManager::RecoverSingleIndex(
     // Reject checkpoints ahead of the recovered RocksDB timeline
     // (`sync_wal=false`), and require full MVCC history across
     // `(applied_ts, recovered_ts]`.
-    const bool history_ok =
-        (man.applied_ts <= recovered_ts) &&
-        ((man.applied_ts == recovered_ts) ||
-         (man.applied_ts + 1u >= history_low));
+    const bool history_ok = (man.applied_ts <= recovered_ts) &&
+                            ((man.applied_ts == recovered_ts) ||
+                             (man.applied_ts + 1u >= history_low));
 
     if (meta_ok && history_ok) {
       auto snap_res = hnsw_format::LoadGraphFromFile(
@@ -590,8 +586,8 @@ Result<std::shared_ptr<VectorIndex>> VectorIndexManager::RecoverSingleIndex(
       /*start_evicted=*/!reserved, artifact_io_gate_);
 
   if (reserved && loaded_from_disk && applied_ts < recovered_ts) {
-    Status st = ReplayDeltaTailIntoIndex(vidx, table, applied_ts + 1u,
-                                         recovered_ts);
+    Status st =
+        ReplayDeltaTailIntoIndex(vidx, table, applied_ts + 1u, recovered_ts);
     if (!st.ok()) {
       if (ToastCodec::IsMissingBlobError(st)) {
         RSQL_LOG(OPS, WARN, "vector_index_recovery_tail_blob_gc_rebuild",
@@ -763,8 +759,8 @@ VectorIndexManager::ActivatePrebuiltInternal(
             "HNSW activation tail history pruned; caller must fall back to "
             "post-commit rebuild");
       }
-      if (Status st = ReplayDeltaTailIntoIndex(
-              vidx, replay_tbl, backfill_read_ts + 1u, tail_end);
+      if (Status st = ReplayDeltaTailIntoIndex(vidx, replay_tbl,
+                                               backfill_read_ts + 1u, tail_end);
           !st.ok()) {
         slk.unlock();
         vidx->MarkDroppingAndClose();
@@ -991,10 +987,9 @@ Status VectorIndexManager::DoReloadOne(const std::shared_ptr<VectorIndex>& idx,
   if (man_res.ok()) {
     const VectorIndexManifest& man = man_res.value();
     const bool meta_ok = ManifestMatches(man, artifact_id, idx->dim(), *spec);
-    const bool history_ok =
-        (man.applied_ts <= recovered_ts) &&
-        ((man.applied_ts == recovered_ts) ||
-         (man.applied_ts + 1u >= history_low));
+    const bool history_ok = (man.applied_ts <= recovered_ts) &&
+                            ((man.applied_ts == recovered_ts) ||
+                             (man.applied_ts + 1u >= history_low));
     if (meta_ok && history_ok) {
       auto snap_res = hnsw_format::LoadGraphFromFile(
           hnsw_format::GraphFilePath(dir, man.active_gen));
@@ -1030,10 +1025,9 @@ Status VectorIndexManager::DoReloadOne(const std::shared_ptr<VectorIndex>& idx,
 
     auto built = BuildGraphFromSnapshot(
         *table, *entry, idx->dim(), recovered_ts, [&]() -> Status {
-          return reload_aborted()
-                     ? Status::Error(SqlState::QUERY_CANCELED,
-                                     "vector index reload aborted")
-                     : Status::Ok();
+          return reload_aborted() ? Status::Error(SqlState::QUERY_CANCELED,
+                                                  "vector index reload aborted")
+                                  : Status::Ok();
         });
     if (!built.ok()) {
       idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
@@ -1057,9 +1051,9 @@ Status VectorIndexManager::DoReloadOne(const std::shared_ptr<VectorIndex>& idx,
       }
 
       min_vis_ts = std::max(min_vis_ts, recovered_ts);
-      if (Status st =
-              SaveGraphAndManifest(dir, artifact_id, next_gen, recovered_ts,
-                                   min_vis_ts, idx->dim(), *spec, built.value());
+      if (Status st = SaveGraphAndManifest(dir, artifact_id, next_gen,
+                                           recovered_ts, min_vis_ts, idx->dim(),
+                                           *spec, built.value());
           !st.ok()) {
         idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
                                   st.message());

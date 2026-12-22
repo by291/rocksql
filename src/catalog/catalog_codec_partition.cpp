@@ -75,8 +75,8 @@ Result<PartitionBoundDatum> ReadBoundDatumPb(
         return type_res.status();
       }
 
-      auto val_res = ReadStatValuePbWithType(
-          in.typed_value(), type_res.value(), context, /*allow_null=*/false);
+      auto val_res = ReadStatValuePbWithType(in.typed_value(), type_res.value(),
+                                             context, /*allow_null=*/false);
       if (!val_res.ok()) {
         return val_res.status();
       }
@@ -407,10 +407,9 @@ Result<PaxLedgerEntry> DeserializePaxLedgerEntryProto(
   }
   if (doc.retired_commit_ts() != 0 &&
       doc.retired_commit_ts() < doc.created_commit_ts()) {
-    return Status::Error(
-        SqlState::DATA_CORRUPTED,
-        "Catalog: PaxLedgerEntryPb retired_commit_ts precedes "
-        "created_commit_ts");
+    return Status::Error(SqlState::DATA_CORRUPTED,
+                         "Catalog: PaxLedgerEntryPb retired_commit_ts precedes "
+                         "created_commit_ts");
   }
   if (!doc.min_order_key().empty() && !doc.max_order_key().empty() &&
       doc.min_order_key() > doc.max_order_key()) {

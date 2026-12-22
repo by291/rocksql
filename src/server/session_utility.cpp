@@ -358,9 +358,8 @@ Result<QueryResult> Session::ExecuteDdl(const ast::Statement& stmt,
       ast::DropMaterializedViewStmt drop_stmt;
       drop_stmt.if_exists = true;
       drop_stmt.cascade = false;
-      drop_stmt.targets.push_back(ast::TableRef{ddl_res.created_matview_schema,
-                                                ddl_res.created_matview_name,
-                                                ""});
+      drop_stmt.targets.push_back(ast::TableRef{
+          ddl_res.created_matview_schema, ddl_res.created_matview_name, ""});
       (void)ExecuteDdl(drop_stmt, exec_ctx);
       return pop_res.status();
     }

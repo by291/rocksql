@@ -2164,10 +2164,10 @@ TEST(CatalogTest, ColumnarOptionsAndReplicaProtobufRoundTripAndValidation) {
     auto make_wire_table = [&](bool has_sid, bool has_pk_name, bool has_toast,
                                bool hidden_rowid) {
       std::string out;
-      append_varint_field(&out, 1u, 42u);         // table_id
-      append_bytes_field(&out, 2u, "public");     // schema_name
-      append_bytes_field(&out, 3u, "metrics");    // table_name
-      append_varint_field(&out, 4u, 1u);          // schema_version
+      append_varint_field(&out, 1u, 42u);       // table_id
+      append_bytes_field(&out, 2u, "public");   // schema_name
+      append_bytes_field(&out, 3u, "metrics");  // table_name
+      append_varint_field(&out, 4u, 1u);        // schema_version
       if (has_pk_name) {
         append_bytes_field(&out, 8u, "metrics_pkey");  // pk_constraint_name
       }
@@ -4014,8 +4014,8 @@ TEST(CatalogTest, SpatialColumnStatsProtoRoundTripAndValidation) {
     TableStats bad = make_valid_stats();
     SpatialColumnStats ss;
     ss.sampled_non_empty = 0;
-    ss.observed_extent = BBox2D{std::numeric_limits<double>::quiet_NaN(), 0.0,
-                                1.0, 1.0};
+    ss.observed_extent =
+        BBox2D{std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0, 1.0};
     bad.column_stats[0].spatial_stats = ss;
     expect_rejected(bad, "zero sampled_non_empty with NaN observed_extent");
   }

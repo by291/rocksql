@@ -285,10 +285,11 @@ void PipelineTelemetryTable::AddSpatialIndexStats(
       records[idx].spatial_fallback_exact || fallback_exact;
 }
 
-void PipelineTelemetryTable::AddSpatialJoinStats(
-    const PhysicalPlanNode* node, uint64_t rtree_nodes_visited,
-    uint64_t bbox_candidates, uint64_t refine_rejected,
-    uint64_t prepared_hits) {
+void PipelineTelemetryTable::AddSpatialJoinStats(const PhysicalPlanNode* node,
+                                                 uint64_t rtree_nodes_visited,
+                                                 uint64_t bbox_candidates,
+                                                 uint64_t refine_rejected,
+                                                 uint64_t prepared_hits) {
   if (node == nullptr) {
     return;
   }

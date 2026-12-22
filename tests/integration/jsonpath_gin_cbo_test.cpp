@@ -125,8 +125,8 @@ TEST_F(JsonPathGinCboTest, DifferentialParityBothOpClassesAndLaxAutoUnwrap) {
     if (i > 1) {
       bulk += ",";
     }
-    bulk += "(" + std::to_string(i) + ", '{\"kind\":\"bg\",\"n\":" +
-            std::to_string(i) + "}')";
+    bulk += "(" + std::to_string(i) +
+            ", '{\"kind\":\"bg\",\"n\":" + std::to_string(i) + "}')";
   }
   bulk +=
       ",(201, '{\"a\":\"gold\",\"n\":1.0,\"user\":{\"tier\":\"vip\"}}')"
@@ -152,22 +152,22 @@ TEST_F(JsonPathGinCboTest, DifferentialParityBothOpClassesAndLaxAutoUnwrap) {
     AssertGinParity(
         s, "SELECT id FROM docs WHERE doc @? '$.user ? (@.tier == \"vip\")'",
         /*expect_gin=*/true);
-    AssertGinParity(
-        s,
-        "SELECT id FROM docs WHERE doc @? '$.items[*] ? (@.sku == \"RARE\" && @.qty == 2)'",
-        /*expect_gin=*/true);
-    AssertGinParity(
-        s,
-        "SELECT id FROM docs WHERE doc @@ '$.tags[*] == \"rare\" || $.user.tier == \"vip\"'",
-        /*expect_gin=*/true);
-    AssertGinParity(
-        s,
-        "SELECT id FROM docs WHERE jsonb_path_exists(doc, '$.a ? (@ == $v)', '{\"v\":\"gold\"}'::jsonb)",
-        /*expect_gin=*/true);
-    AssertGinParity(
-        s,
-        "SELECT id FROM docs WHERE jsonb_path_match(doc, '$.n == 1 && $.a == \"gold\"')",
-        /*expect_gin=*/true);
+    AssertGinParity(s,
+                    "SELECT id FROM docs WHERE doc @? '$.items[*] ? (@.sku == "
+                    "\"RARE\" && @.qty == 2)'",
+                    /*expect_gin=*/true);
+    AssertGinParity(s,
+                    "SELECT id FROM docs WHERE doc @@ '$.tags[*] == \"rare\" "
+                    "|| $.user.tier == \"vip\"'",
+                    /*expect_gin=*/true);
+    AssertGinParity(s,
+                    "SELECT id FROM docs WHERE jsonb_path_exists(doc, '$.a ? "
+                    "(@ == $v)', '{\"v\":\"gold\"}'::jsonb)",
+                    /*expect_gin=*/true);
+    AssertGinParity(s,
+                    "SELECT id FROM docs WHERE jsonb_path_match(doc, '$.n == 1 "
+                    "&& $.a == \"gold\"')",
+                    /*expect_gin=*/true);
 
     // Predicate-root `@?` emits `false` on non-matching rows -> returns ALL
     // non-NULL rows (must NOT use GIN pruning!).
@@ -218,11 +218,10 @@ TEST_F(JsonPathGinCboTest, SilentErrorParityAndStrictNullSemantics) {
 
   // `silent = NULL` -> strict NULL -> 0 rows!
   {
-    auto r = ExecOk(
-        s,
-        "SELECT id FROM items "
-        "WHERE jsonb_path_exists(doc, '$.target ? (@ == \"hit\")', "
-        "                        '{}'::jsonb, NULL::boolean)");
+    auto r = ExecOk(s,
+                    "SELECT id FROM items "
+                    "WHERE jsonb_path_exists(doc, '$.target ? (@ == \"hit\")', "
+                    "                        '{}'::jsonb, NULL::boolean)");
     EXPECT_TRUE(r.rows.empty());
   }
 }
@@ -270,9 +269,9 @@ TEST_F(JsonPathGinCboTest, ExpressionPartialGinAndPreparedPathVarsPushdown) {
               {})
           .ok());
   {
-    ASSERT_TRUE(
-        s.BindText("pv1", "p_vars", {std::optional<std::string>("{\"t\":\"needle\"}")})
-            .ok());
+    ASSERT_TRUE(s.BindText("pv1", "p_vars",
+                           {std::optional<std::string>("{\"t\":\"needle\"}")})
+                    .ok());
     auto ex = s.ExecutePortal("pv1", 0);
     ASSERT_TRUE(ex.ok()) << ex.status().message();
     ASSERT_EQ(ex.value().rows.size(), 1u);
@@ -284,7 +283,8 @@ TEST_F(JsonPathGinCboTest, ExpressionPartialGinAndPreparedPathVarsPushdown) {
   ASSERT_TRUE(
       s.Parse("p_path", "SELECT count(*) FROM ev WHERE doc @? $1", {}).ok());
   {
-    ASSERT_TRUE(s.BindText("pp1", "p_path", {std::optional<std::string>("$")}).ok());
+    ASSERT_TRUE(
+        s.BindText("pp1", "p_path", {std::optional<std::string>("$")}).ok());
     auto ex = s.ExecutePortal("pp1", 0);
     ASSERT_TRUE(ex.ok()) << ex.status().message();
     ASSERT_EQ(ex.value().rows.size(), 1u);
@@ -296,9 +296,10 @@ TEST_F(JsonPathGinCboTest, ExpressionPartialGinAndPreparedPathVarsPushdown) {
 TEST_F(JsonPathGinCboTest, CboRareVsCommonCrossoverAndSerializableSsi) {
   Session s(db_.get());
 
-  ExecOk(s,
-         "CREATE TABLE events (id int PRIMARY KEY, doc jsonb);"
-         "CREATE INDEX idx_events_gin ON events USING gin (doc jsonb_path_ops);");
+  ExecOk(
+      s,
+      "CREATE TABLE events (id int PRIMARY KEY, doc jsonb);"
+      "CREATE INDEX idx_events_gin ON events USING gin (doc jsonb_path_ops);");
 
   // 500 rows: 495 common, 5 rare.
   for (int batch = 0; batch < 5; ++batch) {
@@ -317,14 +318,14 @@ TEST_F(JsonPathGinCboTest, CboRareVsCommonCrossoverAndSerializableSsi) {
 
   // Rare (`1%`): CBO chooses `GinIndexScan` for both `@@` and `jsonb_path_match`.
   {
-    const std::string p1 =
-        ExplainText(s, "SELECT id FROM events WHERE doc @@ '$.status == \"rare\"'");
+    const std::string p1 = ExplainText(
+        s, "SELECT id FROM events WHERE doc @@ '$.status == \"rare\"'");
     EXPECT_NE(p1.find("GinIndexScan"), std::string::npos) << p1;
 
-    const std::string p2 = ExplainText(
-        s,
-        "SELECT id FROM events "
-        "WHERE jsonb_path_match(doc, '$.status == \"rare\"')");
+    const std::string p2 =
+        ExplainText(s,
+                    "SELECT id FROM events "
+                    "WHERE jsonb_path_match(doc, '$.status == \"rare\"')");
     EXPECT_NE(p2.find("GinIndexScan"), std::string::npos) << p2;
   }
 
@@ -335,10 +336,10 @@ TEST_F(JsonPathGinCboTest, CboRareVsCommonCrossoverAndSerializableSsi) {
     EXPECT_NE(p1.find("SeqScan"), std::string::npos) << p1;
     EXPECT_EQ(p1.find("GinIndexScan"), std::string::npos) << p1;
 
-    const std::string p2 = ExplainText(
-        s,
-        "SELECT id FROM events "
-        "WHERE jsonb_path_match(doc, '$.status == \"common\"')");
+    const std::string p2 =
+        ExplainText(s,
+                    "SELECT id FROM events "
+                    "WHERE jsonb_path_match(doc, '$.status == \"common\"')");
     EXPECT_NE(p2.find("SeqScan"), std::string::npos) << p2;
     EXPECT_EQ(p2.find("GinIndexScan"), std::string::npos) << p2;
   }
@@ -363,7 +364,8 @@ TEST_F(JsonPathGinCboTest, CboRareVsCommonCrossoverAndSerializableSsi) {
   auto c1 = s1.Execute("COMMIT;");
   auto c2 = s2.Execute("COMMIT;");
   const bool one_aborted_ssi =
-      (!c1.ok() && c1.status().sql_state() == SqlState::SERIALIZATION_FAILURE) ||
+      (!c1.ok() &&
+       c1.status().sql_state() == SqlState::SERIALIZATION_FAILURE) ||
       (!c2.ok() && c2.status().sql_state() == SqlState::SERIALIZATION_FAILURE);
   EXPECT_TRUE(one_aborted_ssi)
       << "Expected SSI 40001 on write skew; c1="
@@ -378,7 +380,8 @@ TEST_F(JsonPathGinCboTest, StrictArrayFilterAndHardErrorParityOnGinIndex) {
          "CREATE TABLE docs (id int PRIMARY KEY, doc jsonb);"
          "CREATE INDEX idx_docs_gin ON docs USING gin (doc);");
 
-  std::string ins = "INSERT INTO docs VALUES (1, '{\"a\": [\"x\"]}'), (2, '{}')";
+  std::string ins =
+      "INSERT INTO docs VALUES (1, '{\"a\": [\"x\"]}'), (2, '{}')";
   for (int i = 3; i <= 150; ++i) {
     ins += ", (" + std::to_string(i) + ", '{\"other\": " + std::to_string(i) +
            "}')";
@@ -435,9 +438,10 @@ TEST_F(JsonPathGinCboTest, JsonExistsGinPushdownPassingCboAndSafetyGuards) {
     if (i > 1) {
       ins += ",";
     }
-    ins += "(" + std::to_string(i) +
-           ", '{\"kind\":\"bg\",\"tags\":[\"common\"],\"n\":" +
-           std::to_string(i) + "}')";
+    ins +=
+        "(" + std::to_string(i) +
+        ", '{\"kind\":\"bg\",\"tags\":[\"common\"],\"n\":" + std::to_string(i) +
+        "}')";
   }
   ins +=
       ",(201, '{\"kind\":\"rare\",\"tags\":[\"vip\",\"cpp\"],\"n\":999}')"
@@ -455,7 +459,8 @@ TEST_F(JsonPathGinCboTest, JsonExistsGinPushdownPassingCboAndSafetyGuards) {
     // Basic literal `JSON_EXISTS` pushes down to partial GIN index (via strict
     // `doc IS NOT NULL` implication) with exact differential parity.
     AssertGinParity(
-        s, R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == "vip")'))",
+        s,
+        R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == "vip")'))",
         /*expect_gin=*/true);
 
     // `JSON_EXISTS` with static `PASSING` pushes down to GIN.
@@ -468,13 +473,15 @@ TEST_F(JsonPathGinCboTest, JsonExistsGinPushdownPassingCboAndSafetyGuards) {
     // value (>95% rows) stays on SeqScan.
     {
       const std::string rare_plan = ExplainText(
-          s, R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.kind ? (@ == "rare")'))");
+          s,
+          R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.kind ? (@ == "rare")'))");
       EXPECT_NE(rare_plan.find("GinIndexScan"), std::string::npos)
           << "opclass=" << opclass << "\n"
           << rare_plan;
 
       const std::string common_plan = ExplainText(
-          s, R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.kind ? (@ == "bg")'))");
+          s,
+          R"(SELECT id FROM docs WHERE JSON_EXISTS(doc, '$.kind ? (@ == "bg")'))");
       EXPECT_EQ(common_plan.find("GinIndexScan"), std::string::npos)
           << "opclass=" << opclass << "\n"
           << common_plan;
@@ -483,7 +490,8 @@ TEST_F(JsonPathGinCboTest, JsonExistsGinPushdownPassingCboAndSafetyGuards) {
     // Soundness guard: `TRUE ON ERROR` MUST NOT prune rows via GIN.
     {
       const std::string sql =
-          "SELECT id FROM docs WHERE JSON_EXISTS(doc, 'strict $.missing' TRUE ON ERROR)";
+          "SELECT id FROM docs WHERE JSON_EXISTS(doc, 'strict $.missing' TRUE "
+          "ON ERROR)";
       const std::string plan = ExplainText(s, sql);
       EXPECT_EQ(plan.find("GinIndexScan"), std::string::npos) << plan;
       AssertGinParity(s, sql, /*expect_gin=*/false);
@@ -493,7 +501,8 @@ TEST_F(JsonPathGinCboTest, JsonExistsGinPushdownPassingCboAndSafetyGuards) {
     // Error-parity guard: `strict` + `ERROR ON ERROR` raises `2203A`.
     {
       const std::string sql =
-          "SELECT id FROM docs WHERE JSON_EXISTS(doc, 'strict $.missing' ERROR ON ERROR)";
+          "SELECT id FROM docs WHERE JSON_EXISTS(doc, 'strict $.missing' ERROR "
+          "ON ERROR)";
       const std::string plan = ExplainText(s, sql);
       EXPECT_EQ(plan.find("GinIndexScan"), std::string::npos) << plan;
       auto err = s.Execute(sql);
@@ -503,17 +512,16 @@ TEST_F(JsonPathGinCboTest, JsonExistsGinPushdownPassingCboAndSafetyGuards) {
 
     // Prepared `$1` `PASSING` parameter pushdown.
     {
-      ASSERT_TRUE(
-          s.Parse("p_je_gin",
-                  "SELECT id FROM docs "
-                  "WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == $t)' PASSING $1 AS t) "
-                  "ORDER BY id",
-                  {25u /* TEXT */})
-              .ok());
-      ASSERT_TRUE(
-          s.BindText("port_je_gin", "p_je_gin",
-                     {std::optional<std::string>("vip")})
-              .ok());
+      ASSERT_TRUE(s.Parse("p_je_gin",
+                          "SELECT id FROM docs "
+                          "WHERE JSON_EXISTS(doc, '$.tags[*] ? (@ == $t)' "
+                          "PASSING $1 AS t) "
+                          "ORDER BY id",
+                          {25u /* TEXT */})
+                      .ok());
+      ASSERT_TRUE(s.BindText("port_je_gin", "p_je_gin",
+                             {std::optional<std::string>("vip")})
+                      .ok());
       auto ex = s.ExecutePortal("port_je_gin", 0);
       ASSERT_TRUE(ex.ok()) << ex.status().message();
       ASSERT_EQ(ex.value().rows.size(), 1u);

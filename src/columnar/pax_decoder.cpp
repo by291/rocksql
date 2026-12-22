@@ -775,7 +775,8 @@ void ScatterDoublesToVector(std::span<const double> dense_vals,
 // Computes the minimum dense prefix length needed to satisfy `row_map` on a
 // non-identity (`NULL` or `SelectionVector`) scan (`0` if all requested rows
 // are `NULL` or `out_count == 0`).
-[[nodiscard]] uint32_t RequiredDenseEmitCount(const RowMapping& row_map) noexcept {
+[[nodiscard]] uint32_t RequiredDenseEmitCount(
+    const RowMapping& row_map) noexcept {
   constexpr uint32_t kNull = std::numeric_limits<uint32_t>::max();
   uint32_t max_dense = 0;
   bool any_non_null = false;

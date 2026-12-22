@@ -164,7 +164,8 @@ GroundTruthSpatialState CollectRocksGroundTruth(
 
     auto row_res = DecodeTableRow(table, iter->Value(), full_schema, proj,
                                   &toast_resolver);
-    EXPECT_TRUE(row_res.ok()) << (row_res.ok() ? "" : row_res.status().message());
+    EXPECT_TRUE(row_res.ok())
+        << (row_res.ok() ? "" : row_res.status().message());
     if (!row_res.ok()) {
       continue;
     }
@@ -174,7 +175,8 @@ GroundTruthSpatialState CollectRocksGroundTruth(
       continue;
     }
     auto hdr_res = geometry_codec::ReadHeader(cell.GetGeometryBytes());
-    EXPECT_TRUE(hdr_res.ok()) << (hdr_res.ok() ? "" : hdr_res.status().message());
+    EXPECT_TRUE(hdr_res.ok())
+        << (hdr_res.ok() ? "" : hdr_res.status().message());
     if (!hdr_res.ok()) {
       continue;
     }
@@ -260,8 +262,8 @@ std::vector<std::pair<double, std::string>> CollectSnapshotKnnOrder(
   out.reserve(snap.segment->item_count() + delta_sorted.size());
   size_t di = 0;
   while (next_seg.has_value() || di < delta_sorted.size()) {
-    if (next_seg.has_value() &&
-        (di >= delta_sorted.size() || next_seg->first <= delta_sorted[di].first)) {
+    if (next_seg.has_value() && (di >= delta_sorted.size() ||
+                                 next_seg->first <= delta_sorted[di].first)) {
       out.push_back(std::move(*next_seg));
       advance_seg();
     } else {
@@ -296,7 +298,8 @@ void VerifyKnnOrderMatchesGroundTruth(
       expected_ties.insert(expected[j].second);
       ++j;
     }
-    EXPECT_EQ(actual_ties, expected_ties) << "KNN tie group mismatch at d=" << d;
+    EXPECT_EQ(actual_ties, expected_ties)
+        << "KNN tie group mismatch at d=" << d;
     i = j;
   }
 }
@@ -373,9 +376,9 @@ class SpatialIndexLifecycleTest : public ::testing::Test {
     const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ = fs::temp_directory_path() /
-                fmt::format("rocksql_spatial_lifecycle_{}_{}", info->name(),
-                            nonce);
+    root_dir_ =
+        fs::temp_directory_path() /
+        fmt::format("rocksql_spatial_lifecycle_{}_{}", info->name(), nonce);
     db_dir_ = root_dir_ / "db";
     backup_dir_ = root_dir_ / "backup";
     std::error_code ec;
@@ -498,32 +501,28 @@ TEST_F(SpatialIndexLifecycleTest,
   // `node_capacity` rejected (`22023`), unknown opclass rejected, expression key
   // rejected.
   EXPECT_EQ(
-      ExecErr(*sess,
-              "CREATE UNIQUE INDEX idx_u ON places USING gist (geom)")
+      ExecErr(*sess, "CREATE UNIQUE INDEX idx_u ON places USING gist (geom)")
           .sql_state(),
       SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(
-      ExecErr(*sess,
-              "CREATE INDEX idx_bad_col ON places USING gist (name)")
+      ExecErr(*sess, "CREATE INDEX idx_bad_col ON places USING gist (name)")
           .sql_state(),
       SqlState::DATATYPE_MISMATCH);
-  EXPECT_EQ(
-      ExecErr(*sess,
-              "CREATE INDEX idx_bad_cap ON places USING gist (geom) "
-              "WITH (node_capacity = 2)")
-          .sql_state(),
-      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(ExecErr(*sess,
+                    "CREATE INDEX idx_bad_cap ON places USING gist (geom) "
+                    "WITH (node_capacity = 2)")
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(
       ExecErr(*sess,
               "CREATE INDEX idx_bad_op ON places USING gist (geom bad_ops)")
           .sql_state(),
       SqlState::UNDEFINED_OBJECT);
-  EXPECT_EQ(
-      ExecErr(*sess,
-              "CREATE INDEX idx_bad_expr ON places USING gist "
-              "(ST_Envelope(geom))")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecErr(*sess,
+                    "CREATE INDEX idx_bad_expr ON places USING gist "
+                    "(ST_Envelope(geom))")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 
   // Create default `USING gist (geom)` and custom `USING gist ... WITH
   // (node_capacity = 8)`.
@@ -548,8 +547,7 @@ TEST_F(SpatialIndexLifecycleTest,
 
   // Live updates to `lon`/`lat` propagate computed `g_gen` points to the
   // spatial index.
-  ExecOk(*sess,
-         "INSERT INTO sensors (id, lon, lat) VALUES (4, 2.35, 48.86)");
+  ExecOk(*sess, "INSERT INTO sensors (id, lon, lat) VALUES (4, 2.35, 48.86)");
   ExecOk(*sess, "UPDATE sensors SET lon = 139.69, lat = 35.69 WHERE id = 1");
   ASSERT_TRUE(db_->spatial_index_manager()->SyncAllNow().ok());
 
@@ -616,8 +614,8 @@ TEST_F(SpatialIndexLifecycleTest,
   EXPECT_EQ(tel_qr.rows[0].size(), 19u);
 
   // idx_places_gist
-  EXPECT_GT(tel_qr.rows[0][0].GetInt4(), 0);   // table_id
-  EXPECT_GT(tel_qr.rows[0][1].GetInt4(), 0);   // index_id
+  EXPECT_GT(tel_qr.rows[0][0].GetInt4(), 0);  // table_id
+  EXPECT_GT(tel_qr.rows[0][1].GetInt4(), 0);  // index_id
   EXPECT_EQ(tel_qr.rows[0][2].GetText(), "public");
   EXPECT_EQ(tel_qr.rows[0][3].GetText(), "places");
   EXPECT_EQ(tel_qr.rows[0][4].GetText(), "idx_places_gist");
@@ -625,14 +623,14 @@ TEST_F(SpatialIndexLifecycleTest,
   EXPECT_EQ(tel_qr.rows[0][6].GetText(), "READY");
   EXPECT_EQ(tel_qr.rows[0][7].GetText(), "gist_geometry_ops_2d");
   EXPECT_EQ(tel_qr.rows[0][8].GetInt4(), 16);
-  EXPECT_GT(tel_qr.rows[0][9].GetInt8(), 0);   // applied_ts
+  EXPECT_GT(tel_qr.rows[0][9].GetInt8(), 0);  // applied_ts
   EXPECT_GE(tel_qr.rows[0][10].GetInt8(), tel_qr.rows[0][9].GetInt8());
-  EXPECT_EQ(tel_qr.rows[0][11].GetInt8(), 0);   // lag_ts
-  EXPECT_EQ(tel_qr.rows[0][12].GetInt8(), 2);   // live_items
-  EXPECT_EQ(tel_qr.rows[0][13].GetInt8(), 1);   // empty_items
-  EXPECT_GT(tel_qr.rows[0][15].GetInt8(), 0);   // index_bytes
+  EXPECT_EQ(tel_qr.rows[0][11].GetInt8(), 0);  // lag_ts
+  EXPECT_EQ(tel_qr.rows[0][12].GetInt8(), 2);  // live_items
+  EXPECT_EQ(tel_qr.rows[0][13].GetInt8(), 1);  // empty_items
+  EXPECT_GT(tel_qr.rows[0][15].GetInt8(), 0);  // index_bytes
   EXPECT_EQ(tel_qr.rows[0][16].GetInt4(), 4326);
-  EXPECT_EQ(tel_qr.rows[0][18].GetInt8(), 0);   // reload_count
+  EXPECT_EQ(tel_qr.rows[0][18].GetInt8(), 0);  // reload_count
 
   // idx_places_rtree
   EXPECT_GT(tel_qr.rows[1][0].GetInt4(), 0);
@@ -658,8 +656,8 @@ TEST_F(SpatialIndexLifecycleTest,
   EXPECT_GT(tel_qr.rows[2][9].GetInt8(), 0);
   EXPECT_GE(tel_qr.rows[2][10].GetInt8(), tel_qr.rows[2][9].GetInt8());
   EXPECT_EQ(tel_qr.rows[2][11].GetInt8(), 0);
-  EXPECT_EQ(tel_qr.rows[2][12].GetInt8(), 3);   // live_items
-  EXPECT_EQ(tel_qr.rows[2][13].GetInt8(), 0);   // empty_items
+  EXPECT_EQ(tel_qr.rows[2][12].GetInt8(), 3);  // live_items
+  EXPECT_EQ(tel_qr.rows[2][13].GetInt8(), 0);  // empty_items
   EXPECT_GT(tel_qr.rows[2][15].GetInt8(), 0);
   EXPECT_EQ(tel_qr.rows[2][16].GetInt4(), 4326);
 
@@ -769,22 +767,19 @@ TEST_F(SpatialIndexLifecycleTest, OnlineBackfillAndConcurrentToastedPolygons) {
             1050, static_cast<double>(next_id) * 5.0, 120.0, 8.0, 4326);
         exec_checked(
             "concurrent INSERT",
-            fmt::format(
-                "INSERT INTO toast_geo VALUES ({}, 'live_toast', '{}')",
-                next_id, poly));
+            fmt::format("INSERT INTO toast_geo VALUES ({}, 'live_toast', '{}')",
+                        next_id, poly));
       } else {
         exec_checked("concurrent UPDATE (post-insert)",
-                     fmt::format(
-                         "UPDATE toast_geo SET geom = "
-                         "'SRID=4326;POINT(7.5 8.5)' WHERE id = {}",
-                         (next_id % 29) + 2));
+                     fmt::format("UPDATE toast_geo SET geom = "
+                                 "'SRID=4326;POINT(7.5 8.5)' WHERE id = {}",
+                                 (next_id % 29) + 2));
       }
       if (next_id % 3 == 0) {
         exec_checked("concurrent UPDATE",
-                     fmt::format(
-                         "UPDATE toast_geo SET geom = "
-                         "'SRID=4326;POINT(7.5 8.5)' WHERE id = {}",
-                         (next_id % 29) + 2));
+                     fmt::format("UPDATE toast_geo SET geom = "
+                                 "'SRID=4326;POINT(7.5 8.5)' WHERE id = {}",
+                                 (next_id % 29) + 2));
       }
       if (next_id % 4 == 0 && next_id < 1030) {
         exec_checked("concurrent DELETE",
@@ -821,12 +816,10 @@ TEST_F(SpatialIndexLifecycleTest, OnlineBackfillAndConcurrentToastedPolygons) {
         MakeLargePolygonEwkt(1050, -250.0, -250.0, 14.0, 4326);
     const std::string upd_poly2 =
         MakeLargePolygonEwkt(1050, 250.0, 250.0, 11.0, 4326);
-    ExecOk(*sess,
-           fmt::format("UPDATE toast_geo SET geom = '{}' WHERE id = 1",
-                       upd_poly1));
-    ExecOk(*sess,
-           fmt::format("UPDATE toast_geo SET geom = '{}' WHERE id = 126",
-                       upd_poly2));
+    ExecOk(*sess, fmt::format("UPDATE toast_geo SET geom = '{}' WHERE id = 1",
+                              upd_poly1));
+    ExecOk(*sess, fmt::format("UPDATE toast_geo SET geom = '{}' WHERE id = 126",
+                              upd_poly2));
     ExecOk(*sess,
            "UPDATE toast_geo SET geom = 'SRID=4326;POLYGON EMPTY' "
            "WHERE id = 127");
@@ -876,12 +869,12 @@ TEST_F(SpatialIndexLifecycleTest, OnlineBackfillAndConcurrentToastedPolygons) {
   VerifySnapshotParity(db_.get(), sidx.get(), *tbl, *idx_meta, post_flush_ts,
                        qbox, knn_qbox, /*expect_exact_segment_summary=*/true);
 
-  QueryResult tel_qr = ExecOk(
-      *sess,
-      "SELECT live_items, empty_items, index_bytes, uniform_srid, "
-      "       table_id, index_id, applied_ts "
-      "FROM pg_catalog.rocksql_spatial_indexes "
-      "WHERE index_name = 'idx_toast_gist'");
+  QueryResult tel_qr =
+      ExecOk(*sess,
+             "SELECT live_items, empty_items, index_bytes, uniform_srid, "
+             "       table_id, index_id, applied_ts "
+             "FROM pg_catalog.rocksql_spatial_indexes "
+             "WHERE index_name = 'idx_toast_gist'");
   ASSERT_EQ(tel_qr.rows.size(), 1u);
   const int64_t reported_items = tel_qr.rows[0][0].GetInt8();
   const int64_t reported_empty = tel_qr.rows[0][1].GetInt8();
@@ -928,8 +921,7 @@ TEST_F(SpatialIndexLifecycleTest,
   // Commit pre-snapshot delta mutations so `visible_ts > applied_ts` BEFORE
   // opening the `REPEATABLE READ` snapshot; subsequent background compaction
   // advances `applied_ts` up to `rr_read_ts` while keeping post-snapshot deltas.
-  ExecOk(*sess,
-         "INSERT INTO mvcc_geo VALUES (21, 'SRID=4326;POINT(100 100)')");
+  ExecOk(*sess, "INSERT INTO mvcc_geo VALUES (21, 'SRID=4326;POINT(100 100)')");
   ExecOk(*sess,
          "UPDATE mvcc_geo SET geom = 'SRID=4326;POINT(-5 -5)' WHERE id = 1");
   ASSERT_TRUE(db_->spatial_index_manager()->SyncAllNow().ok());
@@ -1068,8 +1060,8 @@ TEST_F(SpatialIndexLifecycleTest,
                      offset + static_cast<double>(i % 50));
     }
     ExecOk(*sess, sql);
-    ExecOk(*sess,
-           fmt::format("CREATE INDEX {} ON {} USING gist (geom)", iname, tname));
+    ExecOk(*sess, fmt::format("CREATE INDEX {} ON {} USING gist (geom)", iname,
+                              tname));
   };
 
   create_seeded_table("geo_a", "idx_geo_a", 0.0);
@@ -1121,10 +1113,9 @@ TEST_F(SpatialIndexLifecycleTest,
   ExecOk(*sess,
          "INSERT INTO geo_oom VALUES (1, 'SRID=4326;POINT(1 2)'), "
          "(2, 'SRID=4326;POINT(3 4)')");
-  EXPECT_EQ(
-      ExecErr(*sess, "CREATE INDEX idx_oom ON geo_oom USING gist (geom)")
-          .sql_state(),
-      SqlState::OUT_OF_MEMORY);
+  EXPECT_EQ(ExecErr(*sess, "CREATE INDEX idx_oom ON geo_oom USING gist (geom)")
+                .sql_state(),
+            SqlState::OUT_OF_MEMORY);
   EXPECT_EQ(idx_b->state(), SidecarResidencyState::READY);
   db_->memory_pool()->SetSpatialIndexMemoryBudget(kBudgetBytes);
 
@@ -1169,10 +1160,11 @@ TEST_F(SpatialIndexLifecycleTest,
                        "SELECT state FROM pg_catalog.rocksql_spatial_indexes "
                        "WHERE index_name = 'idx_geo_a'"),
             "READY");
-  EXPECT_EQ(ScalarText(*sess,
-                       "SELECT reload_count FROM pg_catalog.rocksql_spatial_indexes "
-                       "WHERE index_name = 'idx_geo_a'"),
-            "1");
+  EXPECT_EQ(
+      ScalarText(*sess,
+                 "SELECT reload_count FROM pg_catalog.rocksql_spatial_indexes "
+                 "WHERE index_name = 'idx_geo_a'"),
+      "1");
 
   VerifySnapshotParity(db_.get(), idx_a.get(), *tbl_a, *meta_a, target_ts,
                        BBox2D{-30.0, -30.0, 50.0, 50.0},
@@ -1211,8 +1203,9 @@ TEST_F(SpatialIndexLifecycleTest,
   EXPECT_EQ(ScalarText(*sess, "SHOW spatial.catchup_timeout_ms"), "200");
   EXPECT_EQ(ScalarText(*sess, "SHOW spatial.knn_batch_size"), "64");
 
-  EXPECT_EQ(ExecErr(*sess, "SET spatial.catchup_timeout_ms = 60001").sql_state(),
-            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      ExecErr(*sess, "SET spatial.catchup_timeout_ms = 60001").sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(ExecErr(*sess, "SET spatial.knn_batch_size = 0").sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(ExecErr(*sess, "SET spatial.knn_batch_size = 4097").sql_state(),
@@ -1273,13 +1266,11 @@ TEST_F(SpatialIndexLifecycleTest,
 
   // 5b. `DROP COLUMN geom` RESTRICT rejects; `ALTER COLUMN geom TYPE TEXT`
   //     rejects (`0A000`).
-  EXPECT_EQ(
-      ExecErr(*sess, "ALTER TABLE rot_tbl DROP COLUMN geom").sql_state(),
-      SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
-  EXPECT_EQ(
-      ExecErr(*sess, "ALTER TABLE rot_tbl ALTER COLUMN geom TYPE TEXT")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecErr(*sess, "ALTER TABLE rot_tbl DROP COLUMN geom").sql_state(),
+            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  EXPECT_EQ(ExecErr(*sess, "ALTER TABLE rot_tbl ALTER COLUMN geom TYPE TEXT")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 
   // 5c. O(1) `DROP COLUMN lead_pad` shifts `geom`'s column slot (`2 -> 1`)
   //     without rotating `artifact_id`, and subsequent DML decodes correctly.
@@ -1440,8 +1431,9 @@ TEST_F(SpatialIndexLifecycleTest,
     // Save a copy of the clean `ts1` checkpoint so we can simulate an
     // unflushed crash tail later.
     fs::create_directories(backup_dir_);
-    fs::copy(artifact_dir, backup_dir_,
-             fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+    fs::copy(
+        artifact_dir, backup_dir_,
+        fs::copy_options::recursive | fs::copy_options::overwrite_existing);
   }
 
   // 6a. Clean close + reopen preserves `applied_ts` and `active_gen` verbatim.
@@ -1466,10 +1458,9 @@ TEST_F(SpatialIndexLifecycleTest,
     auto sess = db_->CreateSession();
     const std::string poly_tail =
         MakeLargePolygonEwkt(1050, -60.0, 40.0, 9.0, 4326);
-    ExecOk(*sess,
-           fmt::format("INSERT INTO crash_tbl VALUES "
-                       "(6, '{}'), (7, 'SRID=4326;POINT(9 10)')",
-                       poly_tail));
+    ExecOk(*sess, fmt::format("INSERT INTO crash_tbl VALUES "
+                              "(6, '{}'), (7, 'SRID=4326;POINT(9 10)')",
+                              poly_tail));
     ExecOk(*sess,
            "UPDATE crash_tbl SET geom = 'SRID=4326;POINT(15 16)' WHERE id = 1");
     ExecOk(*sess, "DELETE FROM crash_tbl WHERE id = 2");

@@ -246,6 +246,8 @@ void TextDeltaStore::PruneAtOrBelow(uint64_t compact_ts) {
   map_.PruneAtOrBelow(compact_ts);
 }
 
-void TextDeltaStore::Clear() noexcept { map_.Clear(); }
+void TextDeltaStore::Clear() noexcept {
+  map_.Clear();
+}
 
 }  // namespace rocksql

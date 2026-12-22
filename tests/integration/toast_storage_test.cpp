@@ -143,7 +143,8 @@ class ToastStorageIntegrationTest : public ::testing::Test {
     if (!tbl_res.ok()) {
       return {};
     }
-    return ListLiveBlobKeysForStorageId(tbl_res.value()->effective_storage_id());
+    return ListLiveBlobKeysForStorageId(
+        tbl_res.value()->effective_storage_id());
   }
 
   std::set<std::string> ListLiveBlobKeysForStorageId(uint32_t storage_id) {
@@ -173,12 +174,14 @@ TEST_F(ToastStorageIntegrationTest,
   Session s(db_.get());
 
   // 1. Reject invalid reloption values with SQLSTATE 22023.
-  EXPECT_EQ(ExecErr(s, "CREATE TABLE bad1 (id INT PRIMARY KEY, t TEXT) "
-                       "WITH (toast_threshold = 100)")
+  EXPECT_EQ(ExecErr(s,
+                    "CREATE TABLE bad1 (id INT PRIMARY KEY, t TEXT) "
+                    "WITH (toast_threshold = 100)")
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(ExecErr(s, "CREATE TABLE bad2 (id INT PRIMARY KEY, t TEXT) "
-                       "WITH (toast_compression = 'gzip')")
+  EXPECT_EQ(ExecErr(s,
+                    "CREATE TABLE bad2 (id INT PRIMARY KEY, t TEXT) "
+                    "WITH (toast_compression = 'gzip')")
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
 
@@ -192,8 +195,8 @@ TEST_F(ToastStorageIntegrationTest,
          "  raw BYTEA"
          ") WITH (toast_threshold = 2048, toast_compression = 'zstd')");
 
-  QueryResult rel = ExecOk(
-      s, "SELECT reloptions::text FROM pg_class WHERE relname = 'docs'");
+  QueryResult rel =
+      ExecOk(s, "SELECT reloptions::text FROM pg_class WHERE relname = 'docs'");
   ASSERT_EQ(rel.rows.size(), 1u);
   const std::string relopts = rel.rows[0][0].GetText();
   EXPECT_NE(relopts.find("toast_threshold=2048"), std::string::npos) << relopts;
@@ -222,8 +225,9 @@ TEST_F(ToastStorageIntegrationTest,
 
   // Verify exact round-trip for every row and column.
   QueryResult q1 =
-      ExecOk(s, "SELECT id, doc->>'tag', length(body), octet_length(raw) "
-                "FROM docs ORDER BY id");
+      ExecOk(s,
+             "SELECT id, doc->>'tag', length(body), octet_length(raw) "
+             "FROM docs ORDER BY id");
   ASSERT_EQ(q1.rows.size(), 3u);
   EXPECT_EQ(q1.rows[0][0].GetInt4(), 1);
   EXPECT_TRUE(q1.rows[0][1].IsNull());
@@ -243,8 +247,9 @@ TEST_F(ToastStorageIntegrationTest,
   // 4. Online `ALTER TABLE SET / RESET (toast_*)` works BOTH outside and inside
   //    explicit transactions (`BEGIN ... COMMIT` and `BEGIN ... ROLLBACK`).
   ExecOk(s, "BEGIN");
-  ExecOk(s, "ALTER TABLE docs SET (toast_compression = 'none', "
-            "toast_threshold = 0)");
+  ExecOk(s,
+         "ALTER TABLE docs SET (toast_compression = 'none', "
+         "toast_threshold = 0)");
   ExecOk(s, "INSERT INTO docs VALUES (4, " +
                 MakeLargeJsonSqlLiteral("inline-forced", 6000, 404) +
                 ", 'short', NULL)");
@@ -255,14 +260,14 @@ TEST_F(ToastStorageIntegrationTest,
   ExecOk(s, "BEGIN");
   ExecOk(s, "ALTER TABLE docs RESET (toast_threshold, toast_compression)");
   ExecOk(s, "ROLLBACK");
-  QueryResult rel_after_rb = ExecOk(
-      s, "SELECT reloptions::text FROM pg_class WHERE relname = 'docs'");
+  QueryResult rel_after_rb =
+      ExecOk(s, "SELECT reloptions::text FROM pg_class WHERE relname = 'docs'");
   EXPECT_NE(rel_after_rb.rows[0][0].GetText().find("toast_threshold=0"),
             std::string::npos);
 
   ExecOk(s, "ALTER TABLE docs RESET (toast_threshold, toast_compression)");
-  QueryResult rel_reset = ExecOk(
-      s, "SELECT reloptions FROM pg_class WHERE relname = 'docs'");
+  QueryResult rel_reset =
+      ExecOk(s, "SELECT reloptions FROM pg_class WHERE relname = 'docs'");
   EXPECT_TRUE(rel_reset.rows[0][0].IsNull());
 
   // Existing rows encoded under zstd and inline remain 100% readable after
@@ -274,8 +279,9 @@ TEST_F(ToastStorageIntegrationTest,
   EXPECT_EQ(check4.rows[1][1].GetText(), "inline-forced");
 }
 
-TEST_F(ToastStorageIntegrationTest,
-       ZeroAmplificationScansLateMaterializationPointAndGeneralUpdatesAndDelete) {
+TEST_F(
+    ToastStorageIntegrationTest,
+    ZeroAmplificationScansLateMaterializationPointAndGeneralUpdatesAndDelete) {
   Session s(db_.get());
   ExecOk(s,
          "CREATE TABLE docs ("
@@ -287,8 +293,9 @@ TEST_F(ToastStorageIntegrationTest,
   for (int i = 1; i <= 10; ++i) {
     const std::string status = (i <= 2) ? "match" : "skip";
     ExecOk(s, "INSERT INTO docs VALUES (" + std::to_string(i) + ", '" + status +
-                  "', " + MakeLargeJsonSqlLiteral("doc" + std::to_string(i),
-                                                  16000, 1000u + i) +
+                  "', " +
+                  MakeLargeJsonSqlLiteral("doc" + std::to_string(i), 16000,
+                                          1000u + i) +
                   ")");
   }
 
@@ -296,28 +303,30 @@ TEST_F(ToastStorageIntegrationTest,
   ASSERT_EQ(initial_blobs.size(), 10u);
 
   // 1. Metadata-only projection (`SELECT id, status`) must NOT fetch any blobs.
-  const std::string meta_plan = ExplainText(
-      s, "EXPLAIN (ANALYZE, BUFFERS) SELECT id, status FROM docs");
+  const std::string meta_plan =
+      ExplainText(s, "EXPLAIN (ANALYZE, BUFFERS) SELECT id, status FROM docs");
   EXPECT_EQ(meta_plan.find("toast_fetches="), std::string::npos) << meta_plan;
 
   // 2. Selective two-stage late materialization fetches ONLY the 2 matching
   //    rows' external blobs (not all 10!).
-  const std::string late_plan = ExplainText(
-      s, "EXPLAIN (ANALYZE, BUFFERS) SELECT id, doc FROM docs "
-         "WHERE status = 'match'");
+  const std::string late_plan =
+      ExplainText(s,
+                  "EXPLAIN (ANALYZE, BUFFERS) SELECT id, doc FROM docs "
+                  "WHERE status = 'match'");
   EXPECT_NE(late_plan.find("toast_fetches=2"), std::string::npos) << late_plan;
 
   // 3. Full detoasting scan fetches all 10 blobs in one batched MultiGet.
-  const std::string full_plan = ExplainText(
-      s, "EXPLAIN (ANALYZE, BUFFERS) SELECT id, doc FROM docs");
+  const std::string full_plan =
+      ExplainText(s, "EXPLAIN (ANALYZE, BUFFERS) SELECT id, doc FROM docs");
   EXPECT_NE(full_plan.find("toast_fetches=10"), std::string::npos) << full_plan;
 
   // 4. Zero-amplification point-planner `UPDATE` (`WHERE id = 1`): must keep
   //    the EXACT same `cf_blob` key set (0 new blob writes, 0 deletes, 0 blob
   //    reads during UPDATE!).
-  const std::string point_upd_plan = ExplainText(
-      s, "EXPLAIN (ANALYZE, BUFFERS) UPDATE docs SET status = 'done' "
-         "WHERE id = 1");
+  const std::string point_upd_plan =
+      ExplainText(s,
+                  "EXPLAIN (ANALYZE, BUFFERS) UPDATE docs SET status = 'done' "
+                  "WHERE id = 1");
   EXPECT_EQ(point_upd_plan.find("toast_fetches="), std::string::npos)
       << point_upd_plan;
   EXPECT_EQ(ListLiveBlobKeysForTable("docs"), initial_blobs);
@@ -325,16 +334,18 @@ TEST_F(ToastStorageIntegrationTest,
   // 5. Zero-amplification general scan `UPDATE` (`WHERE status = 'skip'`):
   //    exact same `cf_blob` key set and 0 toast_fetches!
   const std::string scan_upd_plan = ExplainText(
-      s, "EXPLAIN (ANALYZE, BUFFERS) UPDATE docs SET status = 'archived' "
-         "WHERE status = 'skip'");
+      s,
+      "EXPLAIN (ANALYZE, BUFFERS) UPDATE docs SET status = 'archived' "
+      "WHERE status = 'skip'");
   EXPECT_EQ(scan_upd_plan.find("toast_fetches="), std::string::npos)
       << scan_upd_plan;
   EXPECT_EQ(ListLiveBlobKeysForTable("docs"), initial_blobs);
 
   // Verify unmodified large `doc` values are 100% intact after both updates.
-  QueryResult intact = ExecOk(
-      s, "SELECT id, status, doc->>'tag' FROM docs WHERE id IN (1, 5) "
-         "ORDER BY id");
+  QueryResult intact =
+      ExecOk(s,
+             "SELECT id, status, doc->>'tag' FROM docs WHERE id IN (1, 5) "
+             "ORDER BY id");
   ASSERT_EQ(intact.rows.size(), 2u);
   EXPECT_EQ(intact.rows[0][1].GetText(), "done");
   EXPECT_EQ(intact.rows[0][2].GetText(), "doc1");
@@ -347,21 +358,21 @@ TEST_F(ToastStorageIntegrationTest,
   //    while an uncorrelated subquery still skips detoasting.
   ExecOk(s, "CREATE TABLE match_tags (t TEXT PRIMARY KEY)");
   ExecOk(s, "INSERT INTO match_tags VALUES ('doc2')");
-  ExecOk(s, "UPDATE docs SET status = 'corr-where' "
-            "WHERE id = 2 AND EXISTS ("
-            "  SELECT 1 FROM match_tags m WHERE m.t = docs.doc->>'tag'"
-            ")");
-  QueryResult corr_where =
-      ExecOk(s, "SELECT status FROM docs WHERE id = 2");
+  ExecOk(s,
+         "UPDATE docs SET status = 'corr-where' "
+         "WHERE id = 2 AND EXISTS ("
+         "  SELECT 1 FROM match_tags m WHERE m.t = docs.doc->>'tag'"
+         ")");
+  QueryResult corr_where = ExecOk(s, "SELECT status FROM docs WHERE id = 2");
   ASSERT_EQ(corr_where.rows.size(), 1u);
   EXPECT_EQ(corr_where.rows[0][0].GetText(), "corr-where");
 
-  ExecOk(s, "UPDATE docs SET status = "
-            "  COALESCE((SELECT m.t FROM match_tags m "
-            "            WHERE m.t = docs.doc->>'tag'), 'miss') "
-            "WHERE id = 2");
-  QueryResult corr_set =
-      ExecOk(s, "SELECT status FROM docs WHERE id = 2");
+  ExecOk(s,
+         "UPDATE docs SET status = "
+         "  COALESCE((SELECT m.t FROM match_tags m "
+         "            WHERE m.t = docs.doc->>'tag'), 'miss') "
+         "WHERE id = 2");
+  QueryResult corr_set = ExecOk(s, "SELECT status FROM docs WHERE id = 2");
   ASSERT_EQ(corr_set.rows.size(), 1u);
   EXPECT_EQ(corr_set.rows[0][0].GetText(), "doc2");
 
@@ -469,8 +480,8 @@ TEST_F(ToastStorageIntegrationTest,
     auto b = s2.Execute("BEGIN ISOLATION LEVEL READ COMMITTED");
     ASSERT_TRUE(b.ok()) << b.status().message();
     s2_started.set_value();
-    auto res = s2.Execute(
-        "UPDATE parents SET label = 'rc-after-epq' WHERE id = 1");
+    auto res =
+        s2.Execute("UPDATE parents SET label = 'rc-after-epq' WHERE id = 1");
     EXPECT_TRUE(res.ok()) << (res.ok() ? "" : res.status().message());
     auto c = s2.Execute("COMMIT");
     EXPECT_TRUE(c.ok()) << (c.ok() ? "" : c.status().message());
@@ -524,8 +535,10 @@ TEST_F(ToastStorageIntegrationTest,
                   ")");
   }
 
-  const uint32_t sid_v1 =
-      db_->catalog()->GetTable("public", "docs").value()->effective_storage_id();
+  const uint32_t sid_v1 = db_->catalog()
+                              ->GetTable("public", "docs")
+                              .value()
+                              ->effective_storage_id();
   ASSERT_EQ(ListLiveBlobKeysForStorageId(sid_v1).size(), 10u);
 
   // 1. O(1) `ALTER TABLE ADD COLUMN` + `UPDATE` on historical row materializes
@@ -558,8 +571,10 @@ TEST_F(ToastStorageIntegrationTest,
 
   // 4. O(1) `TRUNCATE TABLE` swaps `storage_id` and `VACUUM` reclaims old
   //    generation's `cf_blob` range completely.
-  const uint32_t sid_before_trunc =
-      db_->catalog()->GetTable("public", "docs").value()->effective_storage_id();
+  const uint32_t sid_before_trunc = db_->catalog()
+                                        ->GetTable("public", "docs")
+                                        .value()
+                                        ->effective_storage_id();
   ExecOk(s, "TRUNCATE TABLE docs");
   ExecOk(s, "VACUUM");
   EXPECT_TRUE(ListLiveBlobKeysForStorageId(sid_before_trunc).empty());
@@ -567,8 +582,10 @@ TEST_F(ToastStorageIntegrationTest,
   // Re-insert into new generation and verify O(1) `DROP TABLE` + `VACUUM`.
   ExecOk(s, "INSERT INTO docs VALUES (1, " +
                 MakeLargeJsonSqlLiteral("post-trunc", 10000, 777) + ", 'ok')");
-  const uint32_t sid_before_drop =
-      db_->catalog()->GetTable("public", "docs").value()->effective_storage_id();
+  const uint32_t sid_before_drop = db_->catalog()
+                                       ->GetTable("public", "docs")
+                                       .value()
+                                       ->effective_storage_id();
   ASSERT_EQ(ListLiveBlobKeysForStorageId(sid_before_drop).size(), 1u);
 
   ExecOk(s, "DROP TABLE docs");
@@ -593,7 +610,8 @@ TEST_F(ToastStorageIntegrationTest,
   const std::string filler = MakePseudoRandomText(9000, 888);
   for (int i = 1; i <= 12; ++i) {
     const std::string cat = (i % 3 == 0) ? "db" : "app";
-    const std::string kw = (i == 3 || i == 9) ? "rocksql_toast_needle" : "other";
+    const std::string kw =
+        (i == 3 || i == 9) ? "rocksql_toast_needle" : "other";
     ExecOk(s, "INSERT INTO articles VALUES (" + std::to_string(i) + ", '" +
                   cat + "', '{\"cat\":\"" + cat + "\",\"kw\":\"" + kw +
                   "\",\"pad\":\"" + filler + "\"}', '" + kw + " " + filler +
@@ -606,38 +624,43 @@ TEST_F(ToastStorageIntegrationTest,
   ASSERT_TRUE(db_->text_index_manager()->SyncAllNow().ok());
 
   // 1. Inline GIN containment query over toasted JSONB documents.
-  QueryResult gin_res = ExecOk(
-      s, "SELECT id FROM articles WHERE doc @> '{\"kw\":\"rocksql_toast_needle\"}' "
-         "ORDER BY id");
+  QueryResult gin_res = ExecOk(s,
+                               "SELECT id FROM articles WHERE doc @> "
+                               "'{\"kw\":\"rocksql_toast_needle\"}' "
+                               "ORDER BY id");
   ASSERT_EQ(gin_res.rows.size(), 2u);
   EXPECT_EQ(gin_res.rows[0][0].GetInt4(), 3);
   EXPECT_EQ(gin_res.rows[1][0].GetInt4(), 9);
 
   // 2. BM25 full-text search over toasted TEXT documents.
-  QueryResult bm25_res = ExecOk(
-      s, "SELECT id FROM articles WHERE body @@@ 'rocksql_toast_needle' "
-         "ORDER BY id");
+  QueryResult bm25_res =
+      ExecOk(s,
+             "SELECT id FROM articles WHERE body @@@ 'rocksql_toast_needle' "
+             "ORDER BY id");
   ASSERT_EQ(bm25_res.rows.size(), 2u);
   EXPECT_EQ(bm25_res.rows[0][0].GetInt4(), 3);
   EXPECT_EQ(bm25_res.rows[1][0].GetInt4(), 9);
 
   // 3. Trigram substring search over toasted TEXT documents.
-  QueryResult tri_res = ExecOk(
-      s, "SELECT id FROM articles WHERE body LIKE '%rocksql_toast_needle%' "
-         "ORDER BY id");
+  QueryResult tri_res =
+      ExecOk(s,
+             "SELECT id FROM articles WHERE body LIKE '%rocksql_toast_needle%' "
+             "ORDER BY id");
   ASSERT_EQ(tri_res.rows.size(), 2u);
   EXPECT_EQ(tri_res.rows[0][0].GetInt4(), 3);
   EXPECT_EQ(tri_res.rows[1][0].GetInt4(), 9);
 
   // 4. PAX ColumnarScan vs RowStore parity on toasted columns.
   ExecOk(s, "SET enable_columnar_scan = on");
-  QueryResult pax_res = ExecOk(
-      s, "SELECT id, doc->>'kw', length(body) FROM articles "
-         "WHERE category = 'db' ORDER BY id");
+  QueryResult pax_res =
+      ExecOk(s,
+             "SELECT id, doc->>'kw', length(body) FROM articles "
+             "WHERE category = 'db' ORDER BY id");
   ExecOk(s, "SET enable_columnar_scan = off");
-  QueryResult row_res = ExecOk(
-      s, "SELECT id, doc->>'kw', length(body) FROM articles "
-         "WHERE category = 'db' ORDER BY id");
+  QueryResult row_res =
+      ExecOk(s,
+             "SELECT id, doc->>'kw', length(body) FROM articles "
+             "WHERE category = 'db' ORDER BY id");
   ASSERT_EQ(pax_res.rows.size(), 4u);
   ASSERT_EQ(pax_res.rows.size(), row_res.rows.size());
   for (size_t i = 0; i < pax_res.rows.size(); ++i) {

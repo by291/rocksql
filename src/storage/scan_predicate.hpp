@@ -203,9 +203,8 @@ struct PushedSpatialPredicate {
     if (zm.uniform_srid != 0 && zm.uniform_srid != 4326) {
       return false;
     }
-    if (zm.has_bbox &&
-        !(zm.bbox.min_x >= -180.0 && zm.bbox.max_x <= 180.0 &&
-          zm.bbox.min_y >= -90.0 && zm.bbox.max_y <= 90.0)) {
+    if (zm.has_bbox && !(zm.bbox.min_x >= -180.0 && zm.bbox.max_x <= 180.0 &&
+                         zm.bbox.min_y >= -90.0 && zm.bbox.max_y <= 90.0)) {
       return false;
     }
   }

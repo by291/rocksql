@@ -31,22 +31,22 @@ constexpr uint32_t kMaxJsonPathNodes = 16384;
 // Every AST/IR operation in PostgreSQL 16/17 SQL/JSON Path.
 enum class JsonPathOp : uint8_t {
   // Primaries & Literals
-  ROOT = 0,       // `$`
-  CURRENT,        // `@`
-  VARIABLE,       // `$ident` / `$"quoted"` (string_val = var name)
-  LAST,           // `last` (valid only inside array subscript)
-  LIT_NULL,       // `null`
-  LIT_BOOL,       // `true` / `false` (bool_val)
-  LIT_NUMBER,     // canonical decimal string (string_val)
-  LIT_STRING,     // unescaped UTF-8 string (string_val)
+  ROOT = 0,    // `$`
+  CURRENT,     // `@`
+  VARIABLE,    // `$ident` / `$"quoted"` (string_val = var name)
+  LAST,        // `last` (valid only inside array subscript)
+  LIT_NULL,    // `null`
+  LIT_BOOL,    // `true` / `false` (bool_val)
+  LIT_NUMBER,  // canonical decimal string (string_val)
+  LIT_STRING,  // unescaped UTF-8 string (string_val)
 
   // Accessor steps (left = target expr)
-  KEY,            // `.key` / `."quoted"` (string_val = key)
-  ANY_KEY,        // `.*`
-  ANY_ARRAY,      // `[*]`
-  INDEX_ARRAY,    // `[sub1, sub2, ...]` (subscripts_begin .. +subscripts_count)
-  ANY,            // `.**` or `.**{m to n}` (any_min_level, any_max_level)
-  FILTER,         // `? (predicate)` (right = predicate expr)
+  KEY,          // `.key` / `."quoted"` (string_val = key)
+  ANY_KEY,      // `.*`
+  ANY_ARRAY,    // `[*]`
+  INDEX_ARRAY,  // `[sub1, sub2, ...]` (subscripts_begin .. +subscripts_count)
+  ANY,          // `.**` or `.**{m to n}` (any_min_level, any_max_level)
+  FILTER,       // `? (predicate)` (right = predicate expr)
 
   // Item methods (left = target expr)
   METHOD_TYPE,      // `.type()`
@@ -57,42 +57,43 @@ enum class JsonPathOp : uint8_t {
   METHOD_ABS,       // `.abs()`
   METHOD_KEYVALUE,  // `.keyvalue()`
   METHOD_DATETIME,  // `.datetime()` or `.datetime("tmpl")` (aux_idx = tmpl idx or kInvalidNodeIdx)
-  METHOD_STRING,    // `.string()`
-  METHOD_BIGINT,    // `.bigint()`
-  METHOD_INTEGER,   // `.integer()`
-  METHOD_NUMBER,    // `.number()`
-  METHOD_BOOLEAN,   // `.boolean()`
-  METHOD_DECIMAL,   // `.decimal()` or `.decimal(p [, s])` (has_dec_prec/scale, dec_prec, dec_scale)
+  METHOD_STRING,   // `.string()`
+  METHOD_BIGINT,   // `.bigint()`
+  METHOD_INTEGER,  // `.integer()`
+  METHOD_NUMBER,   // `.number()`
+  METHOD_BOOLEAN,  // `.boolean()`
+  METHOD_DECIMAL,  // `.decimal()` or `.decimal(p [, s])` (has_dec_prec/scale, dec_prec, dec_scale)
 
   // Unary & Binary arithmetic
-  PLUS,           // unary `+` (left)
-  MINUS,          // unary `-` (left)
-  ADD,            // `left + right`
-  SUB,            // `left - right`
-  MUL,            // `left * right`
-  DIV,            // `left / right`
-  MOD,            // `left % right`
+  PLUS,   // unary `+` (left)
+  MINUS,  // unary `-` (left)
+  ADD,    // `left + right`
+  SUB,    // `left - right`
+  MUL,    // `left * right`
+  DIV,    // `left / right`
+  MOD,    // `left % right`
 
   // Predicates & 3VL Boolean combinators
-  AND,            // `left && right`
-  OR,             // `left || right`
-  NOT,            // `!left`
-  IS_UNKNOWN,     // `(left) is unknown`
-  EXISTS,         // `exists(left)`
-  EQ,             // `left == right`
-  NEQ,            // `left != right` / `<>`
-  LT,             // `left < right`
-  LTE,            // `left <= right`
-  GT,             // `left > right`
-  GTE,            // `left >= right`
-  STARTS_WITH,    // `left starts with right`
-  LIKE_REGEX,     // `left like_regex "pat" [flag "..."]` (aux_idx = regex pool idx)
+  AND,          // `left && right`
+  OR,           // `left || right`
+  NOT,          // `!left`
+  IS_UNKNOWN,   // `(left) is unknown`
+  EXISTS,       // `exists(left)`
+  EQ,           // `left == right`
+  NEQ,          // `left != right` / `<>`
+  LT,           // `left < right`
+  LTE,          // `left <= right`
+  GT,           // `left > right`
+  GTE,          // `left >= right`
+  STARTS_WITH,  // `left starts with right`
+  LIKE_REGEX,  // `left like_regex "pat" [flag "..."]` (aux_idx = regex pool idx)
 };
 
 // One subscript entry inside `JsonPathOp::INDEX_ARRAY` (`[from]` or `[from to to]`).
 struct JsonPathSubscript {
   uint32_t from_idx = kInvalidNodeIdx;
-  uint32_t to_idx = kInvalidNodeIdx;  // `kInvalidNodeIdx` for single index `[from]`
+  uint32_t to_idx =
+      kInvalidNodeIdx;  // `kInvalidNodeIdx` for single index `[from]`
 };
 
 // Precompiled `like_regex` entry owned by `CompiledJsonPath::Impl`.

@@ -68,21 +68,28 @@ TEST(JsonbPatchTest, ZeroDomSetMatchesDomReference) {
   constexpr std::string_view kUnchanged =
       R"({"a": 1, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true})";
   const std::vector<Case> cases = {
-      {{"a"}, true,
+      {{"a"},
+       true,
        R"({"a": 99, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true})"},
-      {{"a"}, false,
+      {{"a"},
+       false,
        R"({"a": 99, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true})"},
-      {{"new_key"}, true,
+      {{"new_key"},
+       true,
        R"({"a": 1, "b": {"x": [10, 20, 30], "y": "hi"}, "z": true, "new_key": 99})"},
       {{"new_key"}, false, kUnchanged},
-      {{"b", "x", "1"}, true,
+      {{"b", "x", "1"},
+       true,
        R"({"a": 1, "b": {"x": [10, 99, 30], "y": "hi"}, "z": true})"},
-      {{"b", "x", "-1"}, true,
+      {{"b", "x", "-1"},
+       true,
        R"({"a": 1, "b": {"x": [10, 20, 99], "y": "hi"}, "z": true})"},
-      {{"b", "x", "10"}, true,
+      {{"b", "x", "10"},
+       true,
        R"({"a": 1, "b": {"x": [10, 20, 30, 99], "y": "hi"}, "z": true})"},
       {{"b", "x", "10"}, false, kUnchanged},
-      {{"b", "x", "-10"}, true,
+      {{"b", "x", "-10"},
+       true,
        R"({"a": 1, "b": {"x": [99, 10, 20, 30], "y": "hi"}, "z": true})"},
       {{"b", "x", "-10"}, false, kUnchanged},
       {{"b", "missing", "deep"}, true, kUnchanged},
@@ -92,8 +99,8 @@ TEST(JsonbPatchTest, ZeroDomSetMatchesDomReference) {
   for (const Case& c : cases) {
     auto fast = jsonb::BinaryJsonbSet(doc, c.path, val99, c.create);
     ASSERT_TRUE(fast.ok()) << fast.status().message();
-    EXPECT_EQ(Format(fast.value()), c.expected) << "Mismatch on create="
-                                                << c.create;
+    EXPECT_EQ(Format(fast.value()), c.expected)
+        << "Mismatch on create=" << c.create;
   }
 }
 
@@ -114,8 +121,9 @@ TEST(JsonbPatchTest, SetLaxAllNullModes) {
   EXPECT_EQ(Format(r1_new.value()), R"({"a": 1, "b": 2, "c": null})");
 
   // 2. raise_exception -> SQLSTATE 22004.
-  auto r2 = jsonb::BinaryJsonbSetLax(doc, path_a, std::nullopt, true,
-                                     jsonb::JsonbNullTreatment::kRaiseException);
+  auto r2 =
+      jsonb::BinaryJsonbSetLax(doc, path_a, std::nullopt, true,
+                               jsonb::JsonbNullTreatment::kRaiseException);
   ASSERT_FALSE(r2.ok());
   EXPECT_EQ(r2.status().sql_state(), SqlState::NULL_VALUE_NOT_ALLOWED);
 
@@ -137,13 +145,13 @@ TEST(JsonbPatchTest, InsertObjectAndArraySemantics) {
   const std::string v99 = MustParseJsonb("99");
 
   // Object: inserts new key, never overwrites existing key.
-  auto r_new = jsonb::BinaryJsonbInsert(obj, std::vector<std::string>{"c"}, v99,
-                                        false);
+  auto r_new =
+      jsonb::BinaryJsonbInsert(obj, std::vector<std::string>{"c"}, v99, false);
   ASSERT_TRUE(r_new.ok());
   EXPECT_EQ(Format(r_new.value()), R"({"a": [0, 1, 2], "b": 10, "c": 99})");
 
-  auto r_existing = jsonb::BinaryJsonbInsert(obj, std::vector<std::string>{"b"},
-                                             v99, false);
+  auto r_existing =
+      jsonb::BinaryJsonbInsert(obj, std::vector<std::string>{"b"}, v99, false);
   ASSERT_TRUE(r_existing.ok());
   EXPECT_EQ(r_existing.value(), obj);
 
@@ -198,8 +206,8 @@ TEST(JsonbPatchTest, ZeroDomConcatAndDeletesMatchDom) {
   ASSERT_TRUE(del_keys.ok());
   EXPECT_EQ(Format(del_keys.value()), R"({"b": 2})");
 
-  auto del_arr_keys = jsonb::BinaryJsonbDeleteKeys(
-      a1, std::vector<std::string_view>{"x", "z"});
+  auto del_arr_keys =
+      jsonb::BinaryJsonbDeleteKeys(a1, std::vector<std::string_view>{"x", "z"});
   ASSERT_TRUE(del_arr_keys.ok());
   EXPECT_EQ(Format(del_arr_keys.value()), R"([1, "y"])");
 
@@ -209,11 +217,12 @@ TEST(JsonbPatchTest, ZeroDomConcatAndDeletesMatchDom) {
 
   auto del_idx_err = jsonb::BinaryJsonbDeleteIndex(o1, 0);
   ASSERT_FALSE(del_idx_err.ok());
-  EXPECT_EQ(del_idx_err.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(del_idx_err.status().sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
 
   const std::string nested = MustParseJsonb(R"({"a": {"b": [10, 20, 30]}})");
-  auto del_path =
-      jsonb::BinaryJsonbDeletePath(nested, std::vector<std::string>{"a", "b", "1"});
+  auto del_path = jsonb::BinaryJsonbDeletePath(
+      nested, std::vector<std::string>{"a", "b", "1"});
   ASSERT_TRUE(del_path.ok());
   EXPECT_EQ(Format(del_path.value()), R"({"a": {"b": [10, 30]}})");
 }
@@ -252,7 +261,8 @@ TEST(JsonbPatchTest, BatchedSubscriptAssignmentSemanticsAndEdgeCases) {
       {.path = {{.key = "a"}, {.key = "0", .is_int_typed = true, .int_val = 0}},
        .new_val_bin = v1},
   };
-  auto r3 = jsonb::BinaryJsonbSubscriptAssignBatch(std::nullopt, null_text_patch);
+  auto r3 =
+      jsonb::BinaryJsonbSubscriptAssignBatch(std::nullopt, null_text_patch);
   ASSERT_TRUE(r3.ok());
   EXPECT_EQ(Format(*r3.value()), R"({"a": [1]})");
 
@@ -260,7 +270,8 @@ TEST(JsonbPatchTest, BatchedSubscriptAssignmentSemanticsAndEdgeCases) {
       {.path = {{.key = "2", .is_int_typed = true, .int_val = 2}},
        .new_val_bin = v99},
   };
-  auto r4 = jsonb::BinaryJsonbSubscriptAssignBatch(std::nullopt, null_int_patch);
+  auto r4 =
+      jsonb::BinaryJsonbSubscriptAssignBatch(std::nullopt, null_int_patch);
   ASSERT_TRUE(r4.ok());
   EXPECT_EQ(Format(*r4.value()), R"([null, null, 99])");
 
@@ -268,7 +279,8 @@ TEST(JsonbPatchTest, BatchedSubscriptAssignmentSemanticsAndEdgeCases) {
   std::vector<jsonb::JsonbSubscriptPatch> null_step_patch = {
       {.path = {{.key = ""}}, .has_null_step = true, .new_val_bin = v1},
   };
-  auto r5 = jsonb::BinaryJsonbSubscriptAssignBatch(std::nullopt, null_step_patch);
+  auto r5 =
+      jsonb::BinaryJsonbSubscriptAssignBatch(std::nullopt, null_step_patch);
   ASSERT_TRUE(r5.ok());
   EXPECT_FALSE(r5.value().has_value());
 
@@ -285,16 +297,14 @@ TEST(JsonbPatchTest, BatchedSubscriptAssignmentSemanticsAndEdgeCases) {
   EXPECT_EQ(Format(*r6.value()), R"([10, 20, null, null, 99])");
 
   // 6. Blocking scalar ancestor raises `22023`.
-  auto r_scalar = jsonb::BinaryJsonbSubscriptAssignBatch(
-      MustParseJsonb("123"), null_text_patch);
+  auto r_scalar = jsonb::BinaryJsonbSubscriptAssignBatch(MustParseJsonb("123"),
+                                                         null_text_patch);
   ASSERT_FALSE(r_scalar.ok());
   EXPECT_EQ(r_scalar.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
   // 7. Excessive array expansion rejected with `54000` before allocation.
   std::vector<jsonb::JsonbSubscriptPatch> huge_expand = {
-      {.path = {{.key = "2000000",
-                 .is_int_typed = true,
-                 .int_val = 2'000'000}},
+      {.path = {{.key = "2000000", .is_int_typed = true, .int_val = 2'000'000}},
        .new_val_bin = v1},
   };
   auto r_huge =
@@ -343,10 +353,9 @@ TEST(JsonbPatchTest, ConvertJsonbSliceToValueAndPopulateStruct) {
   });
 
   const Value base = Value::MakeStruct(
-      struct_t,
-      {Value::MakeInt4(7), Value::MakeText("default_name"),
-       Value::Null(LogicalType::Array(LogicalType{TypeId::TEXT})),
-       Value::MakeBool(false)});
+      struct_t, {Value::MakeInt4(7), Value::MakeText("default_name"),
+                 Value::Null(LogicalType::Array(LogicalType{TypeId::TEXT})),
+                 Value::MakeBool(false)});
 
   const std::string patch_obj = MustParseJsonb(
       R"({"id": 42, "tags": ["vip", null, "pro"], "active": true, "extra": 9})");

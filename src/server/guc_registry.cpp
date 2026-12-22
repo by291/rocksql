@@ -125,7 +125,8 @@ Result<uint64_t> ParseWorkMemBytes(std::string_view raw) {
     ++pos;
   }
 
-  const std::string unit = text_utils::ToLowerAscii(text_utils::TrimAscii(sv.substr(pos)));
+  const std::string unit =
+      text_utils::ToLowerAscii(text_utils::TrimAscii(sv.substr(pos)));
   uint64_t multiplier = 1024ULL;
   if (unit.empty() || unit == "kb") {
     multiplier = 1024ULL;
@@ -196,7 +197,8 @@ Result<uint64_t> ParseBoundedUint64Guc(std::string_view name,
 }
 
 Result<bool> ParsePgBoolGuc(std::string_view name, std::string_view raw) {
-  const std::string lowered = text_utils::ToLowerAscii(text_utils::TrimAscii(raw));
+  const std::string lowered =
+      text_utils::ToLowerAscii(text_utils::TrimAscii(raw));
   if (lowered == "on" || lowered == "true" || lowered == "t" ||
       lowered == "yes" || lowered == "y" || lowered == "1") {
     return true;
@@ -341,7 +343,8 @@ Result<std::vector<std::string>> ParseSearchPathString(std::string_view raw) {
                            "invalid list syntax in parameter \"search_path\"");
     }
 
-    std::string_view seg = text_utils::TrimAscii(raw.substr(start, pos - start));
+    std::string_view seg =
+        text_utils::TrimAscii(raw.substr(start, pos - start));
     if (seg.empty()) {
       return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                            "invalid list syntax in parameter \"search_path\"");
@@ -711,9 +714,9 @@ GucDescriptor MakeGlobalAdminInt64Guc(
                           : ctx.config->reset_baseline().*session_field;
         if (!stmt.is_default && !stmt.is_reset) {
           assert(min_val >= 0 && max_val >= min_val);
-          auto parsed = ParseBoundedUint64Guc(
-              name, stmt.value_text, static_cast<uint64_t>(min_val),
-              static_cast<uint64_t>(max_val));
+          auto parsed = ParseBoundedUint64Guc(name, stmt.value_text,
+                                              static_cast<uint64_t>(min_val),
+                                              static_cast<uint64_t>(max_val));
           if (!parsed.ok()) {
             return parsed.status();
           }
@@ -743,8 +746,8 @@ GucDescriptor MakeGlobalAdminInt64Guc(
 
 struct GucRegistry::Impl {
   std::vector<GucDescriptor> descriptors;
-  ankerl::unordered_dense::map<std::string_view, const GucDescriptor*, TransparentStringHash,
-                               TransparentStringEqual>
+  ankerl::unordered_dense::map<std::string_view, const GucDescriptor*,
+                               TransparentStringHash, TransparentStringEqual>
       by_name;
 };
 
@@ -1090,9 +1093,8 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
                                    &OptimizerToggles::enable_cost_based_cte));
   d.push_back(MakeOptToggleBoolGuc("enable_multi_index_scan",
                                    &OptimizerToggles::enable_multi_index_scan));
-  d.push_back(
-      MakeOptToggleBoolGuc("spatial.enable_indexscan",
-                           &OptimizerToggles::enable_spatial_indexscan));
+  d.push_back(MakeOptToggleBoolGuc(
+      "spatial.enable_indexscan", &OptimizerToggles::enable_spatial_indexscan));
   d.push_back(MakeOptToggleBoolGuc("spatial.enable_join",
                                    &OptimizerToggles::enable_spatial_join));
 
@@ -1583,8 +1585,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       GucMutability::USERSET,
       [](const ast::SetGucStmt& stmt, bool persist_session,
          bool apply_effective, const GucSetContext& ctx) -> Status {
-        uint64_t val =
-            ctx.config->reset_baseline().spatial_catchup_timeout_ms;
+        uint64_t val = ctx.config->reset_baseline().spatial_catchup_timeout_ms;
         if (!stmt.is_default && !stmt.is_reset) {
           auto parsed = ParseBoundedUint64Guc("spatial.catchup_timeout_ms",
                                               stmt.value_text, 0u,
@@ -1758,8 +1759,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
          bool apply_effective, const GucSetContext& ctx) -> Status {
         bool val = ctx.config->reset_baseline().kv_sync_wal;
         if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed =
-              ParsePgBoolGuc("rocksql.kv_sync_wal", stmt.value_text);
+          auto parsed = ParsePgBoolGuc("rocksql.kv_sync_wal", stmt.value_text);
           if (!parsed.ok()) {
             return parsed.status();
           }
@@ -1783,7 +1783,9 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       "server_version",
       GucMutability::INTERNAL_RO,
       nullptr,
-      [](const GucShowContext&) -> std::string { return "16.0 (RockSQL 0.2.0)"; },
+      [](const GucShowContext&) -> std::string {
+        return "16.0 (RockSQL 0.2.0)";
+      },
   });
 
   d.push_back(GucDescriptor{

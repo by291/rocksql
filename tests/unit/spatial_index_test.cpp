@@ -49,9 +49,9 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/index_am.hpp"
+#include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
 #include "common/base/index_enums.hpp"
-#include "common/base/binary_codec.hpp"
 #include "common/types/geometry_codec.hpp"
 #include "common/types/geometry_types.hpp"
 #include "common/types/str_tree.hpp"
@@ -75,7 +75,8 @@ namespace {
 class ScopedTempDir {
  public:
   explicit ScopedTempDir(std::string_view prefix) {
-    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto nonce =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     path_ = std::filesystem::temp_directory_path() /
             (std::string(prefix) + "_" + std::to_string(nonce));
     std::error_code ec;
@@ -119,7 +120,8 @@ std::shared_ptr<TableCatalogEntry> MakeSpatialTable(uint32_t table_id = 101) {
   tbl->columns = {
       ColumnDef(/*id=*/1, "id", LogicalType{TypeId::INT4},
                 /*is_nullable=*/false),
-      ColumnDef(/*id=*/2, "geom", LogicalType::Geometry(GeometrySubtype::ANY, 0),
+      ColumnDef(/*id=*/2, "geom",
+                LogicalType::Geometry(GeometrySubtype::ANY, 0),
                 /*is_nullable=*/true),
   };
   return tbl;
@@ -154,8 +156,9 @@ Value MakeEmptyPointGeom(int32_t srid = 4326) {
 Value MakeLargePolygonGeom(size_t vertices, int32_t srid = 4326) {
   std::string wkt = "POLYGON((";
   for (size_t i = 0; i < vertices; ++i) {
-    const double angle = (2.0 * 3.14159265358979323846 * static_cast<double>(i)) /
-                         static_cast<double>(vertices);
+    const double angle =
+        (2.0 * 3.14159265358979323846 * static_cast<double>(i)) /
+        static_cast<double>(vertices);
     const double r = 10.0 + 0.37 * std::sin(angle * 7.0);
     const double x = 100.0 + r * std::cos(angle);
     const double y = 50.0 + r * std::sin(angle);
@@ -166,7 +169,10 @@ Value MakeLargePolygonGeom(size_t vertices, int32_t srid = 4326) {
   }
   const double x0 = 100.0 + 10.0;
   const double y0 = 50.0;
-  wkt.append(", ").append(std::to_string(x0)).append(" ").append(std::to_string(y0));
+  wkt.append(", ")
+      .append(std::to_string(x0))
+      .append(" ")
+      .append(std::to_string(y0));
   wkt.append("))");
   auto rsg1 = geometry_codec::ParseText(wkt, srid);
   EXPECT_TRUE(rsg1.ok()) << rsg1.status().message();
@@ -217,8 +223,9 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     EXPECT_EQ(loaded_res.value()->node_capacity(), 16u);
     EXPECT_TRUE(seg->GetPk(0).empty());
     EXPECT_TRUE(seg->GetPk(std::numeric_limits<uint64_t>::max()).empty());
-    EXPECT_TRUE(
-        loaded_res.value()->GetPk(std::numeric_limits<uint64_t>::max()).empty());
+    EXPECT_TRUE(loaded_res.value()
+                    ->GetPk(std::numeric_limits<uint64_t>::max())
+                    .empty());
   }
 
   // 2. Single-item segment with non-zero SRID and empty_count > 0.
@@ -276,9 +283,9 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
 
     const uint64_t file_size = std::filesystem::file_size(p);
     const uint64_t expected_size =
-        spatial_format::kRtreeHeaderBytes +
-        orig->tree().node_count() * 40u + 5000u * 40u + 5001u * 4u +
-        expected_pk_bytes + spatial_format::kRtreeTrailerBytes;
+        spatial_format::kRtreeHeaderBytes + orig->tree().node_count() * 40u +
+        5000u * 40u + 5001u * 4u + expected_pk_bytes +
+        spatial_format::kRtreeTrailerBytes;
     EXPECT_EQ(file_size, expected_size);
 
     auto loaded_res = SpatialSegment::LoadFromFile(p);
@@ -294,12 +301,10 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     const BBox2D qbox{-50.0, -50.0, 50.0, 50.0};
     std::unordered_set<std::string> orig_pks;
     std::unordered_set<std::string> loaded_pks;
-    orig->tree().QueryBBox(qbox, [&](uint64_t id) {
-      orig_pks.emplace(orig->GetPk(id));
-    });
-    loaded->tree().QueryBBox(qbox, [&](uint64_t id) {
-      loaded_pks.emplace(loaded->GetPk(id));
-    });
+    orig->tree().QueryBBox(
+        qbox, [&](uint64_t id) { orig_pks.emplace(orig->GetPk(id)); });
+    loaded->tree().QueryBBox(
+        qbox, [&](uint64_t id) { loaded_pks.emplace(loaded->GetPk(id)); });
     EXPECT_EQ(loaded_pks, orig_pks);
     EXPECT_FALSE(orig_pks.empty());
 
@@ -323,9 +328,8 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     {
       const auto bad = dir.path() / "bad_trailer_hash.rtree";
       std::filesystem::copy_file(p, bad);
-      FlipFileBit(bad,
-                  static_cast<size_t>(file_size -
-                                      spatial_format::kRtreeTrailerBytes));
+      FlipFileBit(bad, static_cast<size_t>(file_size -
+                                           spatial_format::kRtreeTrailerBytes));
       EXPECT_FALSE(SpatialSegment::LoadFromFile(bad).ok());
     }
 
@@ -341,7 +345,8 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     {
       const auto trunc = dir.path() / "trunc.rtree";
       std::filesystem::copy_file(p, trunc);
-      std::filesystem::resize_file(trunc, static_cast<uintmax_t>(file_size - 17));
+      std::filesystem::resize_file(trunc,
+                                   static_cast<uintmax_t>(file_size - 17));
       EXPECT_FALSE(SpatialSegment::LoadFromFile(trunc).ok());
     }
 
@@ -552,8 +557,7 @@ TEST(SpatialIndexTest, MvccCompactionPreservesActiveSnapshotAndNewerDeltas) {
   };
   auto seg_res = SpatialSegment::BuildFromEntries(16, init_entries, 0, 4326);
   ASSERT_TRUE(seg_res.ok());
-  ASSERT_TRUE(
-      seg_res.value()->SaveToFile(dir.path() / "tree_1.rtree").ok());
+  ASSERT_TRUE(seg_res.value()->SaveToFile(dir.path() / "tree_1.rtree").ok());
 
   SpatialIndex sidx(tbl, idx_entry, dir.path(), &pool, seg_res.value(),
                     /*initial_applied_ts=*/10, /*initial_gen=*/1,
@@ -592,10 +596,9 @@ TEST(SpatialIndexTest, MvccCompactionPreservesActiveSnapshotAndNewerDeltas) {
   // Background compaction at compact_ts=20 (simulating active REPEATABLE READ
   // snapshot at read_ts=20), with advance_min_visible_snapshot = false.
   ASSERT_FALSE(sidx.NeedsExactRocksRebuildForCompaction(20));
-  ASSERT_TRUE(
-      sidx.CompactAndCheckpoint(/*compact_ts=*/20,
-                                /*advance_min_visible_snapshot=*/false)
-          .ok());
+  ASSERT_TRUE(sidx.CompactAndCheckpoint(/*compact_ts=*/20,
+                                        /*advance_min_visible_snapshot=*/false)
+                  .ok());
   EXPECT_EQ(sidx.applied_ts(), 20u);
   EXPECT_EQ(sidx.active_gen(), 2u);
   EXPECT_EQ(sidx.min_visible_snapshot_ts(), 0u);
@@ -614,8 +617,8 @@ TEST(SpatialIndexTest, MvccCompactionPreservesActiveSnapshotAndNewerDeltas) {
     EXPECT_FALSE(snap20.has_empty_rows);
 
     std::vector<uint64_t> ids;
-    snap20.segment->tree().QueryBBox(
-        BBox2D{1.5, 1.5, 2.5, 2.5}, [&](uint64_t id) { ids.push_back(id); });
+    snap20.segment->tree().QueryBBox(BBox2D{1.5, 1.5, 2.5, 2.5},
+                                     [&](uint64_t id) { ids.push_back(id); });
     ASSERT_EQ(ids.size(), 1u);
     EXPECT_EQ(snap20.segment->GetPk(ids[0]), "pk_1");
   }
@@ -636,10 +639,9 @@ TEST(SpatialIndexTest, MvccCompactionPreservesActiveSnapshotAndNewerDeltas) {
 
   // Forced flush up to 30 with advance_min_visible_snapshot = true bumps
   // min_visible_snapshot_ts_ so older snapshots return false.
-  ASSERT_TRUE(
-      sidx.CompactAndCheckpoint(/*compact_ts=*/30,
-                                /*advance_min_visible_snapshot=*/true)
-          .ok());
+  ASSERT_TRUE(sidx.CompactAndCheckpoint(/*compact_ts=*/30,
+                                        /*advance_min_visible_snapshot=*/true)
+                  .ok());
   EXPECT_EQ(sidx.applied_ts(), 30u);
   EXPECT_EQ(sidx.min_visible_snapshot_ts(), 30u);
   EXPECT_EQ(sidx.active_gen(), 3u);
@@ -707,8 +709,7 @@ TEST(SpatialIndexTest, ExactRocksRebuildTriggerRestoresEmptyAndSrid) {
                                        /*uniform_srid=*/4326);
   ASSERT_TRUE(exact_seg.ok());
 
-  ASSERT_TRUE(
-      sidx.CompactAndCheckpoint(20, true, exact_seg.value()).ok());
+  ASSERT_TRUE(sidx.CompactAndCheckpoint(20, true, exact_seg.value()).ok());
 
   SpatialSearchSnapshot snap;
   ASSERT_TRUE(sidx.SnapshotForSearch(20, &snap));
@@ -743,7 +744,8 @@ TEST(SpatialIndexTest, ApplySingleEventInlineAndToastedPolygons) {
                     ChangeStream::Subscription{});
 
   // 1. Large >16 KB polygon externalized via TOAST into `cf_blob`.
-  const Value large_poly = MakeLargePolygonGeom(/*vertices=*/1100, /*srid=*/4326);
+  const Value large_poly =
+      MakeLargePolygonGeom(/*vertices=*/1100, /*srid=*/4326);
   ASSERT_GT(large_poly.GetGeometryBytes().size(), 16u * 1024u);
 
   const uint32_t col_ids[] = {1, 2};
@@ -760,7 +762,8 @@ TEST(SpatialIndexTest, ApplySingleEventInlineAndToastedPolygons) {
   ASSERT_EQ(enc_res.value().new_blobs.size(), 1u);
 
   const Value pk1[] = {Value::MakeInt4(1)};
-  const std::string row_key1 = KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk1);
+  const std::string row_key1 =
+      KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk1);
   uint64_t commit_ts1 = 0;
   {
     auto txn = txn_mgr.Begin();
@@ -794,8 +797,7 @@ TEST(SpatialIndexTest, ApplySingleEventInlineAndToastedPolygons) {
     empty_ev.commit_ts = commit_ts1 + 1u;
     empty_ev.op = ChangeOp::PUT;
     empty_ev.logical_pk = "pk_empty";
-    const std::vector<Value> r = {Value::MakeInt4(2),
-                                  MakeEmptyPointGeom(4326)};
+    const std::vector<Value> r = {Value::MakeInt4(2), MakeEmptyPointGeom(4326)};
     empty_ev.row_payload = RowCodec::EncodeLiveRow(1, r);
     ASSERT_TRUE(sidx.ApplySingleEvent(empty_ev, engine.get()).ok());
   }
@@ -906,7 +908,8 @@ TEST(SpatialIndexTest, ResidencyMemoryPoolWaitAndTelemetry) {
     ev.commit_ts = 20;
     ev.op = ChangeOp::PUT;
     ev.logical_pk = "pk_2";
-    const std::vector<Value> r = {Value::MakeInt4(2), MakePointGeom(5, 6, 4326)};
+    const std::vector<Value> r = {Value::MakeInt4(2),
+                                  MakePointGeom(5, 6, 4326)};
     ev.row_payload = RowCodec::EncodeLiveRow(1, r);
     ASSERT_TRUE(sidx->ApplySingleEvent(ev).ok());
     sidx->AdvanceVisibleTs(20);
@@ -957,8 +960,8 @@ TEST(SpatialIndexTest, ResidencyMemoryPoolWaitAndTelemetry) {
 
   ASSERT_TRUE(pool.ReserveSpatialIndex(seg_bytes));
   ASSERT_TRUE(sidx->FinishReload(reload_epoch, seg, SpatialDeltaStore{}, 20, 20,
-                                 2, seg_bytes, 0,
-                                 ChangeStream::Subscription{}, 0));
+                                 2, seg_bytes, 0, ChangeStream::Subscription{},
+                                 0));
   EXPECT_EQ(sidx->state(), SidecarResidencyState::READY);
   EXPECT_EQ(sidx->reload_count(), 1u);
   EXPECT_EQ(pool.SpatialIndexBytes(), seg_bytes);
@@ -1025,7 +1028,8 @@ TEST(SpatialIndexTest, ResyncContractUnderCallerSyncMutex) {
     ev.commit_ts = 15;
     ev.op = ChangeOp::PUT;
     ev.logical_pk = "pk_2";
-    const std::vector<Value> r = {Value::MakeInt4(2), MakePointGeom(5, 6, 4326)};
+    const std::vector<Value> r = {Value::MakeInt4(2),
+                                  MakePointGeom(5, 6, 4326)};
     ev.row_payload = RowCodec::EncodeLiveRow(1, r);
     ASSERT_TRUE(sidx->ApplySingleEvent(ev).ok());
     sidx->AdvanceVisibleTs(15);
@@ -1190,7 +1194,8 @@ TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
         {1, "geom", LogicalType::Geometry(), true},
     };
     req.pk_column_names = {"id"};
-    auto txn = txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    auto txn =
+        txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
     EXPECT_NE(txn, nullptr);
     auto res = cat->CreateTableInTxn(req, txn.get());
     EXPECT_TRUE(res.ok()) << res.status().message();
@@ -1234,7 +1239,8 @@ TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
     ireq.access_method = IndexAccessMethod::GIST;
     ireq.sidecar_artifact_id = cat->AllocateSidecarArtifactId().value();
     ireq.am_spec = std::make_shared<SpatialIndexSpec>();
-    auto txn = txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    auto txn =
+        txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
     EXPECT_NE(txn, nullptr);
     auto res = cat->CreateIndexInTxn(ireq, txn.get());
     EXPECT_TRUE(res.ok()) << res.status().message();
@@ -1253,10 +1259,8 @@ TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
   const IndexCatalogEntry entry_sib = sib_tbl->indexes[0];
 
   const uint64_t snap_ts = txn_mgr.CurrentTimestamp();
-  ASSERT_TRUE(
-      mgr.PrebuildIndexSnapshotToDir(big_tbl, entry_big, snap_ts).ok());
-  ASSERT_TRUE(
-      mgr.PrebuildIndexSnapshotToDir(sib_tbl, entry_sib, snap_ts).ok());
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(big_tbl, entry_big, snap_ts).ok());
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(sib_tbl, entry_sib, snap_ts).ok());
 
   ChangeStream::Subscription sub_big =
       txn_mgr.change_stream()->Subscribe({big_tbl->table_id});
@@ -1318,9 +1322,9 @@ TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
   ChangeStream::Subscription pre_sub =
       txn_mgr.change_stream()->Subscribe({big_tbl->table_id});
   const uint64_t backfill_read_ts = txn_mgr.CurrentTimestamp();
-  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(big_tbl, entry_tail,
-                                             backfill_read_ts)
-                  .ok());
+  ASSERT_TRUE(
+      mgr.PrebuildIndexSnapshotToDir(big_tbl, entry_tail, backfill_read_ts)
+          .ok());
 
   upsert_point(*big_tbl, 1, 10.0, 10.0, WriteIntent::UPDATE_OR_DELETE);
   const uint64_t mid_commit_ts = txn_mgr.CurrentTimestamp();
@@ -1475,8 +1479,8 @@ TEST(SpatialIndexTest,
     SpatialSearchSnapshot stale_snap;
     EXPECT_FALSE(sidx->SnapshotForSearch(ts_mid, &stale_snap));
     SpatialSearchSnapshot cur_snap;
-    ASSERT_TRUE(sidx->SnapshotForSearch(man_rebuild.value().applied_ts,
-                                        &cur_snap));
+    ASSERT_TRUE(
+        sidx->SnapshotForSearch(man_rebuild.value().applied_ts, &cur_snap));
     EXPECT_EQ(cur_snap.segment->item_count(), 52u);
   }
 

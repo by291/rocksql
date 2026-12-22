@@ -182,9 +182,8 @@ class LogicalPlanCloner {
               .format = p.format,
           });
         }
-        auto clone_plan =
-            [&](auto& self, const BoundJsonTablePlanNode* plan)
-                -> std::unique_ptr<BoundJsonTablePlanNode> {
+        auto clone_plan = [&](auto& self, const BoundJsonTablePlanNode* plan)
+            -> std::unique_ptr<BoundJsonTablePlanNode> {
           if (plan == nullptr) {
             return nullptr;
           }
@@ -447,7 +446,8 @@ class LogicalPlanCloner {
         for (size_t i = 0; i < gf.fill_specs.size(); ++i) {
           const LogicalGapfillFillSpec& src = gf.fill_specs[i];
           fills.push_back(LogicalGapfillFillSpec{
-              .output_binding = ColumnBinding{new_tbl, static_cast<uint32_t>(i)},
+              .output_binding =
+                  ColumnBinding{new_tbl, static_cast<uint32_t>(i)},
               .func_kind = src.func_kind,
               .treat_null_as_missing = src.treat_null_as_missing,
               .input_expr = CloneAndRemapExpr(src.input_expr.get()),

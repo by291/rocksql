@@ -106,9 +106,10 @@ class OrderedAggTracker {
 
   // Appends one row's `(group_id, order_keys..., seq_no, args...)`, spilling
   // a sorted run into `spill_file_` whenever `work_mem` is exceeded.
-  [[nodiscard]] Status AppendRow(
-      int64_t group_id, std::span<const Vector* const> order_vecs,
-      std::span<const Vector* const> arg_vecs, size_t row_idx);
+  [[nodiscard]] Status AppendRow(int64_t group_id,
+                                 std::span<const Vector* const> order_vecs,
+                                 std::span<const Vector* const> arg_vecs,
+                                 size_t row_idx);
 
   // Sorts (or externally K-way merges) all buffered/spilled rows in ascending
   // `(group_id, order_by..., seq_no)` order, applying optional `DISTINCT`

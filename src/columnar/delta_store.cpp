@@ -12,9 +12,9 @@
 #include "catalog/table_row_codec.hpp"
 #include "columnar/pax_clustering_sorter.hpp"
 #include "columnar/pax_segment_writer.hpp"
+#include "columnar/segment_delete_map.hpp"
 #include "storage/storage_access.hpp"
 #include "storage/toast_codec.hpp"
-#include "columnar/segment_delete_map.hpp"
 
 namespace rocksql {
 namespace {
@@ -162,7 +162,8 @@ Result<std::optional<PaxSegmentMeta>> DeltaStore::FlushToPaxSegment(
     PaxClusteringSortOptions sort_opts;
     sort_opts.order_by_col_ids = writer_opts.order_by_col_ids;
     sort_opts.order_by_desc = writer_opts.order_by_desc;
-    sort_opts.spill_dir = std::filesystem::path(pax_path).parent_path().string();
+    sort_opts.spill_dir =
+        std::filesystem::path(pax_path).parent_path().string();
     sort_opts.memory_pool = memory_pool;
     sorter = std::make_unique<PaxClusteringSorter>(table, std::move(sort_opts));
     if (Status st = sorter->Init(); !st.ok()) {

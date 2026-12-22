@@ -102,12 +102,13 @@ TEST(CaggUnitTest, KeyCodecDirtyAndTtlUpperRoundTripAndOrdering) {
   EXPECT_EQ(out_id, 7u);
   EXPECT_EQ(out_ts, 250u);
 
-  const std::string val_range = KeyCodec::EncodeCaggDirtyValue(-500, 900, false);
+  const std::string val_range =
+      KeyCodec::EncodeCaggDirtyValue(-500, 900, false);
   int64_t min_ts = 0;
   int64_t max_ts = 0;
   bool full_resync = true;
-  ASSERT_TRUE(
-      KeyCodec::DecodeCaggDirtyValue(val_range, &min_ts, &max_ts, &full_resync));
+  ASSERT_TRUE(KeyCodec::DecodeCaggDirtyValue(val_range, &min_ts, &max_ts,
+                                             &full_resync));
   EXPECT_EQ(min_ts, -500);
   EXPECT_EQ(max_ts, 900);
   EXPECT_FALSE(full_resync);
@@ -192,13 +193,15 @@ TEST(CaggUnitTest, ReloptionAndDefiningQueryValidationGuards) {
   // 1. Omitted or `continuous = off` rejected with `0A000`.
   auto r_no_cont = env.session->Execute(
       "CREATE MATERIALIZED VIEW mv_bad1 AS "
-      "SELECT time_bucket('1 hour', ts) AS b, dev, COUNT(*) FROM m GROUP BY 1, 2");
+      "SELECT time_bucket('1 hour', ts) AS b, dev, COUNT(*) FROM m GROUP BY 1, "
+      "2");
   ASSERT_FALSE(r_no_cont.ok());
   EXPECT_EQ(r_no_cont.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 
   auto r_off_cont = env.session->Execute(
       "CREATE MATERIALIZED VIEW mv_bad2 WITH (continuous = off) AS "
-      "SELECT time_bucket('1 hour', ts) AS b, dev, COUNT(*) FROM m GROUP BY 1, 2");
+      "SELECT time_bucket('1 hour', ts) AS b, dev, COUNT(*) FROM m GROUP BY 1, "
+      "2");
   ASSERT_FALSE(r_off_cont.ok());
   EXPECT_EQ(r_off_cont.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
 
@@ -213,7 +216,8 @@ TEST(CaggUnitTest, ReloptionAndDefiningQueryValidationGuards) {
   // 3. `ORDER BY` / `LIMIT` / `DISTINCT` / missing `time_bucket` rejected.
   auto r_order = env.session->Execute(
       "CREATE MATERIALIZED VIEW mv_bad4 WITH (continuous = on) AS "
-      "SELECT time_bucket('1 hour', ts) AS b, COUNT(*) FROM m GROUP BY 1 ORDER BY 1");
+      "SELECT time_bucket('1 hour', ts) AS b, COUNT(*) FROM m GROUP BY 1 ORDER "
+      "BY 1");
   ASSERT_FALSE(r_order.ok());
 
   auto r_nobucket = env.session->Execute(
@@ -236,8 +240,8 @@ TEST(CaggUnitTest, ReloptionAndDefiningQueryValidationGuards) {
   ASSERT_FALSE(r_trunc.ok());
   EXPECT_EQ(r_trunc.status().sql_state(), SqlState::WRONG_OBJECT_TYPE);
 
-  auto r_internal = env.session->Execute(
-      "SELECT * FROM pg_rocksql_internal.__cagg_1");
+  auto r_internal =
+      env.session->Execute("SELECT * FROM pg_rocksql_internal.__cagg_1");
   ASSERT_FALSE(r_internal.ok());
   EXPECT_EQ(r_internal.status().sql_state(), SqlState::INSUFFICIENT_PRIVILEGE);
 }
@@ -268,9 +272,9 @@ TEST(CaggUnitTest, OptimizerFoldsDeadFusionBranchesInExplain) {
            "  '2025-01-01 02:00:00'::timestamp)");
 
   // 1. Pure historical predicate (`b < W`): live source scan & Union vanish!
-  const std::string exp_hist = ExplainText(
-      env.session.get(),
-      "EXPLAIN SELECT * FROM mv_h WHERE b < '2025-01-01 02:00:00'");
+  const std::string exp_hist =
+      ExplainText(env.session.get(),
+                  "EXPLAIN SELECT * FROM mv_h WHERE b < '2025-01-01 02:00:00'");
   EXPECT_EQ(exp_hist.find("Union"), std::string::npos) << exp_hist;
   EXPECT_EQ(exp_hist.find("metrics"), std::string::npos) << exp_hist;
 
@@ -282,20 +286,22 @@ TEST(CaggUnitTest, OptimizerFoldsDeadFusionBranchesInExplain) {
   EXPECT_EQ(exp_tail.find("__cagg_"), std::string::npos) << exp_tail;
 
   // 3. Ungrouped scalar COUNT(*) over empty slice must STILL return 1 row (0).
-  QueryResult cnt_res = MustExec(
-      env.session.get(),
-      "SELECT COUNT(*) FROM mv_h WHERE b < '2024-01-01 00:00:00'");
+  QueryResult cnt_res =
+      MustExec(env.session.get(),
+               "SELECT COUNT(*) FROM mv_h WHERE b < '2024-01-01 00:00:00'");
   ASSERT_EQ(cnt_res.rows.size(), 1u);
   EXPECT_EQ(cnt_res.rows[0][0].GetInt8(), 0);
 }
 
 TEST(CaggUnitTest, PlanCacheTargetedWatermarkAndCaggEpochInvalidation) {
   CaggUnitEnv env("plan_cache");
-  MustExec(env.session.get(),
-           "CREATE TABLE metrics (ts TIMESTAMP NOT NULL, dev INT NOT NULL, v INT)");
+  MustExec(
+      env.session.get(),
+      "CREATE TABLE metrics (ts TIMESTAMP NOT NULL, dev INT NOT NULL, v INT)");
   MustExec(env.session.get(),
            "CREATE TABLE unrelated (id INT PRIMARY KEY, v INT)");
-  MustExec(env.session.get(), "INSERT INTO unrelated VALUES (1, 100), (2, 200)");
+  MustExec(env.session.get(),
+           "INSERT INTO unrelated VALUES (1, 100), (2, 200)");
   MustExec(env.session.get(),
            "INSERT INTO metrics VALUES "
            "  ('2025-01-01 00:10:00', 1, 10),"
@@ -307,10 +313,10 @@ TEST(CaggUnitTest, PlanCacheTargetedWatermarkAndCaggEpochInvalidation) {
            "FROM metrics GROUP BY 1, 2 WITH NO DATA");
 
   // Prepare an unrelated query and warm it past the generic-plan threshold.
-  ASSERT_TRUE(env.session
-                  ->Parse("st_unrel", "SELECT v FROM unrelated WHERE id = $1",
-                          {23u})
-                  .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Parse("st_unrel", "SELECT v FROM unrelated WHERE id = $1", {23u})
+          .ok());
   for (int i = 0; i < 6; ++i) {
     ASSERT_TRUE(
         env.session->BindValues("p_u", "st_unrel", {Value::MakeInt4(1)}).ok());

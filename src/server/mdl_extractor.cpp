@@ -219,7 +219,8 @@ class MdlCollector {
       }
 
       case ast::StmtKind::CREATE_MATERIALIZED_VIEW: {
-        const auto& s = static_cast<const ast::CreateMaterializedViewStmt&>(stmt);
+        const auto& s =
+            static_cast<const ast::CreateMaterializedViewStmt&>(stmt);
         const std::string target_schema = ResolveCreationSchema(s.schema_name);
         AddSchemaTarget(target_schema, RowLockMode::SHARE);
         AddSchemaTarget(Catalog::kInternalSchemaName, RowLockMode::SHARE);
@@ -246,7 +247,8 @@ class MdlCollector {
       }
 
       case ast::StmtKind::ALTER_MATERIALIZED_VIEW: {
-        const auto& s = static_cast<const ast::AlterMaterializedViewStmt&>(stmt);
+        const auto& s =
+            static_cast<const ast::AlterMaterializedViewStmt&>(stmt);
         const std::string target_schema =
             ResolveLookupSchema(s.schema_name, s.mv_name);
         AddSchemaTarget(target_schema, RowLockMode::SHARE);
@@ -349,9 +351,9 @@ class MdlCollector {
         // FK targets in `SHARE_ROW_EXCLUSIVE`, and parent + cloned child index
         // names in `ACCESS_EXCLUSIVE`.
         if (s.partition_of_parent.has_value()) {
-          const std::string parent_schema = ResolveLookupSchema(
-              s.partition_of_parent->schema_name,
-              s.partition_of_parent->table_name);
+          const std::string parent_schema =
+              ResolveLookupSchema(s.partition_of_parent->schema_name,
+                                  s.partition_of_parent->table_name);
           AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                     parent_schema, s.partition_of_parent->table_name,
                     RowLockMode::SHARE_UPDATE_EXCLUSIVE,
@@ -362,8 +364,8 @@ class MdlCollector {
                     parent_schema, s.partition_of_parent->table_name);
                 p_res.ok() && p_res.value() != nullptr) {
               const TableCatalogEntry& parent = *p_res.value();
-              const bool creating_default =
-                  s.partition_bound.has_value() && s.partition_bound->is_default;
+              const bool creating_default = s.partition_bound.has_value() &&
+                                            s.partition_bound->is_default;
               if (!creating_default) {
                 if (auto dir = catalog_.GetPartitionDirectory(parent.table_id);
                     dir != nullptr && dir->default_partition_id() != 0) {
@@ -375,12 +377,11 @@ class MdlCollector {
                     // `SELECT`s) so no uncommitted writer can slip a row
                     // matching the new sibling's bound past the `DEFAULT`
                     // conflict scan.
-                    AddTarget(LockResourceKind::RELATION,
-                              MdlObjectDomain::TABLE,
-                              def_res.value()->schema_name,
-                              def_res.value()->table_name,
-                              RowLockMode::SHARE_LOCK,
-                              /*check_virtual_unqualified=*/false);
+                    AddTarget(
+                        LockResourceKind::RELATION, MdlObjectDomain::TABLE,
+                        def_res.value()->schema_name,
+                        def_res.value()->table_name, RowLockMode::SHARE_LOCK,
+                        /*check_virtual_unqualified=*/false);
                   }
                 }
               }
@@ -402,8 +403,7 @@ class MdlCollector {
                           RowLockMode::ACCESS_EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
                 AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                          target_schema,
-                          s.table_name + "_" + pidx.index_name,
+                          target_schema, s.table_name + "_" + pidx.index_name,
                           RowLockMode::ACCESS_EXCLUSIVE,
                           /*check_virtual_unqualified=*/false);
               }
@@ -532,9 +532,9 @@ class MdlCollector {
                         /*check_virtual_unqualified=*/false);
               break;
             case ast::AlterTableActionKind::ATTACH_PARTITION: {
-              const std::string child_schema = ResolveLookupSchema(
-                  act.partition_target.schema_name,
-                  act.partition_target.table_name);
+              const std::string child_schema =
+                  ResolveLookupSchema(act.partition_target.schema_name,
+                                      act.partition_target.table_name);
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         child_schema, act.partition_target.table_name,
                         RowLockMode::ACCESS_EXCLUSIVE,
@@ -567,7 +567,8 @@ class MdlCollector {
                     }
                   }
 
-                  for (const ForeignKeyConstraintDef& fk : parent.foreign_keys) {
+                  for (const ForeignKeyConstraintDef& fk :
+                       parent.foreign_keys) {
                     if (auto ref_res = catalog_.GetTableById(fk.ref_table_id);
                         ref_res.ok() && ref_res.value() != nullptr) {
                       AddTarget(LockResourceKind::RELATION,
@@ -584,12 +585,12 @@ class MdlCollector {
                               pidx.schema_name, pidx.index_name,
                               RowLockMode::ACCESS_EXCLUSIVE,
                               /*check_virtual_unqualified=*/false);
-                    AddTarget(LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
-                              child_schema,
-                              act.partition_target.table_name + "_" +
-                                  pidx.index_name,
-                              RowLockMode::ACCESS_EXCLUSIVE,
-                              /*check_virtual_unqualified=*/false);
+                    AddTarget(
+                        LockResourceKind::OBJECT, MdlObjectDomain::INDEX,
+                        child_schema,
+                        act.partition_target.table_name + "_" + pidx.index_name,
+                        RowLockMode::ACCESS_EXCLUSIVE,
+                        /*check_virtual_unqualified=*/false);
                   }
                 }
 
@@ -609,9 +610,9 @@ class MdlCollector {
               break;
             }
             case ast::AlterTableActionKind::DETACH_PARTITION: {
-              const std::string child_schema = ResolveLookupSchema(
-                  act.partition_target.schema_name,
-                  act.partition_target.table_name);
+              const std::string child_schema =
+                  ResolveLookupSchema(act.partition_target.schema_name,
+                                      act.partition_target.table_name);
               AddTarget(LockResourceKind::RELATION, MdlObjectDomain::TABLE,
                         child_schema, act.partition_target.table_name,
                         RowLockMode::ACCESS_EXCLUSIVE,
@@ -1296,9 +1297,9 @@ class MdlCollector {
         for (const ast::JsonPassingArg& p : jt.passing) {
           WalkExpr(p.expr.get(), active_ctes);
         }
-        auto walk_cols = [&](auto& self,
-                             const std::vector<ast::JsonTableColumnDef>& cols)
-            -> void {
+        auto walk_cols =
+            [&](auto& self,
+                const std::vector<ast::JsonTableColumnDef>& cols) -> void {
           for (const ast::JsonTableColumnDef& col : cols) {
             WalkExpr(col.on_empty.default_expr.get(), active_ctes);
             WalkExpr(col.on_error.default_expr.get(), active_ctes);

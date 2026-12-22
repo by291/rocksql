@@ -89,8 +89,7 @@ struct GraphDeltaSnapshot {
       in_adj;
   // Lookup for RYOW suppression: maps `logical_pk` -> all delta edge indices.
   ankerl::unordered_dense::map<std::string, std::vector<uint32_t>,
-                               TransparentStringHash,
-                               std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       pk_to_edge_indices;
   uint64_t version = 0;
   uint64_t estimated_bytes = 0;
@@ -169,8 +168,8 @@ class GraphDeltaStore {
 
   // Exposed for `CompactGraphSegment` to fold committed delta chains.
   [[nodiscard]] const ankerl::unordered_dense::map<
-      std::string, std::vector<GraphDeltaVersion>,
-      TransparentStringHash, std::equal_to<>>&
+      std::string, std::vector<GraphDeltaVersion>, TransparentStringHash,
+      std::equal_to<>>&
   chains() const noexcept {
     return chains_;
   }
@@ -185,16 +184,14 @@ class GraphDeltaStore {
 
   // Per-`logical_pk` ascending `create_ts` committed delta versions.
   ankerl::unordered_dense::map<std::string, std::vector<GraphDeltaVersion>,
-                               TransparentStringHash,
-                               std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       chains_;
 
   // Base-segment edge tombstones (`edge_id -> delete_ts`) plus PK-keyed record
   // of post-checkpoint deletes so `PruneAtOrBelow` can re-anchor concurrent
   // deletes with `delete_ts > compact_ts` onto a compacted segment.
   GraphTombstoneMap base_tombstones_;
-  ankerl::unordered_dense::map<std::string, uint64_t,
-                               TransparentStringHash,
+  ankerl::unordered_dense::map<std::string, uint64_t, TransparentStringHash,
                                std::equal_to<>>
       pending_delete_pks_;
 
@@ -278,8 +275,8 @@ class GraphRyowOverlay {
   GraphNodeDict extra_nodes_;
   GraphLabelDict extra_labels_;
 
-  ankerl::unordered_dense::set<
-      std::string, TransparentStringHash, std::equal_to<>>
+  ankerl::unordered_dense::set<std::string, TransparentStringHash,
+                               std::equal_to<>>
       suppressed_pks_;
   ankerl::unordered_dense::set<GraphEdgeId> suppressed_base_edges_;
   ankerl::unordered_dense::set<uint32_t> suppressed_delta_edges_;

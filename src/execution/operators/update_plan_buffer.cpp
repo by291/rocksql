@@ -193,17 +193,15 @@ Status PhysicalUpdate::UpdatePlanBuffer::Append(
     if (const CompiledInlineIndex* compiled =
             FindCompiledInlineIndex(inline_indexes_, idx.index_id);
         compiled != nullptr && !compiled->IsPlainBtree()) {
-      auto old_res = EvalBtreeIndexRecord(*compiled, write_sid,
-                                          user_schema_types_, old_row,
-                                          *old_pk_vals, exec_ctx_,
-                                          &reusable_chunk);
+      auto old_res = EvalBtreeIndexRecord(
+          *compiled, write_sid, user_schema_types_, old_row, *old_pk_vals,
+          exec_ctx_, &reusable_chunk);
       if (!old_res.ok()) {
         return old_res.status();
       }
-      auto new_res = EvalBtreeIndexRecord(*compiled, write_sid,
-                                          user_schema_types_, new_row,
-                                          *new_pk_vals, exec_ctx_,
-                                          &reusable_chunk);
+      auto new_res = EvalBtreeIndexRecord(
+          *compiled, write_sid, user_schema_types_, new_row, *new_pk_vals,
+          exec_ctx_, &reusable_chunk);
       if (!new_res.ok()) {
         return new_res.status();
       }

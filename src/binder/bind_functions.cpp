@@ -213,9 +213,9 @@ Result<std::unique_ptr<BoundExpr>> BindAndResolveScalar(
   // falls through to `resolve` with zero bound arguments so specialized forms
   // (`ROW()`, `struct_pack()`) retain their exact PostgreSQL diagnostics.
   if (!fc.arg_names.empty() && !fn.accepts_named_args) {
-    return Status::Errorf(
-        SqlState::FEATURE_NOT_SUPPORTED,
-        "named arguments are not supported for function {}", fc.func_name);
+    return Status::Errorf(SqlState::FEATURE_NOT_SUPPORTED,
+                          "named arguments are not supported for function {}",
+                          fc.func_name);
   }
 
   const size_t nargs = fc.args.size();
@@ -726,8 +726,8 @@ Result<std::unique_ptr<BoundExpr>> BindTimeBucketGapfill(
     }
   }
 
-  auto canonical_tb = std::make_unique<BoundScalarFuncExpr>(
-      tb_fn, bucket_type, std::move(tb_args));
+  auto canonical_tb = std::make_unique<BoundScalarFuncExpr>(tb_fn, bucket_type,
+                                                            std::move(tb_args));
 
   // Record or deduplicate `BoundGapfillSpec` on the enclosing `BoundSelect`.
   BoundGapfillSpec spec;
@@ -784,8 +784,7 @@ Result<std::unique_ptr<BoundExpr>> BindTimeBucketGapfill(
 }
 
 Result<std::unique_ptr<BoundExpr>> BindGapfillFillFunc(
-    const ast::FuncCallExpr& fc, const BindContext& ctx,
-    GapfillFuncKind kind) {
+    const ast::FuncCallExpr& fc, const BindContext& ctx, GapfillFuncKind kind) {
   if (!ctx.allow_gapfill_funcs || ctx.inside_aggregate || ctx.inside_window ||
       ctx.inside_gapfill) {
     return Status::Errorf(
@@ -802,9 +801,9 @@ Result<std::unique_ptr<BoundExpr>> BindGapfillFillFunc(
           "named arguments are not supported for function interpolate");
     }
     if (fc.args.size() != 1) {
-      return Status::Errorf(
-          SqlState::UNDEFINED_FUNCTION,
-          "function interpolate expects 1 argument, got {}", fc.args.size());
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "function interpolate expects 1 argument, got {}",
+                            fc.args.size());
     }
 
     BindContext inner_ctx = ctx;
@@ -834,9 +833,9 @@ Result<std::unique_ptr<BoundExpr>> BindGapfillFillFunc(
 
   // `locf(expr[, treat_null_as_missing := true])`.
   if (fc.args.empty() || fc.args.size() > 2) {
-    return Status::Errorf(
-        SqlState::UNDEFINED_FUNCTION,
-        "function locf expects 1 or 2 arguments, got {}", fc.args.size());
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function locf expects 1 or 2 arguments, got {}",
+                          fc.args.size());
   }
 
   size_t idx_val = 0;
@@ -868,9 +867,9 @@ Result<std::unique_ptr<BoundExpr>> BindGapfillFillFunc(
         }
         idx_treat_null = i;
       } else {
-        return Status::Errorf(
-            SqlState::UNDEFINED_FUNCTION,
-            "unknown named argument \"{}\" for function locf", name);
+        return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                              "unknown named argument \"{}\" for function locf",
+                              name);
       }
     }
     if (idx_val == std::numeric_limits<size_t>::max()) {
@@ -915,9 +914,9 @@ Result<std::unique_ptr<BoundExpr>> BindGapfillFillFunc(
   }
 
   LogicalType ret_type = val_expr->return_type;
-  return std::make_unique<BoundGapfillExpr>(
-      GapfillFuncKind::LOCF, std::move(val_expr), std::move(ret_type),
-      treat_null);
+  return std::make_unique<BoundGapfillExpr>(GapfillFuncKind::LOCF,
+                                            std::move(val_expr),
+                                            std::move(ret_type), treat_null);
 }
 
 // -----------------------------------------------------------------------------
@@ -1384,10 +1383,9 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(
       return p_res.status();
     if (p_res.value()->return_type.id != TypeId::SQL_NULL &&
         !p_res.value()->return_type.IsHashable()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "could not identify an equality operator for type " +
-              p_res.value()->return_type.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "could not identify an equality operator for type " +
+                               p_res.value()->return_type.Name());
     }
     bound_part.push_back(std::move(p_res.value()));
   }
@@ -1400,10 +1398,9 @@ Result<std::unique_ptr<BoundExpr>> BindWindowCall(
       return o_res.status();
     if (o_res.value()->return_type.id != TypeId::SQL_NULL &&
         !o_res.value()->return_type.IsOrderable()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "could not identify an ordering operator for type " +
-              o_res.value()->return_type.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "could not identify an ordering operator for type " +
+                               o_res.value()->return_type.Name());
     }
     const bool nulls_first =
         ob.nulls_first.has_value() ? *ob.nulls_first : ob.is_desc;
@@ -1506,10 +1503,9 @@ Result<std::vector<BoundOrderByItem>> BindAggOrderBy(
     std::unique_ptr<BoundExpr> bound_ob = std::move(o_res).value();
     if (bound_ob->return_type.id != TypeId::SQL_NULL &&
         !bound_ob->return_type.IsOrderable()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "could not identify an ordering operator for type " +
-              bound_ob->return_type.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "could not identify an ordering operator for type " +
+                               bound_ob->return_type.Name());
     }
 
     if (is_distinct) {

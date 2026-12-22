@@ -59,11 +59,11 @@ constexpr int64_t kDstSafetyPadUsecs = 26LL * 3600LL * rocksql::kUsecsPerSec;
       if (inner->Type().id == TypeId::TEXT) {
         static const std::shared_ptr<const TimeZoneSpec> kPlusOne =
             TimeZoneSpec::MakeFixed("+01:00", 3600, "+01");
-        auto utc_res = Value::ParseFromText(
-            LogicalType{TypeId::TIMESTAMPTZ}, inner->GetText(),
-            UtcTimeZone().get());
-        auto off_res = Value::ParseFromText(
-            LogicalType{TypeId::TIMESTAMPTZ}, inner->GetText(), kPlusOne.get());
+        auto utc_res =
+            Value::ParseFromText(LogicalType{TypeId::TIMESTAMPTZ},
+                                 inner->GetText(), UtcTimeZone().get());
+        auto off_res = Value::ParseFromText(LogicalType{TypeId::TIMESTAMPTZ},
+                                            inner->GetText(), kPlusOne.get());
         if (utc_res.ok() && off_res.ok() &&
             utc_res.value().GetTimestampTz() ==
                 off_res.value().GetTimestampTz()) {
@@ -87,9 +87,8 @@ constexpr int64_t kDstSafetyPadUsecs = 26LL * 3600LL * rocksql::kUsecsPerSec;
 // (or flipped `const <op> target_binding`) that is identical to or strictly
 // tighter than `cand` (`target_binding cand_op cand_val`).
 bool ConjunctImpliesRangeBound(const BoundExpr* expr,
-                               ColumnBinding target_binding,
-                               BinaryOp cand_op, int64_t cand_val,
-                               TypeId col_type_id) {
+                               ColumnBinding target_binding, BinaryOp cand_op,
+                               int64_t cand_val, TypeId col_type_id) {
   if (expr == nullptr || expr->kind != BoundExprKind::BINARY) {
     return false;
   }
@@ -176,9 +175,8 @@ bool PredicateListImpliesBound(const BoundExpr* pred,
 // `LogicalProjection`, or `LogicalUnion` in a previous Stage 2 iteration).
 // Guarantees 1-pass fixed-point convergence with zero re-derivation loops.
 bool SubtreeAlreadyEnforcesBound(const LogicalPlanNode* node,
-                                 ColumnBinding target_binding,
-                                 BinaryOp cand_op, int64_t cand_val,
-                                 TypeId col_type_id) {
+                                 ColumnBinding target_binding, BinaryOp cand_op,
+                                 int64_t cand_val, TypeId col_type_id) {
   if (node == nullptr) {
     return false;
   }
@@ -364,9 +362,8 @@ void TryDeriveFromComparison(const BoundBinaryExpr& bin,
     return;
   }
 
-  auto resolve_fn =
-      [&](const BoundExpr* side,
-          bool* from_agg) -> const BoundScalarFuncExpr* {
+  auto resolve_fn = [&](const BoundExpr* side,
+                        bool* from_agg) -> const BoundScalarFuncExpr* {
     if (side == nullptr) {
       return nullptr;
     }
@@ -472,8 +469,7 @@ void TryDeriveFromComparison(const BoundBinaryExpr& bin,
       return;
     }
     const int64_t width = const_args[0].GetInt8();
-    const int64_t offset =
-        (fn->args.size() >= 3) ? const_args[2].GetInt8() : 0;
+    const int64_t offset = (fn->args.size() >= 3) ? const_args[2].GetInt8() : 0;
     const int64_t c_val = rhs_val->GetInt8();
 
     auto pos_res = time_bucket_math::LocateIntBucket(c_val, width, offset);
@@ -524,9 +520,8 @@ void TryDeriveFromComparison(const BoundBinaryExpr& bin,
   }
 
   const bool is_tz = (col_tid == TypeId::TIMESTAMPTZ);
-  const bool has_explicit_tz =
-      (is_time_bucket && fn->args.size() == 3 &&
-       fn->args[2]->return_type.id == TypeId::TEXT);
+  const bool has_explicit_tz = (is_time_bucket && fn->args.size() == 3 &&
+                                fn->args[2]->return_type.id == TypeId::TEXT);
 
   std::shared_ptr<const TimeZoneSpec> tz_holder;
   const TimeZoneSpec* tz_ptr = nullptr;
@@ -568,8 +563,8 @@ void TryDeriveFromComparison(const BoundBinaryExpr& bin,
       }
       grid.offset_usecs = off_res.value();
     } else {
-      grid.origin_usecs = is_tz ? const_args[2].GetTimestampTz()
-                                : const_args[2].GetTimestamp();
+      grid.origin_usecs =
+          is_tz ? const_args[2].GetTimestampTz() : const_args[2].GetTimestamp();
     }
   } else if (fn->args.size() == 4) {
     grid.origin_usecs =
@@ -593,8 +588,8 @@ void TryDeriveFromComparison(const BoundBinaryExpr& bin,
   if (pos_res.value().bucket_index == std::numeric_limits<int64_t>::max()) {
     return;
   }
-  auto next_res =
-      time_bucket_math::BucketStartAtIndex(pos_res.value().bucket_index + 1, grid);
+  auto next_res = time_bucket_math::BucketStartAtIndex(
+      pos_res.value().bucket_index + 1, grid);
   if (!next_res.ok()) {
     return;
   }
@@ -690,7 +685,8 @@ void ConjoinBoundsIntoFilter(LogicalFilter& filter,
   }
   if (filter.predicate != nullptr) {
     if (filter.predicate->kind == BoundExprKind::BOOL &&
-        static_cast<const BoundBoolExpr&>(*filter.predicate).op == BoolOp::AND) {
+        static_cast<const BoundBoolExpr&>(*filter.predicate).op ==
+            BoolOp::AND) {
       auto& and_expr = static_cast<BoundBoolExpr&>(*filter.predicate);
       for (auto& existing_arg : and_expr.args) {
         combined.push_back(std::move(existing_arg));
@@ -746,18 +742,18 @@ void RewriteFilterNode(LogicalFilter& filter, bool* changed) {
       // left-to-right short-circuit barrier (e.g. `(1 / x > 0) AND
       // time_bucket(...) >= C`) so prepending/pushing later derived bounds
       // never suppresses an earlier runtime error.
-      if (HasAnyExprProp(ComputeExprProperties(conj),
-                         kExprPropMayFaultCore | kExprPropVolatile |
-                             kExprPropSubquery)) {
+      if (HasAnyExprProp(ComputeExprProperties(conj), kExprPropMayFaultCore |
+                                                          kExprPropVolatile |
+                                                          kExprPropSubquery)) {
         saw_unsafe = true;
       }
       continue;
     }
 
     const TypeId col_tid = col_ref->return_type.id;
-    const LogicalPlanNode* check_root =
-        (from_agg && agg_below != nullptr) ? agg_below->children[0].get()
-                                           : child;
+    const LogicalPlanNode* check_root = (from_agg && agg_below != nullptr)
+                                            ? agg_below->children[0].get()
+                                            : child;
 
     for (const DerivedBound& db : derived) {
       std::unique_ptr<BoundExpr> cand;

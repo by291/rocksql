@@ -50,8 +50,7 @@ inline constexpr uint64_t kPartitionHashSeed = 0x5253514C50415254ULL;
 
 // Returns true iff `type` is an orderable/hashable scalar type eligible for
 // declarative partition key columns (`RANGE`, `LIST`, or `HASH`).
-[[nodiscard]] bool IsPartitionKeyTypeEligible(
-    const LogicalType& type) noexcept;
+[[nodiscard]] bool IsPartitionKeyTypeEligible(const LogicalType& type) noexcept;
 
 // Computes the canonical 64-bit hash used by `PARTITION BY HASH (...)`.
 // Each element in `encoded_asc_keys` MUST be produced by
@@ -115,8 +114,7 @@ class PartitionDirectory {
   // Validates that a candidate child bound `bound` is structurally well-formed
   // for this parent's `strategy_` and `key_arity_`, and does not overlap any
   // currently attached sibling partition (or duplicate `DEFAULT`).
-  [[nodiscard]] Status ValidateNewBound(
-      const PartitionBoundSpec& bound) const;
+  [[nodiscard]] Status ValidateNewBound(const PartitionBoundSpec& bound) const;
 
   // Routes a single row (whose partition key columns are encoded via
   // `KeyCodec::EncodeValueAsc`, with `std::nullopt` denoting SQL `NULL`) to its

@@ -94,7 +94,8 @@ TEST(KvStoreTest, CodecRoundTripAndPrefixBounds) {
   const std::string ns_end = kv_codec::EncodeKvNamespaceEnd("ns1");
   EXPECT_LT(lo_ff, hi_ff);
   EXPECT_EQ(hi_ff, ns_end);
-  EXPECT_LT(kv_codec::EncodeKvKey("ns1", std::string("\xff\xff\x00", 3)), hi_ff);
+  EXPECT_LT(kv_codec::EncodeKvKey("ns1", std::string("\xff\xff\x00", 3)),
+            hi_ff);
 
   // Value header round-trip with binary payload containing NULs.
   const std::string payload("\x00\x01\x02\xff", 4);
@@ -119,11 +120,10 @@ TEST(KvStoreTest, FullApiMatrixAndValidation) {
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(env.kv->Get(std::string(256, 'a'), "k").status().sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(
-      env.kv->Put("ns", "k", "v", KvWriteOptions{.ttl_ms = -1})
-          .status()
-          .sql_state(),
-      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(env.kv->Put("ns", "k", "v", KvWriteOptions{.ttl_ms = -1})
+                .status()
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
 
   // Empty key and empty value are valid and distinct from NOT_FOUND.
   ASSERT_TRUE(env.kv->Put("ns", "", "").ok());
@@ -133,18 +133,21 @@ TEST(KvStoreTest, FullApiMatrixAndValidation) {
   EXPECT_EQ(*empty_get.value(), "");
 
   // Put NX / XX semantics.
-  auto nx1 = env.kv->Put(
-      "ns", "k1", "v1", KvWriteOptions{.condition = KvPutCondition::IF_NOT_EXISTS});
+  auto nx1 =
+      env.kv->Put("ns", "k1", "v1",
+                  KvWriteOptions{.condition = KvPutCondition::IF_NOT_EXISTS});
   ASSERT_TRUE(nx1.ok());
   EXPECT_TRUE(nx1.value());
 
-  auto nx2 = env.kv->Put(
-      "ns", "k1", "v2", KvWriteOptions{.condition = KvPutCondition::IF_NOT_EXISTS});
+  auto nx2 =
+      env.kv->Put("ns", "k1", "v2",
+                  KvWriteOptions{.condition = KvPutCondition::IF_NOT_EXISTS});
   ASSERT_TRUE(nx2.ok());
   EXPECT_FALSE(nx2.value());
 
-  auto xx_miss = env.kv->Put(
-      "ns", "missing", "v", KvWriteOptions{.condition = KvPutCondition::IF_EXISTS});
+  auto xx_miss =
+      env.kv->Put("ns", "missing", "v",
+                  KvWriteOptions{.condition = KvPutCondition::IF_EXISTS});
   ASSERT_TRUE(xx_miss.ok());
   EXPECT_FALSE(xx_miss.value());
 
@@ -184,9 +187,10 @@ TEST(KvStoreTest, FullApiMatrixAndValidation) {
   EXPECT_EQ(env.kv->IncrBy("ns", "not_int", 1).status().sql_state(),
             SqlState::INVALID_TEXT_REPRESENTATION);
 
-  ASSERT_TRUE(
-      env.kv->Put("ns", "max_i", std::to_string(std::numeric_limits<int64_t>::max()))
-          .ok());
+  ASSERT_TRUE(env.kv
+                  ->Put("ns", "max_i",
+                        std::to_string(std::numeric_limits<int64_t>::max()))
+                  .ok());
   EXPECT_EQ(env.kv->IncrBy("ns", "max_i", 1).status().sql_state(),
             SqlState::NUMERIC_OUT_OF_RANGE);
 
@@ -312,7 +316,8 @@ TEST(KvStoreTest, MultiThreadLinearizabilityStress) {
         if (!acq.ok()) {
           ++errors;
         } else if (acq.value()) {
-          if (in_critical_section.fetch_add(1, std::memory_order_acq_rel) != 0) {
+          if (in_critical_section.fetch_add(1, std::memory_order_acq_rel) !=
+              0) {
             ++mutual_exclusion_violations;
           }
           ++lock_acquires;

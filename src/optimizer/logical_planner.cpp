@@ -556,9 +556,8 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
         (bref.table_index != ColumnBinding::kInvalidTableIndex)
             ? bref.table_index
             : AllocateTableIndex();
-    const bool is_locked =
-        locked_table_indices != nullptr &&
-        locked_table_indices->contains(tbl_idx);
+    const bool is_locked = locked_table_indices != nullptr &&
+                           locked_table_indices->contains(tbl_idx);
     const bool need_part_id =
         is_locked && bref.table != nullptr && bref.table->IsPartitionedParent();
     if (is_locked && bref.table->has_hidden_rowid) {
@@ -687,11 +686,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
         (tf.table_index != ColumnBinding::kInvalidTableIndex)
             ? tf.table_index
             : AllocateTableIndex();
-    return std::make_unique<LogicalTableFunc>(tf.func, CloneExprList(tf.args),
-                                              tf.bind_data,
-                                              std::move(out_schema), tbl_idx,
-                                              std::vector<uint8_t>{},
-                                              tf.with_ordinality);
+    return std::make_unique<LogicalTableFunc>(
+        tf.func, CloneExprList(tf.args), tf.bind_data, std::move(out_schema),
+        tbl_idx, std::vector<uint8_t>{}, tf.with_ordinality);
   }
 
   if (ref.kind == BoundTableRefKind::JSON_TABLE) {
@@ -718,8 +715,9 @@ Result<std::unique_ptr<LogicalPlanNode>> BuildFromPlan(
             : AllocateTableIndex();
     return std::make_unique<LogicalJsonTable>(
         jt.context_expr ? jt.context_expr->Clone() : nullptr, jt.context_format,
-        std::move(cloned_passing), jt.root_plan ? jt.root_plan->Clone() : nullptr,
-        jt.on_error, jt.alias, std::move(out_schema), tbl_idx);
+        std::move(cloned_passing),
+        jt.root_plan ? jt.root_plan->Clone() : nullptr, jt.on_error, jt.alias,
+        std::move(out_schema), tbl_idx);
   }
 
   return BuildJoinFromRef(static_cast<const BoundJoinRef&>(ref), cte_map,

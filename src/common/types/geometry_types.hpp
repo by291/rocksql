@@ -88,8 +88,8 @@ struct BBox2D {
 // single non-zero SRID, `-1` = mixed non-zero SRIDs) with `next_srid`.
 // Identical lattice across PAX ZoneMaps, `SpatialColumnStats`, `SpatialSegment`,
 // and `SpatialIndex`.
-[[nodiscard]] constexpr int32_t MergeUniformSrid(
-    int32_t current, int32_t next_srid) noexcept {
+[[nodiscard]] constexpr int32_t MergeUniformSrid(int32_t current,
+                                                 int32_t next_srid) noexcept {
   if (next_srid == 0) {
     return current;
   }
@@ -107,9 +107,10 @@ struct BBox2D {
 // non-NULL geometries (including `EMPTY` rows), and `EMPTY` row presence.
 struct SpatialZoneMap {
   BBox2D bbox{};
-  int32_t uniform_srid = 0;  // 0 = all 0/NULL; >0 = single non-zero SRID; -1 = mixed
-  bool has_bbox = false;     // true iff >= 1 non-NULL, non-EMPTY geometry exists
-  bool has_empty = false;    // true iff >= 1 non-NULL `EMPTY` geometry exists
+  int32_t uniform_srid =
+      0;  // 0 = all 0/NULL; >0 = single non-zero SRID; -1 = mixed
+  bool has_bbox = false;   // true iff >= 1 non-NULL, non-EMPTY geometry exists
+  bool has_empty = false;  // true iff >= 1 non-NULL `EMPTY` geometry exists
 
   constexpr bool operator==(const SpatialZoneMap&) const noexcept = default;
 };
@@ -190,9 +191,8 @@ static_assert(sizeof(SpatialZoneMap) == 40);
 [[nodiscard]] inline std::optional<BBox2D> ExpandBBoxEuclidean(
     const BBox2D& b, double radius) noexcept {
   if (!std::isfinite(b.min_x) || !std::isfinite(b.min_y) ||
-      !std::isfinite(b.max_x) || !std::isfinite(b.max_y) ||
-      b.min_x > b.max_x || b.min_y > b.max_y ||
-      !std::isfinite(radius) || radius < 0.0) {
+      !std::isfinite(b.max_x) || !std::isfinite(b.max_y) || b.min_x > b.max_x ||
+      b.min_y > b.max_y || !std::isfinite(radius) || radius < 0.0) {
     return std::nullopt;
   }
   if (radius == 0.0) {
@@ -204,8 +204,8 @@ static_assert(sizeof(SpatialZoneMap) == 40);
   const double min_y = b.min_y - pad;
   const double max_x = b.max_x + pad;
   const double max_y = b.max_y + pad;
-  if (!std::isfinite(min_x) || !std::isfinite(min_y) ||
-      !std::isfinite(max_x) || !std::isfinite(max_y)) {
+  if (!std::isfinite(min_x) || !std::isfinite(min_y) || !std::isfinite(max_x) ||
+      !std::isfinite(max_y)) {
     return std::nullopt;
   }
 
@@ -257,15 +257,13 @@ static_assert(sizeof(SpatialZoneMap) == 40);
 // `out_boxes` is null, or `b` is invalid/out of geographic bounds (signaling
 // exact fallback).
 [[nodiscard]] inline size_t ExpandBBoxSpherical(
-    const BBox2D& b, double meters,
-    std::array<BBox2D, 2>* out_boxes) noexcept {
+    const BBox2D& b, double meters, std::array<BBox2D, 2>* out_boxes) noexcept {
   if (out_boxes == nullptr || !std::isfinite(meters) || meters < 0.0) {
     return 0;
   }
   if (!std::isfinite(b.min_x) || !std::isfinite(b.min_y) ||
-      !std::isfinite(b.max_x) || !std::isfinite(b.max_y) ||
-      b.min_x > b.max_x || b.min_y > b.max_y ||
-      b.min_x < -180.0 || b.max_x > 180.0 ||
+      !std::isfinite(b.max_x) || !std::isfinite(b.max_y) || b.min_x > b.max_x ||
+      b.min_y > b.max_y || b.min_x < -180.0 || b.max_x > 180.0 ||
       b.min_y < -90.0 || b.max_y > 90.0) {
     return 0;
   }
@@ -295,16 +293,16 @@ static_assert(sizeof(SpatialZoneMap) == 40);
   }
 
   if (b.min_x - delta_lon < -180.0) {
-    (*out_boxes)[0] = BBox2D{
-        -180.0, lat_min, std::min(180.0, b.max_x + delta_lon), lat_max};
+    (*out_boxes)[0] =
+        BBox2D{-180.0, lat_min, std::min(180.0, b.max_x + delta_lon), lat_max};
     (*out_boxes)[1] =
         BBox2D{b.min_x - delta_lon + 360.0, lat_min, 180.0, lat_max};
     return 2;
   }
 
   if (b.max_x + delta_lon > 180.0) {
-    (*out_boxes)[0] = BBox2D{
-        std::max(-180.0, b.min_x - delta_lon), lat_min, 180.0, lat_max};
+    (*out_boxes)[0] =
+        BBox2D{std::max(-180.0, b.min_x - delta_lon), lat_min, 180.0, lat_max};
     (*out_boxes)[1] =
         BBox2D{-180.0, lat_min, b.max_x + delta_lon - 360.0, lat_max};
     return 2;

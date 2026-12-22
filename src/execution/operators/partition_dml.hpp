@@ -176,8 +176,9 @@ namespace partition_dml_detail {
 // (parent-wide checks with `target_table_id == 0` plus child-local checks with
 // `target_table_id == child_tid`). Passing `child_tid == 0` clones parent-wide
 // checks only.
-[[nodiscard]] std::vector<PhysicalCheckConstraint> CloneCheckConstraintsForChild(
-    std::span<const PhysicalCheckConstraint> src, uint32_t child_tid);
+[[nodiscard]] std::vector<PhysicalCheckConstraint>
+CloneCheckConstraintsForChild(std::span<const PhysicalCheckConstraint> src,
+                              uint32_t child_tid);
 
 // Clones parent `CompiledGeneratedCol` templates for a concrete child.
 [[nodiscard]] std::vector<CompiledGeneratedCol> CloneGeneratedCols(

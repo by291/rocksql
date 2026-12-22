@@ -381,7 +381,8 @@ Result<std::optional<int64_t>> ComputeEffectiveCutoff(
     const PgInterval neg_ret{-mv.policy.retention_months,
                              -mv.policy.retention_days,
                              -mv.policy.retention_micros};
-    if (auto cut_res = datetime_utils::AddIntervalToTimestamp(now_usecs, neg_ret);
+    if (auto cut_res =
+            datetime_utils::AddIntervalToTimestamp(now_usecs, neg_ret);
         cut_res.ok()) {
       if (Status st = raise_cutoff(cut_res.value()); !st.ok()) {
         return st;
@@ -394,9 +395,8 @@ Result<std::optional<int64_t>> ComputeEffectiveCutoff(
 
 std::vector<BucketInterval> CoalesceIntervals(
     std::vector<BucketInterval> intervals) {
-  std::erase_if(intervals, [](const BucketInterval& iv) {
-    return iv.lo >= iv.hi;
-  });
+  std::erase_if(intervals,
+                [](const BucketInterval& iv) { return iv.lo >= iv.hi; });
   if (intervals.empty()) {
     return intervals;
   }
@@ -521,7 +521,8 @@ Result<std::vector<std::vector<Value>>> ExecuteInternalStmtInTxn(
   txn_mgr->BeginStatement(txn);
 
   const CatalogView cat_view = catalog->View(txn);
-  auto bound_res = Binder::Bind(stmt, cat_view, /*allow_internal_backing=*/true);
+  auto bound_res =
+      Binder::Bind(stmt, cat_view, /*allow_internal_backing=*/true);
   if (!bound_res.ok()) {
     txn->RollbackStatement();
     return bound_res.status();
@@ -545,11 +546,11 @@ Result<std::vector<std::vector<Value>>> ExecuteInternalStmtInTxn(
     return physical_res.status();
   }
 
-  ExecContext exec_ctx = BuildInternalExecContext(db, txn, activity,
-                                                  lock_timeout_ms, session_pid);
-  auto exec_res = PipelineBuilder::BuildExecutor(
-      *physical_res.value(), txn, catalog, /*collect_telemetry=*/false,
-      &exec_ctx);
+  ExecContext exec_ctx =
+      BuildInternalExecContext(db, txn, activity, lock_timeout_ms, session_pid);
+  auto exec_res =
+      PipelineBuilder::BuildExecutor(*physical_res.value(), txn, catalog,
+                                     /*collect_telemetry=*/false, &exec_ctx);
   if (!exec_res.ok()) {
     txn->RollbackStatement();
     return exec_res.status();
@@ -576,8 +577,8 @@ QueryMinMaxInTxn(Database* db, Transaction* txn, std::string_view schema_name,
                  std::optional<int64_t> filter_hi, SessionActivity* activity,
                  uint64_t lock_timeout_ms, uint32_t session_pid) {
   ast::SelectStmt sel;
-  sel.from_table = ast::TableRef{std::string(schema_name),
-                                 std::string(table_name), ""};
+  sel.from_table =
+      ast::TableRef{std::string(schema_name), std::string(table_name), ""};
 
   {
     std::vector<std::unique_ptr<ast::Expr>> min_args;
@@ -678,11 +679,10 @@ Status AcquireRefreshMdl(Database* db, uint64_t owner_id, uint32_t matview_id,
             for (uint32_t cid : cat.GetChildPartitionIds(src.table_id)) {
               if (auto c_res = cat.GetTableById(cid);
                   c_res.ok() && c_res.value() != nullptr) {
-                targets.emplace_back(LockResourceKind::RELATION,
-                                     c_res.value()->schema_name,
-                                     c_res.value()->table_name,
-                                     RowLockMode::ACCESS_SHARE,
-                                     MdlObjectDomain::TABLE);
+                targets.emplace_back(
+                    LockResourceKind::RELATION, c_res.value()->schema_name,
+                    c_res.value()->table_name, RowLockMode::ACCESS_SHARE,
+                    MdlObjectDomain::TABLE);
               }
             }
           }
@@ -698,11 +698,10 @@ Status AcquireRefreshMdl(Database* db, uint64_t owner_id, uint32_t matview_id,
             for (uint32_t cid : cat.GetChildPartitionIds(back.table_id)) {
               if (auto c_res = cat.GetTableById(cid);
                   c_res.ok() && c_res.value() != nullptr) {
-                targets.emplace_back(LockResourceKind::RELATION,
-                                     c_res.value()->schema_name,
-                                     c_res.value()->table_name,
-                                     backing_child_mode,
-                                     MdlObjectDomain::TABLE);
+                targets.emplace_back(
+                    LockResourceKind::RELATION, c_res.value()->schema_name,
+                    c_res.value()->table_name, backing_child_mode,
+                    MdlObjectDomain::TABLE);
               }
             }
           }
@@ -724,8 +723,9 @@ Status ExecuteChunkDmlInTxn(Database* db, Transaction* txn,
                             SessionActivity* activity, uint64_t lock_timeout_ms,
                             uint32_t session_pid) {
   if (mv.bucket_spec.bucket_col_idx >= mv.columns.size()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "continuous aggregate bucket column index out of range");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "continuous aggregate bucket column index out of range");
   }
   const std::string& bucket_col_name =
       mv.columns[mv.bucket_spec.bucket_col_idx].name;
@@ -802,8 +802,8 @@ Status ExecuteChunkDmlInTxn(Database* db, Transaction* txn,
       grid.has_dst_pad ? SaturatedSub(c_lo, kDstPadUsecs) : c_lo;
   const int64_t src_hi =
       grid.has_dst_pad ? SaturatedAdd(c_hi, kDstPadUsecs) : c_hi;
-  auto src_pred =
-      MakeRangePredicateAst(mv.bucket_spec.ts_col_name, src_lo, src_hi, ts_type);
+  auto src_pred = MakeRangePredicateAst(mv.bucket_spec.ts_col_name, src_lo,
+                                        src_hi, ts_type);
   if (inner->where_clause != nullptr) {
     inner->where_clause =
         MakeAndExprAst(std::move(inner->where_clause), std::move(src_pred));
@@ -929,9 +929,10 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
   }
   const TableCatalogEntry* src_plan = src_plan_res.value().get();
 
-  const int64_t now_us = (db_->partition_lifecycle_manager() != nullptr)
-                             ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
-                             : datetime_utils::CurrentUtcPgUsecs();
+  const int64_t now_us =
+      (db_->partition_lifecycle_manager() != nullptr)
+          ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
+          : datetime_utils::CurrentUtcPgUsecs();
 
   // Open a brief `READ_ONLY` `REPEATABLE READ` planning snapshot to capture
   // `t_plan`, scan `cf_sys["cagg_dirty:<mv_id>:*"] <= t_plan`, and probe source
@@ -952,9 +953,9 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     }
 
     ScopedAutoTxnAbort plan_txn{
-        txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                                AccessMode::READ_ONLY, /*deferrable=*/false,
-                                session_pid, plan_owner)};
+        txn_mgr,
+        txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
+                       /*deferrable=*/false, session_pid, plan_owner)};
     if (plan_txn.txn == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "failed to begin CAGG planning transaction");
@@ -970,9 +971,9 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     const bool any_full_resync = std::any_of(
         markers.begin(), markers.end(),
         [](const DirtyMarkerRecord& m) noexcept { return m.full_resync; });
-    const bool need_source_bounds =
-        !mv_plan.is_populated || any_full_resync || is_manual_refresh ||
-        !mv_plan.bucket_spec.IsTemporal();
+    const bool need_source_bounds = !mv_plan.is_populated || any_full_resync ||
+                                    is_manual_refresh ||
+                                    !mv_plan.bucket_spec.IsTemporal();
     if (need_source_bounds) {
       auto mm_res = QueryMinMaxInTxn(
           db_, plan_txn.txn.get(), src_plan->schema_name, src_plan->table_name,
@@ -986,8 +987,8 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     }
   }
 
-  auto cutoff_res = ComputeEffectiveCutoff(*engine, mv_plan, src_plan, grid,
-                                           now_us);
+  auto cutoff_res =
+      ComputeEffectiveCutoff(*engine, mv_plan, src_plan, grid, now_us);
   if (!cutoff_res.ok()) {
     return cutoff_res.status();
   }
@@ -1086,8 +1087,7 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
         }
         m.bucket_lo = m_lo.value();
         m.bucket_hi = m_hi.value();
-        m.below_cutoff_only =
-            cutoff.has_value() && m.bucket_hi <= *cutoff;
+        m.below_cutoff_only = cutoff.has_value() && m.bucket_hi <= *cutoff;
         m.fully_within_target =
             m.below_cutoff_only ||
             (w_target.has_value() && m.bucket_hi <= *w_target);
@@ -1106,9 +1106,8 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
       m.bucket_lo = m_lo.value();
       m.bucket_hi = m_hi.value();
       m.below_cutoff_only = cutoff.has_value() && m.bucket_hi <= *cutoff;
-      m.fully_within_target =
-          m.below_cutoff_only ||
-          (w_target.has_value() && m.bucket_hi <= *w_target);
+      m.fully_within_target = m.below_cutoff_only || (w_target.has_value() &&
+                                                      m.bucket_hi <= *w_target);
       if (!m.below_cutoff_only) {
         raw_windows.push_back(BucketInterval{m.bucket_lo, m.bucket_hi});
       }
@@ -1141,18 +1140,19 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
       iv.hi = *w_target;
     }
   }
-  std::vector<BucketInterval> windows = CoalesceIntervals(std::move(raw_windows));
+  std::vector<BucketInterval> windows =
+      CoalesceIntervals(std::move(raw_windows));
 
   const bool has_deletable_markers = std::any_of(
-      markers.begin(), markers.end(),
-      [](const DirtyMarkerRecord& m) noexcept { return m.fully_within_target; });
+      markers.begin(), markers.end(), [](const DirtyMarkerRecord& m) noexcept {
+        return m.fully_within_target;
+      });
   const bool watermark_advances =
-      w_target.has_value() &&
-      (!mv_plan.has_materialized_watermark ||
-       *w_target > mv_plan.materialized_watermark);
-  const bool need_state_commit =
-      !mv_plan.is_populated || has_full_resync_marker || watermark_advances ||
-      has_deletable_markers;
+      w_target.has_value() && (!mv_plan.has_materialized_watermark ||
+                               *w_target > mv_plan.materialized_watermark);
+  const bool need_state_commit = !mv_plan.is_populated ||
+                                 has_full_resync_marker || watermark_advances ||
+                                 has_deletable_markers;
 
   if (windows.empty() && !need_state_commit) {
     return int64_t{0};
@@ -1184,9 +1184,9 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     // bucket partition) never self-deadlocks against this thread's MDL owner.
     // Existing child partitions still take `ACCESS_EXCLUSIVE` when truncating.
     const RowLockMode backing_parent_mode = RowLockMode::ROW_EXCLUSIVE;
-    const RowLockMode backing_child_mode =
-        (wipe_now && !cutoff.has_value()) ? RowLockMode::ACCESS_EXCLUSIVE
-                                          : RowLockMode::ROW_EXCLUSIVE;
+    const RowLockMode backing_child_mode = (wipe_now && !cutoff.has_value())
+                                               ? RowLockMode::ACCESS_EXCLUSIVE
+                                               : RowLockMode::ROW_EXCLUSIVE;
 
     const uint64_t owner_id = txn_mgr->AllocateLockOwnerId();
     ScopedLockOwnerGuard owner_guard(lock_mgr, owner_id);
@@ -1199,9 +1199,9 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
     }
 
     ScopedAutoTxnAbort chunk_txn{
-        txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                                AccessMode::READ_WRITE, /*deferrable=*/false,
-                                session_pid, owner_id)};
+        txn_mgr,
+        txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE,
+                       /*deferrable=*/false, session_pid, owner_id)};
     if (chunk_txn.txn == nullptr) {
       return Status::Error(SqlState::INTERNAL_ERROR,
                            "failed to begin CAGG refresh chunk transaction");
@@ -1258,9 +1258,8 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
             ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
             : datetime_utils::CurrentUtcPgUsecs();
 
-    if (Status st =
-            catalog->UpdateMaterializedViewStateInTxn(updated,
-                                                      chunk_txn.txn.get());
+    if (Status st = catalog->UpdateMaterializedViewStateInTxn(
+            updated, chunk_txn.txn.get());
         !st.ok()) {
       return st;
     }
@@ -1276,10 +1275,9 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
       if (markers[i].commit_ts > chunk_txn.txn->read_ts()) {
         continue;
       }
-      const bool covered_now =
-          (markers[i].full_resync && wipe_now) ||
-          markers[i].below_cutoff_only || is_final_chunk ||
-          (run_dml && markers[i].bucket_hi <= c_hi);
+      const bool covered_now = (markers[i].full_resync && wipe_now) ||
+                               markers[i].below_cutoff_only || is_final_chunk ||
+                               (run_dml && markers[i].bucket_hi <= c_hi);
       if (covered_now) {
         chunk_txn.txn->ddl_journal().RecordSysDelete(markers[i].sys_key);
         deleting_indices.push_back(i);
@@ -1348,10 +1346,9 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
         }
 
         ScopedAutoTxnAbort probe_txn{
-            txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                                    AccessMode::READ_ONLY,
-                                    /*deferrable=*/false, session_pid,
-                                    probe_owner)};
+            txn_mgr, txn_mgr->Begin(
+                         IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY,
+                         /*deferrable=*/false, session_pid, probe_owner)};
         if (probe_txn.txn == nullptr) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
@@ -1430,14 +1427,13 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
       std::optional<int64_t> chunk_wm;
       if (is_final && w_target.has_value()) {
         chunk_wm = *w_target;
-      } else if (!chunk0_wipe_done ||
-                 !mv_plan.has_materialized_watermark ||
+      } else if (!chunk0_wipe_done || !mv_plan.has_materialized_watermark ||
                  c_hi > mv_plan.materialized_watermark) {
         chunk_wm = c_hi;
       }
 
-      auto chunk_res = run_one_chunk(/*run_dml=*/true, cursor, c_hi, chunk_wm,
-                                     is_final);
+      auto chunk_res =
+          run_one_chunk(/*run_dml=*/true, cursor, c_hi, chunk_wm, is_final);
       if (!chunk_res.ok()) {
         return chunk_res.status();
       }
@@ -1475,9 +1471,11 @@ Result<int64_t> ContinuousAggManager::RefreshIncremental(
   return total_buckets_refreshed;
 }
 
-Status ContinuousAggManager::RefreshWithNoData(
-    std::string_view schema, std::string_view mv_name,
-    SessionActivity* activity, uint64_t lock_timeout_ms, uint32_t session_pid) {
+Status ContinuousAggManager::RefreshWithNoData(std::string_view schema,
+                                               std::string_view mv_name,
+                                               SessionActivity* activity,
+                                               uint64_t lock_timeout_ms,
+                                               uint32_t session_pid) {
   if (db_ == nullptr || db_->catalog() == nullptr || db_->engine() == nullptr ||
       db_->txn_manager() == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
@@ -1510,9 +1508,9 @@ Status ContinuousAggManager::RefreshWithNoData(
   }
 
   ScopedAutoTxnAbort txn_guard{
-      txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                              AccessMode::READ_WRITE, /*deferrable=*/false,
-                              session_pid, owner_id)};
+      txn_mgr,
+      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE,
+                     /*deferrable=*/false, session_pid, owner_id)};
   if (txn_guard.txn == nullptr) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "failed to begin REFRESH WITH NO DATA transaction");
@@ -1543,9 +1541,8 @@ Status ContinuousAggManager::RefreshWithNoData(
       (db_->partition_lifecycle_manager() != nullptr)
           ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
           : datetime_utils::CurrentUtcPgUsecs();
-  if (Status st =
-          catalog->UpdateMaterializedViewStateInTxn(updated,
-                                                    txn_guard.txn.get());
+  if (Status st = catalog->UpdateMaterializedViewStateInTxn(
+          updated, txn_guard.txn.get());
       !st.ok()) {
     return st;
   }
@@ -1593,9 +1590,8 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
         "parallel worker");
   }
   LockManager* lock_mgr = db_->txn_manager()->lock_manager();
-  if (in_explicit_txn ||
-      (outer_txn_id != 0 && lock_mgr != nullptr &&
-       lock_mgr->CaptureUndoMark(outer_txn_id) > 0)) {
+  if (in_explicit_txn || (outer_txn_id != 0 && lock_mgr != nullptr &&
+                          lock_mgr->CaptureUndoMark(outer_txn_id) > 0)) {
     return Status::Error(
         SqlState::ACTIVE_SQL_TRANSACTION,
         "rocksql_refresh_continuous_aggregate() cannot run inside a "
@@ -1770,9 +1766,10 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
     eff_hi = nx.value();
   }
 
-  const int64_t now_us = (db_->partition_lifecycle_manager() != nullptr)
-                             ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
-                             : datetime_utils::CurrentUtcPgUsecs();
+  const int64_t now_us =
+      (db_->partition_lifecycle_manager() != nullptr)
+          ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
+          : datetime_utils::CurrentUtcPgUsecs();
   auto cutoff_res =
       ComputeEffectiveCutoff(*engine, mv_plan, src_plan.get(), grid, now_us);
   if (!cutoff_res.ok()) {
@@ -1865,9 +1862,8 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
   // from (or overlaps) the current materialized watermark (or initializes an
   // unpopulated MV), preserving the single-watermark invariant (`bucket < W`
   // completely materialized with zero holes!).
-  const bool can_advance_watermark =
-      !mv_plan.has_materialized_watermark ||
-      lo <= mv_plan.materialized_watermark;
+  const bool can_advance_watermark = !mv_plan.has_materialized_watermark ||
+                                     lo <= mv_plan.materialized_watermark;
 
   while (cursor < hi) {
     auto step_res = grid.AdvanceFrom(cursor, kMaxBucketsPerChunk);
@@ -1921,9 +1917,8 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
 
     MaterializedViewCatalogEntry updated = *mv_live_res.value();
     updated.is_populated = true;
-    if (can_advance_watermark &&
-        (!updated.has_materialized_watermark ||
-         c_hi > updated.materialized_watermark)) {
+    if (can_advance_watermark && (!updated.has_materialized_watermark ||
+                                  c_hi > updated.materialized_watermark)) {
       updated.has_materialized_watermark = true;
       updated.materialized_watermark = c_hi;
     }
@@ -1933,9 +1928,8 @@ Result<int64_t> ContinuousAggManager::RefreshWindow(
             ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
             : datetime_utils::CurrentUtcPgUsecs();
 
-    if (Status st =
-            catalog->UpdateMaterializedViewStateInTxn(updated,
-                                                      chunk_txn.txn.get());
+    if (Status st = catalog->UpdateMaterializedViewStateInTxn(
+            updated, chunk_txn.txn.get());
         !st.ok()) {
       return st;
     }
@@ -1970,9 +1964,10 @@ CaggRefreshStats ContinuousAggManager::RunBackgroundRefreshPass(
     return stats;
   }
 
-  const int64_t now_us = (db_->partition_lifecycle_manager() != nullptr)
-                             ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
-                             : datetime_utils::CurrentUtcPgUsecs();
+  const int64_t now_us =
+      (db_->partition_lifecycle_manager() != nullptr)
+          ? db_->partition_lifecycle_manager()->NowUtcPgUsecs()
+          : datetime_utils::CurrentUtcPgUsecs();
 
   const auto matviews = db_->catalog()->ListMaterializedViews();
   for (const auto& mv : matviews) {
@@ -2031,8 +2026,8 @@ ContinuousAggManager::GetContinuousAggStats() const {
   // Pin a brief `READ_ONLY` `REPEATABLE READ` snapshot so catalog matview
   // entries and PAX segment ledger footers align at one consistent `read_ts`.
   ScopedAutoTxnAbort pin_guard{
-      txn_mgr, txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
-                              AccessMode::READ_ONLY)};
+      txn_mgr,
+      txn_mgr->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_ONLY)};
   if (pin_guard.txn == nullptr) {
     return out;
   }

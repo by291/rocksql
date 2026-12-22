@@ -91,16 +91,13 @@ struct PipelineTelemetryTable {
                        uint64_t storage_bytes_read);
   void AddToastStats(const PhysicalPlanNode* node, uint64_t toast_fetches,
                      uint64_t toast_bytes_read);
-  void AddColumnarStats(const PhysicalPlanNode* node, uint64_t row_groups_total,
-                        uint64_t row_groups_pruned_zonemap,
-                        uint64_t row_groups_pruned_rf,
-                        uint64_t mini_blocks_skipped_late_mat,
-                        uint64_t delta_rows_merged, uint64_t pax_bytes_read,
-                        bool fell_back_to_row_store,
-                        uint64_t segments_pruned = 0,
-                        uint64_t patch_rows_merged = 0,
-                        uint64_t cold_tombstones_applied = 0,
-                        uint64_t stage_rows_scanned = 0);
+  void AddColumnarStats(
+      const PhysicalPlanNode* node, uint64_t row_groups_total,
+      uint64_t row_groups_pruned_zonemap, uint64_t row_groups_pruned_rf,
+      uint64_t mini_blocks_skipped_late_mat, uint64_t delta_rows_merged,
+      uint64_t pax_bytes_read, bool fell_back_to_row_store,
+      uint64_t segments_pruned = 0, uint64_t patch_rows_merged = 0,
+      uint64_t cold_tombstones_applied = 0, uint64_t stage_rows_scanned = 0);
   void AddPartitionStats(const PhysicalPlanNode* node,
                          uint32_t partitions_total,
                          uint32_t partitions_pruned_static,

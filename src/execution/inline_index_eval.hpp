@@ -56,8 +56,7 @@ class Transaction;
 [[nodiscard]] Result<std::optional<detail::EncodedIndexRecord>>
 EvalBtreeIndexRecord(const CompiledInlineIndex& idx, uint32_t write_storage_id,
                      std::span<const LogicalType> user_schema_types,
-                     std::span<const Value> row,
-                     std::span<const Value> pk_vals,
+                     std::span<const Value> row, std::span<const Value> pk_vals,
                      const ExecContext* exec_ctx,
                      DataChunk* reusable_row_chunk = nullptr);
 
@@ -66,18 +65,19 @@ EvalBtreeIndexRecord(const CompiledInlineIndex& idx, uint32_t write_storage_id,
 // a partial `WHERE` predicate or when the JSONB key evaluates to SQL `NULL`).
 [[nodiscard]] Result<std::vector<std::string>> EvalGinIndexKeys(
     const CompiledInlineIndex& idx,
-    std::span<const LogicalType> user_schema_types,
-    std::span<const Value> row, const ExecContext* exec_ctx,
-    DataChunk* reusable_row_chunk = nullptr);
+    std::span<const LogicalType> user_schema_types, std::span<const Value> row,
+    const ExecContext* exec_ctx, DataChunk* reusable_row_chunk = nullptr);
 
 // Emits the minimal symmetric diff between sorted `old_keys` and `new_keys`
 // into `txn` for a single GIN index. When `old_pk_vals == new_pk_vals`, keys
 // present in both sets incur zero writes; newly created posting keys always
 // use `WriteIntent::INSERT` per the RockSQL commit-pipeline contract.
-[[nodiscard]] Status EmitGinIndexDiff(
-    const CompiledInlineIndex& idx, uint32_t write_storage_id,
-    std::span<const Value> old_pk_vals, std::span<const Value> new_pk_vals,
-    std::span<const std::string> old_keys,
-    std::span<const std::string> new_keys, Transaction* txn);
+[[nodiscard]] Status EmitGinIndexDiff(const CompiledInlineIndex& idx,
+                                      uint32_t write_storage_id,
+                                      std::span<const Value> old_pk_vals,
+                                      std::span<const Value> new_pk_vals,
+                                      std::span<const std::string> old_keys,
+                                      std::span<const std::string> new_keys,
+                                      Transaction* txn);
 
 }  // namespace rocksql

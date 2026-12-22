@@ -241,8 +241,7 @@ struct LogicalTableFunc : LogicalPlanNode {
                    std::shared_ptr<const TableFuncBindData> bdata,
                    std::vector<ColumnSchema> out_schema,
                    uint64_t tbl_idx = AllocateTableIndex(),
-                   std::vector<uint8_t> proj_cols = {},
-                   bool ordinality = false)
+                   std::vector<uint8_t> proj_cols = {}, bool ordinality = false)
       : LogicalPlanNode(LogicalPlanKind::TABLE_FUNC, std::move(out_schema),
                         MakeSequentialBindings(tbl_idx, 0)),
         table_index(tbl_idx),
@@ -734,8 +733,7 @@ struct LogicalGapfill : LogicalPlanNode {
                  std::unique_ptr<BoundExpr> origin,
                  std::unique_ptr<BoundExpr> offset,
                  std::unique_ptr<BoundExpr> timezone, bool start_excl,
-                 bool finish_incl,
-                 std::vector<LogicalGapfillFillSpec> fills,
+                 bool finish_incl, std::vector<LogicalGapfillFillSpec> fills,
                  std::unique_ptr<LogicalPlanNode> child,
                  uint64_t tbl_idx = AllocateTableIndex())
       : LogicalPlanNode(LogicalPlanKind::GAPFILL, {}, {}),

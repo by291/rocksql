@@ -51,24 +51,53 @@ const VirtualColumnDef kDupCols[] = {
 
 constexpr std::array<std::string_view, 44> kExpectedVirtualTables = {
     // Live PostgreSQL schema metadata relations (12).
-    "pg_namespace", "pg_type", "pg_class", "pg_attribute", "pg_index",
-    "pg_attrdef", "pg_constraint", "pg_views", "pg_sequence", "pg_depend",
-    "pg_inherits", "pg_partitioned_table",
+    "pg_namespace",
+    "pg_type",
+    "pg_class",
+    "pg_attribute",
+    "pg_index",
+    "pg_attrdef",
+    "pg_constraint",
+    "pg_views",
+    "pg_sequence",
+    "pg_depend",
+    "pg_inherits",
+    "pg_partitioned_table",
     // Live runtime stats & RockSQL telemetry views (21).
-    "pg_stat_activity", "pg_locks", "pg_statistic_ext", "pg_stats_ext",
-    "rocksql_memory_pools", "rocksql_storage_stats", "rocksql_spill_stats",
-    "rocksql_scheduler_stats", "rocksql_columnar_replicas",
-    "rocksql_columnar_tables", "rocksql_pax_encoding_stats",
-    "rocksql_continuous_aggregates", "rocksql_kv_stats",
-    "rocksql_vector_indexes", "rocksql_text_indexes",
-    "rocksql_graph_indexes", "rocksql_spatial_indexes",
-    "rocksql_notify_stats", "rocksql_copy_stats", "rocksql_log_stats",
+    "pg_stat_activity",
+    "pg_locks",
+    "pg_statistic_ext",
+    "pg_stats_ext",
+    "rocksql_memory_pools",
+    "rocksql_storage_stats",
+    "rocksql_spill_stats",
+    "rocksql_scheduler_stats",
+    "rocksql_columnar_replicas",
+    "rocksql_columnar_tables",
+    "rocksql_pax_encoding_stats",
+    "rocksql_continuous_aggregates",
+    "rocksql_kv_stats",
+    "rocksql_vector_indexes",
+    "rocksql_text_indexes",
+    "rocksql_graph_indexes",
+    "rocksql_spatial_indexes",
+    "rocksql_notify_stats",
+    "rocksql_copy_stats",
+    "rocksql_log_stats",
     "rocksql_flight_recorder",
     // Static built-in relations (3).
-    "pg_am", "pg_collation", "pg_roles",
+    "pg_am",
+    "pg_collation",
+    "pg_roles",
     // Schema-only PostgreSQL compatibility views (8).
-    "pg_tablespace", "pg_publication", "pg_publication_namespace",
-    "pg_publication_rel", "pg_policy", "pg_rewrite", "pg_trigger", "pg_rules",
+    "pg_tablespace",
+    "pg_publication",
+    "pg_publication_namespace",
+    "pg_publication_rel",
+    "pg_policy",
+    "pg_rewrite",
+    "pg_trigger",
+    "pg_rules",
 };
 
 const VirtualColumnDef kEmptyNameCol[] = {
@@ -570,9 +599,9 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
   ASSERT_EQ(mem_rows.size(), 10u);
 
   const std::vector<std::string> expected_tiers = {
-      "root",           "oltp_shielded", "olap_spillable", "non_spillable",
-      "txn_write",      "columnar_cache", "vector_index",  "text_index",
-      "graph_index",    "spatial_index",
+      "root",        "oltp_shielded",  "olap_spillable", "non_spillable",
+      "txn_write",   "columnar_cache", "vector_index",   "text_index",
+      "graph_index", "spatial_index",
   };
   for (size_t i = 0; i < expected_tiers.size(); ++i) {
     ASSERT_EQ(mem_rows[i].size(), 6u);
@@ -710,26 +739,17 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
   ASSERT_NE(spatial_tbl, nullptr);
   const std::vector<std::pair<std::string_view, TypeId>> expected_spatial_cols =
       {
-          {"table_id", TypeId::INT4},
-          {"index_id", TypeId::INT4},
-          {"schema_name", TypeId::TEXT},
-          {"table_name", TypeId::TEXT},
-          {"index_name", TypeId::TEXT},
-          {"artifact_id", TypeId::INT8},
-          {"state", TypeId::TEXT},
-          {"opclass", TypeId::TEXT},
-          {"node_capacity", TypeId::INT4},
-          {"applied_ts", TypeId::INT8},
-          {"visible_ts", TypeId::INT8},
-          {"lag_ts", TypeId::INT8},
-          {"live_items", TypeId::INT8},
-          {"empty_items", TypeId::INT8},
-          {"delta_versions", TypeId::INT8},
-          {"index_bytes", TypeId::INT8},
-          {"uniform_srid", TypeId::INT4},
-          {"compaction_count", TypeId::INT8},
+          {"table_id", TypeId::INT4},       {"index_id", TypeId::INT4},
+          {"schema_name", TypeId::TEXT},    {"table_name", TypeId::TEXT},
+          {"index_name", TypeId::TEXT},     {"artifact_id", TypeId::INT8},
+          {"state", TypeId::TEXT},          {"opclass", TypeId::TEXT},
+          {"node_capacity", TypeId::INT4},  {"applied_ts", TypeId::INT8},
+          {"visible_ts", TypeId::INT8},     {"lag_ts", TypeId::INT8},
+          {"live_items", TypeId::INT8},     {"empty_items", TypeId::INT8},
+          {"delta_versions", TypeId::INT8}, {"index_bytes", TypeId::INT8},
+          {"uniform_srid", TypeId::INT4},   {"compaction_count", TypeId::INT8},
           {"reload_count", TypeId::INT8},
-      };
+  };
   ASSERT_EQ(spatial_tbl->columns.size(), expected_spatial_cols.size());
   for (size_t i = 0; i < expected_spatial_cols.size(); ++i) {
     EXPECT_EQ(spatial_tbl->columns[i].name, expected_spatial_cols[i].first);

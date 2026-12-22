@@ -162,8 +162,7 @@ class GraphNodeDict {
   ankerl::unordered_dense::map<PgUuid, GraphVid, graph_detail::GraphUuidHash>
       uuid_to_vid_;
   ankerl::unordered_dense::map<std::string_view, GraphVid,
-                               TransparentStringHash,
-                               std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       text_to_vid_;
 };
 
@@ -230,8 +229,7 @@ class GraphLabelDict {
 
   // Populated ONLY in mutable mode (`immutable_ == false`).
   ankerl::unordered_dense::map<std::string_view, GraphLabelId,
-                               TransparentStringHash,
-                               std::equal_to<>>
+                               TransparentStringHash, std::equal_to<>>
       label_to_id_;
 };
 

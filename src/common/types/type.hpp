@@ -307,7 +307,7 @@ struct LogicalType {
   [[nodiscard]] bool operator==(const LogicalType& other) const noexcept;
 };
 
-  // Concrete `ExtraTypeInfo` payload for `TypeId::GEOMETRY` typmod constraints.
+// Concrete `ExtraTypeInfo` payload for `TypeId::GEOMETRY` typmod constraints.
 struct GeometryTypeInfo final : ExtraTypeInfo {
   GeometrySubtype subtype = GeometrySubtype::ANY;
   int32_t srid = 0;
@@ -318,8 +318,7 @@ struct GeometryTypeInfo final : ExtraTypeInfo {
   [[nodiscard]] bool Equals(const ExtraTypeInfo& other) const noexcept override;
 };
 
-static_assert(sizeof(LogicalType) == 24,
-              "LogicalType must remain 24 bytes");
+static_assert(sizeof(LogicalType) == 24, "LogicalType must remain 24 bytes");
 
 // Concrete `ExtraTypeInfo` payload for `TypeId::ARRAY`.
 struct ArrayTypeInfo final : ExtraTypeInfo {

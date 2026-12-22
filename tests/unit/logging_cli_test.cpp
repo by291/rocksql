@@ -488,8 +488,7 @@ TEST(CliConfigTest, ParsesSpatialIndexMemoryLimitCliAndEnv) {
     DbConfig cfg;
     const CliParseResult res = RunCli({"rocksql-server"}, &cfg);
     ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
-    EXPECT_EQ(cfg.spatial_index_memory_budget_bytes,
-              64ULL * 1024ULL * 1024ULL);
+    EXPECT_EQ(cfg.spatial_index_memory_budget_bytes, 64ULL * 1024ULL * 1024ULL);
   }
   {
     ScopedEnvVar env("ROCKSQL_SPATIAL_INDEX_MEMORY_LIMIT", "not-a-size");
@@ -532,30 +531,30 @@ TEST(CliConfigTest, ParsesAppendOnlyAndCaggRefreshIntervalsCliAndEnv) {
   // Valid CLI flags (boundary values and explicit override).
   {
     DbConfig cfg;
-    const CliParseResult res = RunCli(
-        {"rocksql-server", "--append-only-maintenance-interval-ms", "2500",
-         "--cagg-refresh-interval-ms", "15000"},
-        &cfg);
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--append-only-maintenance-interval-ms",
+                "2500", "--cagg-refresh-interval-ms", "15000"},
+               &cfg);
     ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
     EXPECT_EQ(cfg.append_only_maintenance_interval_ms, 2500u);
     EXPECT_EQ(cfg.cagg_refresh_interval_ms, 15000);
   }
   {
     DbConfig cfg;
-    const CliParseResult res = RunCli(
-        {"rocksql-server", "--append-only-maintenance-interval-ms", "0",
-         "--cagg-refresh-interval-ms", "0"},
-        &cfg);
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--append-only-maintenance-interval-ms", "0",
+                "--cagg-refresh-interval-ms", "0"},
+               &cfg);
     ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
     EXPECT_EQ(cfg.append_only_maintenance_interval_ms, 0u);
     EXPECT_EQ(cfg.cagg_refresh_interval_ms, 0);
   }
   {
     DbConfig cfg;
-    const CliParseResult res = RunCli(
-        {"rocksql-server", "--append-only-maintenance-interval-ms", "3600000",
-         "--cagg-refresh-interval-ms", "3600000"},
-        &cfg);
+    const CliParseResult res =
+        RunCli({"rocksql-server", "--append-only-maintenance-interval-ms",
+                "3600000", "--cagg-refresh-interval-ms", "3600000"},
+               &cfg);
     ASSERT_EQ(res.status, CliParseStatus::OK) << res.message;
     EXPECT_EQ(cfg.append_only_maintenance_interval_ms, 3600000u);
     EXPECT_EQ(cfg.cagg_refresh_interval_ms, kMaxCaggRefreshIntervalMs);
@@ -578,13 +577,14 @@ TEST(CliConfigTest, ParsesAppendOnlyAndCaggRefreshIntervalsCliAndEnv) {
                      &cfg)
                   .status,
               CliParseStatus::ERROR);
+    EXPECT_EQ(RunCli({"rocksql-server", "--append-only-maintenance-interval-ms",
+                      "-1"},
+                     &cfg)
+                  .status,
+              CliParseStatus::ERROR);
     EXPECT_EQ(
-        RunCli({"rocksql-server", "--append-only-maintenance-interval-ms", "-1"},
+        RunCli({"rocksql-server", "--cagg-refresh-interval-ms", "3600001"},
                &cfg)
-            .status,
-        CliParseStatus::ERROR);
-    EXPECT_EQ(
-        RunCli({"rocksql-server", "--cagg-refresh-interval-ms", "3600001"}, &cfg)
             .status,
         CliParseStatus::ERROR);
     EXPECT_EQ(

@@ -28,8 +28,8 @@
 #include "common/base/status.hpp"
 #include "execution/operators/gin_index_scan.hpp"
 #include "server/database.hpp"
-#include "txn/txn_manager.hpp"
 #include "server/session.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -126,11 +126,10 @@ TEST_F(JsonbGinIndexTest, DifferentialParityAcrossOpsPathExprAndPartialGin) {
   const std::string long_str(1200, 'z');
   ExecOk(*s, "BEGIN");
   for (int i = 1; i <= 200; ++i) {
-    ExecOk(*s,
-           "INSERT INTO docs VALUES (" + std::to_string(i) + ", " +
-               ((i % 10 == 0) ? "true" : "false") +
-               ", '{\"kind\": \"noise\", \"bucket\": " +
-               std::to_string(i % 20) + "}')");
+    ExecOk(*s, "INSERT INTO docs VALUES (" + std::to_string(i) + ", " +
+                   ((i % 10 == 0) ? "true" : "false") +
+                   ", '{\"kind\": \"noise\", \"bucket\": " +
+                   std::to_string(i % 20) + "}')");
   }
   ExecOk(*s,
          "INSERT INTO docs VALUES "
@@ -145,7 +144,8 @@ TEST_F(JsonbGinIndexTest, DifferentialParityAcrossOpsPathExprAndPartialGin) {
          "(207, true, '{}'),"
          "(208, true, '[]'),"
          "(209, true, NULL),"
-         "(210, true, '{\"long\": \"" + long_str + "\"}')");
+         "(210, true, '{\"long\": \"" +
+             long_str + "\"}')");
   ExecOk(*s, "COMMIT");
 
   ExecOk(*s, "CREATE INDEX idx_docs_ops ON docs USING gin (doc)");
@@ -157,11 +157,15 @@ TEST_F(JsonbGinIndexTest, DifferentialParityAcrossOpsPathExprAndPartialGin) {
       *s, "SELECT id FROM docs WHERE doc @> '{\"tags\": [\"sql\", \"gin\"]}'");
   AssertParityWithSeqScan(
       *s, "SELECT id FROM docs WHERE '{\"n\": 1, \"z\": 0}'::jsonb <@ doc");
-  AssertParityWithSeqScan(*s, "SELECT id FROM docs WHERE doc @> '{\"a\": \"hello\"}'");
-  AssertParityWithSeqScan(*s, "SELECT id FROM docs WHERE doc @> '\"arr_elem\"'");
-  AssertParityWithSeqScan(*s, "SELECT id FROM docs WHERE doc @> '\"root_str\"'");
   AssertParityWithSeqScan(
-      *s, "SELECT id FROM docs WHERE doc @> '{\"long\": \"" + long_str + "\"}'");
+      *s, "SELECT id FROM docs WHERE doc @> '{\"a\": \"hello\"}'");
+  AssertParityWithSeqScan(*s,
+                          "SELECT id FROM docs WHERE doc @> '\"arr_elem\"'");
+  AssertParityWithSeqScan(*s,
+                          "SELECT id FROM docs WHERE doc @> '\"root_str\"'");
+  AssertParityWithSeqScan(
+      *s,
+      "SELECT id FROM docs WHERE doc @> '{\"long\": \"" + long_str + "\"}'");
   AssertParityWithSeqScan(*s, "SELECT id FROM docs WHERE doc ? 'only_null'");
   AssertParityWithSeqScan(
       *s, "SELECT id FROM docs WHERE doc ?| ARRAY['only_null', 'long']");
@@ -175,8 +179,7 @@ TEST_F(JsonbGinIndexTest, DifferentialParityAcrossOpsPathExprAndPartialGin) {
       *s,
       "SELECT id FROM docs WHERE doc @> '{\"tags\": [\"sql\"]}' AND doc ? 'z'");
   AssertParityWithSeqScan(
-      *s,
-      "SELECT id FROM docs WHERE doc ? 'only_null' OR doc ? 'long'");
+      *s, "SELECT id FROM docs WHERE doc ? 'only_null' OR doc ? 'long'");
 
   // Empty container `@> '{}'` must NOT pick GinIndexScan and still match parity.
   AssertParityWithSeqScan(*s, "SELECT id FROM docs WHERE doc @> '{}'",
@@ -224,8 +227,9 @@ TEST_F(JsonbGinIndexTest, DifferentialParityAcrossOpsPathExprAndPartialGin) {
          "CREATE INDEX idx_docs_active ON docs USING gin (doc) "
          "WHERE active = true");
   ExecOk(*s, "ANALYZE docs");
-  AssertParityWithSeqScan(
-      *s, "SELECT id FROM docs WHERE active = true AND doc @> '{\"tags\": [\"gin\"]}'");
+  AssertParityWithSeqScan(*s,
+                          "SELECT id FROM docs WHERE active = true AND doc @> "
+                          "'{\"tags\": [\"gin\"]}'");
   // Without `active = true`, partial GIN must NOT be used.
   AssertParityWithSeqScan(
       *s, "SELECT id FROM docs WHERE doc @> '{\"tags\": [\"gin\"]}'",
@@ -248,8 +252,8 @@ TEST_F(JsonbGinIndexTest, PreparedParametersFallbackAndPlanCacheSafety) {
   // reused across selective values (`{"k": "v42"}`), `'{}'`
   // (`FULL_SCAN_REQUIRED` fallback), and `NULL` (`EMPTY_MATCH`).
   ExecOk(*s, "SET plan_cache_mode = 'force_generic_plan'");
-  ASSERT_TRUE(s->Parse("q_contains", "SELECT id FROM docs WHERE doc @> $1", {})
-                  .ok());
+  ASSERT_TRUE(
+      s->Parse("q_contains", "SELECT id FROM docs WHERE doc @> $1", {}).ok());
   for (int run = 0; run < 3; ++run) {
     ASSERT_TRUE(s->BindText("", "q_contains",
                             {std::optional<std::string>("{\"k\": \"v42\"}")})
@@ -263,8 +267,8 @@ TEST_F(JsonbGinIndexTest, PreparedParametersFallbackAndPlanCacheSafety) {
   ASSERT_TRUE(stats_before.has_value());
   EXPECT_GE(stats_before->generic_plan_executions, 1u);
 
-  ASSERT_TRUE(s->BindText("", "q_contains", {std::optional<std::string>("{}")})
-                  .ok());
+  ASSERT_TRUE(
+      s->BindText("", "q_contains", {std::optional<std::string>("{}")}).ok());
   auto pr_all = s->ExecutePortal("", 0);
   ASSERT_TRUE(pr_all.ok()) << pr_all.status().message();
   EXPECT_EQ(pr_all.value().rows.size(), 150u);
@@ -372,10 +376,10 @@ TEST_F(JsonbGinIndexTest, RepeatableReadSnapshotGatingAndSerializableSsi) {
   ExecOk(*s1, "BEGIN ISOLATION LEVEL SERIALIZABLE");
   ExecOk(*s2, "BEGIN ISOLATION LEVEL SERIALIZABLE");
 
-  EXPECT_EQ(
-      ExecOk(*s1, "SELECT id FROM docs WHERE doc ? 'slot_a'").rows.size(), 0u);
-  EXPECT_EQ(
-      ExecOk(*s2, "SELECT id FROM docs WHERE doc ? 'slot_b'").rows.size(), 0u);
+  EXPECT_EQ(ExecOk(*s1, "SELECT id FROM docs WHERE doc ? 'slot_a'").rows.size(),
+            0u);
+  EXPECT_EQ(ExecOk(*s2, "SELECT id FROM docs WHERE doc ? 'slot_b'").rows.size(),
+            0u);
 
   ExecOk(*s1, "INSERT INTO docs VALUES (1001, '{\"slot_b\": 1}')");
   ExecOk(*s2, "INSERT INTO docs VALUES (1002, '{\"slot_a\": 1}')");
@@ -432,8 +436,8 @@ TEST_F(JsonbGinIndexTest, RepeatableReadSnapshotGatingAndSerializableSsi) {
     std::unique_ptr<Transaction> txn =
         db_->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ);
     ASSERT_NE(txn, nullptr);
-    auto tbl_opt =
-        db_->catalog()->GetTable("public", "docs", CatalogReadContext{txn.get()});
+    auto tbl_opt = db_->catalog()->GetTable("public", "docs",
+                                            CatalogReadContext{txn.get()});
     ASSERT_TRUE(tbl_opt.ok());
     auto future_tbl = std::make_shared<TableCatalogEntry>(*tbl_opt.value());
     future_tbl->min_compatible_read_ts = txn->read_ts() + 100;

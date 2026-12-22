@@ -421,8 +421,7 @@ bool LogicalType::IsOrderable() const noexcept {
     return false;
   }
   if (id == TypeId::ARRAY) {
-    if (extra_info == nullptr ||
-        extra_info->kind != ExtraTypeInfoKind::ARRAY) {
+    if (extra_info == nullptr || extra_info->kind != ExtraTypeInfoKind::ARRAY) {
       return false;
     }
     return static_cast<const ArrayTypeInfo&>(*extra_info)
@@ -448,8 +447,7 @@ bool LogicalType::IsHashable() const noexcept {
     return false;
   }
   if (id == TypeId::ARRAY) {
-    if (extra_info == nullptr ||
-        extra_info->kind != ExtraTypeInfoKind::ARRAY) {
+    if (extra_info == nullptr || extra_info->kind != ExtraTypeInfoKind::ARRAY) {
       return false;
     }
     return static_cast<const ArrayTypeInfo&>(*extra_info)

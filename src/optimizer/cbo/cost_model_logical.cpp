@@ -772,9 +772,10 @@ double EstimateIndexSpecSelectivityT(const TableCatalogEntry& table,
   // multiplying by `indexed_frac = P(pred)` yields exact table-level
   // selectivity `P(pred AND key in range)` without double-counting.
   if (idx_ptr != nullptr && idx_ptr->HasPredicate()) {
-    const IndexStats* is = (live_stats.base != nullptr)
-                               ? live_stats.base->FindIndexStats(idx_ptr->index_id)
-                               : nullptr;
+    const IndexStats* is =
+        (live_stats.base != nullptr)
+            ? live_stats.base->FindIndexStats(idx_ptr->index_id)
+            : nullptr;
     const double part_frac =
         (is != nullptr) ? std::clamp(is->indexed_frac, 0.0, 1.0) : 0.25;
     combined_sel = std::clamp(combined_sel * part_frac, 0.0, 1.0);
@@ -1844,14 +1845,12 @@ CostEstimate CostModel::EstimateSpatialJoinCost(
   const double probe_rows = std::max(0.0, probe_est.rows);
   const double clamped_out = std::max(0.0, out_rows);
 
-  const double est_build_bytes =
-      build_rows * (std::max(0.0, build_row_width) +
-                    kSpatialJoinBuildOverheadBytes);
-  const double eff_wm =
-      (work_mem_bytes > 0)
-          ? static_cast<double>(
-                std::max<uint64_t>(kMinWorkMemBytes, work_mem_bytes))
-          : 0.0;
+  const double est_build_bytes = build_rows * (std::max(0.0, build_row_width) +
+                                               kSpatialJoinBuildOverheadBytes);
+  const double eff_wm = (work_mem_bytes > 0)
+                            ? static_cast<double>(std::max<uint64_t>(
+                                  kMinWorkMemBytes, work_mem_bytes))
+                            : 0.0;
   const double block_budget =
       (eff_wm > 0.0)
           ? std::max<double>(static_cast<double>(kMinWorkMemBytes / 4),

@@ -947,10 +947,9 @@ Status BindGroupByClause(const ast::SelectStmt& stmt, const BindContext& ctx,
     }
     if (gb_res.value()->return_type.id != TypeId::SQL_NULL &&
         !gb_res.value()->return_type.IsHashable()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "could not identify an equality operator for type " +
-              gb_res.value()->return_type.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "could not identify an equality operator for type " +
+                               gb_res.value()->return_type.Name());
     }
     bound->group_by.push_back(std::move(gb_res.value()));
   }
@@ -1251,8 +1250,8 @@ Status InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
         spec->start_expr = std::move(cand_expr);
         spec->start_exclusive = cand_excl;
       } else {
-        auto cur_c = TryExtractGapfillConstBound(spec->start_expr.get(),
-                                                 ts_type.id);
+        auto cur_c =
+            TryExtractGapfillConstBound(spec->start_expr.get(), ts_type.id);
         auto new_c = TryExtractGapfillConstBound(cand_expr.get(), ts_type.id);
         if (!cur_c.has_value() || !new_c.has_value()) {
           return Status::Error(
@@ -1276,8 +1275,8 @@ Status InferGapfillBoundsFromWhere(const BoundExpr* where_expr,
         spec->finish_expr = std::move(cand_expr);
         spec->finish_inclusive = cand_incl;
       } else {
-        auto cur_c = TryExtractGapfillConstBound(spec->finish_expr.get(),
-                                                 ts_type.id);
+        auto cur_c =
+            TryExtractGapfillConstBound(spec->finish_expr.get(), ts_type.id);
         auto new_c = TryExtractGapfillConstBound(cand_expr.get(), ts_type.id);
         if (!cur_c.has_value() || !new_c.has_value()) {
           return Status::Error(
@@ -1522,10 +1521,9 @@ Status BindOrderByClause(const std::vector<ast::OrderByItem>& order_by,
   for (const BoundOrderByItem& ob : bound->order_by) {
     if (ob.expr->return_type.id != TypeId::SQL_NULL &&
         !ob.expr->return_type.IsOrderable()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "could not identify an ordering operator for type " +
-              ob.expr->return_type.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "could not identify an ordering operator for type " +
+                               ob.expr->return_type.Name());
     }
   }
   return Status::Ok();
@@ -1616,9 +1614,9 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
         for (uint32_t i = 0; i < bound->select_list.size(); ++i) {
           if (bound->select_list[i].name == col_name) {
             if (matched.has_value()) {
-              return Status::Error(SqlState::AMBIGUOUS_COLUMN,
-                                   "ORDER BY \"" + col_name +
-                                       "\" is ambiguous");
+              return Status::Error(
+                  SqlState::AMBIGUOUS_COLUMN,
+                  "ORDER BY \"" + col_name + "\" is ambiguous");
             }
             matched = i;
           }
@@ -1647,10 +1645,9 @@ Status BindSetOrderAndLimit(const ast::SelectStmt& stmt, const BindContext& ctx,
   for (const BoundOrderByItem& ob : bound->order_by) {
     if (ob.expr->return_type.id != TypeId::SQL_NULL &&
         !ob.expr->return_type.IsOrderable()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "could not identify an ordering operator for type " +
-              ob.expr->return_type.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "could not identify an ordering operator for type " +
+                               ob.expr->return_type.Name());
     }
   }
 
@@ -1891,8 +1888,7 @@ std::string InferOutputColumnName(const ast::TargetEntry& target) {
     return "grouping";
   }
   if (cur != nullptr && cur->kind == ast::ExprKind::SUBQUERY) {
-    const auto sub_kind =
-        static_cast<const ast::SubqueryExpr*>(cur)->sub_kind;
+    const auto sub_kind = static_cast<const ast::SubqueryExpr*>(cur)->sub_kind;
     if (sub_kind == ast::SubqueryKind::EXISTS) {
       return "exists";
     }

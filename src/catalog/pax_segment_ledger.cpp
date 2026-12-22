@@ -42,11 +42,10 @@ namespace {
 // same `segment_id` already exists).
 void UpsertSortedSegment(std::vector<PaxLedgerEntry>* vec,
                          PaxLedgerEntry entry) {
-  auto it = std::lower_bound(
-      vec->begin(), vec->end(), entry.segment_id,
-      [](const PaxLedgerEntry& e, uint64_t seg_id) {
-        return e.segment_id < seg_id;
-      });
+  auto it = std::lower_bound(vec->begin(), vec->end(), entry.segment_id,
+                             [](const PaxLedgerEntry& e, uint64_t seg_id) {
+                               return e.segment_id < seg_id;
+                             });
   if (it != vec->end() && it->segment_id == entry.segment_id) {
     *it = std::move(entry);
   } else {
@@ -56,11 +55,10 @@ void UpsertSortedSegment(std::vector<PaxLedgerEntry>* vec,
 
 [[nodiscard]] const PaxLedgerEntry* FindSegmentInSorted(
     const std::vector<PaxLedgerEntry>& vec, uint64_t segment_id) noexcept {
-  auto it = std::lower_bound(
-      vec.begin(), vec.end(), segment_id,
-      [](const PaxLedgerEntry& e, uint64_t seg_id) {
-        return e.segment_id < seg_id;
-      });
+  auto it = std::lower_bound(vec.begin(), vec.end(), segment_id,
+                             [](const PaxLedgerEntry& e, uint64_t seg_id) {
+                               return e.segment_id < seg_id;
+                             });
   if (it != vec.end() && it->segment_id == segment_id) {
     return &(*it);
   }
@@ -69,11 +67,10 @@ void UpsertSortedSegment(std::vector<PaxLedgerEntry>* vec,
 
 [[nodiscard]] PaxLedgerEntry* FindSegmentInSortedMut(
     std::vector<PaxLedgerEntry>* vec, uint64_t segment_id) noexcept {
-  auto it = std::lower_bound(
-      vec->begin(), vec->end(), segment_id,
-      [](const PaxLedgerEntry& e, uint64_t seg_id) {
-        return e.segment_id < seg_id;
-      });
+  auto it = std::lower_bound(vec->begin(), vec->end(), segment_id,
+                             [](const PaxLedgerEntry& e, uint64_t seg_id) {
+                               return e.segment_id < seg_id;
+                             });
   if (it != vec->end() && it->segment_id == segment_id) {
     return &(*it);
   }
@@ -91,8 +88,7 @@ std::string PaxSegmentLedger::EncodeKey(uint64_t artifact_id,
   return std::string(buf, static_cast<size_t>(n));
 }
 
-bool PaxSegmentLedger::ParseKey(std::string_view key,
-                                uint64_t* artifact_id_out,
+bool PaxSegmentLedger::ParseKey(std::string_view key, uint64_t* artifact_id_out,
                                 uint64_t* segment_id_out) noexcept {
   if (!key.starts_with(kKeyPrefix)) {
     return false;
@@ -108,15 +104,15 @@ bool PaxSegmentLedger::ParseKey(std::string_view key,
   uint64_t art_id = 0;
   uint64_t seg_id = 0;
 
-  const auto r1 = std::from_chars(art_sv.data(), art_sv.data() + art_sv.size(),
-                                  art_id);
+  const auto r1 =
+      std::from_chars(art_sv.data(), art_sv.data() + art_sv.size(), art_id);
   if (r1.ec != std::errc{} || r1.ptr != art_sv.data() + art_sv.size() ||
       art_id == 0) {
     return false;
   }
 
-  const auto r2 = std::from_chars(seg_sv.data(), seg_sv.data() + seg_sv.size(),
-                                  seg_id);
+  const auto r2 =
+      std::from_chars(seg_sv.data(), seg_sv.data() + seg_sv.size(), seg_id);
   if (r2.ec != std::errc{} || r2.ptr != seg_sv.data() + seg_sv.size() ||
       seg_id == 0) {
     return false;
@@ -137,8 +133,9 @@ Status PaxSegmentLedger::Load() {
                          "PaxSegmentLedger::Load called with null RocksEngine");
   }
 
-  std::array<ankerl::unordered_dense::map<uint64_t, std::vector<PaxLedgerEntry>>,
-             kNumStripes>
+  std::array<
+      ankerl::unordered_dense::map<uint64_t, std::vector<PaxLedgerEntry>>,
+      kNumStripes>
       loaded;
   size_t total_entries = 0;
 
@@ -460,11 +457,11 @@ void PaxSegmentLedger::PublishCommittedOps(
       }
       if (registered_this_batch.contains(key_pair)) {
         auto& vec = it->second;
-        auto vit = std::lower_bound(
-            vec.begin(), vec.end(), op.segment_id,
-            [](const PaxLedgerEntry& e, uint64_t seg_id) {
-              return e.segment_id < seg_id;
-            });
+        auto vit =
+            std::lower_bound(vec.begin(), vec.end(), op.segment_id,
+                             [](const PaxLedgerEntry& e, uint64_t seg_id) {
+                               return e.segment_id < seg_id;
+                             });
         if (vit != vec.end() && vit->segment_id == op.segment_id) {
           vec.erase(vit);
         }
@@ -566,11 +563,11 @@ Result<size_t> PaxSegmentLedger::ReclaimRetiredSegments(
           continue;
         }
         auto& vec = it->second;
-        auto vit = std::lower_bound(
-            vec.begin(), vec.end(), v.segment_id,
-            [](const PaxLedgerEntry& e, uint64_t seg_id) {
-              return e.segment_id < seg_id;
-            });
+        auto vit =
+            std::lower_bound(vec.begin(), vec.end(), v.segment_id,
+                             [](const PaxLedgerEntry& e, uint64_t seg_id) {
+                               return e.segment_id < seg_id;
+                             });
         if (vit != vec.end() && vit->segment_id == v.segment_id) {
           vec.erase(vit);
         }

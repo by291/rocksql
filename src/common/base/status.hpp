@@ -36,15 +36,15 @@ enum class SqlState {
   INVALID_TABLE_DEFINITION,   // 42P16: invalid_table_definition
   INVALID_OBJECT_DEFINITION,  // 42P17: invalid_object_definition
   WINDOWING_ERROR,            // 42P20: windowing_error
-  DUPLICATE_COLUMN,          // 42701: duplicate_column
-  AMBIGUOUS_COLUMN,          // 42702: ambiguous_column
-  UNDEFINED_COLUMN,          // 42703: undefined_column
-  UNDEFINED_OBJECT,          // 42704: undefined_object (e.g. missing index)
-  DUPLICATE_OBJECT,          // 42710: duplicate_object (e.g. existing index)
-  DUPLICATE_ALIAS,           // 42712: duplicate_alias (dup table/alias in FROM)
-  AMBIGUOUS_FUNCTION,        // 42725: ambiguous_function / ambiguous operator
-  GROUPING_ERROR,            // 42803: grouping_error
-  DATATYPE_MISMATCH,         // 42804: datatype_mismatch
+  DUPLICATE_COLUMN,           // 42701: duplicate_column
+  AMBIGUOUS_COLUMN,           // 42702: ambiguous_column
+  UNDEFINED_COLUMN,           // 42703: undefined_column
+  UNDEFINED_OBJECT,           // 42704: undefined_object (e.g. missing index)
+  DUPLICATE_OBJECT,           // 42710: duplicate_object (e.g. existing index)
+  DUPLICATE_ALIAS,         // 42712: duplicate_alias (dup table/alias in FROM)
+  AMBIGUOUS_FUNCTION,      // 42725: ambiguous_function / ambiguous operator
+  GROUPING_ERROR,          // 42803: grouping_error
+  DATATYPE_MISMATCH,       // 42804: datatype_mismatch
   WRONG_OBJECT_TYPE,       // 42809: wrong_object_type (e.g. DROP TABLE on view)
   INVALID_FOREIGN_KEY,     // 42830: invalid_foreign_key
   UNDEFINED_FUNCTION,      // 42883: undefined_function (or operator mismatch)
@@ -74,23 +74,23 @@ enum class SqlState {
   INVALID_ARGUMENT_FOR_NTILE,           // 2201G: invalid_argument_for_ntile
   INVALID_PARAMETER_VALUE,              // 22023: invalid_parameter_value
   ARRAY_SUBSCRIPT_ERROR,  // 2202E: array_subscript_error / byte offset error
-  DUPLICATE_JSON_OBJECT_KEY_VALUE,                 // 22030
-  INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION, // 22031
-  INVALID_JSON_TEXT,                               // 22032
-  INVALID_SQL_JSON_SUBSCRIPT,                      // 22033
-  MORE_THAN_ONE_SQL_JSON_ITEM,                     // 22034
-  NO_SQL_JSON_ITEM,                                // 22035
-  NON_NUMERIC_SQL_JSON_ITEM,                       // 22036
-  NON_UNIQUE_KEYS_IN_A_JSON_OBJECT,                // 22037
-  SINGLETON_SQL_JSON_ITEM_REQUIRED,                // 22038
-  SQL_JSON_ARRAY_NOT_FOUND,                        // 22039
-  SQL_JSON_MEMBER_NOT_FOUND,                       // 2203A
-  SQL_JSON_NUMBER_NOT_FOUND,                       // 2203B
-  SQL_JSON_OBJECT_NOT_FOUND,                       // 2203C
-  TOO_MANY_JSON_ARRAY_ELEMENTS,                    // 2203D
-  TOO_MANY_JSON_OBJECT_MEMBERS,                    // 2203E
-  SQL_JSON_SCALAR_REQUIRED,                        // 2203F
-  SQL_JSON_ITEM_CANNOT_BE_CAST_TO_TARGET_TYPE,     // 2203G
+  DUPLICATE_JSON_OBJECT_KEY_VALUE,                  // 22030
+  INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION,  // 22031
+  INVALID_JSON_TEXT,                                // 22032
+  INVALID_SQL_JSON_SUBSCRIPT,                       // 22033
+  MORE_THAN_ONE_SQL_JSON_ITEM,                      // 22034
+  NO_SQL_JSON_ITEM,                                 // 22035
+  NON_NUMERIC_SQL_JSON_ITEM,                        // 22036
+  NON_UNIQUE_KEYS_IN_A_JSON_OBJECT,                 // 22037
+  SINGLETON_SQL_JSON_ITEM_REQUIRED,                 // 22038
+  SQL_JSON_ARRAY_NOT_FOUND,                         // 22039
+  SQL_JSON_MEMBER_NOT_FOUND,                        // 2203A
+  SQL_JSON_NUMBER_NOT_FOUND,                        // 2203B
+  SQL_JSON_OBJECT_NOT_FOUND,                        // 2203C
+  TOO_MANY_JSON_ARRAY_ELEMENTS,                     // 2203D
+  TOO_MANY_JSON_OBJECT_MEMBERS,                     // 2203E
+  SQL_JSON_SCALAR_REQUIRED,                         // 2203F
+  SQL_JSON_ITEM_CANNOT_BE_CAST_TO_TARGET_TYPE,      // 2203G
   INVALID_TEXT_REPRESENTATION,  // 22P02: invalid_text_representation
   BAD_COPY_FILE_FORMAT,         // 22P04: bad_copy_file_format
   UNTRANSLATABLE_CHARACTER,  // 22P05: untranslatable_character (e.g. \u0000 in jsonb)

@@ -101,9 +101,9 @@ class MvccPkDeltaMap {
     auto it = chains_.find(logical_pk);
     if (it == chains_.end()) {
       std::string key_copy(logical_pk);
-      const uint64_t entry_bytes =
-          static_cast<uint64_t>(key_copy.capacity()) + kPerKeyMapOverheadBytes +
-          sizeof(VersionT) + static_cast<uint64_t>(extra_bytes_fn_(ver));
+      const uint64_t entry_bytes = static_cast<uint64_t>(key_copy.capacity()) +
+                                   kPerKeyMapOverheadBytes + sizeof(VersionT) +
+                                   static_cast<uint64_t>(extra_bytes_fn_(ver));
       std::vector<VersionT> chain;
       chain.push_back(std::move(ver));
       chains_.emplace(std::move(key_copy), std::move(chain));
@@ -145,8 +145,8 @@ class MvccPkDeltaMap {
 
   // Returns the newest version for `logical_pk` with `commit_ts <= read_ts`,
   // or `nullptr` if no delta version is visible at `read_ts`.
-  [[nodiscard]] const VersionT* ResolveVisible(std::string_view logical_pk,
-                                               uint64_t read_ts) const noexcept {
+  [[nodiscard]] const VersionT* ResolveVisible(
+      std::string_view logical_pk, uint64_t read_ts) const noexcept {
     const auto it = chains_.find(logical_pk);
     if (it == chains_.end()) {
       return nullptr;

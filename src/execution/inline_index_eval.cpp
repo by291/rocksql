@@ -107,9 +107,9 @@ Result<std::optional<detail::EncodedIndexRecord>> EvalBtreeIndexRecord(
   for (const CompiledIndexKey& k : idx.keys) {
     if (k.is_expression) {
       if (k.expr == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "EvalBtreeIndexRecord: expression key missing compiled PhysicalExpr");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "EvalBtreeIndexRecord: expression key missing "
+                             "compiled PhysicalExpr");
       }
       Vector key_vec(k.key_type, 1);
       if (Status st = ExpressionExecutor::Evaluate(*k.expr, *eval_chunk,
@@ -141,8 +141,8 @@ Result<std::optional<detail::EncodedIndexRecord>> EvalBtreeIndexRecord(
     rec.is_unique_non_null = !has_null;
     rec.val = KeyCodec::EncodeIndexValue(rec.is_unique_non_null, pk_vals);
   } else {
-    rec.key = KeyCodec::EncodeNonUniqueIndexKey(
-        write_storage_id, idx.index_id, idx_vals, is_desc, pk_vals);
+    rec.key = KeyCodec::EncodeNonUniqueIndexKey(write_storage_id, idx.index_id,
+                                                idx_vals, is_desc, pk_vals);
     rec.is_unique_non_null = false;
     rec.val = KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false, pk_vals);
   }

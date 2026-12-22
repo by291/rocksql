@@ -196,8 +196,7 @@ size_t EstimateValueBytes(const Value& v) noexcept {
 
 size_t EstimateRowBytes(const std::vector<Value>& passthrough,
                         const std::vector<Value>& fills) noexcept {
-  size_t bytes =
-      sizeof(Value) * (passthrough.size() + fills.size()) + 128u;
+  size_t bytes = sizeof(Value) * (passthrough.size() + fills.size()) + 128u;
   for (const Value& v : passthrough) {
     bytes += EstimateValueBytes(v);
   }
@@ -1078,8 +1077,7 @@ Result<OperatorResult> PhysicalGapfillOperator::Drain(DataChunk* output) {
       ++out_rows;
     }
   } else {
-    auto emitted =
-        EmitReadyInterpolatedChunk(output, 0, /*group_closed=*/true);
+    auto emitted = EmitReadyInterpolatedChunk(output, 0, /*group_closed=*/true);
     if (!emitted.ok()) {
       return emitted.status();
     }

@@ -206,8 +206,7 @@ Status Transaction::ForEachCommittedLocalWriteInPrefix(
         "callback");
   }
   return write_buffer_.ForEachCommittedInPrefix(
-      prefix,
-      [&](std::string_view key, const WriteEntry& entry) -> Status {
+      prefix, [&](std::string_view key, const WriteEntry& entry) -> Status {
         if (entry.is_delete) {
           return Status::Ok();
         }

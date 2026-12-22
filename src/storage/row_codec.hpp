@@ -282,9 +282,9 @@ class RowCodec {
       }
 
       const bool is_toasted =
-          has_toast && ((static_cast<uint8_t>(
-                             raw_val[toast_bitmap_pos + (col_idx / 8u)]) &
-                         (1u << (col_idx % 8u))) != 0);
+          has_toast &&
+          ((static_cast<uint8_t>(raw_val[toast_bitmap_pos + (col_idx / 8u)]) &
+            (1u << (col_idx % 8u))) != 0);
       const std::string_view cell =
           raw_val.substr(header_size + start_off, end_off - start_off);
       if (Status st = on_cell(out_c, schema[col_idx], /*is_null=*/false, cell,
@@ -312,9 +312,9 @@ class RowCodec {
       std::span<const uint32_t> projected_col_indices, CellFn&& on_cell,
       DefaultFn&& on_default_value) {
     if (raw_val.size() < kHeaderFixedBytes) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "RowCodec::ForEachProjectedCellWithEvolutionEx: truncated row header");
+      return Status::Error(SqlState::INTERNAL_ERROR,
+                           "RowCodec::ForEachProjectedCellWithEvolutionEx: "
+                           "truncated row header");
     }
 
     const uint16_t raw_header = binary_codec::DecodeU16Le(raw_val.data());
@@ -441,13 +441,13 @@ class RowCodec {
       }
 
       const bool is_toasted =
-          has_toast && ((static_cast<uint8_t>(
-                             raw_val[toast_bitmap_pos + (phys_idx / 8u)]) &
-                         (1u << (phys_idx % 8u))) != 0);
+          has_toast &&
+          ((static_cast<uint8_t>(raw_val[toast_bitmap_pos + (phys_idx / 8u)]) &
+            (1u << (phys_idx % 8u))) != 0);
       const std::string_view cell =
           raw_val.substr(header_size + start_off, end_off - start_off);
-      if (Status st = on_cell(out_c, binding.type, /*is_null=*/false, cell,
-                              is_toasted);
+      if (Status st =
+              on_cell(out_c, binding.type, /*is_null=*/false, cell, is_toasted);
           !st.ok()) {
         return st;
       }

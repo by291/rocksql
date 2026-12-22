@@ -68,10 +68,9 @@ class CatalogPartitionEpochTest : public ::testing::Test {
     catalog_ = std::move(cat_res).value();
 
     txn_mgr_ = std::make_unique<TxnManager>(engine_.get(), /*sync_wal=*/false);
-    catalog_->SetOldestActiveReadTsCallback(
-        [this](uint64_t /*fallback*/) {
-          return txn_mgr_->OldestActiveReadTs();
-        });
+    catalog_->SetOldestActiveReadTsCallback([this](uint64_t /*fallback*/) {
+      return txn_mgr_->OldestActiveReadTs();
+    });
   }
 
   void TearDown() override {
@@ -87,10 +86,9 @@ class CatalogPartitionEpochTest : public ::testing::Test {
     auto cat_res = Catalog::Load(engine_.get(), /*sync_wal=*/false);
     ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
     catalog_ = std::move(cat_res).value();
-    catalog_->SetOldestActiveReadTsCallback(
-        [this](uint64_t /*fallback*/) {
-          return txn_mgr_->OldestActiveReadTs();
-        });
+    catalog_->SetOldestActiveReadTsCallback([this](uint64_t /*fallback*/) {
+      return txn_mgr_->OldestActiveReadTs();
+    });
   }
 
   Status PutTableMetaInTxn(Transaction* txn, const TableCatalogEntry& entry) {
@@ -439,8 +437,8 @@ TEST_F(CatalogPartitionEpochTest,
   auto dir = catalog_->GetPartitionDirectory(parent_tid, rr_txn.get());
   ASSERT_NE(dir, nullptr);
   EXPECT_EQ(route_int4(*dir, 42), new_tid);
-  auto resolved =
-      catalog_->GetTable("public", "logs__p_0", CatalogReadContext{rr_txn.get()});
+  auto resolved = catalog_->GetTable("public", "logs__p_0",
+                                     CatalogReadContext{rr_txn.get()});
   ASSERT_TRUE(resolved.ok());
   EXPECT_EQ(resolved.value()->table_id, new_tid);
 

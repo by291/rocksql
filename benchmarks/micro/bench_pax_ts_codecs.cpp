@@ -28,10 +28,10 @@ namespace {
 constexpr uint32_t kMiniBlockBenchRows = 4096;
 
 enum class TsWorkload : uint8_t {
-  TS_REGULAR_CADENCE = 0,  // 1s fixed-cadence TIMESTAMPTZ
-  TS_JITTERED_CADENCE = 1, // 1s cadence with ±50 us jitter
-  F8_DECIMAL_TELEMETRY = 2,// 2-decimal IoT temperatures (500 distinct values)
-  F8_SCIENTIFIC_WAVE = 3,  // High-precision sinusoid + harmonic drift
+  TS_REGULAR_CADENCE = 0,    // 1s fixed-cadence TIMESTAMPTZ
+  TS_JITTERED_CADENCE = 1,   // 1s cadence with ±50 us jitter
+  F8_DECIMAL_TELEMETRY = 2,  // 2-decimal IoT temperatures (500 distinct values)
+  F8_SCIENTIFIC_WAVE = 3,    // High-precision sinusoid + harmonic drift
 };
 
 struct WorkloadData {
@@ -66,8 +66,7 @@ WorkloadData BuildWorkload(TsWorkload kind) {
       out.type = LogicalType{TypeId::TIMESTAMPTZ};
       out.i64_vals.resize(kMiniBlockBenchRows);
       for (uint32_t i = 0; i < kMiniBlockBenchRows; ++i) {
-        const int64_t jitter =
-            static_cast<int64_t>((i * 37u) % 101u) - 50LL;
+        const int64_t jitter = static_cast<int64_t>((i * 37u) % 101u) - 50LL;
         out.i64_vals[i] = 800'000'000'000'000LL +
                           static_cast<int64_t>(i) * 1'000'000LL + jitter;
       }
@@ -119,8 +118,8 @@ WorkloadData BuildWorkload(TsWorkload kind) {
 }
 
 void RunEncodeBench(benchmark::State& state, TsWorkload kind,
-                    std::optional<PaxEncoding> forced,
-                    ColumnarCompression comp, bool enable_ts) {
+                    std::optional<PaxEncoding> forced, ColumnarCompression comp,
+                    bool enable_ts) {
   const WorkloadData data = BuildWorkload(kind);
   size_t last_comp_bytes = 0;
   size_t last_enc_bytes = 0;
@@ -147,8 +146,8 @@ void RunEncodeBench(benchmark::State& state, TsWorkload kind,
 }
 
 void RunDecodeBench(benchmark::State& state, TsWorkload kind,
-                    std::optional<PaxEncoding> forced,
-                    ColumnarCompression comp, bool enable_ts, bool sel_10pct) {
+                    std::optional<PaxEncoding> forced, ColumnarCompression comp,
+                    bool enable_ts, bool sel_10pct) {
   const WorkloadData data = BuildWorkload(kind);
   auto enc_res = EncodePaxMiniBlock(data.slice, comp, 3, forced, enable_ts);
   if (!enc_res.ok()) {

@@ -326,10 +326,9 @@ Status SpatialJoinState::BuildIndexForResidentTuples() {
     str_tree = std::move(tree_res).value();
   }
 
-  tracked_index_bytes =
-      str_tree.EstimatedMemoryBytes() +
-      non_empty_row_ids.capacity() * sizeof(uint32_t) +
-      empty_row_ids.capacity() * sizeof(uint32_t);
+  tracked_index_bytes = str_tree.EstimatedMemoryBytes() +
+                        non_empty_row_ids.capacity() * sizeof(uint32_t) +
+                        empty_row_ids.capacity() * sizeof(uint32_t);
   if (tracked_index_bytes > 0) {
     tracker.Reserve(tracked_index_bytes);
   }
@@ -716,8 +715,9 @@ Status SpatialJoinBuildSink::Finalize() {
     // memory past `eff_wm`, clear the index and spill into bounded blocks.
     if (state_->tracker.UsedBytes() > eff_wm &&
         state_->build_tuples->RowCount() > 1) {
-      const uint64_t split_budget = std::max<uint64_t>(
-          kMinWorkMemBytes / 4, std::min(state_->block_budget_bytes, eff_wm / 4));
+      const uint64_t split_budget =
+          std::max<uint64_t>(kMinWorkMemBytes / 4,
+                             std::min(state_->block_budget_bytes, eff_wm / 4));
       if (Status st = state_->SpillResidentTuplesSplitByBudget(split_budget);
           !st.ok()) {
         state_->Cleanup();
@@ -1559,9 +1559,8 @@ Result<OperatorResult> SpatialJoinProbeOp::ExecuteSpilledProbeBatch(
               !RowLayout::IsNull(p_ptr, probe_buf_radius_col_)) {
             rad_opt = probe_buf_layout_.GetFloat8(p_ptr, probe_buf_radius_col_);
           }
-          if (Status st = PrepareProbeCandidates(p_null, p_rsg1, rad_opt,
-                                                 active_summary,
-                                                 &spill_probe_state_);
+          if (Status st = PrepareProbeCandidates(
+                  p_null, p_rsg1, rad_opt, active_summary, &spill_probe_state_);
               !st.ok()) {
             return st;
           }
@@ -1602,8 +1601,9 @@ Result<OperatorResult> SpatialJoinProbeOp::ExecuteSpilledProbeBatch(
             }
           } else {
             if (spill_probe_state_.mode == CandMode::STR_TREE_FILTERED) {
-              auto sp_ok = EvalCandidateSpatial(b_row_id, spill_probe_state_,
-                                                /*apply_leaf_bbox_filter=*/true);
+              auto sp_ok =
+                  EvalCandidateSpatial(b_row_id, spill_probe_state_,
+                                       /*apply_leaf_bbox_filter=*/true);
               if (!sp_ok.ok()) {
                 return sp_ok.status();
               }

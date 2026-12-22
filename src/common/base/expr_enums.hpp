@@ -144,8 +144,9 @@ enum class JsonTableColKind : uint8_t {
   ORDINALITY = 0,  // `name FOR ORDINALITY` (`INT4`, 1-based per scan level)
   REGULAR = 1,     // `name type [PATH p] [ON EMPTY] [ON ERROR]` (`JSON_VALUE`)
   EXISTS = 2,      // `name type EXISTS [PATH p] [ON ERROR]` (`JSON_EXISTS`)
-  FORMATTED = 3,   // `name type FORMAT JSON [PATH p] [WRAPPER] [QUOTES]` (`JSON_QUERY`)
-  NESTED = 4,      // `NESTED [PATH] p [AS name] COLUMNS (...)`
+  FORMATTED =
+      3,  // `name type FORMAT JSON [PATH p] [WRAPPER] [QUOTES]` (`JSON_QUERY`)
+  NESTED = 4,  // `NESTED [PATH] p [AS name] COLUMNS (...)`
 };
 
 // -----------------------------------------------------------------------------

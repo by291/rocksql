@@ -59,9 +59,9 @@ PartitionLifecyclePolicy BuildBackingPartitionPolicy(
   if (pol.has_columnar_tier_after) {
     out.tier_after.is_set = true;
     out.tier_after.is_time_interval = true;
-    out.tier_after.time_interval = PgInterval{pol.columnar_tier_after_months,
-                                              pol.columnar_tier_after_days,
-                                              pol.columnar_tier_after_micros};
+    out.tier_after.time_interval =
+        PgInterval{pol.columnar_tier_after_months, pol.columnar_tier_after_days,
+                   pol.columnar_tier_after_micros};
   }
 
   if (pol.has_retention) {
@@ -104,9 +104,9 @@ Result<SchemaCatalogEntry> CatalogStore::EnsureInternalSchemaInTxn(
     return enc_res.status();
   }
 
-  if (Status st = txn->ApplyMetaPut(
-          KeyCodec::EncodeMetaSchemaKey(entry.schema_id),
-          std::move(enc_res).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaSchemaKey(entry.schema_id),
+                            std::move(enc_res).value());
       !st.ok()) {
     return st;
   }
@@ -128,7 +128,8 @@ CatalogStore::CreateMaterializedViewInTxn(
                          "invalid continuous aggregate definition");
   }
 
-  const std::string norm_schema(catalog_detail::NormalizeSchema(req.schema_name));
+  const std::string norm_schema(
+      catalog_detail::NormalizeSchema(req.schema_name));
   if (catalog_detail::IsReservedSchemaName(norm_schema)) {
     return Status::Error(
         SqlState::INSUFFICIENT_PRIVILEGE,
@@ -152,27 +153,24 @@ CatalogStore::CreateMaterializedViewInTxn(
     if (req.if_not_exists) {
       return snap->matviews_by_id.at(mvit->second);
     }
-    return Status::Error(
-        SqlState::DUPLICATE_TABLE,
-        "relation \"" + req.view_name + "\" already exists");
+    return Status::Error(SqlState::DUPLICATE_TABLE,
+                         "relation \"" + req.view_name + "\" already exists");
   }
   if (snap->RelationNameExists(norm_schema, req.view_name)) {
     if (req.if_not_exists) {
-      return Status::Error(
-          SqlState::DUPLICATE_TABLE,
-          "relation \"" + req.view_name + "\" already exists");
+      return Status::Error(SqlState::DUPLICATE_TABLE,
+                           "relation \"" + req.view_name + "\" already exists");
     }
-    return Status::Error(
-        SqlState::DUPLICATE_TABLE,
-        "relation \"" + req.view_name + "\" already exists");
+    return Status::Error(SqlState::DUPLICATE_TABLE,
+                         "relation \"" + req.view_name + "\" already exists");
   }
 
   // Validate source table exists and is not an internal backing store.
   const auto src_it = snap->tables_by_id.find(req.source_table_id);
   if (src_it == snap->tables_by_id.end() || src_it->second == nullptr) {
-    return Status::Error(SqlState::UNDEFINED_TABLE,
-                         "source relation \"" + req.source_table_name +
-                             "\" does not exist");
+    return Status::Error(
+        SqlState::UNDEFINED_TABLE,
+        "source relation \"" + req.source_table_name + "\" does not exist");
   }
   if (src_it->second->is_internal_backing) {
     return Status::Error(
@@ -245,8 +243,7 @@ CatalogStore::CreateMaterializedViewInTxn(
   ColumnarStorageOptions order_opts;
   order_opts.hot_replica = false;
   if (req.bucket_spec.bucket_col_idx < req.columns.size() &&
-      IsColumnarOrderByType(
-          req.columns[req.bucket_spec.bucket_col_idx].type)) {
+      IsColumnarOrderByType(req.columns[req.bucket_spec.bucket_col_idx].type)) {
     order_opts.order_by_col_ids.push_back(req.bucket_spec.bucket_col_idx);
     order_opts.order_by_desc.push_back(false);
   }
@@ -329,7 +326,8 @@ CatalogStore::AlterMaterializedViewInTxn(
         "CatalogStore::AlterMaterializedViewInTxn requires transaction");
   }
 
-  const std::string norm_schema(catalog_detail::NormalizeSchema(req.schema_name));
+  const std::string norm_schema(
+      catalog_detail::NormalizeSchema(req.schema_name));
   auto snap = VisibleSnapshot(txn);
   const auto mvit = snap->matview_id_by_name.find(
       CatalogSchemaObjectView{norm_schema, req.view_name});
@@ -386,9 +384,9 @@ CatalogStore::AlterMaterializedViewInTxn(
   if (!enc_res.ok()) {
     return enc_res.status();
   }
-  if (Status st = txn->ApplyMetaPut(
-          KeyCodec::EncodeMetaMatviewKey(updated.matview_id),
-          std::move(enc_res).value());
+  if (Status st =
+          txn->ApplyMetaPut(KeyCodec::EncodeMetaMatviewKey(updated.matview_id),
+                            std::move(enc_res).value());
       !st.ok()) {
     return st;
   }
@@ -438,10 +436,10 @@ Status CatalogStore::RenameMaterializedViewInTxn(std::string_view schema,
     }
     if (std::find(view->dep_matview_ids.begin(), view->dep_matview_ids.end(),
                   mv_id) != view->dep_matview_ids.end()) {
-      return Status::Error(
-          SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-          "cannot rename materialized view \"" + std::string(old_name) +
-              "\" because view \"" + view->view_name + "\" depends on it");
+      return Status::Error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                           "cannot rename materialized view \"" +
+                               std::string(old_name) + "\" because view \"" +
+                               view->view_name + "\" depends on it");
     }
   }
 
@@ -468,8 +466,8 @@ Status CatalogStore::DropMaterializedViewInTxn(std::string_view schema,
 
   const std::string norm_schema(catalog_detail::NormalizeSchema(schema));
   auto snap = VisibleSnapshot(txn);
-  const auto mvit = snap->matview_id_by_name.find(
-      CatalogSchemaObjectView{norm_schema, name});
+  const auto mvit =
+      snap->matview_id_by_name.find(CatalogSchemaObjectView{norm_schema, name});
   if (mvit == snap->matview_id_by_name.end()) {
     if (if_exists) {
       return Status::Ok();
@@ -493,10 +491,10 @@ Status CatalogStore::DropMaterializedViewInTxn(std::string_view schema,
     }
   }
   if (!dep_views.empty() && !cascade) {
-    return Status::Error(
-        SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
-        "cannot drop materialized view \"" + mv->view_name +
-            "\" because view \"" + dep_views[0]->view_name + "\" depends on it");
+    return Status::Error(SqlState::DEPENDENT_OBJECTS_STILL_EXIST,
+                         "cannot drop materialized view \"" + mv->view_name +
+                             "\" because view \"" + dep_views[0]->view_name +
+                             "\" depends on it");
   }
 
   // Cascade-drop dependent regular views in reverse topological order.
@@ -508,10 +506,9 @@ Status CatalogStore::DropMaterializedViewInTxn(std::string_view schema,
         return;
       }
       for (const auto& [other_vid, other_v] : snap->views_by_id) {
-        if (other_v != nullptr &&
-            std::find(other_v->dep_view_ids.begin(),
-                      other_v->dep_view_ids.end(),
-                      vid) != other_v->dep_view_ids.end()) {
+        if (other_v != nullptr && std::find(other_v->dep_view_ids.begin(),
+                                            other_v->dep_view_ids.end(), vid) !=
+                                      other_v->dep_view_ids.end()) {
           self(self, other_vid);
         }
       }

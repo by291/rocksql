@@ -216,8 +216,8 @@ void BM_Kv_Embedded_Put_NoSync(benchmark::State& state) {
   opts.sync_wal = false;
   size_t idx = 0;
   for (auto _ : state) {
-    auto res =
-        kv->Put("bench_w", fx.hot_keys[idx % kNumHotKeys], fx.payload_64b, opts);
+    auto res = kv->Put("bench_w", fx.hot_keys[idx % kNumHotKeys],
+                       fx.payload_64b, opts);
     benchmark::DoNotOptimize(res);
     ++idx;
   }

@@ -36,10 +36,11 @@ namespace rocksql {
 // Fully resolved, encoded `RANGE` partition bucket `[lower_val, upper_val)`
 // ready for `PartitionDirectory` checks and `CreateTableRequest` construction.
 struct ComputedPartitionBucket {
-  Value lower_val;                // Inclusive lower bound (typed to `key_type`)
-  Value upper_val;                // Exclusive upper bound (typed to `key_type`)
-  PartitionBoundSpec bound_spec;  // Pre-encoded `KeyCodec::EncodeValueAsc` bounds
-  std::string canonical_tag;      // Valid `[a-z0-9_]` identifier-safe suffix
+  Value lower_val;  // Inclusive lower bound (typed to `key_type`)
+  Value upper_val;  // Exclusive upper bound (typed to `key_type`)
+  PartitionBoundSpec
+      bound_spec;             // Pre-encoded `KeyCodec::EncodeValueAsc` bounds
+  std::string canonical_tag;  // Valid `[a-z0-9_]` identifier-safe suffix
 };
 
 // Parses and validates a `partition_interval` storage option against the parent

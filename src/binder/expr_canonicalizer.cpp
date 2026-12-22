@@ -109,9 +109,8 @@ std::unique_ptr<BoundExpr> CanonicalizeExprForIndexMatch(
           !IsPureConstant(*rhs)) {
         if (const auto flipped = FlipComparisonOp(bin.op);
             flipped.has_value()) {
-          return std::make_unique<BoundBinaryExpr>(*flipped, bin.return_type,
-                                                   std::move(rhs),
-                                                   std::move(lhs));
+          return std::make_unique<BoundBinaryExpr>(
+              *flipped, bin.return_type, std::move(rhs), std::move(lhs));
         }
       }
 
@@ -207,8 +206,7 @@ std::unique_ptr<BoundExpr> CanonicalizeExprForIndexMatch(
       if (fn.func != nullptr && fn.func->name == "__jsonb_subscript" &&
           args.size() == 2u && args[0]->return_type.id == TypeId::JSONB &&
           args[1]->kind == BoundExprKind::CONSTANT) {
-        const auto& key_const =
-            static_cast<const BoundConstantExpr&>(*args[1]);
+        const auto& key_const = static_cast<const BoundConstantExpr&>(*args[1]);
         if (!key_const.value.IsNull() &&
             key_const.value.Type().id == TypeId::TEXT &&
             !IsInt64DecimalString(key_const.value.GetText())) {

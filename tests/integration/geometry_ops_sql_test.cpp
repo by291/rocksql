@@ -129,8 +129,7 @@ class GeometryOpsSqlTest : public ::testing::Test {
     const std::string portal_name = fmt::format("gops_portal_{}", tag);
 
     Status pst = sess.Parse(stmt_name, sql, param_oids);
-    EXPECT_TRUE(pst.ok()) << "Parse failed: " << sql << "\n  "
-                          << pst.message();
+    EXPECT_TRUE(pst.ok()) << "Parse failed: " << sql << "\n  " << pst.message();
     if (!pst.ok()) {
       return QueryResult{};
     }
@@ -203,23 +202,24 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
   //     unit square `ST_MakeEnvelope(x, y, x + 1, y + 1, 4326)`.
   //   - Row 9998 holds `EMPTY` geometries.
   //   - Row 9999 holds SQL `NULL` geometries.
-  ExecOk(*sess,
-         "INSERT INTO spatial_grid "
-         "SELECT g,"
-         "       CASE WHEN g = 9998 THEN 'SRID=4326;POINT EMPTY'::geometry "
-         "            WHEN g = 9999 THEN NULL "
-         "            ELSE ST_Point((g % 100)::float8, "
-         "                          ((g - (g % 100)) / 100)::float8, 4326) "
-         "       END,"
-         "       CASE WHEN g = 9998 THEN 'SRID=4326;POLYGON EMPTY'::geometry "
-         "            WHEN g = 9999 THEN NULL "
-         "            ELSE ST_MakeEnvelope((g % 100)::float8, "
-         "                                 ((g - (g % 100)) / 100)::float8, "
-         "                                 (g % 100 + 1)::float8, "
-         "                                 ((g - (g % 100)) / 100 + 1)::float8, "
-         "                                 4326) "
-         "       END "
-         "FROM generate_series(0, 9999) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO spatial_grid "
+      "SELECT g,"
+      "       CASE WHEN g = 9998 THEN 'SRID=4326;POINT EMPTY'::geometry "
+      "            WHEN g = 9999 THEN NULL "
+      "            ELSE ST_Point((g % 100)::float8, "
+      "                          ((g - (g % 100)) / 100)::float8, 4326) "
+      "       END,"
+      "       CASE WHEN g = 9998 THEN 'SRID=4326;POLYGON EMPTY'::geometry "
+      "            WHEN g = 9999 THEN NULL "
+      "            ELSE ST_MakeEnvelope((g % 100)::float8, "
+      "                                 ((g - (g % 100)) / 100)::float8, "
+      "                                 (g % 100 + 1)::float8, "
+      "                                 ((g - (g % 100)) / 100 + 1)::float8, "
+      "                                 4326) "
+      "       END "
+      "FROM generate_series(0, 9999) AS g");
   ExecOk(*sess, "ANALYZE spatial_grid");
 
   // Constant polygon with a hole:
@@ -271,7 +271,8 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
     }
 
     const bool sq_ov_outer = (x + 1 >= 10 && x <= 30 && y + 1 >= 10 && y <= 30);
-    const bool sq_in_hole_strict = (x > 15 && x + 1 < 20 && y > 15 && y + 1 < 20);
+    const bool sq_in_hole_strict =
+        (x > 15 && x + 1 < 20 && y > 15 && y + 1 < 20);
     if (sq_ov_outer) {
       ++expected_poly_bbox;
       if (!sq_in_hole_strict) {
@@ -292,17 +293,15 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
 
     // Symmetry: `ST_Contains(poly, pt)` == `ST_Within(pt, poly)`.
     const int64_t cnt_contains =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE ST_Contains('{}', pt)",
-                           poly_hole_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE ST_Contains('{}', pt)",
+                                  poly_hole_ewkt))
             .rows[0][0]
             .GetInt8();
     const int64_t cnt_within =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE ST_Within(pt, '{}')",
-                           poly_hole_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE ST_Within(pt, '{}')",
+                                  poly_hole_ewkt))
             .rows[0][0]
             .GetInt8();
     EXPECT_EQ(cnt_contains, expected_pt_contains);
@@ -310,31 +309,27 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
 
     // Boundary points: `ST_Covers` / `ST_CoveredBy` include outer + hole edges.
     const int64_t cnt_covers =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE ST_Covers('{}', pt)",
-                           poly_hole_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE ST_Covers('{}', pt)",
+                                  poly_hole_ewkt))
             .rows[0][0]
             .GetInt8();
     const int64_t cnt_coveredby =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE ST_CoveredBy(pt, '{}')",
-                           poly_hole_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE ST_CoveredBy(pt, '{}')",
+                                  poly_hole_ewkt))
             .rows[0][0]
             .GetInt8();
     const int64_t cnt_touches =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE ST_Touches('{}', pt)",
-                           poly_hole_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE ST_Touches('{}', pt)",
+                                  poly_hole_ewkt))
             .rows[0][0]
             .GetInt8();
     const int64_t cnt_pt_intersects =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE ST_Intersects(pt, '{}')",
-                           poly_hole_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE ST_Intersects(pt, '{}')",
+                                  poly_hole_ewkt))
             .rows[0][0]
             .GetInt8();
     EXPECT_EQ(cnt_covers, expected_pt_covers);
@@ -344,27 +339,24 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
 
     // BBox overlap `&&` matches the bounding envelope, including hole points.
     const int64_t cnt_pt_bbox =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE pt && '{}'",
-                           env_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE pt && '{}'",
+                                  env_ewkt))
             .rows[0][0]
             .GetInt8();
     EXPECT_EQ(cnt_pt_bbox, expected_pt_bbox);
 
     // Polygon-polygon `ST_Intersects` vs `&&` over 10 chunks.
     const int64_t cnt_poly_intersects =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE ST_Intersects(poly, '{}')",
-                           poly_hole_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE ST_Intersects(poly, '{}')",
+                                  poly_hole_ewkt))
             .rows[0][0]
             .GetInt8();
     const int64_t cnt_poly_bbox =
-        ExecOk(*sess,
-               fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                           "WHERE poly && '{}'",
-                           env_ewkt))
+        ExecOk(*sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                                  "WHERE poly && '{}'",
+                                  env_ewkt))
             .rows[0][0]
             .GetInt8();
     EXPECT_EQ(cnt_poly_intersects, expected_poly_intersects);
@@ -373,10 +365,9 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
     // Verify exact row IDs for points strictly inside the hole (16..19)^2
     // satisfy `pt && poly_hole` yet fail `ST_Intersects(poly_hole, pt)`.
     QueryResult hole_only = ExecOk(
-        *sess,
-        fmt::format("SELECT COUNT(*) FROM spatial_grid "
-                    "WHERE pt && '{}' AND NOT ST_Intersects('{}', pt)",
-                    poly_hole_ewkt, poly_hole_ewkt));
+        *sess, fmt::format("SELECT COUNT(*) FROM spatial_grid "
+                           "WHERE pt && '{}' AND NOT ST_Intersects('{}', pt)",
+                           poly_hole_ewkt, poly_hole_ewkt));
     EXPECT_EQ(hole_only.rows[0][0].GetInt8(), 16);
   };
 
@@ -385,10 +376,9 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
 
   // Confirm parallel execution activates on the 10,000-row filter scan.
   const std::string par_plan = ExplainText(
-      *sess,
-      fmt::format("EXPLAIN ANALYZE SELECT COUNT(*) FROM spatial_grid "
-                  "WHERE ST_Contains('{}', pt)",
-                  poly_hole_ewkt));
+      *sess, fmt::format("EXPLAIN ANALYZE SELECT COUNT(*) FROM spatial_grid "
+                         "WHERE ST_Contains('{}', pt)",
+                         poly_hole_ewkt));
   EXPECT_NE(par_plan.find("workers="), std::string::npos) << par_plan;
 
   // Parameterized `$1` polygon queries across `ST_Contains`, `ST_Within`,
@@ -429,8 +419,7 @@ TEST_F(GeometryOpsSqlTest, MultiChunkPreparedGeometryFilterAndSymmetry10kRows) {
                   "SELECT COUNT(*) FROM spatial_grid WHERE ST_Contains($1, pt)",
                   {})
           .ok());
-  ASSERT_TRUE(
-      sess->BindText("p1", "param_poly_reuse", {poly_hole_ewkt}).ok());
+  ASSERT_TRUE(sess->BindText("p1", "param_poly_reuse", {poly_hole_ewkt}).ok());
   auto r1 = sess->ExecutePortal("p1", 0);
   ASSERT_TRUE(r1.ok()) << r1.status().message();
   EXPECT_EQ(r1.value().rows[0][0].GetInt8(), expected_pt_contains);
@@ -476,18 +465,18 @@ TEST_F(GeometryOpsSqlTest, KnnOrderingDistanceAndOperatorWithNullsLast) {
          "(10, 'dist_2', 'SRID=4326;POLYGON((2 1, 4 1, 4 3, 2 3, 2 1))')");
 
   // 2a. Top-5 KNN via `<->` and `ST_Distance` must match identically.
-  const QueryResult knn_op = ExecOk(
-      *sess,
-      "SELECT id, tag, geom <-> ST_Point(0, 0, 4326) AS d "
-      "FROM knn_items "
-      "ORDER BY geom <-> ST_Point(0, 0, 4326), id "
-      "LIMIT 5");
-  const QueryResult knn_fn = ExecOk(
-      *sess,
-      "SELECT id, tag, ST_Distance(geom, ST_Point(0, 0, 4326)) AS d "
-      "FROM knn_items "
-      "ORDER BY ST_Distance(geom, ST_Point(0, 0, 4326)), id "
-      "LIMIT 5");
+  const QueryResult knn_op =
+      ExecOk(*sess,
+             "SELECT id, tag, geom <-> ST_Point(0, 0, 4326) AS d "
+             "FROM knn_items "
+             "ORDER BY geom <-> ST_Point(0, 0, 4326), id "
+             "LIMIT 5");
+  const QueryResult knn_fn =
+      ExecOk(*sess,
+             "SELECT id, tag, ST_Distance(geom, ST_Point(0, 0, 4326)) AS d "
+             "FROM knn_items "
+             "ORDER BY ST_Distance(geom, ST_Point(0, 0, 4326)), id "
+             "LIMIT 5");
 
   ASSERT_EQ(knn_op.rows.size(), 5u);
   ASSERT_EQ(knn_fn.rows.size(), 5u);
@@ -505,16 +494,16 @@ TEST_F(GeometryOpsSqlTest, KnnOrderingDistanceAndOperatorWithNullsLast) {
 
   // 2b. Full ordering without LIMIT: all 7 finite rows precede the 3 NULL/EMPTY
   //     rows (`NULLS LAST` default for ASC).
-  const QueryResult full_op = ExecOk(
-      *sess,
-      "SELECT id, geom <-> ST_Point(0, 0, 4326) AS d "
-      "FROM knn_items "
-      "ORDER BY geom <-> ST_Point(0, 0, 4326), id");
-  const QueryResult full_fn = ExecOk(
-      *sess,
-      "SELECT id, ST_Distance(geom, ST_Point(0, 0, 4326)) AS d "
-      "FROM knn_items "
-      "ORDER BY ST_Distance(geom, ST_Point(0, 0, 4326)), id");
+  const QueryResult full_op =
+      ExecOk(*sess,
+             "SELECT id, geom <-> ST_Point(0, 0, 4326) AS d "
+             "FROM knn_items "
+             "ORDER BY geom <-> ST_Point(0, 0, 4326), id");
+  const QueryResult full_fn =
+      ExecOk(*sess,
+             "SELECT id, ST_Distance(geom, ST_Point(0, 0, 4326)) AS d "
+             "FROM knn_items "
+             "ORDER BY ST_Distance(geom, ST_Point(0, 0, 4326)), id");
   ASSERT_EQ(full_op.rows.size(), 10u);
   ASSERT_EQ(full_fn.rows.size(), 10u);
 
@@ -534,11 +523,11 @@ TEST_F(GeometryOpsSqlTest, KnnOrderingDistanceAndOperatorWithNullsLast) {
   }
 
   // 2c. Explicit `DESC NULLS LAST` keeps NULL/EMPTY rows at the tail as well.
-  const QueryResult desc_nulls_last = ExecOk(
-      *sess,
-      "SELECT id, geom <-> ST_Point(0, 0, 4326) AS d "
-      "FROM knn_items "
-      "ORDER BY geom <-> ST_Point(0, 0, 4326) DESC NULLS LAST, id");
+  const QueryResult desc_nulls_last =
+      ExecOk(*sess,
+             "SELECT id, geom <-> ST_Point(0, 0, 4326) AS d "
+             "FROM knn_items "
+             "ORDER BY geom <-> ST_Point(0, 0, 4326) DESC NULLS LAST, id");
   ASSERT_EQ(desc_nulls_last.rows.size(), 10u);
   EXPECT_EQ(desc_nulls_last.rows[0][0].GetInt4(), 2);  // far_pt (10.0)
   EXPECT_EQ(desc_nulls_last.rows[1][0].GetInt4(), 9);  // dist_5 (5.0)
@@ -547,10 +536,11 @@ TEST_F(GeometryOpsSqlTest, KnnOrderingDistanceAndOperatorWithNullsLast) {
   }
 
   // 2d. Parameterized `$1` KNN query via `<->`.
-  const QueryResult param_knn = ExecParamText(
-      *sess,
-      "SELECT id, geom <-> $1 AS d FROM knn_items ORDER BY geom <-> $1, id LIMIT 5",
-      {"SRID=4326;POINT(0 0)"});
+  const QueryResult param_knn =
+      ExecParamText(*sess,
+                    "SELECT id, geom <-> $1 AS d FROM knn_items ORDER BY geom "
+                    "<-> $1, id LIMIT 5",
+                    {"SRID=4326;POINT(0 0)"});
   ASSERT_EQ(param_knn.rows.size(), 5u);
   for (size_t i = 0; i < 5u; ++i) {
     EXPECT_EQ(param_knn.rows[i][0].GetInt4(), expected_top5_ids[i]);
@@ -586,12 +576,14 @@ TEST_F(GeometryOpsSqlTest, LbsSphericalQueriesAntimeridianDistrictAndErrors) {
   EXPECT_NEAR(expected_bj_sh, 1067300.0, 5000.0);
 
   // Nearby city search around Beijing within 150 km.
-  const QueryResult nearby = ExecOk(
-      *sess,
-      "SELECT name, ST_DistanceSphere(loc, ST_Point(116.4074, 39.9042, 4326)) AS m "
-      "FROM cities "
-      "WHERE ST_DWithinSphere(loc, ST_Point(116.4074, 39.9042, 4326), 150000.0) "
-      "ORDER BY m");
+  const QueryResult nearby =
+      ExecOk(*sess,
+             "SELECT name, ST_DistanceSphere(loc, ST_Point(116.4074, 39.9042, "
+             "4326)) AS m "
+             "FROM cities "
+             "WHERE ST_DWithinSphere(loc, ST_Point(116.4074, 39.9042, 4326), "
+             "150000.0) "
+             "ORDER BY m");
   ASSERT_EQ(nearby.rows.size(), 2u);
   EXPECT_EQ(nearby.rows[0][0].GetText(), "Beijing");
   EXPECT_DOUBLE_EQ(nearby.rows[0][1].GetFloat8(), 0.0);
@@ -612,12 +604,12 @@ TEST_F(GeometryOpsSqlTest, LbsSphericalQueriesAntimeridianDistrictAndErrors) {
   EXPECT_FALSE(sh_check.rows[0][2].GetBool());
 
   // EMPTY -> NULL for ST_DistanceSphere, false for ST_DWithinSphere.
-  const QueryResult empty_res = ExecOk(
-      *sess,
-      "SELECT "
-      "  ST_DistanceSphere(loc, ST_Point(116.4074, 39.9042, 4326)), "
-      "  ST_DWithinSphere(loc, ST_Point(116.4074, 39.9042, 4326), 1e9) "
-      "FROM cities WHERE name = 'EmptyPt'");
+  const QueryResult empty_res =
+      ExecOk(*sess,
+             "SELECT "
+             "  ST_DistanceSphere(loc, ST_Point(116.4074, 39.9042, 4326)), "
+             "  ST_DWithinSphere(loc, ST_Point(116.4074, 39.9042, 4326), 1e9) "
+             "FROM cities WHERE name = 'EmptyPt'");
   ASSERT_EQ(empty_res.rows.size(), 1u);
   EXPECT_TRUE(empty_res.rows[0][0].IsNull());
   EXPECT_FALSE(empty_res.rows[0][1].GetBool());
@@ -636,14 +628,17 @@ TEST_F(GeometryOpsSqlTest, LbsSphericalQueriesAntimeridianDistrictAndErrors) {
       "                   'SRID=4326;POINT(-179.999 0)', 250.0), "
       "  ST_DWithinSphere('SRID=4326;POINT(179.999 0)', "
       "                   'SRID=4326;POINT(-179.999 0)', 200.0), "
-      "  ST_DWithinSphere('SRID=4326;LINESTRING(179.999 -0.001, 179.999 0.001)', "
+      "  ST_DWithinSphere('SRID=4326;LINESTRING(179.999 -0.001, 179.999 "
+      "0.001)', "
       "                   'SRID=4326;POINT(-179.999 0)', 250.0), "
       "  ST_DWithinSphere('SRID=4326;POINT(179.999 0)', "
-      "                   'SRID=4326;POLYGON((-179.9995 -0.001, -179.999 -0.001, "
+      "                   'SRID=4326;POLYGON((-179.9995 -0.001, -179.999 "
+      "-0.001, "
       "                                      -179.999 0.001, -179.9995 0.001, "
       "                                      -179.9995 -0.001))', 250.0), "
       "  ST_DWithinSphere('SRID=4326;POINT(179.999 0)', "
-      "                   'SRID=4326;POLYGON((-179.9995 -0.001, -179.999 -0.001, "
+      "                   'SRID=4326;POLYGON((-179.9995 -0.001, -179.999 "
+      "-0.001, "
       "                                      -179.999 0.001, -179.9995 0.001, "
       "                                      -179.9995 -0.001))', 200.0)");
   ASSERT_EQ(anti.rows.size(), 1u);
@@ -676,10 +671,10 @@ TEST_F(GeometryOpsSqlTest, LbsSphericalQueriesAntimeridianDistrictAndErrors) {
   EXPECT_TRUE(district.rows[0][2].GetBool());
 
   // Negative distance returns false (never errors).
-  const QueryResult neg_d = ExecOk(
-      *sess,
-      "SELECT ST_DWithinSphere('SRID=4326;POINT(116.4 39.9)', "
-      "                        'SRID=4326;POINT(116.4 39.9)', -1.0)");
+  const QueryResult neg_d =
+      ExecOk(*sess,
+             "SELECT ST_DWithinSphere('SRID=4326;POINT(116.4 39.9)', "
+             "                        'SRID=4326;POINT(116.4 39.9)', -1.0)");
   ASSERT_EQ(neg_d.rows.size(), 1u);
   EXPECT_FALSE(neg_d.rows[0][0].GetBool());
 
@@ -687,7 +682,8 @@ TEST_F(GeometryOpsSqlTest, LbsSphericalQueriesAntimeridianDistrictAndErrors) {
   // |lon| > 180, and mixed SRID.
   for (const char* bad_sql : {
            "SELECT ST_DWithinSphere('SRID=4326;POINT(116.4 39.9)', "
-           "                        'SRID=4326;POINT(116.4 39.9)', 'NaN'::float8)",
+           "                        'SRID=4326;POINT(116.4 39.9)', "
+           "'NaN'::float8)",
            "SELECT ST_DistanceSphere('SRID=3857;POINT(0 0)', "
            "                         'SRID=3857;POINT(100 100)')",
            "SELECT ST_DWithinSphere('SRID=3857;POINT(0 0)', "
@@ -726,7 +722,8 @@ TEST_F(GeometryOpsSqlTest,
            "  perim_val FLOAT8 GENERATED ALWAYS AS (ST_Perimeter(poly)) STORED,"
            "  centroid_pt GEOMETRY(Point, 4326) "
            "    GENERATED ALWAYS AS (ST_Centroid(poly)) STORED,"
-           "  CHECK (poly && 'SRID=4326;POLYGON((0 0, 100 0, 100 100, 0 100, 0 0))')"
+           "  CHECK (poly && 'SRID=4326;POLYGON((0 0, 100 0, 100 100, 0 100, 0 "
+           "0))')"
            ")");
 
     // Insert polygon with hole, solid rectangle, and NULL (passes CHECK).
@@ -738,18 +735,21 @@ TEST_F(GeometryOpsSqlTest,
            "(3, NULL)");
 
     // Explicit write to GENERATED STORED column fails (`428C9`).
-    EXPECT_EQ(ExecErr(*sess,
-                      "INSERT INTO parcels (id, poly, area_val) "
-                      "VALUES (99, 'SRID=4326;POLYGON((0 0, 1 0, 1 1, 0 0))', 1.0)")
-                  .sql_state(),
-              SqlState::GENERATED_ALWAYS);
+    EXPECT_EQ(
+        ExecErr(*sess,
+                "INSERT INTO parcels (id, poly, area_val) "
+                "VALUES (99, 'SRID=4326;POLYGON((0 0, 1 0, 1 1, 0 0))', 1.0)")
+            .sql_state(),
+        SqlState::GENERATED_ALWAYS);
 
     // CHECK (g && ...) rejects disjoint polygon and EMPTY polygon (`23514`).
-    EXPECT_EQ(ExecErr(*sess,
-                      "INSERT INTO parcels (id, poly) VALUES "
-                      "(99, 'SRID=4326;POLYGON((200 200, 210 200, 210 210, 200 200))')")
-                  .sql_state(),
-              SqlState::CHECK_VIOLATION);
+    EXPECT_EQ(
+        ExecErr(
+            *sess,
+            "INSERT INTO parcels (id, poly) VALUES "
+            "(99, 'SRID=4326;POLYGON((200 200, 210 200, 210 210, 200 200))')")
+            .sql_state(),
+        SqlState::CHECK_VIOLATION);
     EXPECT_EQ(ExecErr(*sess,
                       "INSERT INTO parcels (id, poly) VALUES "
                       "(99, 'SRID=4326;POLYGON EMPTY')")
@@ -757,13 +757,15 @@ TEST_F(GeometryOpsSqlTest,
               SqlState::CHECK_VIOLATION);
 
     // UPDATE recomputes GENERATED STORED and still enforces CHECK.
-    ExecOk(*sess,
-           "UPDATE parcels "
-           "SET poly = 'SRID=4326;POLYGON((20 10, 28 10, 28 15, 20 15, 20 10))' "
-           "WHERE id = 2");
+    ExecOk(
+        *sess,
+        "UPDATE parcels "
+        "SET poly = 'SRID=4326;POLYGON((20 10, 28 10, 28 15, 20 15, 20 10))' "
+        "WHERE id = 2");
     EXPECT_EQ(ExecErr(*sess,
                       "UPDATE parcels "
-                      "SET poly = 'SRID=4326;POLYGON((500 500, 501 500, 501 501, 500 500))' "
+                      "SET poly = 'SRID=4326;POLYGON((500 500, 501 500, 501 "
+                      "501, 500 500))' "
                       "WHERE id = 2")
                   .sql_state(),
               SqlState::CHECK_VIOLATION);
@@ -777,8 +779,9 @@ TEST_F(GeometryOpsSqlTest,
            "WHERE poly && 'SRID=4326;POLYGON((0 0, 25 0, 25 25, 0 25, 0 0))'");
 
     const QueryResult v1 =
-        ExecOk(*sess, "SELECT id, area_val, perim_val, ctr, dist_origin "
-                      "FROM v_near_parcels ORDER BY dist_origin, id");
+        ExecOk(*sess,
+               "SELECT id, area_val, perim_val, ctr, dist_origin "
+               "FROM v_near_parcels ORDER BY dist_origin, id");
     ASSERT_EQ(v1.rows.size(), 2u);
     EXPECT_EQ(v1.rows[0][0].GetInt4(), 1);
     EXPECT_DOUBLE_EQ(v1.rows[0][1].GetFloat8(), 96.0);
@@ -804,7 +807,8 @@ TEST_F(GeometryOpsSqlTest,
         "  ST_Area('GEOMETRYCOLLECTION(POINT(1 1), LINESTRING(0 0, 0 5), "
         "                             POLYGON((0 0, 4 0, 4 3, 0 3, 0 0)))'), "
         "  ST_Perimeter('GEOMETRYCOLLECTION(POINT(1 1), LINESTRING(0 0, 0 5), "
-        "                                  POLYGON((0 0, 4 0, 4 3, 0 3, 0 0)))'), "
+        "                                  POLYGON((0 0, 4 0, 4 3, 0 3, 0 "
+        "0)))'), "
         "  ST_AsEWKT(ST_Centroid('SRID=4326;POLYGON EMPTY'))");
     ASSERT_EQ(m.rows.size(), 1u);
     EXPECT_DOUBLE_EQ(m.rows[0][0].GetFloat8(), 10.0);
@@ -819,23 +823,40 @@ TEST_F(GeometryOpsSqlTest,
     // Mixed-SRID `22023` parity across all 11 predicates and all distances,
     // including non-zero SRID + different non-zero SRID EMPTY!
     for (const char* mixed_sql : {
-             "SELECT 'SRID=4326;POINT(0 0)'::geometry && 'SRID=3857;POINT(0 0)'::geometry",
-             "SELECT ST_BBox_Overlaps('SRID=4326;POINT(0 0)', 'SRID=3857;POINT EMPTY')",
-             "SELECT ST_Intersects('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(0 0)')",
-             "SELECT ST_Contains('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', 'SRID=3857;POINT(1 1)')",
-             "SELECT ST_Within('SRID=3857;POINT(1 1)', 'SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))')",
-             "SELECT ST_Covers('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', 'SRID=3857;POINT(1 1)')",
-             "SELECT ST_CoveredBy('SRID=3857;POINT(1 1)', 'SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))')",
-             "SELECT ST_Touches('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', 'SRID=3857;POINT(0 1)')",
-             "SELECT ST_Crosses('SRID=4326;LINESTRING(0 0,2 2)', 'SRID=3857;LINESTRING(0 2,2 0)')",
-             "SELECT ST_Overlaps('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', 'SRID=3857;POLYGON((1 1,3 1,3 3,1 3,1 1))')",
-             "SELECT ST_Equals('SRID=4326;POINT EMPTY', 'SRID=3857;POINT EMPTY')",
-             "SELECT ST_Disjoint('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(10 10)')",
-             "SELECT 'SRID=4326;POINT(0 0)'::geometry <-> 'SRID=3857;POINT(1 1)'::geometry",
-             "SELECT ST_Distance('SRID=4326;POINT(0 0)', 'SRID=3857;POINT EMPTY')",
-             "SELECT ST_DWithin('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(1 1)', 10.0)",
-             "SELECT ST_DistanceSphere('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(1 1)')",
-             "SELECT ST_DWithinSphere('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(1 1)', 1000.0)",
+             "SELECT 'SRID=4326;POINT(0 0)'::geometry && 'SRID=3857;POINT(0 "
+             "0)'::geometry",
+             "SELECT ST_BBox_Overlaps('SRID=4326;POINT(0 0)', 'SRID=3857;POINT "
+             "EMPTY')",
+             "SELECT ST_Intersects('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(0 "
+             "0)')",
+             "SELECT ST_Contains('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', "
+             "'SRID=3857;POINT(1 1)')",
+             "SELECT ST_Within('SRID=3857;POINT(1 1)', 'SRID=4326;POLYGON((0 "
+             "0,2 0,2 2,0 2,0 0))')",
+             "SELECT ST_Covers('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', "
+             "'SRID=3857;POINT(1 1)')",
+             "SELECT ST_CoveredBy('SRID=3857;POINT(1 1)', "
+             "'SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))')",
+             "SELECT ST_Touches('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', "
+             "'SRID=3857;POINT(0 1)')",
+             "SELECT ST_Crosses('SRID=4326;LINESTRING(0 0,2 2)', "
+             "'SRID=3857;LINESTRING(0 2,2 0)')",
+             "SELECT ST_Overlaps('SRID=4326;POLYGON((0 0,2 0,2 2,0 2,0 0))', "
+             "'SRID=3857;POLYGON((1 1,3 1,3 3,1 3,1 1))')",
+             "SELECT ST_Equals('SRID=4326;POINT EMPTY', 'SRID=3857;POINT "
+             "EMPTY')",
+             "SELECT ST_Disjoint('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(10 "
+             "10)')",
+             "SELECT 'SRID=4326;POINT(0 0)'::geometry <-> 'SRID=3857;POINT(1 "
+             "1)'::geometry",
+             "SELECT ST_Distance('SRID=4326;POINT(0 0)', 'SRID=3857;POINT "
+             "EMPTY')",
+             "SELECT ST_DWithin('SRID=4326;POINT(0 0)', 'SRID=3857;POINT(1 "
+             "1)', 10.0)",
+             "SELECT ST_DistanceSphere('SRID=4326;POINT(0 0)', "
+             "'SRID=3857;POINT(1 1)')",
+             "SELECT ST_DWithinSphere('SRID=4326;POINT(0 0)', "
+             "'SRID=3857;POINT(1 1)', 1000.0)",
          }) {
       EXPECT_EQ(ExecErr(*sess, mixed_sql).sql_state(),
                 SqlState::INVALID_PARAMETER_VALUE)
@@ -845,7 +866,8 @@ TEST_F(GeometryOpsSqlTest,
     // SRID=0 remains compatible with non-zero SRID across predicates & operators.
     const QueryResult compat = ExecOk(
         *sess,
-        "SELECT 'POINT(11 11)'::geometry && 'SRID=4326;POLYGON((10 10,12 10,12 12,10 12,10 10))'::geometry, "
+        "SELECT 'POINT(11 11)'::geometry && 'SRID=4326;POLYGON((10 10,12 10,12 "
+        "12,10 12,10 10))'::geometry, "
         "       'POINT(3 4)'::geometry <-> 'SRID=4326;POINT(0 0)'::geometry");
     ASSERT_EQ(compat.rows.size(), 1u);
     EXPECT_TRUE(compat.rows[0][0].GetBool());
@@ -858,7 +880,8 @@ TEST_F(GeometryOpsSqlTest,
   {
     auto sess = db_->CreateSession();
     const QueryResult reopened = ExecOk(
-        *sess, "SELECT id, area_val, dist_origin FROM v_near_parcels ORDER BY id");
+        *sess,
+        "SELECT id, area_val, dist_origin FROM v_near_parcels ORDER BY id");
     ASSERT_EQ(reopened.rows.size(), 2u);
     EXPECT_EQ(reopened.rows[0][0].GetInt4(), 1);
     EXPECT_DOUBLE_EQ(reopened.rows[0][1].GetFloat8(), 96.0);
@@ -906,25 +929,26 @@ TEST_F(GeometryOpsSqlTest, StExtentParallelAndSpilledHashAgg) {
   //   - REG_COLLINEAR: collinear horizontal points -> 2-point LINESTRING
   //   - REG_ALL_NULL: only NULLs -> NULL
   //   - REG_ALL_EMPTY: only EMPTY geometries (+ NULL) -> NULL
-  ExecOk(*sess,
-         "INSERT INTO extent_regions VALUES "
-         "(1,  'REG_MULTI',     'SRID=4326;POINT(-5 2)'),"
-         "(2,  'REG_MULTI',     'SRID=4326;LINESTRING(0 10, 4 -3)'),"
-         "(3,  'REG_MULTI',     'SRID=4326;POLYGON((1 1, 12 1, 12 6, 1 6, 1 1))'),"
-         "(4,  'REG_MULTI',     'SRID=4326;POINT EMPTY'),"
-         "(5,  'REG_MULTI',     NULL),"
-         "(6,  'REG_SINGLE_PT', 'SRID=4326;POINT(42 17)'),"
-         "(7,  'REG_SINGLE_PT', 'SRID=4326;POINT(42 17)'),"
-         "(8,  'REG_SINGLE_PT', 'SRID=4326;POINT EMPTY'),"
-         "(9,  'REG_SINGLE_PT', NULL),"
-         "(10, 'REG_COLLINEAR', 'POINT(1 5)'),"
-         "(11, 'REG_COLLINEAR', 'POINT(9 5)'),"
-         "(12, 'REG_COLLINEAR', 'POINT EMPTY'),"
-         "(13, 'REG_ALL_NULL',  NULL),"
-         "(14, 'REG_ALL_NULL',  NULL),"
-         "(15, 'REG_ALL_EMPTY', 'SRID=4326;POINT EMPTY'),"
-         "(16, 'REG_ALL_EMPTY', 'POLYGON EMPTY'),"
-         "(17, 'REG_ALL_EMPTY', NULL)");
+  ExecOk(
+      *sess,
+      "INSERT INTO extent_regions VALUES "
+      "(1,  'REG_MULTI',     'SRID=4326;POINT(-5 2)'),"
+      "(2,  'REG_MULTI',     'SRID=4326;LINESTRING(0 10, 4 -3)'),"
+      "(3,  'REG_MULTI',     'SRID=4326;POLYGON((1 1, 12 1, 12 6, 1 6, 1 1))'),"
+      "(4,  'REG_MULTI',     'SRID=4326;POINT EMPTY'),"
+      "(5,  'REG_MULTI',     NULL),"
+      "(6,  'REG_SINGLE_PT', 'SRID=4326;POINT(42 17)'),"
+      "(7,  'REG_SINGLE_PT', 'SRID=4326;POINT(42 17)'),"
+      "(8,  'REG_SINGLE_PT', 'SRID=4326;POINT EMPTY'),"
+      "(9,  'REG_SINGLE_PT', NULL),"
+      "(10, 'REG_COLLINEAR', 'POINT(1 5)'),"
+      "(11, 'REG_COLLINEAR', 'POINT(9 5)'),"
+      "(12, 'REG_COLLINEAR', 'POINT EMPTY'),"
+      "(13, 'REG_ALL_NULL',  NULL),"
+      "(14, 'REG_ALL_NULL',  NULL),"
+      "(15, 'REG_ALL_EMPTY', 'SRID=4326;POINT EMPTY'),"
+      "(16, 'REG_ALL_EMPTY', 'POLYGON EMPTY'),"
+      "(17, 'REG_ALL_EMPTY', NULL)");
 
   // Add 4,800 rows across 2,400 wide regions (`>= 4096` total rows for parallel
   // execution and ~1 MiB key footprint >> `64kB` `work_mem` to guarantee spill).
@@ -991,8 +1015,7 @@ TEST_F(GeometryOpsSqlTest, StExtentParallelAndSpilledHashAgg) {
             "SRID=4326;POLYGON ((-5 -3, 12 -3, 12 10, -5 10, -5 -3))");
   EXPECT_EQ(find_group("REG_SINGLE_PT")[1].GetText(),
             "SRID=4326;POINT (42 17)");
-  EXPECT_EQ(find_group("REG_COLLINEAR")[1].GetText(),
-            "LINESTRING (1 5, 9 5)");
+  EXPECT_EQ(find_group("REG_COLLINEAR")[1].GetText(), "LINESTRING (1 5, 9 5)");
   EXPECT_TRUE(find_group("REG_ALL_NULL")[1].IsNull());
   EXPECT_TRUE(find_group("REG_ALL_NULL")[2].IsNull());
   EXPECT_TRUE(find_group("REG_ALL_EMPTY")[1].IsNull());
@@ -1043,15 +1066,14 @@ TEST_F(GeometryOpsSqlTest, ArrayOverlapAndVectorHnswKnnNonRegression) {
   auto sess = db_->CreateSession();
 
   // 6a. `ARRAY && ARRAY` operator dispatch (`'{2,3}'`, `NULL`, `$1`, 42883).
-  const QueryResult arr_scalar = ExecOk(
-      *sess,
-      "SELECT "
-      "  ARRAY[1, 2] && ARRAY[2, 3], "
-      "  ARRAY[1, 2] && '{2,3}', "
-      "  ARRAY[1, 2] && '{3,4}', "
-      "  ARRAY[1, 2] && NULL, "
-      "  NULL && ARRAY[1, 2], "
-      "  ARRAY[1, NULL] && ARRAY[NULL::int]");
+  const QueryResult arr_scalar = ExecOk(*sess,
+                                        "SELECT "
+                                        "  ARRAY[1, 2] && ARRAY[2, 3], "
+                                        "  ARRAY[1, 2] && '{2,3}', "
+                                        "  ARRAY[1, 2] && '{3,4}', "
+                                        "  ARRAY[1, 2] && NULL, "
+                                        "  NULL && ARRAY[1, 2], "
+                                        "  ARRAY[1, NULL] && ARRAY[NULL::int]");
   ASSERT_EQ(arr_scalar.rows.size(), 1u);
   EXPECT_TRUE(arr_scalar.rows[0][0].GetBool());
   EXPECT_TRUE(arr_scalar.rows[0][1].GetBool());
@@ -1073,11 +1095,11 @@ TEST_F(GeometryOpsSqlTest, ArrayOverlapAndVectorHnswKnnNonRegression) {
 
   EXPECT_TRUE(
       ExecOk(*sess, "SELECT id FROM arr_t WHERE tags && NULL").rows.empty());
-  EXPECT_EQ(ExecParamText(*sess,
-                          "SELECT id FROM arr_t WHERE tags && $1 ORDER BY id",
-                          {"{2,5}"})
-                .rows.size(),
-            2u);
+  EXPECT_EQ(
+      ExecParamText(*sess, "SELECT id FROM arr_t WHERE tags && $1 ORDER BY id",
+                    {"{2,5}"})
+          .rows.size(),
+      2u);
 
   // Cross-type operator errors (`42883`).
   for (const char* bad_op : {
@@ -1157,9 +1179,9 @@ TEST_F(GeometryOpsSqlTest, ArrayOverlapAndVectorHnswKnnNonRegression) {
       ++hits;
     }
     const int32_t id = hnsw_res.rows[i][0].GetInt4();
-    EXPECT_DOUBLE_EQ(hnsw_res.rows[i][2].GetFloat8(),
-                     std::hypot(static_cast<double>(id % 20),
-                                static_cast<double>(id / 20)));
+    EXPECT_DOUBLE_EQ(
+        hnsw_res.rows[i][2].GetFloat8(),
+        std::hypot(static_cast<double>(id % 20), static_cast<double>(id / 20)));
   }
   EXPECT_EQ(hits, 5);
 }

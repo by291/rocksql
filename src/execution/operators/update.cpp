@@ -247,8 +247,8 @@ Status ApplyAssignedValuesAndCheckNotNull(
     std::span<const Vector> assigned_vecs, size_t vec_row,
     std::span<const Value> old_row,
     std::span<const CompiledGeneratedCol> affected_generated_cols,
-    std::span<const LogicalType> user_schema_types,
-    const ExecContext* exec_ctx, std::vector<Value>* out_new_row,
+    std::span<const LogicalType> user_schema_types, const ExecContext* exec_ctx,
+    std::vector<Value>* out_new_row,
     std::span<const uint8_t> skip_detoast_columns = {},
     std::span<const uint8_t> modified_col_mask = {}) {
   const size_t total_cols = table.columns.size();
@@ -400,8 +400,8 @@ PhysicalUpdate::PhysicalUpdate(
     // unique-index, and secondary-index maintenance on any dependent generated
     // column (Review Focus #1).
     for (const CompiledGeneratedCol& gc : generated_cols_) {
-      bool gc_affected =
-          (gc.col_idx < assigned_col_mask.size() && assigned_col_mask[gc.col_idx]);
+      bool gc_affected = (gc.col_idx < assigned_col_mask.size() &&
+                          assigned_col_mask[gc.col_idx]);
       if (!gc_affected) {
         for (uint32_t ref_idx : gc.referenced_col_indices) {
           if (ref_idx < assigned_col_mask.size() &&
@@ -668,9 +668,9 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
       continue;
     }
     if (!old_opt.has_value() && new_opt.has_value()) {
-      if (Status st = txn_->BufferPut(std::move(new_opt->key),
-                                      std::move(new_opt->val),
-                                      WriteIntent::INSERT);
+      if (Status st =
+              txn_->BufferPut(std::move(new_opt->key), std::move(new_opt->val),
+                              WriteIntent::INSERT);
           !st.ok()) {
         return st;
       }
@@ -681,16 +681,16 @@ Status PhysicalUpdate::ApplyStreamingUpdateRow(
       if (Status st = txn_->BufferDelete(std::move(old_opt->key)); !st.ok()) {
         return st;
       }
-      if (Status st = txn_->BufferPut(std::move(new_opt->key),
-                                      std::move(new_opt->val),
-                                      WriteIntent::INSERT);
+      if (Status st =
+              txn_->BufferPut(std::move(new_opt->key), std::move(new_opt->val),
+                              WriteIntent::INSERT);
           !st.ok()) {
         return st;
       }
     } else if (old_opt->val != new_opt->val) {
-      if (Status st = txn_->BufferPut(std::move(new_opt->key),
-                                      std::move(new_opt->val),
-                                      WriteIntent::UPDATE_OR_DELETE);
+      if (Status st =
+              txn_->BufferPut(std::move(new_opt->key), std::move(new_opt->val),
+                              WriteIntent::UPDATE_OR_DELETE);
           !st.ok()) {
         return st;
       }
@@ -737,10 +737,9 @@ Status PhysicalUpdate::EmitOrBufferRow(
                                  preserved_toast, old_blob_keys_to_delete);
   } else {
     assert(slow_path_buffer_ != nullptr);
-    st = slow_path_buffer_->Append(old_row, new_row, old_pk_vals, new_pk_vals,
-                                   extra_returning_vals, old_raw_row,
-                                   preserved_toast, old_blob_keys_to_delete,
-                                   epq_commit_ts);
+    st = slow_path_buffer_->Append(
+        old_row, new_row, old_pk_vals, new_pk_vals, extra_returning_vals,
+        old_raw_row, preserved_toast, old_blob_keys_to_delete, epq_commit_ts);
     if (st.ok()) {
       detail::RecordCaggDirtyTableRowPair(txn_, catalog_, *table_, old_row,
                                           new_row);
@@ -1582,9 +1581,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
         if (has_affected_gin && modifies_pk) {
           EpqAwareTxnToastResolver old_toast_resolver(
               txn_, /*include_statement=*/false, plan.epq_commit_ts);
-          auto old_row_res = DecodeTableRow(
-              *table_, plan.old_encoded_row, full_schema_types_,
-              all_col_indices_, &old_toast_resolver);
+          auto old_row_res =
+              DecodeTableRow(*table_, plan.old_encoded_row, full_schema_types_,
+                             all_col_indices_, &old_toast_resolver);
           if (!old_row_res.ok()) {
             return old_row_res.status();
           }
@@ -1638,9 +1637,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
         EpqAwareTxnToastResolver new_toast_resolver(
             txn_, /*include_statement=*/true, plan.epq_commit_ts);
         if (returning_state_ != nullptr) {
-          auto dec_res = DecodeTableRow(*table_, plan.new_encoded_row,
-                                        full_schema_types_, user_col_indices_,
-                                        &new_toast_resolver);
+          auto dec_res =
+              DecodeTableRow(*table_, plan.new_encoded_row, full_schema_types_,
+                             user_col_indices_, &new_toast_resolver);
           if (!dec_res.ok()) {
             return dec_res.status();
           }
@@ -1663,10 +1662,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
 
         // Decode GIN rows BEFORE `std::move(plan.new_encoded_row)` below!
         if (has_affected_gin) {
-          auto new_row_res = DecodeTableRow(*table_, plan.new_encoded_row,
-                                            full_schema_types_,
-                                            all_col_indices_,
-                                            &new_toast_resolver);
+          auto new_row_res =
+              DecodeTableRow(*table_, plan.new_encoded_row, full_schema_types_,
+                             all_col_indices_, &new_toast_resolver);
           if (!new_row_res.ok()) {
             return new_row_res.status();
           }
@@ -1793,8 +1791,9 @@ Status PhysicalUpdate::FinalizeSlowPath() {
             const WriteIntent idx_intent = vac_res.value()
                                                ? WriteIntent::UPDATE_OR_DELETE
                                                : WriteIntent::INSERT;
-            if (Status st = txn_->BufferPut(std::move(new_opt->key),
-                                            std::move(new_opt->val), idx_intent);
+            if (Status st =
+                    txn_->BufferPut(std::move(new_opt->key),
+                                    std::move(new_opt->val), idx_intent);
                 !st.ok()) {
               return st;
             }

@@ -702,9 +702,8 @@ Status ColumnarReplica::Compact(
   ArtifactIoGate::ScopedWriteGuard phase2_io_guard;
   if (io_gate_ != nullptr) {
     phase2_io_guard = io_gate_->TryBeginWrite(replica_id_);
-    if (!phase2_io_guard ||
-        state_.load(std::memory_order_acquire) ==
-            ColumnarReplicaState::DROPPING) {
+    if (!phase2_io_guard || state_.load(std::memory_order_acquire) ==
+                                ColumnarReplicaState::DROPPING) {
       return Status::Ok();
     }
   }
@@ -905,16 +904,16 @@ Status ColumnarReplica::Compact(
   }
 
   if (do_sort && sorter->total_rows() > 0) {
-    Status drain_st = sorter->DrainTo(
-        &writer, [&](PaxSortRowOrigin origin, uint64_t new_gid) {
-          const uint32_t new_rid = static_cast<uint32_t>(new_gid);
-          const uint32_t old_gid = static_cast<uint32_t>(origin.src_gid);
-          old_to_new[origin.src_seg_idx].emplace(old_gid, new_rid);
-          const auto del_it = surviving_del_ts[origin.src_seg_idx].find(old_gid);
-          if (del_it != surviving_del_ts[origin.src_seg_idx].end()) {
-            new_del_map->MarkRowDeleted(new_rid, del_it->second);
-          }
-        });
+    Status drain_st = sorter->DrainTo(&writer, [&](PaxSortRowOrigin origin,
+                                                   uint64_t new_gid) {
+      const uint32_t new_rid = static_cast<uint32_t>(new_gid);
+      const uint32_t old_gid = static_cast<uint32_t>(origin.src_gid);
+      old_to_new[origin.src_seg_idx].emplace(old_gid, new_rid);
+      const auto del_it = surviving_del_ts[origin.src_seg_idx].find(old_gid);
+      if (del_it != surviving_del_ts[origin.src_seg_idx].end()) {
+        new_del_map->MarkRowDeleted(new_rid, del_it->second);
+      }
+    });
     if (!drain_st.ok()) {
       writer.Abort();
       return drain_st;
@@ -1049,9 +1048,8 @@ Status ColumnarReplica::Compact(
   ArtifactIoGate::ScopedWriteGuard phase3_io_guard;
   if (io_gate_ != nullptr) {
     phase3_io_guard = io_gate_->TryBeginWrite(replica_id_);
-    if (!phase3_io_guard ||
-        state_.load(std::memory_order_acquire) ==
-            ColumnarReplicaState::DROPPING) {
+    if (!phase3_io_guard || state_.load(std::memory_order_acquire) ==
+                                ColumnarReplicaState::DROPPING) {
       abort_compacted();
       return Status::Ok();
     }
@@ -1446,9 +1444,8 @@ Status ColumnarReplica::ApplyEventLocked(const ChangeEvent& ev) {
     ArtifactIoGate::ScopedWriteGuard io_guard;
     if (io_gate_ != nullptr) {
       io_guard = io_gate_->TryBeginWrite(replica_id_);
-      if (!io_guard ||
-          state_.load(std::memory_order_acquire) ==
-              ColumnarReplicaState::DROPPING) {
+      if (!io_guard || state_.load(std::memory_order_acquire) ==
+                           ColumnarReplicaState::DROPPING) {
         return Status::Ok();
       }
     }
@@ -1548,9 +1545,8 @@ Status ColumnarReplica::FlushDeltaLocked(
   ArtifactIoGate::ScopedWriteGuard io_guard;
   if (io_gate_ != nullptr) {
     io_guard = io_gate_->TryBeginWrite(replica_id_);
-    if (!io_guard ||
-        state_.load(std::memory_order_acquire) ==
-            ColumnarReplicaState::DROPPING) {
+    if (!io_guard || state_.load(std::memory_order_acquire) ==
+                         ColumnarReplicaState::DROPPING) {
       return Status::Ok();
     }
   }
@@ -1710,9 +1706,8 @@ Status ColumnarReplica::RebuildFromStorageLocked(
   ArtifactIoGate::ScopedWriteGuard io_guard;
   if (io_gate_ != nullptr) {
     io_guard = io_gate_->TryBeginWrite(replica_id_);
-    if (!io_guard ||
-        state_.load(std::memory_order_acquire) ==
-            ColumnarReplicaState::DROPPING) {
+    if (!io_guard || state_.load(std::memory_order_acquire) ==
+                         ColumnarReplicaState::DROPPING) {
       return Status::Ok();
     }
   }

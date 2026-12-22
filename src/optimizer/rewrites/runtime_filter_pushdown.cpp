@@ -103,8 +103,8 @@ void AppendUniqueTarget(std::vector<RfTargetScanT<NodeT>>* out,
     if (existing == target) {
       existing.loop_scale = std::max(existing.loop_scale, target.loop_scale);
       existing.is_inlj_inner = existing.is_inlj_inner || target.is_inlj_inner;
-      existing.min_probe_rows_floor = std::max(existing.min_probe_rows_floor,
-                                               target.min_probe_rows_floor);
+      existing.min_probe_rows_floor =
+          std::max(existing.min_probe_rows_floor, target.min_probe_rows_floor);
       return;
     }
   }
@@ -181,10 +181,9 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           col_idx < scan.projected_col_indices.size() &&
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
-            out, RfTargetScanT<NodeT>{node, col_idx,
-                                      scan.projected_col_indices[col_idx],
-                                      loop_scale, inside_inlj_inner,
-                                      min_probe_rows_floor});
+            out, RfTargetScanT<NodeT>{
+                     node, col_idx, scan.projected_col_indices[col_idx],
+                     loop_scale, inside_inlj_inner, min_probe_rows_floor});
       }
       return;
     }
@@ -195,10 +194,9 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           col_idx < scan.projected_col_indices.size() &&
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
-            out, RfTargetScanT<NodeT>{node, col_idx,
-                                      scan.projected_col_indices[col_idx],
-                                      loop_scale, inside_inlj_inner,
-                                      min_probe_rows_floor});
+            out, RfTargetScanT<NodeT>{
+                     node, col_idx, scan.projected_col_indices[col_idx],
+                     loop_scale, inside_inlj_inner, min_probe_rows_floor});
       }
       return;
     }
@@ -209,10 +207,9 @@ void TraceProbeColumnToScans(NodeT* node, uint32_t col_idx,
           col_idx < scan.projected_col_indices.size() &&
           scan.schema[col_idx].type == expected_type) {
         AppendUniqueTarget(
-            out, RfTargetScanT<NodeT>{node, col_idx,
-                                      scan.projected_col_indices[col_idx],
-                                      loop_scale, inside_inlj_inner,
-                                      min_probe_rows_floor});
+            out, RfTargetScanT<NodeT>{
+                     node, col_idx, scan.projected_col_indices[col_idx],
+                     loop_scale, inside_inlj_inner, min_probe_rows_floor});
       }
       return;
     }
@@ -958,8 +955,8 @@ void AttachRuntimeFiltersRec(PhysicalPlanNode* node, uint32_t* next_filter_id) {
             any_real_consumer = true;
             break;
           }
-          const auto& app =
-              static_cast<const PhysicalPartitionAppendNode&>(*target.scan_node);
+          const auto& app = static_cast<const PhysicalPartitionAppendNode&>(
+              *target.scan_node);
           if (FindPartitionKeyOrdinalForTableCol(
                   app.parent_table.get(), target.table_col_idx) != UINT32_MAX) {
             any_real_consumer = true;

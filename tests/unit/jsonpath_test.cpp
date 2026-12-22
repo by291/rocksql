@@ -54,9 +54,8 @@ TEST(JsonPathFoundationTest, CompileJsonPathRegexSupportsAllSqlJsonFlags) {
   using text_utils::CompiledPosixRegex;
 
   // Default (no flags): `\d` works, case-sensitive, `.` does NOT match `\n`.
-  auto r_def =
-      CompiledPosixRegex::CompileJsonPathRegex("^a.\\d+$",
-                                               text_utils::kJsonPathRegexNone);
+  auto r_def = CompiledPosixRegex::CompileJsonPathRegex(
+      "^a.\\d+$", text_utils::kJsonPathRegexNone);
   ASSERT_TRUE(r_def.ok()) << r_def.status().message();
   EXPECT_TRUE(r_def.value().PartialMatch("ax42"));
   EXPECT_FALSE(r_def.value().PartialMatch("AX42"));
@@ -133,9 +132,8 @@ TEST(JsonPathFoundationTest, DatetimeAutoIsoTemplatesAndTimezoneGuards) {
 
   // Immutable (`use_tz = false`) rejects `TIMESTAMP` vs `TIMESTAMPTZ` (`22023`),
   // while `use_tz = true` succeeds under UTC vs +08:00.
-  auto cmp_no_tz =
-      datetime_fmt::CompareJsonPathDatetimes(ts.value(), tstz.value(), false,
-                                             nullptr);
+  auto cmp_no_tz = datetime_fmt::CompareJsonPathDatetimes(
+      ts.value(), tstz.value(), false, nullptr);
   ASSERT_FALSE(cmp_no_tz.ok());
   EXPECT_EQ(cmp_no_tz.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
@@ -147,9 +145,8 @@ TEST(JsonPathFoundationTest, DatetimeAutoIsoTemplatesAndTimezoneGuards) {
   EXPECT_EQ(*cmp_tz.value(), 0);
 
   // `DATE` vs `TIME` is fundamentally incomparable (`std::nullopt` -> UNKNOWN).
-  auto cmp_incomp =
-      datetime_fmt::CompareJsonPathDatetimes(d.value(), tm.value(), true,
-                                             tz_plus8.get());
+  auto cmp_incomp = datetime_fmt::CompareJsonPathDatetimes(
+      d.value(), tm.value(), true, tz_plus8.get());
   ASSERT_TRUE(cmp_incomp.ok());
   EXPECT_FALSE(cmp_incomp.value().has_value());
 }
@@ -203,7 +200,8 @@ TEST(JsonPathParserTest, RejectsInvalidSyntaxFlagsEscapesAndDepth) {
   EXPECT_EQ(bad_last.status().sql_state(), SqlState::SYNTAX_ERROR);
 
   // Unknown `like_regex` flag -> 22023.
-  auto bad_flag = jsonpath::ParseJsonPath("$ ? (@ like_regex \"a\" flag \"z\")");
+  auto bad_flag =
+      jsonpath::ParseJsonPath("$ ? (@ like_regex \"a\" flag \"z\")");
   ASSERT_FALSE(bad_flag.ok());
   EXPECT_EQ(bad_flag.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
@@ -294,8 +292,9 @@ TEST(JsonPathEvalTest, LaxVsStrictNull3VlMethodsArithmeticAndDatetime) {
   jsonpath::JsonPathEvalOptions opts;
 
   // 1. Exact PG `compareItems` 3VL matrix for JSON `null` & cross-type items.
-  auto eval_match = [&](std::string_view p, const std::string& d = "")
-      -> Result<std::optional<bool>> {
+  auto eval_match = [&](std::string_view p,
+                        const std::string& d =
+                            "") -> Result<std::optional<bool>> {
     auto cp = jsonpath::ParseJsonPath(p);
     EXPECT_TRUE(cp.ok()) << p << ": " << cp.status().message();
     return jsonpath::EvalJsonPathMatch(d.empty() ? doc : d, *cp.value(), opts);
@@ -373,8 +372,7 @@ TEST(JsonPathEvalTest, LaxVsStrictNull3VlMethodsArithmeticAndDatetime) {
     EXPECT_EQ(jsonb::FormatBinaryToText(*f.value()), "27");
   }
   {
-    auto cp = jsonpath::ParseJsonPath(
-        "$.items[0].price.ceiling()");
+    auto cp = jsonpath::ParseJsonPath("$.items[0].price.ceiling()");
     ASSERT_TRUE(cp.ok());
     auto f = jsonpath::EvalJsonPathQueryFirst(doc, *cp.value(), opts);
     ASSERT_TRUE(f.ok() && f.value().has_value());
@@ -540,9 +538,9 @@ TEST(JsonPathTypeTest, OidSizeRecursiveOrderabilityCastsAndVectorRoundTrip) {
   const LogicalType jp_struct = LogicalType::Struct(
       {StructField{"id", LogicalType{TypeId::INT4}}, StructField{"p", jp}});
   const LogicalType nested_arr = LogicalType::Array(jp_struct);
-  const LogicalType int_struct = LogicalType::Struct(
-      {StructField{"id", LogicalType{TypeId::INT4}},
-       StructField{"name", LogicalType{TypeId::TEXT}}});
+  const LogicalType int_struct =
+      LogicalType::Struct({StructField{"id", LogicalType{TypeId::INT4}},
+                           StructField{"name", LogicalType{TypeId::TEXT}}});
 
   EXPECT_EQ(jp.PgOid(), 4072u);
   EXPECT_EQ(jp_arr.PgOid(), 4073u);
@@ -593,7 +591,8 @@ TEST(JsonPathReviewHardeningTest,
   // C1: `stop_early` must never leak into non-leaf steps (`$[*].b`, etc.).
   {
     const std::string d = ParseJsonbOrDie(R"([{"k": 1}, {"k": 2, "b": 99}])");
-    const std::string nested = ParseJsonbOrDie(R"({"x": {"a": 1}, "y": {"z": {"b": 42}}})");
+    const std::string nested =
+        ParseJsonbOrDie(R"({"x": {"a": 1}, "y": {"z": {"b": 42}}})");
     jsonpath::JsonPathEvalOptions opts;
 
     for (std::string_view p : {"$[*].b", "$[0, 1].b", "$.**.b"}) {
@@ -723,8 +722,8 @@ TEST(JsonPathReviewHardeningTest,
   // I3: `lax` binary arithmetic unwraps 1-element arrays, and sub-1e-12
   // numbers do not silently round/underflow to 0.
   {
-    const std::string d =
-        ParseJsonbOrDie(R"({"a": [2], "x": 1e-13, "y": -1e-13, "z": 1.0000000000001})");
+    const std::string d = ParseJsonbOrDie(
+        R"({"a": [2], "x": 1e-13, "y": -1e-13, "z": 1.0000000000001})");
     auto q_unwrap = jsonpath::EvalJsonPathQueryFirst(
         d, *jsonpath::ParseJsonPath("lax $.a + 3").value(), {});
     ASSERT_TRUE(q_unwrap.ok() && q_unwrap.value().has_value());
@@ -765,8 +764,8 @@ TEST(JsonPathReviewHardeningTest,
 
     auto tmpl_hh24_ampm = datetime_fmt::ParseDatetimeTemplate("HH24 AM");
     ASSERT_TRUE(tmpl_hh24_ampm.ok());
-    auto bad_hh24 =
-        datetime_fmt::ParseDatetimeWithTemplate("13 PM", tmpl_hh24_ampm.value());
+    auto bad_hh24 = datetime_fmt::ParseDatetimeWithTemplate(
+        "13 PM", tmpl_hh24_ampm.value());
     ASSERT_FALSE(bad_hh24.ok());
     EXPECT_EQ(bad_hh24.status().sql_state(),
               SqlState::INVALID_ARGUMENT_FOR_SQL_JSON_DATETIME_FUNCTION);
@@ -808,8 +807,8 @@ TEST(JsonPathReviewHardeningTest,
 
     auto sci = jsonpath::ParseJsonPath("1.e2");
     ASSERT_TRUE(sci.ok()) << sci.status().message();
-    auto sci_val =
-        jsonpath::EvalJsonPathQueryFirst(ParseJsonbOrDie("{}"), *sci.value(), {});
+    auto sci_val = jsonpath::EvalJsonPathQueryFirst(ParseJsonbOrDie("{}"),
+                                                    *sci.value(), {});
     ASSERT_TRUE(sci_val.ok() && sci_val.value().has_value());
     EXPECT_EQ(jsonb::FormatBinaryToText(*sci_val.value()), "1.0e2");
 

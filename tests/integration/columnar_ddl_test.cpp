@@ -620,20 +620,22 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
                  SqlState::INVALID_PARAMETER_VALUE);
 
   // Invalid compression codec & wrong type (`22023`).
-  ExpectSqlError(sess.get(),
-                 "CREATE TABLE bad6 (id INT) "
-                 "WITH (columnar_mode = 'replica', columnar_compression = 'gzip')",
-                 SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(
+      sess.get(),
+      "CREATE TABLE bad6 (id INT) "
+      "WITH (columnar_mode = 'replica', columnar_compression = 'gzip')",
+      SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(),
                  "CREATE TABLE bad7 (id INT) "
                  "WITH (columnar_mode = 'replica', columnar_compression = 123)",
                  SqlState::INVALID_PARAMETER_VALUE);
 
   // Out-of-range and wrong-type `columnar_row_group_rows` (`22023`).
-  ExpectSqlError(sess.get(),
-                 "CREATE TABLE bad8 (id INT) "
-                 "WITH (columnar_mode = 'replica', columnar_row_group_rows = 512)",
-                 SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(
+      sess.get(),
+      "CREATE TABLE bad8 (id INT) "
+      "WITH (columnar_mode = 'replica', columnar_row_group_rows = 512)",
+      SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(
       sess.get(),
       "CREATE TABLE bad9 (id INT) "
@@ -675,8 +677,7 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
   MustExec(sess.get(),
            "CREATE TABLE b_false (id INT PRIMARY KEY) "
            "WITH (columnar_mode = 'NONE')");
-  MustExec(sess.get(),
-           "CREATE TABLE b_zero (id INT PRIMARY KEY)");
+  MustExec(sess.get(), "CREATE TABLE b_zero (id INT PRIMARY KEY)");
 
   EXPECT_TRUE(db->catalog()
                   ->GetTable("public", "b_true")
@@ -722,7 +723,8 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
   // `ALTER TABLE SET/RESET (columnar_mode ...)` inside explicit `BEGIN`
   // MUST fail with `25001 ACTIVE_SQL_TRANSACTION`.
   MustExec(sess.get(), "BEGIN");
-  ExpectSqlError(sess.get(), "ALTER TABLE b_off SET (columnar_mode = 'replica')",
+  ExpectSqlError(sess.get(),
+                 "ALTER TABLE b_off SET (columnar_mode = 'replica')",
                  SqlState::ACTIVE_SQL_TRANSACTION);
   MustExec(sess.get(), "ROLLBACK");
 
@@ -1097,15 +1099,16 @@ TEST(ColumnarDdlTest,
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  MustExec(sess.get(),
-           "CREATE TABLE ap_wide ("
-           "  id INT PRIMARY KEY,"
-           "  grp INT NOT NULL,"
-           "  val INT NOT NULL,"
-           "  idx_k INT NOT NULL,"
-           "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT,"
-           "  p5 TEXT, p6 TEXT, p7 TEXT, p8 TEXT"
-           ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
+  MustExec(
+      sess.get(),
+      "CREATE TABLE ap_wide ("
+      "  id INT PRIMARY KEY,"
+      "  grp INT NOT NULL,"
+      "  val INT NOT NULL,"
+      "  idx_k INT NOT NULL,"
+      "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT,"
+      "  p5 TEXT, p6 TEXT, p7 TEXT, p8 TEXT"
+      ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
   MustExec(sess.get(), "CREATE INDEX idx_ap_wide_k ON ap_wide (idx_k)");
   MustExec(sess.get(),
            "CREATE TABLE dim_grp (grp INT PRIMARY KEY, label TEXT NOT NULL)");
@@ -1336,13 +1339,14 @@ TEST(ColumnarDdlTest,
   //    Meanwhile `WHERE a IS NOT NULL AND (10 / b > 1)` evaluates `FALSE AND
   //    (10 / 0 > 1)` and cleanly skips `(NULL, 0)` without error!
   {
-    MustExec(sess.get(),
-             "CREATE TABLE fault_3vl ("
-             "  id INT PRIMARY KEY,"
-             "  a INT,"
-             "  b INT NOT NULL,"
-             "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT"
-             ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
+    MustExec(
+        sess.get(),
+        "CREATE TABLE fault_3vl ("
+        "  id INT PRIMARY KEY,"
+        "  a INT,"
+        "  b INT NOT NULL,"
+        "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT"
+        ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
     MustExec(sess.get(),
              "INSERT INTO fault_3vl "
              "SELECT g, CASE WHEN g = 1 THEN NULL ELSE g END, "

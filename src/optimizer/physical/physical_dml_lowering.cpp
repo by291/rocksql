@@ -508,7 +508,8 @@ void StampUpdateSkipDetoastColumns(PhysicalUpdateNode* update_node) {
       update_node->table->IsPartitionedParent() ||
       !update_node->table->HasToastEligibleColumn() ||
       update_node->has_returning || update_node->has_from_clause ||
-      update_node->children.size() != 1 || update_node->children[0] == nullptr) {
+      update_node->children.size() != 1 ||
+      update_node->children[0] == nullptr) {
     return;
   }
 
@@ -522,8 +523,7 @@ void StampUpdateSkipDetoastColumns(PhysicalUpdateNode* update_node) {
     }
     VisitPhysicalExpr(*expr, [&](const PhysicalExpr& e) {
       if (e.kind == PhysicalExprKind::COLUMN_REF) {
-        const uint32_t c =
-            static_cast<const PhysicalColumnRefExpr&>(e).col_idx;
+        const uint32_t c = static_cast<const PhysicalColumnRefExpr&>(e).col_idx;
         if (c < total_cols) {
           needed[c] = 1u;
         }

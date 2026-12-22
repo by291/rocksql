@@ -40,7 +40,8 @@ class ExprPartialIndexCboTest : public ::testing::Test {
  protected:
   void SetUp() override {
     const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto now_ns = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto now_ns =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     db_dir_ = std::filesystem::temp_directory_path() /
               ("rocksql_expr_partial_cbo_" + std::string(info->name()) + "_" +
                std::to_string(now_ns));
@@ -189,7 +190,8 @@ TEST_F(ExprPartialIndexCboTest, AnalyzePopulatesExprKeyStatsAndPartialFrac) {
     EXPECT_EQ(full_is->indexed_row_count, 2000u);
     EXPECT_NEAR(full_is->indexed_frac, 1.0, 0.01);
 
-    const ColumnStats* full_cs = stats->FindIndexExprKeyStats(full_idx->index_id, 0);
+    const ColumnStats* full_cs =
+        stats->FindIndexExprKeyStats(full_idx->index_id, 0);
     ASSERT_NE(full_cs, nullptr);
     EXPECT_EQ(full_cs->ndv, 301u);
     EXPECT_NEAR(full_cs->null_frac, 0.0, 1e-6);
@@ -210,7 +212,8 @@ TEST_F(ExprPartialIndexCboTest, AnalyzePopulatesExprKeyStatsAndPartialFrac) {
     EXPECT_EQ(part_is->indexed_row_count, 200u);
     EXPECT_NEAR(part_is->indexed_frac, 0.10, 0.01);
 
-    const ColumnStats* part_cs = stats->FindIndexExprKeyStats(part_idx->index_id, 0);
+    const ColumnStats* part_cs =
+        stats->FindIndexExprKeyStats(part_idx->index_id, 0);
     ASSERT_NE(part_cs, nullptr);
     EXPECT_EQ(part_cs->ndv, 31u);
     bool found_common_part = false;
@@ -250,8 +253,7 @@ TEST_F(ExprPartialIndexCboTest, CboSelectsIndexVsSeqScanUsingExprStats) {
 
   // 2a. Rare value (`rare_001`, 1/2000 rows) -> IndexScan on `idx_city`.
   {
-    const std::string q =
-        "SELECT id FROM docs WHERE doc->>'city' = 'rare_001'";
+    const std::string q = "SELECT id FROM docs WHERE doc->>'city' = 'rare_001'";
     const std::string plan = ExplainText(*sess, q);
     EXPECT_NE(plan.find("IndexScan"), std::string::npos) << plan;
     EXPECT_NE(plan.find("idx_city"), std::string::npos) << plan;
@@ -324,10 +326,10 @@ TEST_F(ExprPartialIndexCboTest,
   for (int i = 1; i <= 2000; ++i) {
     const bool archived = (i <= 200);
     const std::string tier = (archived || i <= 209) ? "free" : "pro";
-    const std::string sql =
-        "INSERT INTO accounts VALUES (" + std::to_string(i) + ", " +
-        (archived ? "true" : "false") + ", '{\"tier\":\"" + tier +
-        "\"}'::jsonb)";
+    const std::string sql = "INSERT INTO accounts VALUES (" +
+                            std::to_string(i) + ", " +
+                            (archived ? "true" : "false") + ", '{\"tier\":\"" +
+                            tier + "\"}'::jsonb)";
     ExecOk(*sess, sql);
   }
   ExecOk(*sess, "COMMIT");
@@ -451,16 +453,20 @@ TEST_F(ExprPartialIndexCboTest,
            ")");
     ExecOk(*sess, "BEGIN");
     for (int i = 1; i <= 1000; ++i) {
-      const std::string d1 = (i <= 950) ? "'{\"k\":\"hot\"}'" : "'{\"k\":\"cold\"}'";
-      ExecOk(*sess, "INSERT INTO two_docs VALUES (" + d1 + "::jsonb, "
-                    "'{\"k\":\"other\"}'::jsonb, " + std::to_string(i) + ")");
+      const std::string d1 =
+          (i <= 950) ? "'{\"k\":\"hot\"}'" : "'{\"k\":\"cold\"}'";
+      ExecOk(*sess, "INSERT INTO two_docs VALUES (" + d1 +
+                        "::jsonb, "
+                        "'{\"k\":\"other\"}'::jsonb, " +
+                        std::to_string(i) + ")");
     }
     ExecOk(*sess, "COMMIT");
     ExecOk(*sess, "CREATE INDEX idx_d1_k ON two_docs ((doc1->>'k'))");
     ExecOk(*sess, "ANALYZE two_docs");
 
     const std::string q =
-        "SELECT id FROM (SELECT doc2 AS a, doc1 AS b, id FROM two_docs LIMIT 500) sub "
+        "SELECT id FROM (SELECT doc2 AS a, doc1 AS b, id FROM two_docs LIMIT "
+        "500) sub "
         "WHERE a->>'k' = 'hot'";
     const std::string plan = ExplainText(*sess, q);
     auto rows_opt = ParseTopLevelRows(plan);

@@ -200,7 +200,8 @@ Result<TableStats> AggregatePartitionParentStats(
       covered_rows += crows;
       weighted_null_rows += w_rows * c_null_frac;
       if (ccs->avg_width > 0 && c_non_null_rows > 0.0) {
-        weighted_width_sum += c_non_null_rows * static_cast<double>(ccs->avg_width);
+        weighted_width_sum +=
+            c_non_null_rows * static_cast<double>(ccs->avg_width);
         non_null_weight_sum += c_non_null_rows;
       }
 
@@ -248,7 +249,8 @@ Result<TableStats> AggregatePartitionParentStats(
             std::max(0.0, c_non_null_rows - (w_rows * child_mcv_mass));
         const double per_bound_weight =
             (hist_mass > 0.0)
-                ? (hist_mass / static_cast<double>(ccs->histogram_bounds.size()))
+                ? (hist_mass /
+                   static_cast<double>(ccs->histogram_bounds.size()))
                 : (c_non_null_rows /
                    static_cast<double>(ccs->histogram_bounds.size()));
         for (size_t h = 0; h < ccs->histogram_bounds.size(); ++h) {

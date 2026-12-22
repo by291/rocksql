@@ -1175,9 +1175,9 @@ std::unique_ptr<LogicalPlanNode> PushDownIntoDistinctOrWindow(
 
       if (!gf.children.empty() && gf.children[0] != nullptr) {
         const bool child_guard = has_above_guard || !keep_above.empty();
-        gf.children[0] = PushDownRecursive(std::move(gf.children[0]),
-                                           std::move(push_down), child_guard,
-                                           changed);
+        gf.children[0] =
+            PushDownRecursive(std::move(gf.children[0]), std::move(push_down),
+                              child_guard, changed);
       }
       return WrapWithFilterIfNonEmpty(std::move(node), std::move(keep_above),
                                       changed);

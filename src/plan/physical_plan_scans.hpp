@@ -411,7 +411,8 @@ struct PhysicalGinIndexScanNode : PhysicalPlanNode {
 // Execution mode for `PhysicalSpatialIndexScanNode`.
 enum class SpatialScanMode : uint8_t {
   PREDICATE_FILTER = 0,  // Unordered BBox/topological/DWithin DNF scan
-  KNN_TOPK = 1,          // Best-First iterative exact KNN (`<->` / ST_Distance / ST_DistanceSphere)
+  KNN_TOPK =
+      1,  // Best-First iterative exact KNN (`<->` / ST_Distance / ST_DistanceSphere)
 };
 
 // Distance metric for Best-First `KNN_TOPK` spatial index scans.
@@ -430,7 +431,8 @@ inline constexpr size_t kMaxSpatialDnfBranches = 16;
 struct SpatialPredicateAtom {
   SpatialPredKind kind = SpatialPredKind::BBOX_OVERLAPS;
   std::unique_ptr<PhysicalExpr> query_geom_expr;  // Evaluated once -> GEOMETRY
-  std::unique_ptr<PhysicalExpr> radius_expr;      // Non-null only for DWITHIN / DWITHIN_SPHERE
+  std::unique_ptr<PhysicalExpr>
+      radius_expr;  // Non-null only for DWITHIN / DWITHIN_SPHERE
 
   [[nodiscard]] SpatialPredicateAtom Clone() const;
 };

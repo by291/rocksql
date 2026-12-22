@@ -125,8 +125,9 @@ Result<std::string> SerializeMatviewProto(
 Result<MaterializedViewCatalogEntry> DeserializeMatviewProto(
     std::string_view raw_bytes, uint32_t expected_matview_id) {
   if (raw_bytes.empty()) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Catalog: empty Protobuf MaterializedViewCatalogEntry");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: empty Protobuf MaterializedViewCatalogEntry");
   }
 
   pb::MaterializedViewCatalogEntryPb doc;

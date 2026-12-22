@@ -2289,8 +2289,7 @@ Status LockManager::DowngradeAndCoGrant(
     uint64_t from_owner_id, uint64_t to_owner_id, uint32_t to_session_pid,
     uint32_t table_id, LockResourceKind kind, std::string_view logical_key,
     RowLockMode co_mode) {
-  if (from_owner_id == 0 || to_owner_id == 0 ||
-      from_owner_id == to_owner_id) {
+  if (from_owner_id == 0 || to_owner_id == 0 || from_owner_id == to_owner_id) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "DowngradeAndCoGrant requires distinct owners");
   }
@@ -2391,8 +2390,8 @@ Status LockManager::DowngradeAndCoGrant(
       if (to_holder.session_pid == 0 && to_session_pid != 0) {
         to_holder.session_pid = to_session_pid;
       }
-      to_txn.undo_log.push_back(
-          LockUndoEntry{.key = std::string(logical_key), .prev_mask = prev_mask});
+      to_txn.undo_log.push_back(LockUndoEntry{.key = std::string(logical_key),
+                                              .prev_mask = prev_mask});
     }
 
     if (!bucket.waiters.empty()) {

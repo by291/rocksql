@@ -138,13 +138,13 @@ TEST_F(JsonTableTest, AllFiveColumnKindsFormattingPassingAndDefaultPaths) {
   EXPECT_EQ(res.rows[1][8].GetInt8(), 0);
 
   // EXISTS column ON ERROR behaviors: TRUE / UNKNOWN / ERROR.
-  auto ex_beh = ExecOk(
-      s,
-      "SELECT e_t, e_u FROM JSON_TABLE("
-      "  '{\"a\":1}'::jsonb, '$' COLUMNS ("
-      "    e_t BOOLEAN EXISTS PATH 'strict $.missing' TRUE ON ERROR, "
-      "    e_u BOOLEAN EXISTS PATH 'strict $.missing' UNKNOWN ON ERROR"
-      "  ))");
+  auto ex_beh =
+      ExecOk(s,
+             "SELECT e_t, e_u FROM JSON_TABLE("
+             "  '{\"a\":1}'::jsonb, '$' COLUMNS ("
+             "    e_t BOOLEAN EXISTS PATH 'strict $.missing' TRUE ON ERROR, "
+             "    e_u BOOLEAN EXISTS PATH 'strict $.missing' UNKNOWN ON ERROR"
+             "  ))");
   ASSERT_EQ(ex_beh.rows.size(), 1u);
   EXPECT_TRUE(ex_beh.rows[0][0].GetBool());
   EXPECT_TRUE(ex_beh.rows[0][1].IsNull());
@@ -165,30 +165,30 @@ TEST_F(JsonTableTest, NestedSiblingUnionLeftOuterAndOrdinality) {
   //   Order 2: sibling A has 2 items, sibling B has 0 notes -> 2 rows!
   //   Order 3: sibling A has 0 items, sibling B has 0 notes -> 1 parent row
   //            with all child columns (including ordinality) NULL!
-  auto res = ExecOk(
-      s,
-      "SELECT o_rn, oid, a_rn, sku, b_rn, note "
-      "FROM JSON_TABLE("
-      "  '["
-      "    {\"oid\":1, \"items\":[{\"sku\":\"s1\"},{\"sku\":\"s2\"}], "
-      "     \"notes\":[\"n1\",\"n2\",\"n3\"]},"
-      "    {\"oid\":2, \"items\":[{\"sku\":\"s3\"},{\"sku\":\"s4\"}], "
-      "     \"notes\":[]},"
-      "    {\"oid\":3, \"items\":[], \"notes\":[]}"
-      "  ]'::jsonb, "
-      "  '$[*]' COLUMNS ("
-      "    o_rn FOR ORDINALITY, "
-      "    oid INT PATH '$.oid', "
-      "    NESTED PATH '$.items[*]' COLUMNS ("
-      "      a_rn FOR ORDINALITY, "
-      "      sku TEXT PATH '$.sku'"
-      "    ), "
-      "    NESTED PATH '$.notes[*]' COLUMNS ("
-      "      b_rn FOR ORDINALITY, "
-      "      note TEXT PATH '$'"
-      "    )"
-      "  )"
-      ")");
+  auto res =
+      ExecOk(s,
+             "SELECT o_rn, oid, a_rn, sku, b_rn, note "
+             "FROM JSON_TABLE("
+             "  '["
+             "    {\"oid\":1, \"items\":[{\"sku\":\"s1\"},{\"sku\":\"s2\"}], "
+             "     \"notes\":[\"n1\",\"n2\",\"n3\"]},"
+             "    {\"oid\":2, \"items\":[{\"sku\":\"s3\"},{\"sku\":\"s4\"}], "
+             "     \"notes\":[]},"
+             "    {\"oid\":3, \"items\":[], \"notes\":[]}"
+             "  ]'::jsonb, "
+             "  '$[*]' COLUMNS ("
+             "    o_rn FOR ORDINALITY, "
+             "    oid INT PATH '$.oid', "
+             "    NESTED PATH '$.items[*]' COLUMNS ("
+             "      a_rn FOR ORDINALITY, "
+             "      sku TEXT PATH '$.sku'"
+             "    ), "
+             "    NESTED PATH '$.notes[*]' COLUMNS ("
+             "      b_rn FOR ORDINALITY, "
+             "      note TEXT PATH '$'"
+             "    )"
+             "  )"
+             ")");
 
   ASSERT_EQ(res.rows.size(), 8u);
 
@@ -242,15 +242,14 @@ TEST_F(JsonTableTest, ErrorIsolationLazyDefaultsVolatileAndSoundPruning) {
   Session s(db_.get());
 
   // 1. SQL NULL context -> 0 rows even with ERROR ON ERROR.
-  auto null_ctx = ExecOk(
-      s,
-      "SELECT * FROM JSON_TABLE(NULL::jsonb, '$' COLUMNS (a INT) ERROR ON ERROR)");
+  auto null_ctx = ExecOk(s,
+                         "SELECT * FROM JSON_TABLE(NULL::jsonb, '$' COLUMNS (a "
+                         "INT) ERROR ON ERROR)");
   EXPECT_TRUE(null_ctx.rows.empty());
 
   // 2. Invalid FORMAT JSON context: default EMPTY -> 0 rows, ERROR -> 22032.
   auto bad_empty = ExecOk(
-      s,
-      "SELECT * FROM JSON_TABLE('{bad' FORMAT JSON, '$' COLUMNS (a INT))");
+      s, "SELECT * FROM JSON_TABLE('{bad' FORMAT JSON, '$' COLUMNS (a INT))");
   EXPECT_TRUE(bad_empty.rows.empty());
   ExpectError(
       s,
@@ -294,44 +293,41 @@ TEST_F(JsonTableTest, ErrorIsolationLazyDefaultsVolatileAndSoundPruning) {
       SqlState::INVALID_TEXT_REPRESENTATION);
 
   // 5. Lazy DEFAULT (1 / 0) ON EMPTY: skipped when matched, raises when empty.
-  auto lazy_hit = ExecOk(
-      s,
-      "SELECT a FROM JSON_TABLE('{\"a\":42}'::jsonb, '$' COLUMNS ("
-      "  a INT DEFAULT (1 / 0) ON EMPTY"
-      "))");
+  auto lazy_hit =
+      ExecOk(s,
+             "SELECT a FROM JSON_TABLE('{\"a\":42}'::jsonb, '$' COLUMNS ("
+             "  a INT DEFAULT (1 / 0) ON EMPTY"
+             "))");
   ASSERT_EQ(lazy_hit.rows.size(), 1u);
   EXPECT_EQ(lazy_hit.rows[0][0].GetInt4(), 42);
 
-  ExpectError(
-      s,
-      "SELECT a FROM JSON_TABLE('{}'::jsonb, '$' COLUMNS ("
-      "  a INT DEFAULT (1 / 0) ON EMPTY"
-      "))",
-      SqlState::DIVISION_BY_ZERO);
+  ExpectError(s,
+              "SELECT a FROM JSON_TABLE('{}'::jsonb, '$' COLUMNS ("
+              "  a INT DEFAULT (1 / 0) ON EMPTY"
+              "))",
+              SqlState::DIVISION_BY_ZERO);
 
   // 6. Sound column pruning: unreferenced column with ERROR ON ERROR or
   //    faulting DEFAULT MUST still run and raise!
-  ExpectError(
-      s,
-      "SELECT a FROM JSON_TABLE('{\"a\":1,\"b\":\"oops\"}'::jsonb, '$' "
-      "COLUMNS (a INT, b INT ERROR ON ERROR))",
-      SqlState::INVALID_TEXT_REPRESENTATION);
-  ExpectError(
-      s,
-      "SELECT a FROM JSON_TABLE('{\"a\":1}'::jsonb, '$' "
-      "COLUMNS (a INT, b INT DEFAULT (1 / 0) ON EMPTY))",
-      SqlState::DIVISION_BY_ZERO);
+  ExpectError(s,
+              "SELECT a FROM JSON_TABLE('{\"a\":1,\"b\":\"oops\"}'::jsonb, '$' "
+              "COLUMNS (a INT, b INT ERROR ON ERROR))",
+              SqlState::INVALID_TEXT_REPRESENTATION);
+  ExpectError(s,
+              "SELECT a FROM JSON_TABLE('{\"a\":1}'::jsonb, '$' "
+              "COLUMNS (a INT, b INT DEFAULT (1 / 0) ON EMPTY))",
+              SqlState::DIVISION_BY_ZERO);
 
   // 7. Volatile DEFAULT `nextval` on parent column across 3 nested child rows
   //    evaluates once per emitted child row (not cached across siblings!).
   ExecOk(s, "CREATE SEQUENCE jt_seq START 100");
-  auto vol_res = ExecOk(
-      s,
-      "SELECT p, c FROM JSON_TABLE("
-      "  '{\"items\":[1,2,3]}'::jsonb, '$' COLUMNS ("
-      "    p INT8 PATH '$.missing' DEFAULT nextval('jt_seq') ON EMPTY, "
-      "    NESTED PATH '$.items[*]' COLUMNS (c INT PATH '$')"
-      "  ))");
+  auto vol_res =
+      ExecOk(s,
+             "SELECT p, c FROM JSON_TABLE("
+             "  '{\"items\":[1,2,3]}'::jsonb, '$' COLUMNS ("
+             "    p INT8 PATH '$.missing' DEFAULT nextval('jt_seq') ON EMPTY, "
+             "    NESTED PATH '$.items[*]' COLUMNS (c INT PATH '$')"
+             "  ))");
   ASSERT_EQ(vol_res.rows.size(), 3u);
   EXPECT_EQ(vol_res.rows[0][0].GetInt8(), 100);
   EXPECT_EQ(vol_res.rows[1][0].GetInt8(), 101);
@@ -341,7 +337,8 @@ TEST_F(JsonTableTest, ErrorIsolationLazyDefaultsVolatileAndSoundPruning) {
 TEST_F(JsonTableTest, ImplicitLateralLeftJoinAndMultiLevelCorrelation) {
   Session s(db_.get());
 
-  ExecOk(s, "CREATE TABLE orders (id INT PRIMARY KEY, doc JSONB, fallback INT)");
+  ExecOk(s,
+         "CREATE TABLE orders (id INT PRIMARY KEY, doc JSONB, fallback INT)");
   ExecOk(s,
          "INSERT INTO orders VALUES "
          "(1, '{\"items\":[{\"v\":10},{\"v\":20}]}'::jsonb, 99), "
@@ -350,12 +347,11 @@ TEST_F(JsonTableTest, ImplicitLateralLeftJoinAndMultiLevelCorrelation) {
          "(4, '{\"items\":[{}]}'::jsonb, 66)");
 
   // 1. Implicit LATERAL comma join + LHS reference in DEFAULT expression.
-  auto comma_res = ExecOk(
-      s,
-      "SELECT o.id, jt.v FROM orders o, "
-      "JSON_TABLE(o.doc, '$.items[*]' COLUMNS ("
-      "  v INT PATH '$.v' DEFAULT o.fallback ON EMPTY"
-      ")) AS jt ORDER BY o.id, jt.v");
+  auto comma_res = ExecOk(s,
+                          "SELECT o.id, jt.v FROM orders o, "
+                          "JSON_TABLE(o.doc, '$.items[*]' COLUMNS ("
+                          "  v INT PATH '$.v' DEFAULT o.fallback ON EMPTY"
+                          ")) AS jt ORDER BY o.id, jt.v");
   ASSERT_EQ(comma_res.rows.size(), 3u);
   EXPECT_EQ(comma_res.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(comma_res.rows[0][1].GetInt4(), 10);
@@ -365,12 +361,12 @@ TEST_F(JsonTableTest, ImplicitLateralLeftJoinAndMultiLevelCorrelation) {
   EXPECT_EQ(comma_res.rows[2][1].GetInt4(), 66);
 
   // 2. LEFT JOIN LATERAL preserves empty-array and SQL-NULL LHS rows.
-  auto left_res = ExecOk(
-      s,
-      "SELECT o.id, jt.v FROM orders o "
-      "LEFT JOIN LATERAL JSON_TABLE(o.doc, '$.items[*]' COLUMNS ("
-      "  v INT PATH '$.v' DEFAULT o.fallback ON EMPTY"
-      ")) AS jt ON TRUE ORDER BY o.id, jt.v NULLS FIRST");
+  auto left_res =
+      ExecOk(s,
+             "SELECT o.id, jt.v FROM orders o "
+             "LEFT JOIN LATERAL JSON_TABLE(o.doc, '$.items[*]' COLUMNS ("
+             "  v INT PATH '$.v' DEFAULT o.fallback ON EMPTY"
+             ")) AS jt ON TRUE ORDER BY o.id, jt.v NULLS FIRST");
   ASSERT_EQ(left_res.rows.size(), 5u);
   EXPECT_EQ(left_res.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(left_res.rows[0][1].GetInt4(), 10);
@@ -384,27 +380,25 @@ TEST_F(JsonTableTest, ImplicitLateralLeftJoinAndMultiLevelCorrelation) {
   EXPECT_EQ(left_res.rows[4][1].GetInt4(), 66);
 
   // 3. RIGHT JOIN / FULL JOIN referencing LHS -> 42P01.
-  ExpectError(
-      s,
-      "SELECT * FROM orders o RIGHT JOIN "
-      "JSON_TABLE(o.doc, '$' COLUMNS (x INT)) AS jt ON TRUE",
-      SqlState::UNDEFINED_TABLE);
-  ExpectError(
-      s,
-      "SELECT * FROM orders o FULL JOIN "
-      "JSON_TABLE(o.doc, '$' COLUMNS (x INT)) AS jt ON TRUE",
-      SqlState::UNDEFINED_TABLE);
+  ExpectError(s,
+              "SELECT * FROM orders o RIGHT JOIN "
+              "JSON_TABLE(o.doc, '$' COLUMNS (x INT)) AS jt ON TRUE",
+              SqlState::UNDEFINED_TABLE);
+  ExpectError(s,
+              "SELECT * FROM orders o FULL JOIN "
+              "JSON_TABLE(o.doc, '$' COLUMNS (x INT)) AS jt ON TRUE",
+              SqlState::UNDEFINED_TABLE);
 
   // 4. Multi-level outer correlation: scalar subquery referencing BOTH outer
   //    `o.fallback` (depth 2) and inner sibling `o2.doc` (depth 1).
-  auto multi_res = ExecOk(
-      s,
-      "SELECT o.id, ("
-      "  SELECT SUM(jt.v) FROM orders o2, "
-      "  JSON_TABLE(o2.doc, '$.items[*]' PASSING o.fallback AS lim "
-      "    COLUMNS (v INT PATH '$.v ? (@ < $lim)' DEFAULT o.id ON EMPTY)"
-      "  ) AS jt WHERE o2.id = o.id"
-      ") AS tot FROM orders o ORDER BY o.id");
+  auto multi_res =
+      ExecOk(s,
+             "SELECT o.id, ("
+             "  SELECT SUM(jt.v) FROM orders o2, "
+             "  JSON_TABLE(o2.doc, '$.items[*]' PASSING o.fallback AS lim "
+             "    COLUMNS (v INT PATH '$.v ? (@ < $lim)' DEFAULT o.id ON EMPTY)"
+             "  ) AS jt WHERE o2.id = o.id"
+             ") AS tot FROM orders o ORDER BY o.id");
   ASSERT_EQ(multi_res.rows.size(), 4u);
   EXPECT_EQ(multi_res.rows[0][1].GetInt8(), 30);
   EXPECT_TRUE(multi_res.rows[1][1].IsNull());
@@ -438,8 +432,8 @@ TEST_F(JsonTableTest, ViewsParamsTimezoneDmlCteExplainAndStreamingLimit) {
   ReopenDb();
   Session s2(db_.get());
 
-  auto view_res = ExecOk(
-      s2, "SELECT id, usr, rn, role FROM user_roles ORDER BY id, rn");
+  auto view_res =
+      ExecOk(s2, "SELECT id, usr, rn, role FROM user_roles ORDER BY id, rn");
   ASSERT_EQ(view_res.rows.size(), 3u);
   EXPECT_EQ(view_res.rows[0][1].GetText(), "alice");
   EXPECT_EQ(view_res.rows[0][2].GetInt4(), 1);
@@ -463,10 +457,9 @@ TEST_F(JsonTableTest, ViewsParamsTimezoneDmlCteExplainAndStreamingLimit) {
     ASSERT_EQ(desc.value().param_types.size(), 2u);
     EXPECT_EQ(desc.value().param_types[0].PgOid(), 3802u);
 
-    auto bind_st = s2.BindText(
-        "port_jt", "p_jt",
-        {std::optional<std::string>("[1, 5, 10, 20]"),
-         std::optional<std::string>("6")});
+    auto bind_st = s2.BindText("port_jt", "p_jt",
+                               {std::optional<std::string>("[1, 5, 10, 20]"),
+                                std::optional<std::string>("6")});
     ASSERT_TRUE(bind_st.ok()) << bind_st.message();
     auto exec_res = s2.ExecutePortal("port_jt", 0);
     ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
@@ -478,12 +471,12 @@ TEST_F(JsonTableTest, ViewsParamsTimezoneDmlCteExplainAndStreamingLimit) {
 
   // 3. SET TimeZone + TIMESTAMPTZ column.
   ExecOk(s2, "SET TimeZone = 'Asia/Tokyo'");
-  auto tz_res = ExecOk(
-      s2,
-      "SELECT to_char(ts, 'YYYY-MM-DD HH24:MI:SS') FROM JSON_TABLE("
-      "  '{\"t\":\"2026-01-01T00:00:00Z\"}'::jsonb, '$' COLUMNS ("
-      "    ts TIMESTAMPTZ PATH '$.t'"
-      "  ))");
+  auto tz_res =
+      ExecOk(s2,
+             "SELECT to_char(ts, 'YYYY-MM-DD HH24:MI:SS') FROM JSON_TABLE("
+             "  '{\"t\":\"2026-01-01T00:00:00Z\"}'::jsonb, '$' COLUMNS ("
+             "    ts TIMESTAMPTZ PATH '$.t'"
+             "  ))");
   ASSERT_EQ(tz_res.rows.size(), 1u);
   EXPECT_EQ(tz_res.rows[0][0].GetText(), "2026-01-01 09:00:00");
   ExecOk(s2, "RESET TimeZone");
@@ -491,35 +484,36 @@ TEST_F(JsonTableTest, ViewsParamsTimezoneDmlCteExplainAndStreamingLimit) {
   // 4. UPDATE ... FROM JSON_TABLE(...).
   ExecOk(s2, "CREATE TABLE prices (id INT PRIMARY KEY, price INT)");
   ExecOk(s2, "INSERT INTO prices VALUES (1, 10), (2, 20)");
-  ExecOk(s2,
-         "UPDATE prices SET price = jt.new_p "
-         "FROM JSON_TABLE('[{\"id\":1,\"p\":100},{\"id\":2,\"p\":250}]'::jsonb, "
-         "'$[*]' COLUMNS (id INT PATH '$.id', new_p INT PATH '$.p')) AS jt "
-         "WHERE prices.id = jt.id");
+  ExecOk(
+      s2,
+      "UPDATE prices SET price = jt.new_p "
+      "FROM JSON_TABLE('[{\"id\":1,\"p\":100},{\"id\":2,\"p\":250}]'::jsonb, "
+      "'$[*]' COLUMNS (id INT PATH '$.id', new_p INT PATH '$.p')) AS jt "
+      "WHERE prices.id = jt.id");
   auto upd_res = ExecOk(s2, "SELECT id, price FROM prices ORDER BY id");
   ASSERT_EQ(upd_res.rows.size(), 2u);
   EXPECT_EQ(upd_res.rows[0][1].GetInt4(), 100);
   EXPECT_EQ(upd_res.rows[1][1].GetInt4(), 250);
 
   // 5. CTE self-join with JSON_TABLE.
-  auto cte_res = ExecOk(
-      s2,
-      "WITH c AS ("
-      "  SELECT v FROM JSON_TABLE('[1,2,3]'::jsonb, '$[*]' "
-      "    COLUMNS (v INT PATH '$')) AS jt"
-      ") SELECT a.v, b.v FROM c a JOIN c b ON a.v = b.v ORDER BY a.v");
+  auto cte_res =
+      ExecOk(s2,
+             "WITH c AS ("
+             "  SELECT v FROM JSON_TABLE('[1,2,3]'::jsonb, '$[*]' "
+             "    COLUMNS (v INT PATH '$')) AS jt"
+             ") SELECT a.v, b.v FROM c a JOIN c b ON a.v = b.v ORDER BY a.v");
   ASSERT_EQ(cte_res.rows.size(), 3u);
   EXPECT_EQ(cte_res.rows[2][0].GetInt4(), 3);
 
   // 6. EXPLAIN ANALYZE renders JsonTableScan cleanly.
-  auto exp_res = ExecOk(
-      s2,
-      "EXPLAIN ANALYZE SELECT * FROM JSON_TABLE('[1,2]'::jsonb, '$[*]' "
-      "COLUMNS (v INT PATH '$')) AS jt");
+  auto exp_res =
+      ExecOk(s2,
+             "EXPLAIN ANALYZE SELECT * FROM JSON_TABLE('[1,2]'::jsonb, '$[*]' "
+             "COLUMNS (v INT PATH '$')) AS jt");
   bool saw_jt_scan = false;
   for (const auto& row : exp_res.rows) {
-    if (!row.empty() && row[0].GetText().find("JsonTableScan on jt") !=
-                            std::string::npos) {
+    if (!row.empty() &&
+        row[0].GetText().find("JsonTableScan on jt") != std::string::npos) {
       saw_jt_scan = true;
     }
   }

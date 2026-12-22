@@ -89,9 +89,9 @@ void CollectAstUnqualifiedRefsInTableExpr(
       for (const ast::JsonPassingArg& p : jt.passing) {
         CollectAstUnqualifiedRefsInExpr(p.expr.get(), shadowed, out_refs);
       }
-      auto walk_cols = [&](auto& self,
-                           const std::vector<ast::JsonTableColumnDef>& cols)
-          -> void {
+      auto walk_cols =
+          [&](auto& self,
+              const std::vector<ast::JsonTableColumnDef>& cols) -> void {
         for (const ast::JsonTableColumnDef& col : cols) {
           CollectAstUnqualifiedRefsInExpr(col.on_empty.default_expr.get(),
                                           shadowed, out_refs);
@@ -424,10 +424,9 @@ Result<std::unique_ptr<BoundCteDef>> BindRecursiveCte(
 
     if (!bound_cte->union_all && anchor_t.id != TypeId::SQL_NULL &&
         !anchor_t.IsHashable()) {
-      return Status::Error(
-          SqlState::UNDEFINED_FUNCTION,
-          "could not identify an equality operator for type " +
-              anchor_t.Name());
+      return Status::Error(SqlState::UNDEFINED_FUNCTION,
+                           "could not identify an equality operator for type " +
+                               anchor_t.Name());
     }
 
     if (rec_t == anchor_t) {
@@ -603,7 +602,8 @@ void CollectFromLockLeaves(const BoundTableRef& ref,
 
     case BoundTableRefKind::JSON_TABLE: {
       const auto& jt = static_cast<const BoundJsonTableRef&>(ref);
-      std::string eff = !jt.alias.empty() ? jt.alias : std::string("json_table");
+      std::string eff =
+          !jt.alias.empty() ? jt.alias : std::string("json_table");
       out->push_back(FromLockLeaf{
           std::move(eff),
           /*is_base_table=*/false,
@@ -877,8 +877,7 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
   if (!bound.group_by.empty() || !bound.grouping_sets.empty() ||
       !bound.aggregates.empty() || !bound.grouping_funcs.empty() ||
       bound.gapfill_spec.has_value() || !bound.windows.empty() ||
-      has_window_clause ||
-      bound.having_expr != nullptr || bound.is_distinct ||
+      has_window_clause || bound.having_expr != nullptr || bound.is_distinct ||
       bound.set_op != ast::SetOpKind::NONE) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,

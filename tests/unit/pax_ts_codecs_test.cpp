@@ -216,9 +216,9 @@ TEST(PaxTsCodecsTest, DeltaOfDeltaCadenceExtremesAllIntTypesAndPrefixSel) {
     std::vector<uint8_t> valid(kRows);
     for (uint32_t i = 0; i < kRows; ++i) {
       valid[i] = (i % 5u == 0u) ? 0u : 1u;
-      vals[i] = (i == 1u) ? std::numeric_limits<int32_t>::min()
-                          : (i == 2u) ? std::numeric_limits<int32_t>::max()
-                                      : static_cast<int32_t>(i * 100 - 5000);
+      vals[i] = (i == 1u)   ? std::numeric_limits<int32_t>::min()
+                : (i == 2u) ? std::numeric_limits<int32_t>::max()
+                            : static_cast<int32_t>(i * 100 - 5000);
     }
 
     PaxRawColumnSlice slice;
@@ -254,7 +254,8 @@ TEST(PaxTsCodecsTest, DeltaOfDeltaCadenceExtremesAllIntTypesAndPrefixSel) {
 //    Unified `DICTIONARY` Competition
 // =============================================================================
 
-TEST(PaxTsCodecsTest, AlpDecimalTelemetryHighMagnitudeAndDictionaryCompetition) {
+TEST(PaxTsCodecsTest,
+     AlpDecimalTelemetryHighMagnitudeAndDictionaryCompetition) {
   // 2a. Values >= 23 (`220.00 .. 224.99` -> 500 distinct values over 4096 rows):
   //     MUST reach `(e=14, f=12)` with 0 exceptions AND beat `DICTIONARY`!
   constexpr uint32_t kRows = 4096;
@@ -280,7 +281,8 @@ TEST(PaxTsCodecsTest, AlpDecimalTelemetryHighMagnitudeAndDictionaryCompetition) 
   auto dict_res = EncodePaxMiniBlock(slice, ColumnarCompression::NONE, 3,
                                      PaxEncoding::DICTIONARY, false);
   ASSERT_TRUE(dict_res.ok());
-  EXPECT_LT(alp_enc.meta.uncompressed_size, dict_res.value().meta.uncompressed_size);
+  EXPECT_LT(alp_enc.meta.uncompressed_size,
+            dict_res.value().meta.uncompressed_size);
 
   VerifyFloat8AllDecodeModes(alp_enc, bits, valid);
 
@@ -386,8 +388,8 @@ TEST(PaxTsCodecsTest, Chimp128SignalsAllTagsAndAdversarialBitPatterns) {
       bits[i] = bits[i - 5u] ^ (uint64_t{0x3Full} << 24u);
     } else {
       // Smooth high-precision sinusoid (`tags 10 & 11`).
-      const double v =
-          std::sin(static_cast<double>(i) * 0.03141592653589793) * 1234.567890123;
+      const double v = std::sin(static_cast<double>(i) * 0.03141592653589793) *
+                       1234.567890123;
       bits[i] = std::bit_cast<uint64_t>(v);
     }
   }
@@ -398,7 +400,8 @@ TEST(PaxTsCodecsTest, Chimp128SignalsAllTagsAndAdversarialBitPatterns) {
   bits[12] = 0x8000000000000000ULL;
   bits[13] = 0x7ff80000cafebabeULL;
   bits[14] = std::bit_cast<uint64_t>(std::numeric_limits<double>::infinity());
-  bits[15] = std::bit_cast<uint64_t>(-std::numeric_limits<double>::denorm_min());
+  bits[15] =
+      std::bit_cast<uint64_t>(-std::numeric_limits<double>::denorm_min());
 
   // Adaptive selection on high-precision waveform should choose CHIMP128!
   PaxRawColumnSlice slice;
@@ -476,7 +479,7 @@ TEST(PaxTsCodecsTest, CorruptPayloadsAndUnknownFooterTagsFailClosed) {
 
     // Valid header (`e=0, f=0, bw=0, exc_count=1`) with `exc_pos = 16 >= 16`.
     std::string bad_pos(13, '\0');
-    bad_pos[11] = 1;  // exc_count = 1
+    bad_pos[11] = 1;                           // exc_count = 1
     binary_codec::AppendU16Le(&bad_pos, 16u);  // out-of-range pos!
     binary_codec::AppendU64Le(&bad_pos, 0ULL);
     m = MakeUncompressedMeta(PaxEncoding::ALP, 16, 0, bad_pos);
@@ -498,7 +501,8 @@ TEST(PaxTsCodecsTest, CorruptPayloadsAndUnknownFooterTagsFailClosed) {
     std::string bad_slot;
     binary_codec::AppendU64Le(&bad_slot, 0ULL);
     binary_codec::AppendU32Le(&bad_slot, 2u);
-    bad_slot.push_back(static_cast<char>(0b00'000010));  // tag 00, top 6 bits of slot=5 (0000101)
+    bad_slot.push_back(static_cast<char>(
+        0b00'000010));  // tag 00, top 6 bits of slot=5 (0000101)
     bad_slot.push_back(static_cast<char>(0b10000000));
     m = MakeUncompressedMeta(PaxEncoding::CHIMP128, 16, 0, bad_slot);
     st = DecodePaxMiniBlockToVector(m, f8, bad_slot, &out_f8);
@@ -540,9 +544,9 @@ TEST(PaxTsCodecsTest, CorruptPayloadsAndUnknownFooterTagsFailClosed) {
       col.type_id = (c == 0) ? TypeId::TIMESTAMPTZ : TypeId::FLOAT8;
       MiniBlockMeta mb;
       mb.row_count = 4096;
-      mb.encoding = (c == 0) ? PaxEncoding::DELTA_OF_DELTA
-                             : (c == 1) ? PaxEncoding::ALP
-                                        : PaxEncoding::CHIMP128;
+      mb.encoding = (c == 0)   ? PaxEncoding::DELTA_OF_DELTA
+                    : (c == 1) ? PaxEncoding::ALP
+                               : PaxEncoding::CHIMP128;
       col.mini_blocks.push_back(mb);
       rg.columns.push_back(std::move(col));
     }
@@ -601,8 +605,9 @@ TEST(PaxTsCodecsTest, RandomizedPropertyFuzz100Seeds) {
       } else if (dist_mode == 1u) {
         // Decimal telemetry with occasional special IEEE-754 exceptions.
         if (rng() % 25u == 0u) {
-          f64_bits[i] = (rng() & 1u) ? 0x8000000000000000ULL
-                                     : (0x7ff8000000000000ULL | (rng() & 0xFFFFu));
+          f64_bits[i] = (rng() & 1u)
+                            ? 0x8000000000000000ULL
+                            : (0x7ff8000000000000ULL | (rng() & 0xFFFFu));
         } else {
           const double v = static_cast<double>(rng() % 5000u) * 0.001;
           f64_bits[i] = std::bit_cast<uint64_t>(v);

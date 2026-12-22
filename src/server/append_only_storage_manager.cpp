@@ -519,9 +519,9 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
     }
 
     online_storage_ops::ScopedTxnAbortGuard switch_guard{
-        txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
-                                AccessMode::READ_WRITE, /*deferrable=*/false,
-                                session_pid)};
+        txn_mgr,
+        txn_mgr->Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+                       /*deferrable=*/false, session_pid)};
     if (!switch_guard) {
       online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
@@ -614,8 +614,8 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
             // `WriteIntent::UPDATE_OR_DELETE` keeps `net_row_delta = 0` since
             // the original concurrent transaction already accounted its insert.
             return switch_guard->BufferPut(std::move(new_key),
-                                             std::move(encoded_row),
-                                             WriteIntent::UPDATE_OR_DELETE);
+                                           std::move(encoded_row),
+                                           WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
         online_storage_ops::UnlinkBuiltSegments(built_segments);
@@ -690,13 +690,12 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
                                      NowSteadyNs());
     }
 
-    RSQL_LOG(COLUMNAR, INFO, "append_only_stage_flushed",
-             KV("table_id", table_id), KV("table", tbl_v2->table_name),
-             KV("old_storage_id", s_stage_old),
-             KV("new_storage_id", s_stage_new), KV("artifact_id", artifact_id),
-             KV("segments", built_segments.size()),
-             KV("rows", total_rows_flushed),
-             KV("tail_deltas", tail_deltas_replayed));
+    RSQL_LOG(
+        COLUMNAR, INFO, "append_only_stage_flushed", KV("table_id", table_id),
+        KV("table", tbl_v2->table_name), KV("old_storage_id", s_stage_old),
+        KV("new_storage_id", s_stage_new), KV("artifact_id", artifact_id),
+        KV("segments", built_segments.size()), KV("rows", total_rows_flushed),
+        KV("tail_deltas", tail_deltas_replayed));
 
     return AppendOnlyFlushResult{
         .flushed = true,
@@ -834,8 +833,9 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
         return AppendOnlyCompactionResult{.compacted = false};
       }
 
-      const bool has_order = tbl_v1->columnar_options.has_value() &&
-                             !tbl_v1->columnar_options->order_by_col_ids.empty();
+      const bool has_order =
+          tbl_v1->columnar_options.has_value() &&
+          !tbl_v1->columnar_options->order_by_col_ids.empty();
       size_t source_overlap_pairs = 0;
       if (has_order && !force && !is_stale_order) {
         ankerl::unordered_dense::set<uint64_t> src_id_set(
@@ -877,8 +877,8 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
             built_ranges.emplace_back(seg.meta.min_order_key,
                                       seg.meta.max_order_key);
           }
-          overlap_improved =
-              CountOverlappingKeyRangePairs(built_ranges) < source_overlap_pairs;
+          overlap_improved = CountOverlappingKeyRangePairs(built_ranges) <
+                             source_overlap_pairs;
         }
         if (!overlap_improved) {
           online_storage_ops::UnlinkBuiltSegments(built_segments);
@@ -905,9 +905,9 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
     }
 
     online_storage_ops::ScopedTxnAbortGuard switch_guard{
-        txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
-                                AccessMode::READ_WRITE, /*deferrable=*/false,
-                                session_pid)};
+        txn_mgr,
+        txn_mgr->Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
+                       /*deferrable=*/false, session_pid)};
     if (!switch_guard) {
       online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
@@ -1024,7 +1024,8 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
       "limit due to concurrent DDL");
 }
 
-AppendOnlyMaintenanceStats AppendOnlyStorageManager::MaintainAllAppendOnlyTables(
+AppendOnlyMaintenanceStats
+AppendOnlyStorageManager::MaintainAllAppendOnlyTables(
     bool force_flush, bool force_compact, bool non_blocking_mdl,
     const std::atomic<bool>* stop_flag) {
   AppendOnlyMaintenanceStats stats;
@@ -1045,9 +1046,9 @@ AppendOnlyMaintenanceStats AppendOnlyStorageManager::MaintainAllAppendOnlyTables
     }
 
     ++stats.tables_checked;
-    auto flush_res = FlushStagingToPax(
-        tbl->table_id, force_flush, non_blocking_mdl,
-        /*activity=*/nullptr, stop_flag);
+    auto flush_res =
+        FlushStagingToPax(tbl->table_id, force_flush, non_blocking_mdl,
+                          /*activity=*/nullptr, stop_flag);
     if (!flush_res.ok()) {
       if (flush_res.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
         ++stats.tables_skipped_locked;
@@ -1067,9 +1068,9 @@ AppendOnlyMaintenanceStats AppendOnlyStorageManager::MaintainAllAppendOnlyTables
       ++stats.tables_flushed;
     }
 
-    auto comp_res = CompactAppendOnlySegments(
-        tbl->table_id, force_compact, non_blocking_mdl,
-        /*activity=*/nullptr, stop_flag);
+    auto comp_res = CompactAppendOnlySegments(tbl->table_id, force_compact,
+                                              non_blocking_mdl,
+                                              /*activity=*/nullptr, stop_flag);
     if (!comp_res.ok()) {
       if (comp_res.status().sql_state() == SqlState::LOCK_NOT_AVAILABLE) {
         ++stats.tables_skipped_locked;

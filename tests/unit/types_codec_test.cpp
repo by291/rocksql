@@ -508,10 +508,9 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
       0, Value::ParseFromText(LogicalType::Numeric(10, 2), "1.50").value());
   chunk.data(1).SetValue(
       0, Value::ParseFromText(LogicalType{TypeId::DATE}, "2026-11-27").value());
-  chunk.data(2).SetValue(
-      0, Value::ParseFromText(LogicalType{TypeId::TIMESTAMP},
-                              "2026-11-27 10:00:00")
-             .value());
+  chunk.data(2).SetValue(0, Value::ParseFromText(LogicalType{TypeId::TIMESTAMP},
+                                                 "2026-11-27 10:00:00")
+                                .value());
   chunk.SetCardinality(1);
   qr.chunks.push_back(std::move(chunk));
   ASSERT_TRUE(

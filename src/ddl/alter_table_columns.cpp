@@ -158,8 +158,8 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
       return expr_res.status();
     }
     parsed_inherited_serial_expr = std::move(expr_res).value();
-    auto bind_res = Binder::BindColumnDefaultExpr(
-        *parsed_inherited_serial_expr, col_type, cat_view);
+    auto bind_res = Binder::BindColumnDefaultExpr(*parsed_inherited_serial_expr,
+                                                  col_type, cat_view);
     if (!bind_res.ok()) {
       return bind_res.status();
     }
@@ -331,9 +331,9 @@ Status HandleAddColumn(const TableCatalogEntry& cur,
         ci < child_overrides->inherited_check_names.size()) {
       const std::string& parent_cname =
           child_overrides->inherited_check_names[ci];
-      cname = PickAutoName(used_names, parent_cname,
-                           /*check_relation_ns=*/false, cat_view,
-                           cur.schema_name);
+      cname =
+          PickAutoName(used_names, parent_cname,
+                       /*check_relation_ns=*/false, cat_view, cur.schema_name);
     } else if (!cname.empty()) {
       if (used_names.contains(cname)) {
         return Status::Errorf(SqlState::DUPLICATE_OBJECT,
@@ -1205,8 +1205,7 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // =========================================================================
   // Fast Path: O(1) Metadata-Only `DROP COLUMN` (Non-PK, bounded history)
   // =========================================================================
-  if (!in_explicit_pk &&
-      cur.schema_version < RowCodec::kMaxSchemaVersion &&
+  if (!in_explicit_pk && cur.schema_version < RowCodec::kMaxSchemaVersion &&
       cur.schema_history.size() < kMaxSchemaHistoryVersions) {
     for (uint32_t& pk_idx : updated.pk_col_indices) {
       if (pk_idx > drop_idx) {

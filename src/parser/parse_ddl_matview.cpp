@@ -50,9 +50,9 @@ Result<std::pair<std::string, std::string>> ParseMatviewOptionElem(
 
   if (is_reset) {
     if (de.arg != nullptr) {
-      return Status::Errorf(
-          SqlState::SYNTAX_ERROR,
-          "RESET option \"{}\" must not specify a value", key);
+      return Status::Errorf(SqlState::SYNTAX_ERROR,
+                            "RESET option \"{}\" must not specify a value",
+                            key);
     }
     return std::pair<std::string, std::string>{key, std::string{}};
   }
@@ -201,9 +201,8 @@ Result<std::unique_ptr<ast::Statement>> ParseCreateMaterializedViewStmt(
 Result<std::unique_ptr<ast::Statement>> ParseRefreshMatViewStmt(
     const PgQuery__RefreshMatViewStmt& stmt) {
   if (stmt.relation == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Parser: REFRESH MATERIALIZED VIEW missing relation");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Parser: REFRESH MATERIALIZED VIEW missing relation");
   }
 
   auto rel = ParseRangeVar(*stmt.relation, /*allow_alias=*/false);
@@ -233,8 +232,9 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterMaterializedViewStmt(
 
   const auto cmds = PbNodes(stmt.cmds, stmt.n_cmds);
   if (cmds.empty()) {
-    return Status::Error(SqlState::SYNTAX_ERROR,
-                         "ALTER MATERIALIZED VIEW requires at least one action");
+    return Status::Error(
+        SqlState::SYNTAX_ERROR,
+        "ALTER MATERIALIZED VIEW requires at least one action");
   }
 
   auto out = std::make_unique<ast::AlterMaterializedViewStmt>();

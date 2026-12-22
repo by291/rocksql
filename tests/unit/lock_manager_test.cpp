@@ -2918,22 +2918,21 @@ TEST(LockManagerTest, OwnerHoldsConflictingModeCoversFastPathAndHeldLocks) {
                          LockWaitPolicy::BLOCK, nullptr, 0,
                          LockResourceKind::RELATION)
                   .ok());
-  EXPECT_FALSE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
-                                            parent_key,
-                                            RowLockMode::SHARE_UPDATE_EXCLUSIVE));
+  EXPECT_FALSE(lm.OwnerHoldsConflictingMode(
+      kTxnA, LockResourceKind::RELATION, parent_key,
+      RowLockMode::SHARE_UPDATE_EXCLUSIVE));
   EXPECT_TRUE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
                                            parent_key,
                                            RowLockMode::ACCESS_EXCLUSIVE));
 
   // Strong lock (`SHARE_ROW_EXCLUSIVE` lives in `held_locks`).
-  ASSERT_TRUE(lm.Acquire(kTxnA, 1, 11, strong_key,
-                         RowLockMode::SHARE_ROW_EXCLUSIVE,
-                         LockWaitPolicy::BLOCK, nullptr, 0,
-                         LockResourceKind::RELATION)
-                  .ok());
-  EXPECT_TRUE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
-                                           strong_key,
-                                           RowLockMode::SHARE_UPDATE_EXCLUSIVE));
+  ASSERT_TRUE(
+      lm.Acquire(kTxnA, 1, 11, strong_key, RowLockMode::SHARE_ROW_EXCLUSIVE,
+                 LockWaitPolicy::BLOCK, nullptr, 0, LockResourceKind::RELATION)
+          .ok());
+  EXPECT_TRUE(lm.OwnerHoldsConflictingMode(
+      kTxnA, LockResourceKind::RELATION, strong_key,
+      RowLockMode::SHARE_UPDATE_EXCLUSIVE));
   EXPECT_FALSE(lm.OwnerHoldsConflictingMode(kTxnA, LockResourceKind::RELATION,
                                             strong_key,
                                             RowLockMode::ACCESS_SHARE));
@@ -2977,10 +2976,9 @@ TEST(LockManagerTest, DelegatedWfgDetectsCrossOwnerFifoDeadlock) {
   // fairness it must queue behind Txn B (`auto -> B -> A`), which completes a
   // cross-owner cycle (`A -> auto -> B -> A`) and fails immediately (`40P01`)!
   const auto t0 = std::chrono::steady_clock::now();
-  auto auto_res = lm.Acquire(kAutoOwner, 1, 10, parent_key,
-                             RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                             LockWaitPolicy::BLOCK, nullptr, 5000,
-                             LockResourceKind::RELATION, kTxnA);
+  auto auto_res = lm.Acquire(
+      kAutoOwner, 1, 10, parent_key, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
+      LockWaitPolicy::BLOCK, nullptr, 5000, LockResourceKind::RELATION, kTxnA);
   const auto elapsed = std::chrono::steady_clock::now() - t0;
 
   EXPECT_FALSE(auto_res.ok());
@@ -3017,20 +3015,18 @@ TEST(LockManagerTest, DowngradeAndCoGrantPinsChildAcrossReleaseAndRollback) {
   // Releasing `kAutoOwner` must leave `kCallerTxn` holding `ROW_EXCLUSIVE`,
   // blocking a concurrent `NOWAIT` `ACCESS_EXCLUSIVE` (`DROP TABLE`).
   lm.ReleaseAll(kAutoOwner);
-  auto drop_blocked = lm.Acquire(kDropperTxn, 2, 42, child_key,
-                                 RowLockMode::ACCESS_EXCLUSIVE,
-                                 LockWaitPolicy::NOWAIT, nullptr, 0,
-                                 LockResourceKind::RELATION);
+  auto drop_blocked = lm.Acquire(
+      kDropperTxn, 2, 42, child_key, RowLockMode::ACCESS_EXCLUSIVE,
+      LockWaitPolicy::NOWAIT, nullptr, 0, LockResourceKind::RELATION);
   EXPECT_FALSE(drop_blocked.ok());
   EXPECT_EQ(drop_blocked.status().sql_state(), SqlState::LOCK_NOT_AVAILABLE);
 
   // Rolling back `kCallerTxn` to `caller_mark` releases the co-granted lock so
   // `kDropperTxn` immediately succeeds.
   lm.RollbackToUndoMark(kCallerTxn, caller_mark);
-  auto drop_ok = lm.Acquire(kDropperTxn, 2, 42, child_key,
-                            RowLockMode::ACCESS_EXCLUSIVE,
-                            LockWaitPolicy::NOWAIT, nullptr, 0,
-                            LockResourceKind::RELATION);
+  auto drop_ok = lm.Acquire(
+      kDropperTxn, 2, 42, child_key, RowLockMode::ACCESS_EXCLUSIVE,
+      LockWaitPolicy::NOWAIT, nullptr, 0, LockResourceKind::RELATION);
   EXPECT_TRUE(drop_ok.ok()) << drop_ok.status().message();
   lm.ReleaseAll(kDropperTxn);
   EXPECT_TRUE(lm.Snapshot().empty());

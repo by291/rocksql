@@ -239,8 +239,7 @@ class SpatialIndex {
   }
 
   // Single-flight reload ownership (`EVICTED -> RELOADING`).
-  [[nodiscard]] bool BeginReload(
-      uint64_t* reload_epoch_out = nullptr) noexcept;
+  [[nodiscard]] bool BeginReload(uint64_t* reload_epoch_out = nullptr) noexcept;
   // Uniform CRTP adapter delegating to `BeginReload(reload_epoch_out)`.
   [[nodiscard]] bool TryBeginReload(
       uint64_t* reload_epoch_out = nullptr) noexcept {

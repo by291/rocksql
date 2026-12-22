@@ -91,16 +91,16 @@ TEST(KvEngineIntegrationTest, HybridSqlJoinReopenPersistenceAndStorageStats) {
   ASSERT_TRUE(env.db->kv()->Put("profile", "u:1", "tier=gold").ok());
   MustExec(env.session.get(),
            "SELECT rocksql_kv_put('profile', 'u:2', 'tier=silver', 600000)");
-  MustExec(env.session.get(), "SELECT rocksql_kv_incr('metrics', 'logins', 42)");
+  MustExec(env.session.get(),
+           "SELECT rocksql_kv_incr('metrics', 'logins', 42)");
 
   // Join relational table with streaming `rocksql_kv_scan('profile', 'u:')`.
-  QueryResult joined = MustExec(
-      env.session.get(),
-      "SELECT a.id, a.name, kv.value, kv.ttl_ms "
-      "FROM accounts a "
-      "LEFT JOIN rocksql_kv_scan('profile', 'u:') kv "
-      "  ON kv.key = 'u:' || a.id::text "
-      "ORDER BY a.id");
+  QueryResult joined = MustExec(env.session.get(),
+                                "SELECT a.id, a.name, kv.value, kv.ttl_ms "
+                                "FROM accounts a "
+                                "LEFT JOIN rocksql_kv_scan('profile', 'u:') kv "
+                                "  ON kv.key = 'u:' || a.id::text "
+                                "ORDER BY a.id");
   ASSERT_EQ(joined.rows.size(), 3u);
   EXPECT_EQ(joined.rows[0][2].GetText(), "tier=gold");
   EXPECT_EQ(joined.rows[0][3].GetInt8(), -1);
@@ -112,11 +112,10 @@ TEST(KvEngineIntegrationTest, HybridSqlJoinReopenPersistenceAndStorageStats) {
   // `rocksql_kv_stats` and global `rocksql_storage_stats`.
   MustExec(env.session.get(), "SELECT rocksql_kv_compact()");
   QueryResult kv_st = MustExec(
-      env.session.get(),
-      "SELECT sst_bytes FROM pg_catalog.rocksql_kv_stats");
-  QueryResult db_st = MustExec(
-      env.session.get(),
-      "SELECT total_sst_bytes FROM pg_catalog.rocksql_storage_stats");
+      env.session.get(), "SELECT sst_bytes FROM pg_catalog.rocksql_kv_stats");
+  QueryResult db_st =
+      MustExec(env.session.get(),
+               "SELECT total_sst_bytes FROM pg_catalog.rocksql_storage_stats");
   ASSERT_EQ(kv_st.rows.size(), 1u);
   ASSERT_EQ(db_st.rows.size(), 1u);
   EXPECT_GT(kv_st.rows[0][0].GetInt8(), 0);
@@ -186,11 +185,10 @@ TEST(KvEngineIntegrationTest, ConcurrentMultiSessionExtendedKvAndSqlStress) {
   }
 
   EXPECT_EQ(errors.load(), 0);
-  EXPECT_EQ(
-      MustExec(env.session.get(), "SELECT rocksql_kv_get('mt', 'shared')")
-          .rows[0][0]
-          .GetText(),
-      std::to_string(kThreads * kOps));
+  EXPECT_EQ(MustExec(env.session.get(), "SELECT rocksql_kv_get('mt', 'shared')")
+                .rows[0][0]
+                .GetText(),
+            std::to_string(kThreads * kOps));
   EXPECT_GE(env.db->kv()->SnapshotStats().direct_plan_hits,
             static_cast<uint64_t>(kThreads * kOps));
 }
@@ -198,11 +196,9 @@ TEST(KvEngineIntegrationTest, ConcurrentMultiSessionExtendedKvAndSqlStress) {
 TEST(KvEngineIntegrationTest, WalkthroughExampleExecutesCleanly) {
   KvIntegrationEnv env("walkthrough_example");
 
-  const fs::path sql_path = fs::path(__FILE__)
-                                .parent_path()
-                                .parent_path()
-                                .parent_path() /
-                            "examples" / "19_low_latency_kv_store.sql";
+  const fs::path sql_path =
+      fs::path(__FILE__).parent_path().parent_path().parent_path() /
+      "examples" / "19_low_latency_kv_store.sql";
   std::ifstream in(sql_path);
   ASSERT_TRUE(in.is_open()) << "Could not open " << sql_path.string();
   std::ostringstream ss;

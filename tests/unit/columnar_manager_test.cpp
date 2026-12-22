@@ -2800,25 +2800,23 @@ TEST(ColumnarManagerTest,
 
   // Helper verifying identical merged results for both in-memory merge and
   // forced O(1)-RAM streaming fallback (including uncommitted same-txn RYOW!).
-  auto run_merged_check = [&](uint64_t patch_cap_bytes,
-                              bool expect_streaming) {
+  auto run_merged_check = [&](uint64_t patch_cap_bytes, bool expect_streaming) {
     auto txn = db->txn_manager()->Begin();
     // Same-txn RYOW: cold-delete id=5 and insert id=200 (committed statement).
     const std::string k5 = KeyCodec::EncodeTableLogicalKey(
         patch_sid, std::vector<Value>{Value::MakeInt4(5)});
     const std::string k200 = KeyCodec::EncodeTableLogicalKey(
         patch_sid, std::vector<Value>{Value::MakeInt4(200)});
+    ASSERT_TRUE(txn->BufferPut(k5,
+                               std::string(RowCodec::ColdPatchTombstoneView()),
+                               WriteIntent::COLD_DELETE)
+                    .ok());
     ASSERT_TRUE(
-        txn->BufferPut(k5, std::string(RowCodec::ColdPatchTombstoneView()),
-                       WriteIntent::COLD_DELETE)
-            .ok());
-    ASSERT_TRUE(
-        txn->BufferPut(
-               k200,
-               RowCodec::EncodeLiveRow(
-                   1, std::vector<Value>{Value::MakeInt4(200),
-                                         Value::MakeText("ryow_200")}),
-               WriteIntent::INSERT)
+        txn->BufferPut(k200,
+                       RowCodec::EncodeLiveRow(
+                           1, std::vector<Value>{Value::MakeInt4(200),
+                                                 Value::MakeText("ryow_200")}),
+                       WriteIntent::INSERT)
             .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
 
@@ -3022,9 +3020,8 @@ TEST(ColumnarManagerTest,
                       ->OpenAppendOnlySegmentStream(tbl, aid, db->memory_pool())
                       .value();
     const std::string pk = make_rowid_pk(999);
-    const std::vector<Value> row = {Value::MakeInt4(999),
-                                    Value::MakeText("aborted"),
-                                    Value::MakeInt8(999)};
+    const std::vector<Value> row = {
+        Value::MakeInt4(999), Value::MakeText("aborted"), Value::MakeInt8(999)};
     ASSERT_TRUE(stream->AppendRow(pk, row).ok());
     stream->AbortAndUnlinkAll();
   }
@@ -3313,7 +3310,8 @@ TEST(ColumnarManagerTest, AppendOnlyThreeLayerScanRyowCrossSwapAndHalloween) {
 // Control-Plane Durability & Safety Parity Tests
 // =============================================================================
 
-TEST(ColumnarManagerTest, MinDurableAppliedTsPinsBackfillingAndResyncingReplicas) {
+TEST(ColumnarManagerTest,
+     MinDurableAppliedTsPinsBackfillingAndResyncingReplicas) {
   TempDirGuard tmp("col_min_ts_pin");
   DbConfig cfg;
   cfg.data_dir = tmp.Dir();
@@ -3417,8 +3415,8 @@ TEST(ColumnarManagerTest,
   std::weak_ptr<PaxSegmentReader> weak_reader;
   std::weak_ptr<PaxSegmentReader> weak_other_reader;
   {
-    auto r1 = db->columnar_manager()->OpenOrGetLedgerReader(
-        aid, seg.segment_id, seg.pax_filename);
+    auto r1 = db->columnar_manager()->OpenOrGetLedgerReader(aid, seg.segment_id,
+                                                            seg.pax_filename);
     ASSERT_TRUE(r1.ok()) << r1.status().message();
     weak_reader = r1.value();
 
@@ -3431,7 +3429,8 @@ TEST(ColumnarManagerTest,
   ASSERT_FALSE(weak_other_reader.expired());
 
   // Acquire an active writer guard on `aid` before spawning reclaim.
-  auto io_guard = db->columnar_manager()->artifact_io_gate()->TryBeginWrite(aid);
+  auto io_guard =
+      db->columnar_manager()->artifact_io_gate()->TryBeginWrite(aid);
   ASSERT_TRUE(io_guard);
 
   std::atomic<bool> reclaim_done{false};
@@ -3556,8 +3555,9 @@ TEST(ColumnarManagerTest,
     TableOverlayMutationFlags flags;
     flags.replica_only = true;
     flags.prebuilt_columnar_replica_activated = true;
-    ASSERT_TRUE(
-        db->catalog()->StageTableMutationInTxn(txn.get(), late_tbl, flags).ok());
+    ASSERT_TRUE(db->catalog()
+                    ->StageTableMutationInTxn(txn.get(), late_tbl, flags)
+                    .ok());
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
   }
   ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(late_tbl).ok());
@@ -3596,8 +3596,9 @@ TEST(ColumnarManagerTest,
     TableOverlayMutationFlags flags;
     flags.replica_only = true;
     flags.prebuilt_columnar_replica_activated = true;
-    ASSERT_TRUE(
-        db->catalog()->StageTableMutationInTxn(txn.get(), reen_tbl, flags).ok());
+    ASSERT_TRUE(db->catalog()
+                    ->StageTableMutationInTxn(txn.get(), reen_tbl, flags)
+                    .ok());
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
   }
   ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(reen_tbl).ok());

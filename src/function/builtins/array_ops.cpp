@@ -723,10 +723,9 @@ Result<FunctionBindResult> ResolveArraySetPredicate(
   }
   if (unified_res.value().id != TypeId::SQL_NULL &&
       !unified_res.value().IsHashable()) {
-    return Status::Errorf(
-        SqlState::UNDEFINED_FUNCTION,
-        "could not identify an equality operator for type {}",
-        unified_res.value().Name());
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "could not identify an equality operator for type {}",
+                          unified_res.value().Name());
   }
 
   const LogicalType arr_t = LogicalType::Array(unified_res.value());

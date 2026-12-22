@@ -28,7 +28,8 @@ namespace rocksql::time_bucket_math {
 // PostgreSQL's epoch is 2000-01-01 00:00:00 (Saturday), so Monday is +2 days.
 // Used for fixed-width intervals (weeks align to Monday; days/hours/minutes
 // divide 2 days evenly and align to 00:00:00).
-inline constexpr int64_t kDefaultBucketOriginUsecs = 2LL * rocksql::kUsecsPerDay;
+inline constexpr int64_t kDefaultBucketOriginUsecs =
+    2LL * rocksql::kUsecsPerDay;
 
 // Classifies a validated positive bucket stride interval.
 struct BucketStride {

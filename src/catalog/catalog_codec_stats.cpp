@@ -102,17 +102,18 @@ Status ValidateAndNormalizeSingleColumnStats(const ColumnStats& cs,
       return st;
     }
     if (!std::isfinite(entry.freq) || entry.freq <= 0.0 || entry.freq > 1.0) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: invalid mcv frequency for column '" +
-                               col.name + "'");
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: invalid mcv frequency for column '" + col.name + "'");
     }
 
     enc_key.clear();
     KeyCodec::EncodeValueAsc(entry.value, &enc_key);
     if (!seen_mcv_keys.insert(enc_key).second) {
-      return Status::Error(SqlState::INTERNAL_ERROR,
-                           "Catalog: duplicate canonical mcv value for column '" +
-                               col.name + "'");
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: duplicate canonical mcv value for column '" + col.name +
+              "'");
     }
     mcv_freq_sum += entry.freq;
     keyed_mcv.emplace_back(entry, enc_key);
@@ -204,8 +205,8 @@ Status ValidateAndNormalizeSingleColumnStats(const ColumnStats& cs,
     for (size_t i = 0; i < js.top_path_vals.size(); ++i) {
       if (!std::isfinite(js.top_path_vals[i].freq) ||
           js.top_path_vals[i].freq < 0.0 || js.top_path_vals[i].freq > 1.0 ||
-          (i > 0 &&
-           js.top_path_vals[i].path_hash <= js.top_path_vals[i - 1].path_hash)) {
+          (i > 0 && js.top_path_vals[i].path_hash <=
+                        js.top_path_vals[i - 1].path_hash)) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "Catalog: invalid or unsorted jsonb_stats.top_path_vals for "
@@ -232,9 +233,8 @@ Status ValidateAndNormalizeSingleColumnStats(const ColumnStats& cs,
       ok = valid_bbox(ss.grid_extent) && valid_bbox(ss.observed_extent) &&
            ss.grid_nx >= 1u && ss.grid_nx <= kMaxSpatialGridDim &&
            ss.grid_ny >= 1u && ss.grid_ny <= kMaxSpatialGridDim &&
-           ss.cell_counts.size() ==
-               static_cast<size_t>(ss.grid_nx) *
-                   static_cast<size_t>(ss.grid_ny) &&
+           ss.cell_counts.size() == static_cast<size_t>(ss.grid_nx) *
+                                        static_cast<size_t>(ss.grid_ny) &&
            std::isfinite(ss.avg_bbox_width) && ss.avg_bbox_width >= 0.0 &&
            std::isfinite(ss.avg_bbox_height) && ss.avg_bbox_height >= 0.0;
       if (ok) {
@@ -844,8 +844,7 @@ Result<TableStats> DeserializeTableStatsProto(std::string_view raw_bytes,
     is.index_id = is_pb.index_id();
     is.indexed_row_count = is_pb.indexed_row_count();
     is.indexed_frac = is_pb.indexed_frac();
-    is.expr_key_stats.reserve(
-        static_cast<size_t>(is_pb.expr_key_stats_size()));
+    is.expr_key_stats.reserve(static_cast<size_t>(is_pb.expr_key_stats_size()));
 
     for (const pb::ColumnStatsPb& cs_pb : is_pb.expr_key_stats()) {
       const uint32_t key_pos = cs_pb.col_id();

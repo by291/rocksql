@@ -72,9 +72,9 @@ std::vector<std::vector<Value>> MaterializePgAm(
       Value::MakeInt8(0), Value::MakeText("t")};
   rows.push_back(ProjectVirtualRow(heap_row, projected_col_indices));
 
-  const std::vector<Value> pax_row = {
-      Value::MakeInt8(kPgPaxTableAmOid), Value::MakeText("pax"),
-      Value::MakeInt8(0), Value::MakeText("t")};
+  const std::vector<Value> pax_row = {Value::MakeInt8(kPgPaxTableAmOid),
+                                      Value::MakeText("pax"),
+                                      Value::MakeInt8(0), Value::MakeText("t")};
   rows.push_back(ProjectVirtualRow(pax_row, projected_col_indices));
 
   // Registered secondary index access methods (`amtype = 'i'`) in canonical

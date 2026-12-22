@@ -205,10 +205,10 @@ TEST(UpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
 
   //    - Partial index predicate in arbiter now matches compatible unique
   //      indexes (`uq_users_email`).
-  const std::string exp_partial_arb = MustExplain(
-      *env.session,
-      "EXPLAIN INSERT INTO users VALUES (1, 'a@x', 10) "
-      "ON CONFLICT (email) WHERE email IS NOT NULL DO NOTHING");
+  const std::string exp_partial_arb =
+      MustExplain(*env.session,
+                  "EXPLAIN INSERT INTO users VALUES (1, 'a@x', 10) "
+                  "ON CONFLICT (email) WHERE email IS NOT NULL DO NOTHING");
   EXPECT_NE(exp_partial_arb.find("Insert into users (on_conflict=DO NOTHING)"),
             std::string::npos)
       << exp_partial_arb;

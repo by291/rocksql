@@ -225,7 +225,7 @@ bool ReadExactFdWithTimeout(int fd, void* data, size_t len, int timeout_ms) {
   char* p = static_cast<char*>(data);
   size_t off = 0;
   while (off < len) {
-    struct pollfd pfd {};
+    struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN;
     const int prc = ::poll(&pfd, 1, timeout_ms);
@@ -304,10 +304,10 @@ TEST(ColumnarStage2CTest,
                   .GetText(),
               "4096");
     // `GLOBAL_ADMIN` rejects `SET LOCAL` with `55P02`.
-    EXPECT_EQ(ExecStatus(s1.get(),
-                         "SET LOCAL rocksql.pax_staging_flush_rows = 128")
-                  .sql_state(),
-              SqlState::CANT_CHANGE_RUNTIME_PARAM);
+    EXPECT_EQ(
+        ExecStatus(s1.get(), "SET LOCAL rocksql.pax_staging_flush_rows = 128")
+            .sql_state(),
+        SqlState::CANT_CHANGE_RUNTIME_PARAM);
     MustExec(s1.get(), "ROLLBACK");
     EXPECT_EQ(MustExec(s1.get(), "SHOW rocksql.pax_direct_write_min_rows")
                   .rows[0][0]
@@ -343,19 +343,21 @@ TEST(ColumnarStage2CTest,
            "  ts INT NOT NULL, dev INT, msg TEXT"
            ") USING pax WITH (columnar_order_by = 'dev, ts DESC', "
            "columnar_compression = 'lz4')");
-  MustExec(s1.get(), "INSERT INTO ao_standalone VALUES (10, 1, 'a'), (20, 2, 'b')");
+  MustExec(s1.get(),
+           "INSERT INTO ao_standalone VALUES (10, 1, 'a'), (20, 2, 'b')");
 
   {
-    QueryResult am_qr = MustExec(
-        s1.get(), "SELECT oid, amname, amtype FROM pg_catalog.pg_am WHERE amname = 'pax'");
+    QueryResult am_qr = MustExec(s1.get(),
+                                 "SELECT oid, amname, amtype FROM "
+                                 "pg_catalog.pg_am WHERE amname = 'pax'");
     ASSERT_EQ(am_qr.rows.size(), 1u);
     EXPECT_EQ(am_qr.rows[0][0].GetInt8(), 3301);
     EXPECT_EQ(am_qr.rows[0][1].GetText(), "pax");
 
-    QueryResult cls_qr = MustExec(
-        s1.get(),
-        "SELECT relam, reloptions FROM pg_catalog.pg_class "
-        "WHERE relname = 'ao_standalone'");
+    QueryResult cls_qr =
+        MustExec(s1.get(),
+                 "SELECT relam, reloptions FROM pg_catalog.pg_class "
+                 "WHERE relname = 'ao_standalone'");
     ASSERT_EQ(cls_qr.rows.size(), 1u);
     EXPECT_EQ(cls_qr.rows[0][0].GetInt8(), 3301);
 
@@ -386,7 +388,8 @@ TEST(ColumnarStage2CTest,
       "CREATE TABLE bad_ctas USING pax AS SELECT 1 AS x",
       "ALTER TABLE ao_standalone ADD PRIMARY KEY (ts)",
       "ALTER TABLE ao_standalone ADD UNIQUE (dev)",
-      "ALTER TABLE ao_standalone ADD FOREIGN KEY (dev) REFERENCES heap_parent(id)",
+      "ALTER TABLE ao_standalone ADD FOREIGN KEY (dev) REFERENCES "
+      "heap_parent(id)",
       "ALTER TABLE ao_standalone ALTER COLUMN dev TYPE BIGINT",
       "ALTER TABLE ao_standalone SET (columnar_mode = 'none')",
       "ALTER TABLE ao_standalone SET (columnar_mode = 'replica')",
@@ -416,8 +419,7 @@ TEST(ColumnarStage2CTest,
   MustExec(s1.get(), "COMMIT");
   {
     QueryResult qr = MustExec(
-        s1.get(),
-        "SELECT ts, dev, extra FROM ao_standalone ORDER BY ts");
+        s1.get(), "SELECT ts, dev, extra FROM ao_standalone ORDER BY ts");
     ASSERT_EQ(qr.rows.size(), 2u);
     EXPECT_EQ(qr.rows[0][2].GetInt4(), 42);
     EXPECT_EQ(qr.rows[1][2].GetInt4(), 42);
@@ -471,11 +473,14 @@ TEST(ColumnarStage2CTest,
            "('2026-06-20 06:00:00+00', 9, 'attached_pax')");
   MustExec(s1.get(), "RESET rocksql.pax_direct_write_min_rows");
 
-  const uint64_t src_aid =
-      db->catalog()->GetTable("public", "ao_attach_src").value()->pax_ledger_artifact_id;
+  const uint64_t src_aid = db->catalog()
+                               ->GetTable("public", "ao_attach_src")
+                               .value()
+                               ->pax_ledger_artifact_id;
   MustExec(s1.get(),
            "ALTER TABLE ao_events ATTACH PARTITION ao_attach_src "
-           "FOR VALUES FROM ('2026-06-20 00:00:00+00') TO ('2026-06-21 00:00:00+00')");
+           "FOR VALUES FROM ('2026-06-20 00:00:00+00') TO ('2026-06-21 "
+           "00:00:00+00')");
   {
     auto attached = db->catalog()->GetTable("public", "ao_attach_src").value();
     EXPECT_EQ(attached->pax_ledger_artifact_id, src_aid);
@@ -489,8 +494,8 @@ TEST(ColumnarStage2CTest,
               attached->columns[0].col_id);  // ts
   }
   {
-    QueryResult qr = MustExec(
-        s1.get(), "SELECT val FROM ao_events ORDER BY ts");
+    QueryResult qr =
+        MustExec(s1.get(), "SELECT val FROM ao_events ORDER BY ts");
     ASSERT_EQ(qr.rows.size(), 2u);
     EXPECT_EQ(qr.rows[1][0].GetText(), "attached_pax");
   }
@@ -550,14 +555,17 @@ TEST(ColumnarStage2CTest,
   //    `0x01[S_stage]` keys written in RocksDB!
   MustExec(sess.get(),
            "INSERT INTO ao_t "
-           "SELECT g, g % 17, 'bulk_' || g::TEXT FROM generate_series(1, 5000) AS g");
+           "SELECT g, g % 17, 'bulk_' || g::TEXT FROM generate_series(1, 5000) "
+           "AS g");
   MustExec(sess.get(),
            "INSERT INTO heap_oracle "
-           "SELECT g, g % 17, 'bulk_' || g::TEXT FROM generate_series(1, 5000) AS g");
+           "SELECT g, g % 17, 'bulk_' || g::TEXT FROM generate_series(1, 5000) "
+           "AS g");
 
   {
     auto tbl = db->catalog()->GetTable("public", "ao_t").value();
-    EXPECT_EQ(CountKeysInTablePrefix(db.get(), tbl->effective_storage_id()), 0u);
+    EXPECT_EQ(CountKeysInTablePrefix(db.get(), tbl->effective_storage_id()),
+              0u);
     EXPECT_GE(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   tbl->pax_ledger_artifact_id),
               1u);
@@ -568,21 +576,19 @@ TEST(ColumnarStage2CTest,
   const std::string big_stage_blob = MakeIncompressiblePayload(101, 7000);
   {
     QueryResult ret = MustExec(
-        sess.get(),
-        "INSERT INTO ao_t VALUES (5001, 3, '" + big_stage_blob +
-            "'), (5002, 4, 'small_stage') RETURNING id, grp");
+        sess.get(), "INSERT INTO ao_t VALUES (5001, 3, '" + big_stage_blob +
+                        "'), (5002, 4, 'small_stage') RETURNING id, grp");
     ASSERT_EQ(ret.rows.size(), 2u);
     EXPECT_EQ(ret.rows[0][0].GetInt4(), 5001);
     EXPECT_EQ(ret.rows[1][0].GetInt4(), 5002);
   }
-  MustExec(sess.get(),
-           "INSERT INTO heap_oracle VALUES (5001, 3, '" + big_stage_blob +
-               "'), (5002, 4, 'small_stage')");
+  MustExec(sess.get(), "INSERT INTO heap_oracle VALUES (5001, 3, '" +
+                           big_stage_blob + "'), (5002, 4, 'small_stage')");
 
   // Verify `EXPLAIN ANALYZE` surfaces `stage_rows=` while `S_stage` is populated.
   {
-    QueryResult exp = MustExec(
-        sess.get(), "EXPLAIN ANALYZE SELECT COUNT(*) FROM ao_t");
+    QueryResult exp =
+        MustExec(sess.get(), "EXPLAIN ANALYZE SELECT COUNT(*) FROM ao_t");
     std::string plan_text;
     for (const auto& row : exp.rows) {
       plan_text += row[0].GetText() + "\n";
@@ -600,7 +606,8 @@ TEST(ColumnarStage2CTest,
   MustExec(sess.get(), "RESET rocksql.pax_direct_write_min_rows");
 
   // 4. `COPY FROM` (small -> S_stage, bulk -> Direct-to-PAX) & `COPY TO`.
-  const std::string csv_small = (fs::path(copy_dir.path) / "small.csv").string();
+  const std::string csv_small =
+      (fs::path(copy_dir.path) / "small.csv").string();
   {
     std::ofstream ofs(csv_small);
     ofs << "5010,7,copy_small_1\n5011,8,copy_small_2\n";
@@ -624,10 +631,10 @@ TEST(ColumnarStage2CTest,
   // 6. Full oracle equivalence check + `ANALYZE` on `APPEND_ONLY`.
   MustExec(sess.get(), "ANALYZE ao_t");
   {
-    QueryResult ao_agg = MustExec(
-        sess.get(),
-        "SELECT grp, COUNT(*), SUM(id), MIN(length(payload)), "
-        "MAX(length(payload)) FROM ao_t GROUP BY grp ORDER BY grp");
+    QueryResult ao_agg =
+        MustExec(sess.get(),
+                 "SELECT grp, COUNT(*), SUM(id), MIN(length(payload)), "
+                 "MAX(length(payload)) FROM ao_t GROUP BY grp ORDER BY grp");
     QueryResult hp_agg = MustExec(
         sess.get(),
         "SELECT grp, COUNT(*), SUM(id), MIN(length(payload)), "
@@ -641,12 +648,12 @@ TEST(ColumnarStage2CTest,
       EXPECT_EQ(ao_agg.rows[i][4].GetInt4(), hp_agg.rows[i][4].GetInt4());
     }
     // Verify exact TOAST payload byte-for-byte on both stage & Direct-to-PAX.
-    QueryResult t1 = MustExec(
-        sess.get(), "SELECT payload FROM ao_t WHERE id = 5001");
+    QueryResult t1 =
+        MustExec(sess.get(), "SELECT payload FROM ao_t WHERE id = 5001");
     ASSERT_EQ(t1.rows.size(), 1u);
     EXPECT_EQ(t1.rows[0][0].GetText(), big_stage_blob);
-    QueryResult t2 = MustExec(
-        sess.get(), "SELECT payload FROM ao_t WHERE id = 5003");
+    QueryResult t2 =
+        MustExec(sess.get(), "SELECT payload FROM ao_t WHERE id = 5003");
     ASSERT_EQ(t2.rows.size(), 1u);
     EXPECT_EQ(t2.rows[0][0].GetText(), big_pax_blob);
   }
@@ -661,14 +668,14 @@ TEST(ColumnarStage2CTest,
     MustExec(sess.get(), "BEGIN");
     MustExec(sess.get(), "SET LOCAL rocksql.pax_direct_write_min_rows = 0");
     MustExec(sess.get(), "SAVEPOINT sp1");
-    MustExec(sess.get(), "INSERT INTO ao_t VALUES (99999, 1, 'sp_rolled_back')");
+    MustExec(sess.get(),
+             "INSERT INTO ao_t VALUES (99999, 1, 'sp_rolled_back')");
     EXPECT_EQ(CountPaxFilesUnder(art_dir), files_before + 1u);
     MustExec(sess.get(), "ROLLBACK TO SAVEPOINT sp1");
     EXPECT_EQ(CountPaxFilesUnder(art_dir), files_before);
     MustExec(sess.get(), "COMMIT");
 
-    EXPECT_EQ(MustExec(sess.get(),
-                       "SELECT COUNT(*) FROM ao_t WHERE id = 99999")
+    EXPECT_EQ(MustExec(sess.get(), "SELECT COUNT(*) FROM ao_t WHERE id = 99999")
                   .rows[0][0]
                   .GetInt8(),
               0);
@@ -681,10 +688,9 @@ TEST(ColumnarStage2CTest,
     MustExec(sess.get(), "SET LOCAL rocksql.pax_direct_write_min_rows = 0");
     MustExec(sess.get(), "INSERT INTO ao_t VALUES (70001, 1, 'pre_trunc')");
     MustExec(sess.get(), "TRUNCATE TABLE ao_t");
-    EXPECT_EQ(MustExec(sess.get(), "SELECT COUNT(*) FROM ao_t")
-                  .rows[0][0]
-                  .GetInt8(),
-              0);
+    EXPECT_EQ(
+        MustExec(sess.get(), "SELECT COUNT(*) FROM ao_t").rows[0][0].GetInt8(),
+        0);
     MustExec(sess.get(), "INSERT INTO ao_t VALUES (70002, 2, 'post_trunc')");
     MustExec(sess.get(), "COMMIT");
 
@@ -748,7 +754,8 @@ TEST(ColumnarStage2CTest,
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
 
-  MustExec(s1.get(), "CREATE TABLE ao_conc (id INT NOT NULL, msg TEXT) USING pax");
+  MustExec(s1.get(),
+           "CREATE TABLE ao_conc (id INT NOT NULL, msg TEXT) USING pax");
   MustExec(s1.get(), "CREATE TABLE rr_anchor (k INT)");
   MustExec(s1.get(), "INSERT INTO ao_conc VALUES (1, 'pre1'), (2, 'pre2')");
 
@@ -758,10 +765,9 @@ TEST(ColumnarStage2CTest,
   //    sees pre-flush rows (`S_old`) + its own cross-swap RYOW (`S_new`, ZERO
   //    future `T2` rows), and its committed rows survive MVCC GC of `S_old`.
   MustExec(s1.get(), "BEGIN ISOLATION LEVEL REPEATABLE READ");
-  EXPECT_EQ(MustExec(s1.get(), "SELECT COUNT(*) FROM rr_anchor")
-                .rows[0][0]
-                .GetInt8(),
-            0);
+  EXPECT_EQ(
+      MustExec(s1.get(), "SELECT COUNT(*) FROM rr_anchor").rows[0][0].GetInt8(),
+      0);
 
   const uint32_t ao_tid =
       db->catalog()->GetTable("public", "ao_conc").value()->table_id;
@@ -779,8 +785,7 @@ TEST(ColumnarStage2CTest,
       ExecStatus(s1.get(), "INSERT INTO ao_conc VALUES (10, 't1_after_swap')")
           .ok());
   {
-    QueryResult qr =
-        MustExec(s1.get(), "SELECT id FROM ao_conc ORDER BY id");
+    QueryResult qr = MustExec(s1.get(), "SELECT id FROM ao_conc ORDER BY id");
     ASSERT_EQ(qr.rows.size(), 3u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(qr.rows[1][0].GetInt4(), 2);
@@ -792,8 +797,7 @@ TEST(ColumnarStage2CTest,
   // remain 100% intact!
   MustExec(s2.get(), "VACUUM");
   {
-    QueryResult qr =
-        MustExec(s2.get(), "SELECT id FROM ao_conc ORDER BY id");
+    QueryResult qr = MustExec(s2.get(), "SELECT id FROM ao_conc ORDER BY id");
     ASSERT_EQ(qr.rows.size(), 4u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(qr.rows[1][0].GetInt4(), 2);
@@ -810,14 +814,12 @@ TEST(ColumnarStage2CTest,
   MustExec(s1.get(), "SET LOCAL rocksql.pax_direct_write_min_rows = 0");
   MustExec(s2.get(), "SET LOCAL rocksql.pax_direct_write_min_rows = 0");
 
-  EXPECT_EQ(MustExec(s1.get(), "SELECT COUNT(*) FROM ao_ssi_a")
-                .rows[0][0]
-                .GetInt8(),
-            0);
-  EXPECT_EQ(MustExec(s2.get(), "SELECT COUNT(*) FROM ao_ssi_b")
-                .rows[0][0]
-                .GetInt8(),
-            0);
+  EXPECT_EQ(
+      MustExec(s1.get(), "SELECT COUNT(*) FROM ao_ssi_a").rows[0][0].GetInt8(),
+      0);
+  EXPECT_EQ(
+      MustExec(s2.get(), "SELECT COUNT(*) FROM ao_ssi_b").rows[0][0].GetInt8(),
+      0);
   MustExec(s1.get(), "INSERT INTO ao_ssi_b VALUES (1)");
   MustExec(s2.get(), "INSERT INTO ao_ssi_a VALUES (2)");
 
@@ -959,18 +961,18 @@ TEST(ColumnarStage2CTest,
     // Reset `first_stage_write_steady_ns` isn't controlled by fake clock on
     // commit (StatsManager uses steady_clock::now()), so advance fake_clock_ns
     // far ahead of real steady_clock::now() + 10s!
-    fake_clock_ns.store(
-        std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count() +
-        10'000'000'000LL);
+    fake_clock_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count() +
+                        10'000'000'000LL);
     auto m3 = db->RunAppendOnlyMaintenanceNow();
     ASSERT_TRUE(m3.ok());
     EXPECT_EQ(m3.value().tables_flushed, 1u);
 
     // Leave 1 uncommitted-to-PAX row in `S_stage` before clean restart to test
     // `SeedNonEmptyStagesOnStartup()`.
-    MustExec(sess.get(), "INSERT INTO ao_trig VALUES (8, 'stranded_before_restart')");
+    MustExec(sess.get(),
+             "INSERT INTO ao_trig VALUES (8, 'stranded_before_restart')");
   }
 
   // 2. Reopen DB: `SeedNonEmptyStagesOnStartup()` seeds `S_stage` so advancing
@@ -984,14 +986,16 @@ TEST(ColumnarStage2CTest,
             std::chrono::steady_clock::now().time_since_epoch())
             .count() +
         10'000'000'000LL;
-    db->append_only_storage()->SetClockForTest([future_ns]() { return future_ns; });
+    db->append_only_storage()->SetClockForTest(
+        [future_ns]() { return future_ns; });
 
     auto m_restart = db->RunAppendOnlyMaintenanceNow();
     ASSERT_TRUE(m_restart.ok());
     EXPECT_EQ(m_restart.value().tables_flushed, 1u);
 
     auto tbl = db->catalog()->GetTable("public", "ao_trig").value();
-    EXPECT_EQ(CountKeysInTablePrefix(db.get(), tbl->effective_storage_id()), 0u);
+    EXPECT_EQ(CountKeysInTablePrefix(db.get(), tbl->effective_storage_id()),
+              0u);
     EXPECT_EQ(MustExec(sess.get(), "SELECT COUNT(*) FROM ao_trig")
                   .rows[0][0]
                   .GetInt8(),
@@ -1000,9 +1004,8 @@ TEST(ColumnarStage2CTest,
     // 3. Selective L2 compaction at `>= 8` segments + stale `columnar_order_by`.
     MustExec(sess.get(), "SET rocksql.pax_direct_write_min_rows = 0");
     for (int i = 0; i < 6; ++i) {
-      MustExec(sess.get(),
-               "INSERT INTO ao_trig VALUES (" + std::to_string(100 + i) +
-                   ", 'seg')");
+      MustExec(sess.get(), "INSERT INTO ao_trig VALUES (" +
+                               std::to_string(100 + i) + ", 'seg')");
     }
     MustExec(sess.get(), "RESET rocksql.pax_direct_write_min_rows");
 
@@ -1035,8 +1038,7 @@ TEST(ColumnarStage2CTest,
     MustExec(sess.get(),
              "CREATE TABLE ao_vac_c2 PARTITION OF ao_vac_p "
              "FOR VALUES FROM (100) TO (200)");
-    MustExec(sess.get(),
-             "INSERT INTO ao_vac_p VALUES (10, 'c1'), (110, 'c2')");
+    MustExec(sess.get(), "INSERT INTO ao_vac_p VALUES (10, 'c1'), (110, 'c2')");
 
     MustExec(sess.get(), "BEGIN");
     EXPECT_EQ(ExecStatus(sess.get(), "VACUUM ao_vac_p").sql_state(),
@@ -1093,13 +1095,14 @@ TEST(ColumnarStage2CTest,
     MustExec(sess.get(),
              "CREATE TABLE ao_wide_promo (id INT, body TEXT) USING pax");
     MustExec(sess.get(), "SET work_mem = '1MB'");
-    MustExec(sess.get(),
-             "INSERT INTO ao_wide_promo "
-             "SELECT i, repeat('abcdef', 1500) FROM generate_series(1, 200) AS i");
+    MustExec(
+        sess.get(),
+        "INSERT INTO ao_wide_promo "
+        "SELECT i, repeat('abcdef', 1500) FROM generate_series(1, 200) AS i");
     MustExec(sess.get(), "RESET work_mem");
     auto wide_tbl = db->catalog()->GetTable("public", "ao_wide_promo").value();
-    EXPECT_EQ(CountKeysInTablePrefix(db.get(), wide_tbl->effective_storage_id()),
-              0u);
+    EXPECT_EQ(
+        CountKeysInTablePrefix(db.get(), wide_tbl->effective_storage_id()), 0u);
     EXPECT_GE(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(
                   wide_tbl->pax_ledger_artifact_id),
               1u);
@@ -1148,7 +1151,8 @@ void RunStage2CSigkillChild(const std::string& data_dir, int stage,
   if (stage == 2) {
     // Stage 2: `FlushStagingToPax` Phase-1 crash (`stage_flush_phase1_before_commit`).
     auto tbl = db->catalog()->GetTable("public", "ao_crash").value();
-    ::setenv(kEnvCrashPoint, "stage_flush_phase1_before_commit", /*overwrite=*/1);
+    ::setenv(kEnvCrashPoint, "stage_flush_phase1_before_commit",
+             /*overwrite=*/1);
     (void)db->append_only_storage()->FlushStagingToPax(
         tbl->table_id, /*force=*/true, /*non_blocking_mdl=*/false);
     ::_exit(4);
@@ -1163,7 +1167,8 @@ void RunStage2CSigkillChild(const std::string& data_dir, int stage,
     auto tbl = db->catalog()->GetTable("public", "ao_crash").value();
     (void)db->append_only_storage()->FlushStagingToPax(
         tbl->table_id, /*force=*/true, /*non_blocking_mdl=*/false);
-    ::setenv(kEnvCrashPoint, "compaction_phase1_before_commit", /*overwrite=*/1);
+    ::setenv(kEnvCrashPoint, "compaction_phase1_before_commit",
+             /*overwrite=*/1);
     (void)db->append_only_storage()->CompactAppendOnlySegments(
         tbl->table_id, /*force=*/true, /*non_blocking_mdl=*/false);
     ::_exit(5);
@@ -1246,7 +1251,8 @@ void SpawnAndExpectSigkill(const std::string& data_dir, int stage,
       << "Expected SIGKILL on stage " << stage << ", got status=" << status;
 }
 
-TEST(ColumnarStage2CTest, SigkillCrashRecoveryDirectPaxStageFlushAndCompaction) {
+TEST(ColumnarStage2CTest,
+     SigkillCrashRecoveryDirectPaxStageFlushAndCompaction) {
   if (const char* child_flag = std::getenv(kEnvStage2CChild);
       child_flag != nullptr && std::string_view(child_flag) == "1") {
     const char* dir_env = std::getenv(kEnvStage2CDir);
@@ -1263,8 +1269,8 @@ TEST(ColumnarStage2CTest, SigkillCrashRecoveryDirectPaxStageFlushAndCompaction) 
 
   // Stage 1: `direct_pax_before_commit` -> orphan `.pax` cleaned up on open,
   // only row 1 (`stage_durable`) survives!
-  ASSERT_NO_FATAL_FAILURE(
-      SpawnAndExpectSigkill(dir.path, /*stage=*/1, /*parent_sends_sigkill=*/false));
+  ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(
+      dir.path, /*stage=*/1, /*parent_sends_sigkill=*/false));
   {
     DbConfig cfg;
     cfg.data_dir = dir.path;
@@ -1285,8 +1291,8 @@ TEST(ColumnarStage2CTest, SigkillCrashRecoveryDirectPaxStageFlushAndCompaction) 
 
   // Stage 2: `stage_flush_phase1_before_commit` -> orphan `.pax` cleaned up,
   // `S_stage` row 1 intact!
-  ASSERT_NO_FATAL_FAILURE(
-      SpawnAndExpectSigkill(dir.path, /*stage=*/2, /*parent_sends_sigkill=*/false));
+  ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(
+      dir.path, /*stage=*/2, /*parent_sends_sigkill=*/false));
   {
     DbConfig cfg;
     cfg.data_dir = dir.path;
@@ -1306,8 +1312,8 @@ TEST(ColumnarStage2CTest, SigkillCrashRecoveryDirectPaxStageFlushAndCompaction) 
 
   // Stage 3: `compaction_phase1_before_commit` -> orphan compacted `.pax`
   // cleaned up, all 3 original segments (`1, 10, 20`) intact!
-  ASSERT_NO_FATAL_FAILURE(
-      SpawnAndExpectSigkill(dir.path, /*stage=*/3, /*parent_sends_sigkill=*/false));
+  ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(
+      dir.path, /*stage=*/3, /*parent_sends_sigkill=*/false));
   {
     DbConfig cfg;
     cfg.data_dir = dir.path;
@@ -1330,8 +1336,8 @@ TEST(ColumnarStage2CTest, SigkillCrashRecoveryDirectPaxStageFlushAndCompaction) 
 
   // Stage 4: Committed compaction + sudden `SIGKILL` -> on restart, 1 active
   // compacted segment remains, all 3 retired `.pax` files reclaimed cleanly!
-  ASSERT_NO_FATAL_FAILURE(
-      SpawnAndExpectSigkill(dir.path, /*stage=*/4, /*parent_sends_sigkill=*/true));
+  ASSERT_NO_FATAL_FAILURE(SpawnAndExpectSigkill(dir.path, /*stage=*/4,
+                                                /*parent_sends_sigkill=*/true));
   {
     DbConfig cfg;
     cfg.data_dir = dir.path;

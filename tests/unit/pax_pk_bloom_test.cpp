@@ -34,9 +34,9 @@ namespace fs = std::filesystem;
 
 std::string MakeTempDir(std::string_view tag) {
   const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-  fs::path p = fs::temp_directory_path() /
-               ("rocksql_pax_pk_bloom_" + std::string(tag) + "_" +
-                std::to_string(now));
+  fs::path p =
+      fs::temp_directory_path() /
+      ("rocksql_pax_pk_bloom_" + std::string(tag) + "_" + std::to_string(now));
   fs::create_directories(p);
   return p.string();
 }
@@ -166,9 +166,9 @@ TEST(PaxPkBloomTest, LazyBuildMemoryAccountingBudgetDenialAndSchemaEvolution) {
     // In-range hit lazily builds Bloom, reserves under COLUMNAR_CACHE, and
     // decodes selectively including the evolved column's missing default.
     const std::vector<uint32_t> needed = {1, 3};
-    auto hit = reader->LookupRowByPk(*evolved_tbl, EncodeIntPk(345),
-                                     /*read_ts=*/10, /*ledger_commit_ts=*/5,
-                                     needed);
+    auto hit =
+        reader->LookupRowByPk(*evolved_tbl, EncodeIntPk(345),
+                              /*read_ts=*/10, /*ledger_commit_ts=*/5, needed);
     ASSERT_TRUE(hit.ok());
     ASSERT_TRUE(hit.value().found);
     EXPECT_TRUE(reader->HasPkBloom());
@@ -197,9 +197,9 @@ TEST(PaxPkBloomTest, LazyBuildMemoryAccountingBudgetDenialAndSchemaEvolution) {
     auto reader = std::move(reader_res).value();
 
     const std::vector<uint32_t> needed = {0, 1};
-    auto hit = reader->LookupRowByPk(*evolved_tbl, EncodeIntPk(250),
-                                     /*read_ts=*/10, /*ledger_commit_ts=*/5,
-                                     needed);
+    auto hit =
+        reader->LookupRowByPk(*evolved_tbl, EncodeIntPk(250),
+                              /*read_ts=*/10, /*ledger_commit_ts=*/5, needed);
     ASSERT_TRUE(hit.ok());
     ASSERT_TRUE(hit.value().found);
     EXPECT_FALSE(reader->HasPkBloom());
@@ -243,8 +243,8 @@ TEST(PaxPkBloomTest,
   const uint32_t hot_sid = 500;
   const uint32_t patch_sid = 501;
   const uint64_t artifact_id = 77;
-  auto tbl = MakeTestTable(/*table_id=*/42, /*storage_id=*/patch_sid,
-                           artifact_id);
+  auto tbl =
+      MakeTestTable(/*table_id=*/42, /*storage_id=*/patch_sid, artifact_id);
 
   // 1. Populate initial hot rows into `0x01[hot_sid]` at commit_ts = 5.
   {
@@ -299,8 +299,8 @@ TEST(PaxPkBloomTest,
     auto put_patch = [&](int64_t id, std::string payload, WriteIntent intent) {
       std::string key = KeyCodec::EncodeTablePrefix(patch_sid);
       key.append(EncodeIntPk(id));
-      ASSERT_TRUE(dml_txn->BufferPut(std::move(key), std::move(payload), intent)
-                      .ok());
+      ASSERT_TRUE(
+          dml_txn->BufferPut(std::move(key), std::move(payload), intent).ok());
     };
 
     const std::vector<Value> row10 = {Value::MakeInt8(10),
@@ -359,20 +359,20 @@ TEST(PaxPkBloomTest,
     // `include_statement == true`, but stays hidden when `false`.
     std::string k35 = KeyCodec::EncodeTablePrefix(patch_sid);
     k35.append(EncodeIntPk(35));
-    ASSERT_TRUE(
-        rtxn->BufferPut(k35, std::string(RowCodec::ColdPatchTombstoneView()),
-                        WriteIntent::COLD_DELETE)
-            .ok());
+    ASSERT_TRUE(rtxn->BufferPut(k35,
+                                std::string(RowCodec::ColdPatchTombstoneView()),
+                                WriteIntent::COLD_DELETE)
+                    .ok());
 
-    auto r_no_stmt = mgr.LookupColdRowByPk(*tbl, rtxn.get(), rts,
-                                           EncodeIntPk(35), needed,
-                                           /*include_statement=*/false);
+    auto r_no_stmt =
+        mgr.LookupColdRowByPk(*tbl, rtxn.get(), rts, EncodeIntPk(35), needed,
+                              /*include_statement=*/false);
     ASSERT_TRUE(r_no_stmt.ok());
     EXPECT_EQ(r_no_stmt.value().status, ColdPkLookupStatus::FOUND_IN_COLD_PAX);
 
-    auto r_with_stmt = mgr.LookupColdRowByPk(*tbl, rtxn.get(), rts,
-                                             EncodeIntPk(35), needed,
-                                             /*include_statement=*/true);
+    auto r_with_stmt =
+        mgr.LookupColdRowByPk(*tbl, rtxn.get(), rts, EncodeIntPk(35), needed,
+                              /*include_statement=*/true);
     ASSERT_TRUE(r_with_stmt.ok());
     EXPECT_EQ(r_with_stmt.value().status,
               ColdPkLookupStatus::TOMBSTONED_IN_PATCH);

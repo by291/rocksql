@@ -397,13 +397,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
               (old_tbl_it != committed->tables_by_id.end() &&
                old_tbl_it->second != nullptr && delta.table != nullptr);
           const bool replica_spec_changed =
-              has_old_and_new &&
-              (old_tbl_it->second->columnar_options !=
-                   delta.table->columnar_options ||
-               old_tbl_it->second->columnar_replica !=
-                   delta.table->columnar_replica ||
-               old_tbl_it->second->partition_policy !=
-                   delta.table->partition_policy);
+              has_old_and_new && (old_tbl_it->second->columnar_options !=
+                                      delta.table->columnar_options ||
+                                  old_tbl_it->second->columnar_replica !=
+                                      delta.table->columnar_replica ||
+                                  old_tbl_it->second->partition_policy !=
+                                      delta.table->partition_policy);
           const bool toast_opts_changed =
               has_old_and_new &&
               (old_tbl_it->second->toast_options != delta.table->toast_options);
@@ -417,17 +416,16 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                 mut_it->second.replica_mutated) ||
                (toast_opts_changed && (mut_it == table_epoch_muts.end() ||
                                        !mut_it->second.schema_mutated)));
-          const bool storage_gen_only =
-              has_old_and_new && mut_it != table_epoch_muts.end() &&
-              !mut_it->second.schema_mutated &&
-              mut_it->second.storage_gen_mutated &&
-              TableDiffersOnlyInStorageGeneration(*old_tbl_it->second,
-                                                  *delta.table);
+          const bool storage_gen_only = has_old_and_new &&
+                                        mut_it != table_epoch_muts.end() &&
+                                        !mut_it->second.schema_mutated &&
+                                        mut_it->second.storage_gen_mutated &&
+                                        TableDiffersOnlyInStorageGeneration(
+                                            *old_tbl_it->second, *delta.table);
 
           if (online_relopt_only) {
-            if (replica_spec_changed ||
-                (mut_it != table_epoch_muts.end() &&
-                 mut_it->second.replica_mutated)) {
+            if (replica_spec_changed || (mut_it != table_epoch_muts.end() &&
+                                         mut_it->second.replica_mutated)) {
               ++ep_it->second.replica_epoch;
             }
           } else if (storage_gen_only) {
@@ -450,8 +448,7 @@ Status CatalogStore::ValidateStageAndCommitDdl(
               mut_it->second.storage_gen_mutated && !storage_gen_only) {
             ++ep_it->second.storage_gen_epoch;
           }
-          if (mut_it != table_epoch_muts.end() &&
-              mut_it->second.cagg_mutated) {
+          if (mut_it != table_epoch_muts.end() && mut_it->second.cagg_mutated) {
             ++ep_it->second.cagg_epoch;
           }
         }
@@ -803,10 +800,10 @@ Status CatalogStore::ValidateStageAndCommitDdl(
             }
             if (!next_snap->tables_by_id.contains(
                     d.matview->backing_table_id)) {
-              return make_ref_error(
-                  SqlState::UNDEFINED_TABLE,
-                  "backing table for materialized view \"" +
-                      d.matview->view_name + "\" does not exist");
+              return make_ref_error(SqlState::UNDEFINED_TABLE,
+                                    "backing table for materialized view \"" +
+                                        d.matview->view_name +
+                                        "\" does not exist");
             }
             for (uint32_t dep_cid : d.matview->dep_source_col_ids) {
               bool col_exists = false;
@@ -1134,12 +1131,12 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   auto bump_fk_targets_if_changed = [&](uint32_t child_tid) {
     const auto old_it = committed->tables_by_id.find(child_tid);
     const auto new_it = next_snap->tables_by_id.find(child_tid);
-    const TableCatalogEntry* old_tbl =
-        (old_it != committed->tables_by_id.end()) ? old_it->second.get()
-                                                  : nullptr;
-    const TableCatalogEntry* new_tbl =
-        (new_it != next_snap->tables_by_id.end()) ? new_it->second.get()
-                                                  : nullptr;
+    const TableCatalogEntry* old_tbl = (old_it != committed->tables_by_id.end())
+                                           ? old_it->second.get()
+                                           : nullptr;
+    const TableCatalogEntry* new_tbl = (new_it != next_snap->tables_by_id.end())
+                                           ? new_it->second.get()
+                                           : nullptr;
     const std::vector<ForeignKeyConstraintDef>* old_fks =
         (old_tbl != nullptr) ? &old_tbl->foreign_keys : nullptr;
     const std::vector<ForeignKeyConstraintDef>* new_fks =
@@ -1203,7 +1200,8 @@ Status CatalogStore::ValidateStageAndCommitDdl(
   ankerl::unordered_dense::set<uint32_t> upserted_tid_set(
       upserted_table_ids.begin(), upserted_table_ids.end());
   for (const auto& [tid, mut] : table_epoch_muts) {
-    if (upserted_tid_set.contains(tid) || !next_snap->tables_by_id.contains(tid)) {
+    if (upserted_tid_set.contains(tid) ||
+        !next_snap->tables_by_id.contains(tid)) {
       continue;
     }
     auto ep_it = next_snap->table_epochs.find(tid);

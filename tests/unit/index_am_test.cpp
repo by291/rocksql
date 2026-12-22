@@ -583,8 +583,9 @@ TEST(IndexAmTest, GistFormattingAndProtobufRoundTrip) {
   EXPECT_EQ(decoded.value().indexes[1], custom_idx);
   EXPECT_EQ(decoded.value().indexes[0].SidecarArtifactId(), 9101u);
   EXPECT_EQ(decoded.value().indexes[1].SidecarArtifactId(), 9102u);
-  EXPECT_EQ(decoded.value().indexes[1].SpecAs<SpatialIndexSpec>()->node_capacity,
-            32u);
+  EXPECT_EQ(
+      decoded.value().indexes[1].SpecAs<SpatialIndexSpec>()->node_capacity,
+      32u);
 
   // Missing spatial `am_spec` must fail SerializeTableProto.
   {
@@ -660,10 +661,10 @@ TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
                                       uint32_t opclass,
                                       uint32_t node_capacity) {
     std::string idx_pb;
-    append_varint_field(&idx_pb, 1u, 20u);         // index_id
-    append_varint_field(&idx_pb, 2u, 42u);         // table_id
-    append_bytes_field(&idx_pb, 3u, "public");     // schema_name
-    append_bytes_field(&idx_pb, 4u, "idx_geom");   // index_name
+    append_varint_field(&idx_pb, 1u, 20u);        // index_id
+    append_varint_field(&idx_pb, 2u, 42u);        // table_id
+    append_bytes_field(&idx_pb, 3u, "public");    // schema_name
+    append_bytes_field(&idx_pb, 4u, "idx_geom");  // index_name
     for (size_t i = 0; i < key_col_count; ++i) {
       std::string kc_pb;
       append_varint_field(&kc_pb, 1u, i == 0 ? 1u : 0u);  // col_idx
@@ -763,7 +764,8 @@ TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
       std::string full_pb = base_enc.value();
       append_bytes_field(&full_pb, 12u, idx_pb);
       auto res = catalog_detail::DeserializeTableProto(full_pb, 42);
-      EXPECT_FALSE(res.ok()) << "am=" << am_tag << " spec_tag=" << spec_field_num;
+      EXPECT_FALSE(res.ok())
+          << "am=" << am_tag << " spec_tag=" << spec_field_num;
       EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
     }
   }
@@ -852,30 +854,29 @@ TEST(IndexAmTest, SidecarArtifactIdCodecStrictness) {
     return tbl;
   };
 
-  auto append_index_pb = [&](std::string_view base_pb, uint32_t index_id,
-                             uint32_t col_idx, uint32_t am_tag,
-                             uint64_t sidecar_artifact_id,
-                             uint32_t spec_field_num,
-                             std::string_view spec_pb) {
-    std::string idx_pb;
-    append_varint_field(&idx_pb, 1u, index_id);
-    append_varint_field(&idx_pb, 2u, 42u);
-    append_bytes_field(&idx_pb, 3u, "public");
-    append_bytes_field(&idx_pb, 4u, "idx_test_" + std::to_string(index_id));
-    std::string kc_pb;
-    append_varint_field(&kc_pb, 1u, col_idx);
-    append_bytes_field(&idx_pb, 6u, kc_pb);
-    append_varint_field(&idx_pb, 10u, am_tag);
-    if (sidecar_artifact_id != 0) {
-      append_varint_field(&idx_pb, 11u, sidecar_artifact_id);
-    }
-    if (spec_field_num != 0) {
-      append_bytes_field(&idx_pb, spec_field_num, spec_pb);
-    }
-    std::string full_pb(base_pb);
-    append_bytes_field(&full_pb, 12u, idx_pb);
-    return full_pb;
-  };
+  auto append_index_pb =
+      [&](std::string_view base_pb, uint32_t index_id, uint32_t col_idx,
+          uint32_t am_tag, uint64_t sidecar_artifact_id,
+          uint32_t spec_field_num, std::string_view spec_pb) {
+        std::string idx_pb;
+        append_varint_field(&idx_pb, 1u, index_id);
+        append_varint_field(&idx_pb, 2u, 42u);
+        append_bytes_field(&idx_pb, 3u, "public");
+        append_bytes_field(&idx_pb, 4u, "idx_test_" + std::to_string(index_id));
+        std::string kc_pb;
+        append_varint_field(&kc_pb, 1u, col_idx);
+        append_bytes_field(&idx_pb, 6u, kc_pb);
+        append_varint_field(&idx_pb, 10u, am_tag);
+        if (sidecar_artifact_id != 0) {
+          append_varint_field(&idx_pb, 11u, sidecar_artifact_id);
+        }
+        if (spec_field_num != 0) {
+          append_bytes_field(&idx_pb, spec_field_num, spec_pb);
+        }
+        std::string full_pb(base_pb);
+        append_bytes_field(&full_pb, 12u, idx_pb);
+        return full_pb;
+      };
 
   std::string hnsw_spec_pb;
   append_varint_field(&hnsw_spec_pb, 1u, 0u);   // L2
@@ -955,13 +956,12 @@ TEST(IndexAmTest, SidecarArtifactIdCodecStrictness) {
   }
   {
     TableCatalogEntry bad = concrete_base;
-    bad.indexes.emplace_back(
-        13, 42, "public", "idx_gist_zero", false,
-        std::vector<IndexColumnDef>{{3, false}}, 0, false,
-        IndexAccessMethod::GIST, /*artifact_id=*/0,
-        std::make_shared<SpatialIndexSpec>(
-            SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
-            kDefaultSpatialNodeCapacity));
+    bad.indexes.emplace_back(13, 42, "public", "idx_gist_zero", false,
+                             std::vector<IndexColumnDef>{{3, false}}, 0, false,
+                             IndexAccessMethod::GIST, /*artifact_id=*/0,
+                             std::make_shared<SpatialIndexSpec>(
+                                 SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
+                                 kDefaultSpatialNodeCapacity));
     auto ser = catalog_detail::SerializeTableProto(bad);
     EXPECT_FALSE(ser.ok());
     EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);
@@ -1019,13 +1019,12 @@ TEST(IndexAmTest, SidecarArtifactIdCodecStrictness) {
   }
   {
     TableCatalogEntry bad = parent_base;
-    bad.indexes.emplace_back(
-        23, 42, "public", "idx_parent_gist_nz", false,
-        std::vector<IndexColumnDef>{{3, false}}, 0, false,
-        IndexAccessMethod::GIST, /*artifact_id=*/42,
-        std::make_shared<SpatialIndexSpec>(
-            SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
-            kDefaultSpatialNodeCapacity));
+    bad.indexes.emplace_back(23, 42, "public", "idx_parent_gist_nz", false,
+                             std::vector<IndexColumnDef>{{3, false}}, 0, false,
+                             IndexAccessMethod::GIST, /*artifact_id=*/42,
+                             std::make_shared<SpatialIndexSpec>(
+                                 SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
+                                 kDefaultSpatialNodeCapacity));
     auto ser = catalog_detail::SerializeTableProto(bad);
     EXPECT_FALSE(ser.ok());
     EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);

@@ -703,10 +703,9 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
     }
 
     if (ref.schema_name == Catalog::kInternalSchemaName) {
-      return Status::Error(
-          SqlState::INSUFFICIENT_PRIVILEGE,
-          "permission denied to drop internal relation \"" + ref.schema_name +
-              "." + ref.table_name + "\"");
+      return Status::Error(SqlState::INSUFFICIENT_PRIVILEGE,
+                           "permission denied to drop internal relation \"" +
+                               ref.schema_name + "." + ref.table_name + "\"");
     }
 
     auto rel_res = catalog.ResolveRelation(ref.schema_name, ref.table_name);
@@ -728,10 +727,10 @@ Result<std::unique_ptr<BoundStatement>> BindDropTable(
     }
     if (rel.kind == ResolvedRelationKind::TABLE && rel.table != nullptr &&
         rel.table->is_internal_backing) {
-      return Status::Error(
-          SqlState::INSUFFICIENT_PRIVILEGE,
-          "permission denied to drop internal relation \"" +
-              rel.table->schema_name + "." + rel.table->table_name + "\"");
+      return Status::Error(SqlState::INSUFFICIENT_PRIVILEGE,
+                           "permission denied to drop internal relation \"" +
+                               rel.table->schema_name + "." +
+                               rel.table->table_name + "\"");
     }
 
     std::string resolved_schema =

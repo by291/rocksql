@@ -204,9 +204,9 @@ inline constexpr size_t kMaxKvNamespaceBytes = 255u;
 
 // Decodes a raw `cf_kv` value record into `expire_at_us` and a zero-copy
 // `payload` view. Returns `false` if truncated or unsupported version.
-[[nodiscard]] inline bool DecodeKvValue(std::string_view raw,
-                                        int64_t* expire_at_us_out,
-                                        std::string_view* payload_out) noexcept {
+[[nodiscard]] inline bool DecodeKvValue(
+    std::string_view raw, int64_t* expire_at_us_out,
+    std::string_view* payload_out) noexcept {
   if (raw.size() < kKvValueHeaderBytes) {
     return false;
   }

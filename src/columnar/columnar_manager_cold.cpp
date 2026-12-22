@@ -377,8 +377,8 @@ Status AppendOnlySegmentStream::AppendRow(std::string_view rowid_pk_bytes,
         "AppendOnlySegmentStream::AppendRow called on closed stream");
   }
   if (impl_->do_sort && impl_->sorter != nullptr) {
-    if (Status st = impl_->sorter->AppendRow(rowid_pk_bytes, /*commit_ts=*/0,
-                                             full_row);
+    if (Status st =
+            impl_->sorter->AppendRow(rowid_pk_bytes, /*commit_ts=*/0, full_row);
         !st.ok()) {
       return st;
     }
@@ -458,9 +458,8 @@ uint64_t AppendOnlySegmentStream::rows_appended() const noexcept {
 
 Result<ColdPkLookupResult> ColumnarManager::LookupColdRowByPk(
     const TableCatalogEntry& table, const Transaction* txn, uint64_t read_ts,
-    std::string_view raw_pk_bytes,
-    std::span<const uint32_t> needed_col_indices, bool include_statement,
-    ScanReadOptions read_opts) {
+    std::string_view raw_pk_bytes, std::span<const uint32_t> needed_col_indices,
+    bool include_statement, ScanReadOptions read_opts) {
   if (txn == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -531,9 +530,9 @@ Result<ColdPkLookupResult> ColumnarManager::LookupColdRowByPk(
       continue;
     }
 
-    auto match_res = seg.reader->LookupRowByPk(
-        table, raw_pk_bytes, read_ts, seg.entry.created_commit_ts,
-        needed_col_indices, &scratch);
+    auto match_res = seg.reader->LookupRowByPk(table, raw_pk_bytes, read_ts,
+                                               seg.entry.created_commit_ts,
+                                               needed_col_indices, &scratch);
     if (!match_res.ok()) {
       return match_res.status();
     }
@@ -779,7 +778,8 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
   //    PKs (`kColdPatchTombstone` or overwritten live rows). If the key set
   //    exceeds `opts.max_in_memory_patch_bytes`, switch cleanly to O(1)-RAM
   //    `StorageIterator::Seek` suppression probes.
-  const std::string patch_prefix = KeyCodec::EncodeTablePrefix(patch_storage_id);
+  const std::string patch_prefix =
+      KeyCodec::EncodeTablePrefix(patch_storage_id);
   const std::string patch_prefix_end = KeyCodec::PrefixUpperBound(patch_prefix);
 
   bool streaming_patch_probe = false;

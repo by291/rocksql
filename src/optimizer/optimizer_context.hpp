@@ -247,10 +247,9 @@ struct OptimizerContext {
 
 [[nodiscard]] inline constexpr SelectivityConfig SelectivityConfigFrom(
     const OptimizerContext& ctx) noexcept {
-  return SelectivityConfig{ctx.config.enable_extended_stats,
-                           ctx.config.enable_exponential_backoff,
-                           ctx.psp_sample_params, &ctx.catalog,
-                           ctx.snapshot_read_ts};
+  return SelectivityConfig{
+      ctx.config.enable_extended_stats, ctx.config.enable_exponential_backoff,
+      ctx.psp_sample_params, &ctx.catalog, ctx.snapshot_read_ts};
 }
 
 }  // namespace rocksql

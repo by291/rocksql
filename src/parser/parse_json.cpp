@@ -360,13 +360,15 @@ Result<ast::JsonTableColumnDef> ParseJsonTableColumn(
         out.path_str = std::move(ps.value().path_str);
       }
 
-      auto emp = ParseJsonBehavior(col.on_empty, JsonQueryOp::VALUE, "ON EMPTY");
+      auto emp =
+          ParseJsonBehavior(col.on_empty, JsonQueryOp::VALUE, "ON EMPTY");
       if (!emp.ok()) {
         return emp.status();
       }
       out.on_empty = std::move(emp).value();
 
-      auto err = ParseJsonBehavior(col.on_error, JsonQueryOp::VALUE, "ON ERROR");
+      auto err =
+          ParseJsonBehavior(col.on_error, JsonQueryOp::VALUE, "ON ERROR");
       if (!err.ok()) {
         return err.status();
       }
@@ -422,13 +424,15 @@ Result<ast::JsonTableColumnDef> ParseJsonTableColumn(
             "cannot specify QUOTES behavior with WITH WRAPPER in JSON_TABLE");
       }
 
-      auto emp = ParseJsonBehavior(col.on_empty, JsonQueryOp::QUERY, "ON EMPTY");
+      auto emp =
+          ParseJsonBehavior(col.on_empty, JsonQueryOp::QUERY, "ON EMPTY");
       if (!emp.ok()) {
         return emp.status();
       }
       out.on_empty = std::move(emp).value();
 
-      auto err = ParseJsonBehavior(col.on_error, JsonQueryOp::QUERY, "ON ERROR");
+      auto err =
+          ParseJsonBehavior(col.on_error, JsonQueryOp::QUERY, "ON ERROR");
       if (!err.ok()) {
         return err.status();
       }
@@ -580,7 +584,8 @@ Result<std::unique_ptr<ast::Expr>> ParseJsonFuncExpr(
 
   // Parse `PASSING <expr> [FORMAT JSON] AS <name>, ...`, rejecting duplicates
   // with SQLSTATE `42601` to match PostgreSQL.
-  auto passing_res = ParseJsonPassingList(node.passing, node.n_passing, fn_label);
+  auto passing_res =
+      ParseJsonPassingList(node.passing, node.n_passing, fn_label);
   if (!passing_res.ok()) {
     return passing_res.status();
   }
@@ -1051,8 +1056,8 @@ std::unique_ptr<ast::Expr> CloneJsonExpr(const ast::Expr& expr) {
 
     case ast::ExprKind::JSON_SCALAR: {
       const auto& e = static_cast<const ast::JsonScalarExpr&>(expr);
-      return std::make_unique<ast::JsonScalarExpr>(
-          e.expr ? CloneExpr(*e.expr) : nullptr);
+      return std::make_unique<ast::JsonScalarExpr>(e.expr ? CloneExpr(*e.expr)
+                                                          : nullptr);
     }
 
     case ast::ExprKind::JSON_SERIALIZE: {

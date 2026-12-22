@@ -119,8 +119,7 @@ class StrTree {
   // (`1` parent for every item and non-root node, `0` for root), and
   // parent/root MBR containment.
   [[nodiscard]] static Result<StrTree> FromRawBuffers(
-      uint16_t node_capacity,
-      std::vector<StrTreeNode> nodes,
+      uint16_t node_capacity, std::vector<StrTreeNode> nodes,
       std::vector<StrTreeItem> items);
 
   [[nodiscard]] bool empty() const noexcept { return items_.empty(); }
@@ -151,12 +150,12 @@ class StrTree {
   // When `nodes_visited != nullptr`, sets `*nodes_visited` to the number of
   // tree nodes popped and scanned.
   template <typename EmitFn>
-  void QueryBBox(const BBox2D& query_bbox,
-                 EmitFn&& emit_payload_id,
+  void QueryBBox(const BBox2D& query_bbox, EmitFn&& emit_payload_id,
                  uint64_t* nodes_visited = nullptr) const {
     using ReturnT = std::invoke_result_t<EmitFn&, uint64_t>;
-    static_assert(std::is_void_v<ReturnT> || std::is_convertible_v<ReturnT, bool>,
-                  "QueryBBox callback must return void or bool");
+    static_assert(
+        std::is_void_v<ReturnT> || std::is_convertible_v<ReturnT, bool>,
+        "QueryBBox callback must return void or bool");
 
     if (nodes_visited != nullptr) {
       *nodes_visited = 0;
@@ -261,8 +260,7 @@ enum class StrTreeDistanceMetric : uint8_t {
 class StrTreeKnnCursor {
  public:
   StrTreeKnnCursor(
-      const StrTree* tree,
-      BBox2D query_bbox,
+      const StrTree* tree, BBox2D query_bbox,
       StrTreeDistanceMetric metric = StrTreeDistanceMetric::EUCLIDEAN_SQ,
       std::optional<BBox2D> clip_bbox = std::nullopt);
 
@@ -272,8 +270,7 @@ class StrTreeKnnCursor {
   // `clip_bbox_`. Returns `false` when exhausted. When
   // `nodes_visited != nullptr`, increments `*nodes_visited` by the number of
   // tree nodes popped while advancing to the next item.
-  [[nodiscard]] bool Next(uint64_t* out_payload_id,
-                          double* out_min_dist,
+  [[nodiscard]] bool Next(uint64_t* out_payload_id, double* out_min_dist,
                           uint64_t* nodes_visited = nullptr);
 
   // Peeks the lower-bound distance key of the next unvisited node or item
@@ -307,7 +304,8 @@ class StrTreeKnnCursor {
   BBox2D query_bbox_{};
   StrTreeDistanceMetric metric_ = StrTreeDistanceMetric::EUCLIDEAN_SQ;
   std::optional<BBox2D> clip_bbox_;
-  std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryGreater> heap_;
+  std::priority_queue<HeapEntry, std::vector<HeapEntry>, HeapEntryGreater>
+      heap_;
 };
 
 }  // namespace rocksql

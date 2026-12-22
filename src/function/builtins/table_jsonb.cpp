@@ -55,9 +55,10 @@ LogicalType HintUnaryJsonb(size_t arg_idx, size_t /*total_args*/,
                         : LogicalType{TypeId::SQL_NULL};
 }
 
-LogicalType HintPopulateRecord(size_t arg_idx, size_t /*total_args*/,
-                               const std::vector<BoundArgInfo>& /*bound_so_far*/,
-                               const LogicalType& /*expected_type*/) noexcept {
+LogicalType HintPopulateRecord(
+    size_t arg_idx, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& /*bound_so_far*/,
+    const LogicalType& /*expected_type*/) noexcept {
   return (arg_idx == 1) ? LogicalType{TypeId::JSONB}
                         : LogicalType{TypeId::SQL_NULL};
 }
@@ -303,9 +304,8 @@ Status WriteJsonbObjectRowToChunk(std::string_view obj_bin,
                                   const std::vector<BoundColDef>& col_defs,
                                   const TimeZoneSpec* tz, DataChunk* chunk,
                                   size_t row_idx) {
-  if (obj_bin.empty() ||
-      static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(obj_bin[0])) ==
-          jsonb::BinaryTag::kNull) {
+  if (obj_bin.empty() || static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(
+                             obj_bin[0])) == jsonb::BinaryTag::kNull) {
     for (size_t c = 0; c < col_defs.size(); ++c) {
       chunk->data(c).SetNull(row_idx);
     }
@@ -325,7 +325,8 @@ Status WriteJsonbObjectRowToChunk(std::string_view obj_bin,
       continue;
     }
 
-    auto val_res = jsonb::ConvertJsonbSliceToValue(*field, col_defs[c].type, tz);
+    auto val_res =
+        jsonb::ConvertJsonbSliceToValue(*field, col_defs[c].type, tz);
     if (!val_res.ok()) {
       return val_res.status();
     }
@@ -384,8 +385,8 @@ Result<bool> ScanJsonbToRecord(TableFuncState* raw_state, DataChunk* chunk) {
 
   const std::string_view slice =
       st->input_is_null ? std::string_view{} : std::string_view(st->bin);
-  if (Status s = WriteJsonbObjectRowToChunk(slice, st->col_defs, st->tz, chunk,
-                                            0u);
+  if (Status s =
+          WriteJsonbObjectRowToChunk(slice, st->col_defs, st->tz, chunk, 0u);
       !s.ok()) {
     return s;
   }
@@ -535,9 +536,8 @@ Result<std::unique_ptr<TableFuncState>> InitJsonbPopulateRecord(
     const auto tag =
         static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(st->bin[0]));
     if (tag != jsonb::BinaryTag::kObject) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "cannot call jsonb_populate_record on a non-object");
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "cannot call jsonb_populate_record on a non-object");
     }
   }
 
@@ -596,9 +596,8 @@ Result<std::unique_ptr<TableFuncState>> InitJsonbPopulateRecordset(
   st->bin = args[1].GetJsonb();
   auto cnt_res = jsonb::BinaryArrayCount(st->bin);
   if (!cnt_res.ok()) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "cannot call jsonb_populate_recordset on a non-array");
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "cannot call jsonb_populate_recordset on a non-array");
   }
 
   st->count = cnt_res.value();

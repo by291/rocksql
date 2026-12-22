@@ -33,10 +33,9 @@ namespace {
   }
 
   // Guard against 64-bit overflow for pathological counts.
-  constexpr uint64_t kMaxKeys =
-      (std::numeric_limits<uint64_t>::max() -
-       (PaxPkBloomFilter::kBitsPerBlock - 1u)) /
-      PaxPkBloomFilter::kBitsPerKey;
+  constexpr uint64_t kMaxKeys = (std::numeric_limits<uint64_t>::max() -
+                                 (PaxPkBloomFilter::kBitsPerBlock - 1u)) /
+                                PaxPkBloomFilter::kBitsPerKey;
   const uint64_t clamped_keys = std::min(expected_keys, kMaxKeys);
   const uint64_t total_bits = clamped_keys * PaxPkBloomFilter::kBitsPerKey;
   const uint64_t raw_blocks =
@@ -67,8 +66,8 @@ void PaxPkBloomFilter::Add(std::string_view key) noexcept {
   }
 
   const uint64_t h1 = HashBytes64(key);
-  const uint32_t block_idx = FastRange32(
-      static_cast<uint32_t>(h1 >> 32), static_cast<uint32_t>(blocks_.size()));
+  const uint32_t block_idx = FastRange32(static_cast<uint32_t>(h1 >> 32),
+                                         static_cast<uint32_t>(blocks_.size()));
 
   // 7 independent 9-bit positions (63 bits total) inside the 512-bit block.
   const uint64_t probe_bits = MixBits64(h1);
@@ -97,8 +96,8 @@ bool PaxPkBloomFilter::MayContain(std::string_view key) const noexcept {
   }
 
   const uint64_t h1 = HashBytes64(key);
-  const uint32_t block_idx = FastRange32(
-      static_cast<uint32_t>(h1 >> 32), static_cast<uint32_t>(blocks_.size()));
+  const uint32_t block_idx = FastRange32(static_cast<uint32_t>(h1 >> 32),
+                                         static_cast<uint32_t>(blocks_.size()));
 
   const uint64_t probe_bits = MixBits64(h1);
   const Block& block = blocks_[block_idx];

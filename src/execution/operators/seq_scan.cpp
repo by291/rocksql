@@ -744,8 +744,8 @@ void ExtractPushedAndResidualPredicates(
 
   sp.query_boxes[0] = hdr.bbox;
   sp.box_count = 1;
-  sp.require_block_contains_query = (kind == SpatialPredKind::CONTAINS ||
-                                     kind == SpatialPredKind::COVERS);
+  sp.require_block_contains_query =
+      (kind == SpatialPredKind::CONTAINS || kind == SpatialPredKind::COVERS);
   *out_pred = sp;
   return true;
 }
@@ -782,10 +782,9 @@ void ExtractPushedSpatialPredicates(
       continue;
     }
     PushedSpatialPredicate sp{};
-    if (TryExtractSpatialPredicateConjunct(c, table, projected_col_indices,
-                                           exec_ctx,
-                                           has_trailing_faulting[i] != 0u,
-                                           &sp)) {
+    if (TryExtractSpatialPredicateConjunct(
+            c, table, projected_col_indices, exec_ctx,
+            has_trailing_faulting[i] != 0u, &sp)) {
       out_spatial->push_back(sp);
       continue;
     }
@@ -994,9 +993,9 @@ void PublishScanTelemetry(
         plan_node, table_tel.row_groups_total,
         table_tel.row_groups_pruned_zonemap, table_tel.row_groups_pruned_rf,
         table_tel.mini_blocks_skipped_late_mat, table_tel.delta_rows_merged,
-        table_tel.pax_bytes_read, effective_fallback,
-        table_tel.segments_pruned, table_tel.patch_rows_merged,
-        table_tel.cold_tombstones_applied, table_tel.stage_rows_scanned);
+        table_tel.pax_bytes_read, effective_fallback, table_tel.segments_pruned,
+        table_tel.patch_rows_merged, table_tel.cold_tombstones_applied,
+        table_tel.stage_rows_scanned);
   }
 
   if (has_pushed_filter) {

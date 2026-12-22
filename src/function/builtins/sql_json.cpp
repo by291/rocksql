@@ -70,9 +70,9 @@ Status ValidateFormatJsonArgType(const LogicalType& t,
       t.id == TypeId::SQL_NULL) {
     return Status::Ok();
   }
-  return Status::Errorf(
-      SqlState::DATATYPE_MISMATCH,
-      "cannot use type {} with FORMAT JSON in {}", t.Name(), context);
+  return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                        "cannot use type {} with FORMAT JSON in {}", t.Name(),
+                        context);
 }
 
 // -----------------------------------------------------------------------------
@@ -131,7 +131,8 @@ Status EvalSqlJsonObjectRow(const LogicalType& return_type,
                             const FunctionContext* ctx) {
   const bool absent_on_null = arg_vecs[0].GetBool(in_idx);
   const bool unique_keys = arg_vecs[1].GetBool(in_idx);
-  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
 
   const size_t pair_count = (arg_vecs.size() - 3u) / 3u;
   std::vector<std::pair<std::string, std::string>> owned_entries;
@@ -161,7 +162,8 @@ Status EvalSqlJsonObjectRow(const LogicalType& return_type,
       continue;
     }
 
-    const auto fmt = static_cast<JsonFormatKind>(arg_vecs[fmt_idx].GetInt4(in_idx));
+    const auto fmt =
+        static_cast<JsonFormatKind>(arg_vecs[fmt_idx].GetInt4(in_idx));
     auto bin_res = sql_json::CoerceJsonInputToBinary(
         arg_vecs[val_idx].GetValue(in_idx), fmt,
         /*check_unique_keys=*/false, /*is_context_item=*/false, tz);
@@ -239,7 +241,8 @@ Status EvalSqlJsonArrayRow(const LogicalType& return_type,
                            Vector* dst, size_t out_idx,
                            const FunctionContext* ctx) {
   const bool absent_on_null = arg_vecs[0].GetBool(in_idx);
-  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
 
   const size_t elem_count = (arg_vecs.size() - 2u) / 2u;
   std::vector<std::string> owned_elems;
@@ -261,7 +264,8 @@ Status EvalSqlJsonArrayRow(const LogicalType& return_type,
       continue;
     }
 
-    const auto fmt = static_cast<JsonFormatKind>(arg_vecs[fmt_idx].GetInt4(in_idx));
+    const auto fmt =
+        static_cast<JsonFormatKind>(arg_vecs[fmt_idx].GetInt4(in_idx));
     auto bin_res = sql_json::CoerceJsonInputToBinary(
         arg_vecs[val_idx].GetValue(in_idx), fmt,
         /*check_unique_keys=*/false, /*is_context_item=*/false, tz);
@@ -341,7 +345,8 @@ Status EvalSqlJsonParseRow(const LogicalType& return_type,
 
   const auto fmt = static_cast<JsonFormatKind>(arg_vecs[1].GetInt4(in_idx));
   const bool unique_keys = arg_vecs[2].GetBool(in_idx);
-  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
 
   auto bin_res = sql_json::CoerceJsonInputToBinary(
       arg_vecs[0].GetValue(in_idx), fmt, unique_keys,
@@ -384,7 +389,8 @@ Status EvalSqlJsonScalarRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
   auto bin_res = jsonb::ValueToJsonbBinary(arg_vecs[0].GetValue(in_idx), tz);
   if (!bin_res.ok()) {
     return bin_res.status();
@@ -416,10 +422,11 @@ Result<FunctionBindResult> ResolveSqlJsonSerialize(
   }
   if (ret_res.value().id != TypeId::TEXT &&
       ret_res.value().id != TypeId::BYTEA) {
-    return Status::Errorf(SqlState::DATATYPE_MISMATCH,
-                          "JSON_SERIALIZE RETURNING type must be text or bytea, "
-                          "got {}",
-                          ret_res.value().Name());
+    return Status::Errorf(
+        SqlState::DATATYPE_MISMATCH,
+        "JSON_SERIALIZE RETURNING type must be text or bytea, "
+        "got {}",
+        ret_res.value().Name());
   }
 
   const LogicalType& expr_t = input.args[0].type;
@@ -451,7 +458,8 @@ Status EvalSqlJsonSerializeRow(const LogicalType& return_type,
   }
 
   const auto fmt = static_cast<JsonFormatKind>(arg_vecs[1].GetInt4(in_idx));
-  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
+  const TimeZoneSpec* tz =
+      (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
 
   auto bin_res = sql_json::CoerceJsonInputToBinary(
       arg_vecs[0].GetValue(in_idx), fmt,

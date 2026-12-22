@@ -33,7 +33,6 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "function/cagg_refresh_provider.hpp"
 #include "common/base/status.hpp"
 #include "common/base/text_utils.hpp"
 #include "common/obs/flight_recorder.hpp"
@@ -41,6 +40,7 @@
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/vector/vector.hpp"
+#include "function/cagg_refresh_provider.hpp"
 #include "function/eval_helpers.hpp"
 #include "function/function_bind.hpp"
 #include "function/function_context.hpp"
@@ -500,10 +500,10 @@ Result<FunctionBindResult> ResolveRocksqlRefreshCagg(
     if (tid == TypeId::DATE) {
       return LogicalType{TypeId::TIMESTAMP};
     }
-    return Status::Errorf(
-        SqlState::UNDEFINED_FUNCTION,
-        "function {}(text, {}, {}) does not exist", input.func_name,
-        input.args[1].type.Name(), input.args[2].type.Name());
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function {}(text, {}, {}) does not exist",
+                          input.func_name, input.args[1].type.Name(),
+                          input.args[2].type.Name());
   };
 
   auto t1_res = classify_bound(input.args[1]);

@@ -101,8 +101,8 @@ class KeyCodec {
   // `cf_sys` prefixes & fixed byte widths for Stage 3C Continuous Aggregate
   // dirty-bucket tracking and Stage 1C raw-TTL upper-bound clamping.
   static constexpr std::string_view kCaggDirtyPrefix = "cagg_dirty:";
-  static constexpr size_t kCaggDirtyKeyBytes = 23;   // 11 + 4B BE + 8B BE
-  static constexpr size_t kCaggDirtyValBytes = 17;   // 1B flags + 8B LE + 8B LE
+  static constexpr size_t kCaggDirtyKeyBytes = 23;  // 11 + 4B BE + 8B BE
+  static constexpr size_t kCaggDirtyValBytes = 17;  // 1B flags + 8B LE + 8B LE
   static constexpr uint8_t kCaggDirtyFlagFullResync = 0x01;
 
   static constexpr std::string_view kTtlDroppedUpperPrefix =
@@ -495,19 +495,18 @@ class KeyCodec {
   [[nodiscard]] static std::string EncodeCaggDirtyPrefix(uint32_t cagg_id);
 
   // Decodes a 23-byte `cagg_dirty:` key into `(cagg_id, commit_ts)`.
-  [[nodiscard]] static bool DecodeCaggDirtyKey(std::string_view key,
-                                               uint32_t* cagg_id_out,
-                                               uint64_t* commit_ts_out) noexcept;
+  [[nodiscard]] static bool DecodeCaggDirtyKey(
+      std::string_view key, uint32_t* cagg_id_out,
+      uint64_t* commit_ts_out) noexcept;
 
   // Encodes/decodes the 17-byte `cagg_dirty:` payload:
   // `[flags: 1B][min_ts: 8B LE][max_ts: 8B LE]`.
   [[nodiscard]] static std::string EncodeCaggDirtyValue(int64_t min_ts,
                                                         int64_t max_ts,
                                                         bool full_resync);
-  [[nodiscard]] static bool DecodeCaggDirtyValue(std::string_view val,
-                                                 int64_t* min_ts_out,
-                                                 int64_t* max_ts_out,
-                                                 bool* full_resync_out) noexcept;
+  [[nodiscard]] static bool DecodeCaggDirtyValue(
+      std::string_view val, int64_t* min_ts_out, int64_t* max_ts_out,
+      bool* full_resync_out) noexcept;
 
   // Encodes `"ttl_dropped_upper:" + [parent_table_id: 4B BE]` and its 9-byte
   // payload `[type_tag: 1B (0=TIMESTAMP, 1=TIMESTAMPTZ, 2=INT8)][upper: 8B LE]`.
@@ -516,8 +515,7 @@ class KeyCodec {
   [[nodiscard]] static std::string EncodeTtlDroppedUpperValue(uint8_t type_tag,
                                                               int64_t upper);
   [[nodiscard]] static bool DecodeTtlDroppedUpperValue(
-      std::string_view val, uint8_t* type_tag_out,
-      int64_t* upper_out) noexcept;
+      std::string_view val, uint8_t* type_tag_out, int64_t* upper_out) noexcept;
 
   // Returns the 1-byte `cf_meta` prefix `"\x03"` and its exclusive upper bound
   // `"\x04"` for full transactional-catalog prefix scans.

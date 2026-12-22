@@ -255,8 +255,9 @@ TEST_F(MdlPartitionTest, CreatePartitionOfAndAttachDetachEmitExactModes) {
         "CREATE TABLE orders_p2 PARTITION OF orders "
         "FOR VALUES FROM (100) TO (200)",
         101);
-    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
-              RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+        RowLockMode::SHARE_UPDATE_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p2"),
         RowLockMode::ACCESS_EXCLUSIVE);
@@ -284,8 +285,9 @@ TEST_F(MdlPartitionTest, CreatePartitionOfAndAttachDetachEmitExactModes) {
         "ALTER TABLE orders ATTACH PARTITION orders_stage "
         "FOR VALUES FROM (200) TO (300)",
         102);
-    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
-              RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+        RowLockMode::SHARE_UPDATE_EXCLUSIVE);
     EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public",
                              "orders_stage"),
               RowLockMode::ACCESS_EXCLUSIVE);
@@ -301,8 +303,9 @@ TEST_F(MdlPartitionTest, CreatePartitionOfAndAttachDetachEmitExactModes) {
   {
     auto locked =
         AcquireAndRelease("ALTER TABLE orders DETACH PARTITION orders_p1", 103);
-    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
-              RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+        RowLockMode::SHARE_UPDATE_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p1"),
         RowLockMode::ACCESS_EXCLUSIVE);
@@ -316,10 +319,10 @@ TEST_F(MdlPartitionTest, CascadingIndexAndDropAndDirectChildDmlModes) {
   // 1. B-Tree `CREATE INDEX ON parent` -> `SHARE_ROW_EXCLUSIVE` on parent + all
   //    children; `ACCESS_EXCLUSIVE` on parent + child index names.
   {
-    auto locked =
-        AcquireAndRelease("CREATE INDEX idx_ts ON orders (ts)", 201);
-    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
-              RowLockMode::SHARE_ROW_EXCLUSIVE);
+    auto locked = AcquireAndRelease("CREATE INDEX idx_ts ON orders (ts)", 201);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+        RowLockMode::SHARE_ROW_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p1"),
         RowLockMode::SHARE_ROW_EXCLUSIVE);
@@ -339,8 +342,9 @@ TEST_F(MdlPartitionTest, CascadingIndexAndDropAndDirectChildDmlModes) {
   {
     auto locked = AcquireAndRelease(
         "CREATE INDEX idx_bm25 ON orders USING bm25 (note)", 202);
-    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
-              RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+        RowLockMode::SHARE_UPDATE_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p1"),
         RowLockMode::SHARE_UPDATE_EXCLUSIVE);
@@ -348,8 +352,8 @@ TEST_F(MdlPartitionTest, CascadingIndexAndDropAndDirectChildDmlModes) {
 
   // 3. Direct child `INSERT` / `SELECT` pins parent in `ACCESS_SHARE`.
   {
-    auto ins_locked = AcquireAndRelease(
-        "INSERT INTO orders_p1 VALUES (10, 1, 'hello')", 203);
+    auto ins_locked =
+        AcquireAndRelease("INSERT INTO orders_p1 VALUES (10, 1, 'hello')", 203);
     EXPECT_EQ(
         FindTargetMode(ins_locked, MdlObjectDomain::TABLE, "public", "orders"),
         RowLockMode::ACCESS_SHARE);
@@ -404,12 +408,14 @@ TEST_F(MdlPartitionTest,
   EXPECT_EQ(peer_st.sql_state(), SqlState::LOCK_NOT_AVAILABLE);
 }
 
-TEST_F(MdlPartitionTest, AnalyzeAndExplainDmlExpandChildPartitionsAndPendingState) {
+TEST_F(MdlPartitionTest,
+       AnalyzeAndExplainDmlExpandChildPartitionsAndPendingState) {
   // 1. `ANALYZE orders` expands `SHARE_UPDATE_EXCLUSIVE` to every child.
   {
     auto locked = AcquireAndRelease("ANALYZE orders", 301);
-    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
-              RowLockMode::SHARE_UPDATE_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+        RowLockMode::SHARE_UPDATE_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p1"),
         RowLockMode::SHARE_UPDATE_EXCLUSIVE);
@@ -423,8 +429,9 @@ TEST_F(MdlPartitionTest, AnalyzeAndExplainDmlExpandChildPartitionsAndPendingStat
   {
     auto locked = AcquireAndRelease(
         "EXPLAIN ANALYZE INSERT INTO orders VALUES (10, 1, 'x')", 302);
-    EXPECT_EQ(FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
-              RowLockMode::ROW_EXCLUSIVE);
+    EXPECT_EQ(
+        FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders"),
+        RowLockMode::ROW_EXCLUSIVE);
     EXPECT_EQ(
         FindTargetMode(locked, MdlObjectDomain::TABLE, "public", "orders_p1"),
         RowLockMode::ROW_EXCLUSIVE);

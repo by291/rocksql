@@ -228,10 +228,9 @@ class SidecarIndexManagerBase : public SidecarEngine {
       std::filesystem::create_directories(root_dir, ec);
       std::error_code exists_ec;
       if (ec && (!std::filesystem::exists(root_dir, exists_ec) || exists_ec)) {
-        return Status::Errorf(
-            SqlState::INTERNAL_ERROR,
-            "{}::RecoverOnOpen create_directories failed: {}",
-            Derived::kManagerName, ec.message());
+        return Status::Errorf(SqlState::INTERNAL_ERROR,
+                              "{}::RecoverOnOpen create_directories failed: {}",
+                              Derived::kManagerName, ec.message());
       }
     }
 
@@ -474,8 +473,7 @@ class SidecarIndexManagerBase : public SidecarEngine {
     {
       std::unique_lock<std::shared_mutex> lk(registry_mu_);
       for (const IndexCatalogEntry& idx : table->indexes) {
-        if (derived().MatchesIndexEntry(idx) &&
-            idx.sidecar_artifact_id != 0u) {
+        if (derived().MatchesIndexEntry(idx) && idx.sidecar_artifact_id != 0u) {
           uint64_t& latest = latest_artifact_by_index_[idx.index_id];
           latest = std::max(latest, idx.sidecar_artifact_id);
         }
@@ -739,8 +737,8 @@ class SidecarIndexManagerBase : public SidecarEngine {
           idx->state() != SidecarResidencyState::READY) {
         continue;
       }
-      if (Status st = CompactOneIndex(idx, safe_gc_ts,
-                                      Derived::kForceCompactOnFlush);
+      if (Status st =
+              CompactOneIndex(idx, safe_gc_ts, Derived::kForceCompactOnFlush);
           !st.ok() && first_err.ok()) {
         first_err = std::move(st);
       }
@@ -1100,9 +1098,8 @@ class SidecarIndexManagerBase : public SidecarEngine {
 
     for (;;) {
       batches.clear();
-      const ChangePollStatus poll_st =
-          cs->Poll(&idx->subscription(), /*timeout_ms=*/0, &batches,
-                   &resync_ts);
+      const ChangePollStatus poll_st = cs->Poll(
+          &idx->subscription(), /*timeout_ms=*/0, &batches, &resync_ts);
       if (poll_st == ChangePollStatus::TIMEOUT ||
           poll_st == ChangePollStatus::CLOSED) {
         break;
@@ -1204,9 +1201,8 @@ class SidecarIndexManagerBase : public SidecarEngine {
     }
 
     const uint64_t cur_vis = idx->visible_ts();
-    if (pre_poll_ts > cur_vis &&
-        !sidecar_detail::HasTableWritesAfter(txn_mgr_, idx->table_id(),
-                                             cur_vis)) {
+    if (pre_poll_ts > cur_vis && !sidecar_detail::HasTableWritesAfter(
+                                     txn_mgr_, idx->table_id(), cur_vis)) {
       idx->AdvanceVisibleTs(pre_poll_ts);
     }
 

@@ -412,9 +412,9 @@ Status SequenceManager::LoadFromDisk(
         !st.ok()) {
       return st;
     }
-    if (Status st = load_id_counter(
-            &matview_id_counter_,
-            std::max<uint32_t>(1, floors.max_matview_id + 1));
+    if (Status st =
+            load_id_counter(&matview_id_counter_,
+                            std::max<uint32_t>(1, floors.max_matview_id + 1));
         !st.ok()) {
       return st;
     }
@@ -645,8 +645,7 @@ void SequenceManager::HarmonizePaxSegmentIdFloor(
 
 Result<uint64_t> SequenceManager::AllocatePaxSegmentId() {
   std::unique_lock<std::mutex> lock(id_mu_);
-  if (pax_segment_id_counter_.next_id ==
-      std::numeric_limits<uint64_t>::max()) {
+  if (pax_segment_id_counter_.next_id == std::numeric_limits<uint64_t>::max()) {
     lock.unlock();
     RSQL_LOG(TXN, ERROR, "oid_exhausted",
              KV("key", std::string_view(kNextPaxSegmentIdKey)));
@@ -1362,7 +1361,8 @@ Result<int64_t> SequenceManager::AllocateRowIdRange(uint32_t table_id,
   if (!exists_committed && viewer_txn != nullptr) {
     int64_t first = 0;
     for (uint64_t i = 0; i < count; ++i) {
-      const int64_t id = viewer_txn->ddl_journal().AllocateStagedRowId(table_id);
+      const int64_t id =
+          viewer_txn->ddl_journal().AllocateStagedRowId(table_id);
       if (i == 0) {
         first = id;
       }

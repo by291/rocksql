@@ -97,8 +97,8 @@ using partition_dml_detail::RemapInlineIndexesForChild;
     std::span<const Vector> assigned_vecs, size_t vec_row,
     std::span<const Value> old_row,
     std::span<const CompiledGeneratedCol> affected_generated_cols,
-    std::span<const LogicalType> user_schema_types,
-    const ExecContext* exec_ctx, std::vector<Value>* out_new_row) {
+    std::span<const LogicalType> user_schema_types, const ExecContext* exec_ctx,
+    std::vector<Value>* out_new_row) {
   const size_t total_cols = table.columns.size();
   out_new_row->assign(old_row.begin(), old_row.end());
 
@@ -182,9 +182,8 @@ struct PhysicalPartitionUpdate::CrossPartitionMoveBuffer {
     }
     if (!spill_dir.empty()) {
       const uint64_t tid = (txn_ != nullptr) ? txn_->txn_id() : 0u;
-      spill_.Configure(std::move(spill_dir),
-                       "part_upd_" + std::to_string(tid), codec, engine,
-                       &spill_scratch_pool_);
+      spill_.Configure(std::move(spill_dir), "part_upd_" + std::to_string(tid),
+                       codec, engine, &spill_scratch_pool_);
       can_spill_ = true;
     }
   }
@@ -196,9 +195,9 @@ struct PhysicalPartitionUpdate::CrossPartitionMoveBuffer {
 
   [[nodiscard]] Status Append(uint32_t dest_tid, std::vector<Value> user_row,
                               std::vector<Value> extra_returning) {
-    const size_t approx_bytes =
-        sizeof(StagedMoveRow) + EstimateRowValuesBytes(user_row) +
-        EstimateRowValuesBytes(extra_returning);
+    const size_t approx_bytes = sizeof(StagedMoveRow) +
+                                EstimateRowValuesBytes(user_row) +
+                                EstimateRowValuesBytes(extra_returning);
     mem_rows_.push_back(StagedMoveRow{
         .dest_tid = dest_tid,
         .user_row = std::move(user_row),
@@ -270,7 +269,8 @@ struct PhysicalPartitionUpdate::CrossPartitionMoveBuffer {
 
       payload.reserve(12 + enc_user.size() + enc_extra.size());
       binary_codec::AppendU32Le(&payload, row.dest_tid);
-      binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(enc_user.size()));
+      binary_codec::AppendU32Le(&payload,
+                                static_cast<uint32_t>(enc_user.size()));
       payload.append(enc_user);
       binary_codec::AppendU32Le(&payload,
                                 static_cast<uint32_t>(enc_extra.size()));
@@ -381,10 +381,10 @@ PhysicalPartitionUpdate::PhysicalPartitionUpdate(
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
       check_constraints_(std::move(check_constraints)),
-      catalog_(catalog != nullptr
-                   ? catalog
-                   : (exec_ctx != nullptr ? exec_ctx->services.catalog
-                                          : nullptr)),
+      catalog_(
+          catalog != nullptr
+              ? catalog
+              : (exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       generated_cols_(std::move(generated_cols)),
       inline_indexes_(std::move(inline_indexes)) {
@@ -462,8 +462,8 @@ PhysicalPartitionUpdate::PhysicalPartitionUpdate(
   // column referenced by a generated partition key still activates two-phase
   // cross-partition migration.
   for (const CompiledGeneratedCol& gc : generated_cols_) {
-    bool gc_affected =
-        (gc.col_idx < assigned_col_mask.size() && assigned_col_mask[gc.col_idx]);
+    bool gc_affected = (gc.col_idx < assigned_col_mask.size() &&
+                        assigned_col_mask[gc.col_idx]);
     if (!gc_affected) {
       for (uint32_t ref_idx : gc.referenced_col_indices) {
         if (ref_idx < assigned_col_mask.size() && assigned_col_mask[ref_idx]) {
@@ -513,8 +513,7 @@ PhysicalPartitionUpdate::GetOrCacheSourceChild(uint32_t child_tid) {
     return &it->second;
   }
 
-  auto child_res =
-      catalog_->GetTableById(child_tid, CatalogReadContext{txn_});
+  auto child_res = catalog_->GetTableById(child_tid, CatalogReadContext{txn_});
   if (!child_res.ok() || child_res.value() == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -673,7 +672,8 @@ Result<uint32_t> PhysicalPartitionUpdate::RouteKeyValues(
     std::span<const Value> key_vals,
     std::shared_ptr<const PartitionDirectory>* cached_dir) {
   if (*cached_dir == nullptr) {
-    *cached_dir = catalog_->GetPartitionDirectory(parent_table_->table_id, txn_);
+    *cached_dir =
+        catalog_->GetPartitionDirectory(parent_table_->table_id, txn_);
   }
 
   std::vector<std::string> enc_bufs(key_vals.size());
@@ -705,10 +705,9 @@ Result<uint32_t> PhysicalPartitionUpdate::RouteKeyValues(
   }
 
   if (dest_tid == 0) {
-    return Status::Error(
-        SqlState::CHECK_VIOLATION,
-        "no partition of relation \"" + parent_table_->table_name +
-            "\" found for row");
+    return Status::Error(SqlState::CHECK_VIOLATION,
+                         "no partition of relation \"" +
+                             parent_table_->table_name + "\" found for row");
   }
   return dest_tid;
 }
@@ -759,8 +758,8 @@ Status PhysicalPartitionUpdate::DeleteMovedSourceRow(
     }
   }
 
-  if (Status st = detail::BufferTableRowDelete(src_tbl, std::string(old_pk_key),
-                                               txn_);
+  if (Status st =
+          detail::BufferTableRowDelete(src_tbl, std::string(old_pk_key), txn_);
       !st.ok()) {
     return st;
   }
@@ -813,10 +812,9 @@ Status PhysicalPartitionUpdate::DeleteMovedSourceRow(
     if (const CompiledInlineIndex* compiled =
             FindCompiledInlineIndex(src.inline_indexes, idx.index_id);
         compiled != nullptr && !compiled->IsPlainBtree()) {
-      auto eval_res =
-          EvalBtreeIndexRecord(*compiled, write_sid, user_schema_types_,
-                               old_row, pk_vals, exec_ctx_,
-                               &reusable_idx_chunk);
+      auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
+                                           user_schema_types_, old_row, pk_vals,
+                                           exec_ctx_, &reusable_idx_chunk);
       if (!eval_res.ok()) {
         return eval_res.status();
       }
@@ -843,8 +841,8 @@ Status PhysicalPartitionUpdate::DeleteMovedSourceRow(
 
   if (src.has_incoming_fks) {
     if (src_fk_enforcer_ == nullptr) {
-      src_fk_enforcer_ = std::make_unique<FkEnforcer>(
-          txn_, catalog_, exec_ctx_, fk_cascade_exprs_);
+      src_fk_enforcer_ = std::make_unique<FkEnforcer>(txn_, catalog_, exec_ctx_,
+                                                      fk_cascade_exprs_);
     }
     if (Status st = src_fk_enforcer_->RecordParentDelete(
             src.table, std::vector<Value>(old_row.begin(), old_row.end()));
@@ -1220,9 +1218,9 @@ Result<SinkResult> PhysicalPartitionUpdate::Consume(const DataChunk& chunk) {
       epq_ts = prep[r].epq_commit_ts;
     }
 
-    if (Status del_st = DeleteMovedSourceRow(*prep[r].src, prep[r].old_pk_key,
-                                             old_row_buf, prep[r].pk_vals,
-                                             old_raw_row_buf, epq_ts);
+    if (Status del_st =
+            DeleteMovedSourceRow(*prep[r].src, prep[r].old_pk_key, old_row_buf,
+                                 prep[r].pk_vals, old_raw_row_buf, epq_ts);
         !del_st.ok()) {
       return del_st;
     }

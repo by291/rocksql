@@ -72,13 +72,14 @@ template <typename DstT>
   const uint64_t d1_init = pax_detail::LoadU64Le(payload + 8u);
   const uint8_t bit_width = payload[16];
   if (bit_width > 64u) {
-    return Status::Errorf(SqlState::DATA_CORRUPTED,
-                          "PAX DELTA_OF_DELTA decode: invalid bit_width {} > 64",
-                          bit_width);
+    return Status::Errorf(
+        SqlState::DATA_CORRUPTED,
+        "PAX DELTA_OF_DELTA decode: invalid bit_width {} > 64", bit_width);
   }
 
   const size_t total_packed = static_cast<size_t>(non_null_count) - 2u;
-  const size_t needed_bytes = pax_detail::BitPackedBytes(total_packed, bit_width);
+  const size_t needed_bytes =
+      pax_detail::BitPackedBytes(total_packed, bit_width);
   if (avail - 17u < needed_bytes) {
     return Status::Errorf(
         SqlState::DATA_CORRUPTED,
@@ -103,13 +104,12 @@ template <typename DstT>
   }
 
   const size_t unpack_count = static_cast<size_t>(emit_count) - 2u;
-  pax_detail::BitUnpackStream(
-      payload + 17u, avail - 17u, unpack_count, bit_width,
-      [&](size_t idx, uint64_t zz) noexcept {
-        cur_d1 += ZigZagDecode64(zz);
-        cur_v += cur_d1;
-        dst[idx + 2u] = CastU64ToDst<DstT>(cur_v);
-      });
+  pax_detail::BitUnpackStream(payload + 17u, avail - 17u, unpack_count,
+                              bit_width, [&](size_t idx, uint64_t zz) noexcept {
+                                cur_d1 += ZigZagDecode64(zz);
+                                cur_v += cur_d1;
+                                dst[idx + 2u] = CastU64ToDst<DstT>(cur_v);
+                              });
 
   return Status::Ok();
 }
@@ -317,8 +317,7 @@ DeltaOfDeltaAnalysis AnalyzeDeltaOfDelta(
   res.eligible = true;
   res.bit_width =
       (max_zz == 0) ? 0u : static_cast<uint8_t>(std::bit_width(max_zz));
-  res.encoded_bytes =
-      17u + pax_detail::BitPackedBytes(n - 2u, res.bit_width);
+  res.encoded_bytes = 17u + pax_detail::BitPackedBytes(n - 2u, res.bit_width);
   return res;
 }
 
@@ -377,8 +376,8 @@ Status DecodeDeltaOfDeltaU64(const uint8_t* payload, size_t avail,
 // 2. `PAX_ENCODING_ALP (6)` (SIGMOD 2024)
 // =============================================================================
 
-bool TryEncodeAlp(std::span<const uint64_t> raw_bits,
-                  bool allow_all_exceptions, std::string* out_payload) {
+bool TryEncodeAlp(std::span<const uint64_t> raw_bits, bool allow_all_exceptions,
+                  std::string* out_payload) {
   const size_t n = raw_bits.size();
   if (n < kAlpMinRows || n > kAlpMaxRows) {
     return false;
@@ -488,11 +487,9 @@ bool TryEncodeAlp(std::span<const uint64_t> raw_bits,
           break;
         }
 
-        const uint64_t range =
-            has_int
-                ? (static_cast<uint64_t>(max_int) -
-                   static_cast<uint64_t>(min_int))
-                : 0u;
+        const uint64_t range = has_int ? (static_cast<uint64_t>(max_int) -
+                                          static_cast<uint64_t>(min_int))
+                                       : 0u;
         const uint8_t sample_bw =
             (range == 0) ? 0u : static_cast<uint8_t>(std::bit_width(range));
         const size_t est_exc = (sample_exc * n) / sample_count;
@@ -672,12 +669,12 @@ Status DecodeAlp(const uint8_t* payload, size_t avail, uint32_t non_null_count,
 
   // Tight vectorized unpack + shared `DecodeAlpDouble` two-multiply
   // reconstruction strictly bounded to `emit_count` slots.
-  pax_detail::BitUnpackStream(
-      packed_ptr, packed_bytes, emit_count, bit_width,
-      [&](size_t idx, uint64_t offset) noexcept {
-        const int64_t iv = static_cast<int64_t>(base_u64 + offset);
-        dst[idx] = DecodeAlpDouble(iv, e, f);
-      });
+  pax_detail::BitUnpackStream(packed_ptr, packed_bytes, emit_count, bit_width,
+                              [&](size_t idx, uint64_t offset) noexcept {
+                                const int64_t iv =
+                                    static_cast<int64_t>(base_u64 + offset);
+                                dst[idx] = DecodeAlpDouble(iv, e, f);
+                              });
 
   // Patch bit-exact exceptions that fall within `[0, emit_count)`.
   for (uint16_t j = 0; j < exc_count; ++j) {

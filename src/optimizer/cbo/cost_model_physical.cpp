@@ -261,7 +261,8 @@ CostEstimate CostModel::EstimateGinIndexScanCost(
   // lookup cost scales with `WidthFactor(table_width_bytes, params)` just like
   // `ROW_SEQ_SCAN` and `SECONDARY_INDEX_LOOKUP`, so wide JSONB documents keep
   // an accurate selectivity crossover (~30-35%) against `SeqScan`.
-  const double terms = static_cast<double>(std::clamp<uint32_t>(term_count, 1u, 64u));
+  const double terms =
+      static_cast<double>(std::clamp<uint32_t>(term_count, 1u, 64u));
   const double term_open_cost = terms * (params.index_seek_cost * 0.25);
   const double posting_unit = is_path_ops ? 0.04 : 0.07;
   const double posting_cost =
@@ -279,14 +280,13 @@ CostEstimate CostModel::EstimateGinIndexScanCost(
 
 CostEstimate CostModel::EstimateSpatialIndexScanCost(
     double table_rows, SpatialScanMode mode, uint64_t k, uint16_t node_capacity,
-    double spatial_selectivity, double filter_selectivity,
-    bool exact_bbox_only, const CostParameters& params) noexcept {
+    double spatial_selectivity, double filter_selectivity, bool exact_bbox_only,
+    const CostParameters& params) noexcept {
   const double rows =
       std::isfinite(table_rows) ? std::max(0.0, table_rows) : 0.0;
   const double cap = std::max<double>(static_cast<double>(node_capacity), 4.0);
   const double log_cap = std::log(cap);
-  const double tree_height =
-      std::ceil(std::log(std::max(rows, 2.0)) / log_cap);
+  const double tree_height = std::ceil(std::log(std::max(rows, 2.0)) / log_cap);
   const double raw_sp_sel =
       std::isfinite(spatial_selectivity) ? spatial_selectivity : 0.05;
   const double sp_sel = std::clamp(raw_sp_sel, 1e-4, 1.0);
@@ -321,12 +321,12 @@ CostEstimate CostModel::EstimateSpatialIndexScanCost(
         std::min(window_candidates, std::ceil((need / filt_sel) * 1.5));
     const double tree_nodes =
         tree_height * 2.0 + std::ceil(est_visited / std::max(cap * 0.5, 1.0));
-    const double dist_cpu = params.seq_page_cost * 0.15 +
-                            std::log2(std::max(2.0, need)) * 0.01 *
-                                params.seq_page_cost;
-    const double total_cost =
-        params.index_seek_cost + tree_nodes * node_visit_cost +
-        est_visited * (tuple_fetch_cost + dist_cpu);
+    const double dist_cpu =
+        params.seq_page_cost * 0.15 +
+        std::log2(std::max(2.0, need)) * 0.01 * params.seq_page_cost;
+    const double total_cost = params.index_seek_cost +
+                              tree_nodes * node_visit_cost +
+                              est_visited * (tuple_fetch_cost + dist_cpu);
     return CostEstimate{est_rows, total_cost, total_cost};
   }
 
@@ -344,9 +344,8 @@ CostEstimate CostModel::EstimateSpatialIndexScanCost(
       (exact_bbox_only ? 0.02 : 0.15) * params.seq_page_cost;
   const double startup_cost =
       params.index_seek_cost + tree_height * node_visit_cost;
-  const double total_cost =
-      startup_cost + leaf_nodes * node_visit_cost +
-      est_candidates * (tuple_fetch_cost + refine_cpu);
+  const double total_cost = startup_cost + leaf_nodes * node_visit_cost +
+                            est_candidates * (tuple_fetch_cost + refine_cpu);
   return CostEstimate{est_rows, total_cost, std::min(total_cost, startup_cost)};
 }
 
@@ -1178,19 +1177,19 @@ CostEstimate CostModel::EstimatePhysicalNode(
                                    : 1000.0;
       const GinIndexSpec* gspec = scan.index.SpecAs<GinIndexSpec>();
       const bool is_path_ops =
-          (gspec != nullptr && gspec->opclass == GinOpClassKind::JSONB_PATH_OPS);
+          (gspec != nullptr &&
+           gspec->opclass == GinOpClassKind::JSONB_PATH_OPS);
       const double width =
           (scan.table != nullptr)
               ? EstimateTableRowWidthBytes(
                     *scan.table, catalog.GetTableStats(scan.table->table_id))
               : 128.0;
-      const double out_rows =
-          (logical_props != nullptr)
-              ? logical_props->estimated_rows
-              : ((scan.estimated_rows > 0.0)
-                     ? scan.estimated_rows
-                     : (base_rows * scan.indexed_frac *
-                        scan.estimated_gin_selectivity));
+      const double out_rows = (logical_props != nullptr)
+                                  ? logical_props->estimated_rows
+                                  : ((scan.estimated_rows > 0.0)
+                                         ? scan.estimated_rows
+                                         : (base_rows * scan.indexed_frac *
+                                            scan.estimated_gin_selectivity));
       return EstimateGinIndexScanCost(
           base_rows, scan.estimated_gin_selectivity, scan.indexed_frac,
           out_rows, scan.estimated_term_count, is_path_ops, width, params);
@@ -1202,8 +1201,9 @@ CostEstimate CostModel::EstimatePhysicalNode(
                                    ? EstimateSeqScanRows(*scan.table, catalog)
                                    : kDefaultTableRows;
       const SpatialIndexSpec* sspec = scan.index.SpecAs<SpatialIndexSpec>();
-      const uint16_t node_cap =
-          (sspec != nullptr) ? sspec->node_capacity : kDefaultSpatialNodeCapacity;
+      const uint16_t node_cap = (sspec != nullptr)
+                                    ? sspec->node_capacity
+                                    : kDefaultSpatialNodeCapacity;
       const uint64_t need =
           (scan.mode == SpatialScanMode::KNN_TOPK)
               ? ((scan.limit >

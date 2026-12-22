@@ -404,9 +404,9 @@ Status ColumnarScanSession::OpenLedger(const TableScanRequest& /*req*/) {
   }
 
   uint64_t pre_open_pruned = 0;
-  auto pin_res = manager_->PinLedgerSegments(
-      table_->pax_ledger_artifact_id, read_ts_, txn_, pushed_predicates_,
-      pushed_rfs_, &pre_open_pruned);
+  auto pin_res = manager_->PinLedgerSegments(table_->pax_ledger_artifact_id,
+                                             read_ts_, txn_, pushed_predicates_,
+                                             pushed_rfs_, &pre_open_pruned);
   if (!pin_res.ok()) {
     return pin_res.status();
   }
@@ -664,7 +664,8 @@ Status ColumnarScanSession::OpenTieredCold(const TableScanRequest& req,
 
     const uint64_t entry_bytes =
         pk.size() + sizeof(std::string) + 32u +
-        (is_tombstone ? 0u : (pk.size() + raw_val.size() + sizeof(RyowLiveRow)));
+        (is_tombstone ? 0u
+                      : (pk.size() + raw_val.size() + sizeof(RyowLiveRow)));
 
     const bool exceeds_cap = (patch_bytes_used + entry_bytes > patch_cap);
     bool pool_denied = false;
@@ -730,8 +731,8 @@ void ColumnarScanSession::ReleasePatchMemory() noexcept {
 
 size_t ColumnarScanSession::RecommendedWorkers(
     size_t max_workers) const noexcept {
-  if (needs_row_store_fallback_ || spilled_patch_mode_ || morsels_.size() <= 1 ||
-      max_workers <= 1) {
+  if (needs_row_store_fallback_ || spilled_patch_mode_ ||
+      morsels_.size() <= 1 || max_workers <= 1) {
     return 1;
   }
   return std::min(morsels_.size(), max_workers);
@@ -868,9 +869,9 @@ Status ColumnarScanSession::NextChunk(size_t worker_id, DataChunk* out) {
         ++w->telemetry.row_groups_total;
 
         // O(1) RowGroup ZoneMap + RuntimeFilter + spatial ZoneMap pruning.
-        const ZoneMapPruneResult prune = reader.CanPruneRowGroup(
-            rg_idx, pushed_predicates_, pushed_rfs_, table_.get(),
-            pushed_spatial_predicates_);
+        const ZoneMapPruneResult prune =
+            reader.CanPruneRowGroup(rg_idx, pushed_predicates_, pushed_rfs_,
+                                    table_.get(), pushed_spatial_predicates_);
         if (prune == ZoneMapPruneResult::PRUNED_BY_PREDICATE) {
           ++w->telemetry.row_groups_pruned_zonemap;
           w->has_active_morsel = false;
@@ -1160,10 +1161,10 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     // Authoritative ledger segments with `uses_ledger_commit_ts == true` (or
     // uncommitted same-txn RYOW segments) have already proven segment-level
     // visibility at `OpenLedger()` -> skip per-row `_commit_ts` decode in O(1).
-    all_inserts_visible =
-        lseg.entry.uses_ledger_commit_ts || lseg.is_uncommitted_ryow ||
-        reader_ptr->Footer().uses_ledger_commit_ts ||
-        (reader_ptr->Footer().max_commit_ts <= read_ts_);
+    all_inserts_visible = lseg.entry.uses_ledger_commit_ts ||
+                          lseg.is_uncommitted_ryow ||
+                          reader_ptr->Footer().uses_ledger_commit_ts ||
+                          (reader_ptr->Footer().max_commit_ts <= read_ts_);
   } else {
     const std::shared_ptr<LiveSegment>& seg =
         snapshot_->segments[w->active_morsel.seg_idx];
@@ -1199,9 +1200,8 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     // O(1) pre-decode Mini-Block spatial ZoneMap pruning (zero disk I/O for
     // `_commit_ts`, `_pk`, or any user column).
     if (!pushed_spatial_predicates_.empty() &&
-        reader.CanPruneMiniBlockSpatial(rg_idx, mb_idx,
-                                        pushed_spatial_predicates_,
-                                        table_.get())) {
+        reader.CanPruneMiniBlockSpatial(
+            rg_idx, mb_idx, pushed_spatial_predicates_, table_.get())) {
       ++w->telemetry.mini_blocks_skipped_late_mat;
       continue;
     }
@@ -1221,9 +1221,9 @@ Status ColumnarScanSession::AdvanceRowGroupMiniBlock(WorkerState* w) {
     } else if (all_inserts_visible && has_deletes) {
       // All inserts are visible (`max_commit_ts <= read_ts_`), so skip
       // `_commit_ts` I/O and check only timestamped deletes.
-      delete_map->FilterVisibleMiniBlockRows(
-          mb_base_row_id, mb_rows, /*commit_ts=*/nullptr, read_ts_, &w->mb_sel,
-          &mb_sel_count);
+      delete_map->FilterVisibleMiniBlockRows(mb_base_row_id, mb_rows,
+                                             /*commit_ts=*/nullptr, read_ts_,
+                                             &w->mb_sel, &mb_sel_count);
       // Preserve empty `w->mb_sel` (identity) when every row survives so
       // Stage-1 PAX decoding hits the zero-mapping `is_identity` fast path.
       if (mb_sel_count == mb_rows) {
@@ -1642,9 +1642,9 @@ Status ColumnarScanSession::EmitFromDeltaOrRyowMorsel(WorkerState* w,
       continue;
     }
 
-    if (Status st = FilterAndEmitDecodedRowBatch(
-            w, raw_batch, is_ryow, is_patch_overlay, /*is_stage_scan=*/false,
-            out);
+    if (Status st = FilterAndEmitDecodedRowBatch(w, raw_batch, is_ryow,
+                                                 is_patch_overlay,
+                                                 /*is_stage_scan=*/false, out);
         !st.ok()) {
       return st;
     }
@@ -1729,9 +1729,9 @@ Status ColumnarScanSession::EmitFromStreamingPatchMorsel(WorkerState* w,
       raw_batch.emplace_back(row);
     }
 
-    if (Status st = FilterAndEmitDecodedRowBatch(
-            w, raw_batch, /*is_ryow=*/true, /*is_patch_overlay=*/true,
-            /*is_stage_scan=*/false, out);
+    if (Status st = FilterAndEmitDecodedRowBatch(w, raw_batch, /*is_ryow=*/true,
+                                                 /*is_patch_overlay=*/true,
+                                                 /*is_stage_scan=*/false, out);
         !st.ok()) {
       return st;
     }
@@ -1870,9 +1870,9 @@ Status ColumnarScanSession::EmitFromStageScanMorsel(WorkerState* w,
       raw_batch.emplace_back(extra_stage_ryow_rows_[w->row_cursor++]);
     }
 
-    if (Status st = FilterAndEmitDecodedRowBatch(
-            w, raw_batch, /*is_ryow=*/true, /*is_patch_overlay=*/false,
-            /*is_stage_scan=*/true, out);
+    if (Status st = FilterAndEmitDecodedRowBatch(w, raw_batch, /*is_ryow=*/true,
+                                                 /*is_patch_overlay=*/false,
+                                                 /*is_stage_scan=*/true, out);
         !st.ok()) {
       return st;
     }

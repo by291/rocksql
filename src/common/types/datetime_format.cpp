@@ -47,7 +47,9 @@ bool IsAsciiSpace(char c) noexcept {
          c == '\v';
 }
 
-bool IsAsciiDigit(char c) noexcept { return c >= '0' && c <= '9'; }
+bool IsAsciiDigit(char c) noexcept {
+  return c >= '0' && c <= '9';
+}
 
 char ToAsciiLower(char c) noexcept {
   return (c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c;
@@ -411,8 +413,8 @@ Result<CompiledDatetimeTemplate> ParseDatetimeTemplate(std::string_view fmt) {
           out.tokens.back().kind == FormatTokenKind::LITERAL && !next_fm) {
         out.tokens.back().literal.push_back(fmt[i]);
       } else {
-        out.tokens.push_back(
-            FormatToken{FormatTokenKind::LITERAL, next_fm, std::string(1, fmt[i])});
+        out.tokens.push_back(FormatToken{FormatTokenKind::LITERAL, next_fm,
+                                         std::string(1, fmt[i])});
         next_fm = false;
       }
       ++i;
@@ -789,9 +791,8 @@ Result<ParsedDatetime> ParseDatetimeWithTemplate(
     }
   }
 
-  const int64_t tod_usecs =
-      hour * kUsecsPerHour + minute * kUsecsPerMin + second * kUsecsPerSec +
-      usec;
+  const int64_t tod_usecs = hour * kUsecsPerHour + minute * kUsecsPerMin +
+                            second * kUsecsPerSec + usec;
   const int32_t eff_tz_offset =
       has_of ? tz_offset_sec
              : tz_sign * static_cast<int32_t>(tz_hour * 3600 + tz_min * 60);
@@ -845,8 +846,8 @@ Result<ParsedDatetime> ParseAutoIsoDatetime(std::string_view input) {
     if (has_tz_marker) {
       auto tz_res = scalar_cast::ParseTimestampTzRaw(s, nullptr);
       if (tz_res.ok()) {
-        return ParsedDatetime{JsonPathDatetimeKind::TIMESTAMPTZ,
-                              tz_res.value(), 0};
+        return ParsedDatetime{JsonPathDatetimeKind::TIMESTAMPTZ, tz_res.value(),
+                              0};
       }
     } else {
       auto ts_res = scalar_cast::ParseTimestampRaw(s);
@@ -902,9 +903,10 @@ std::string FormatJsonPathDatetimeIso(const ParsedDatetime& dt, bool use_tz,
   return {};
 }
 
-Result<std::optional<int>> CompareJsonPathDatetimes(
-    const ParsedDatetime& lhs, const ParsedDatetime& rhs, bool use_tz,
-    const TimeZoneSpec* tz) {
+Result<std::optional<int>> CompareJsonPathDatetimes(const ParsedDatetime& lhs,
+                                                    const ParsedDatetime& rhs,
+                                                    bool use_tz,
+                                                    const TimeZoneSpec* tz) {
   auto cmp_i64 = [](int64_t a, int64_t b) -> int {
     return (a < b) ? -1 : ((a > b) ? 1 : 0);
   };
@@ -957,19 +959,17 @@ Result<std::optional<int>> CompareJsonPathDatetimes(
     const int64_t l_utc =
         (lhs.kind == JsonPathDatetimeKind::TIMESTAMPTZ)
             ? lhs.value
-            : NaiveTimestampToUtc(
-                  lhs.kind == JsonPathDatetimeKind::DATE
-                      ? (lhs.value * kUsecsPerDay)
-                      : lhs.value,
-                  tz);
+            : NaiveTimestampToUtc(lhs.kind == JsonPathDatetimeKind::DATE
+                                      ? (lhs.value * kUsecsPerDay)
+                                      : lhs.value,
+                                  tz);
     const int64_t r_utc =
         (rhs.kind == JsonPathDatetimeKind::TIMESTAMPTZ)
             ? rhs.value
-            : NaiveTimestampToUtc(
-                  rhs.kind == JsonPathDatetimeKind::DATE
-                      ? (rhs.value * kUsecsPerDay)
-                      : rhs.value,
-                  tz);
+            : NaiveTimestampToUtc(rhs.kind == JsonPathDatetimeKind::DATE
+                                      ? (rhs.value * kUsecsPerDay)
+                                      : rhs.value,
+                                  tz);
     return std::optional<int>(cmp_i64(l_utc, r_utc));
   }
 

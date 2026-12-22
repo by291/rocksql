@@ -32,20 +32,18 @@ constexpr char kNullAscMarker = '\x01';
 
 // Encodes a row's optional key slices into a contiguous stack/heap view for
 // `PartitionHashKey`, translating `std::nullopt` to the 1-byte NULL marker.
-uint64_t HashOptionalRowKeys(
-    std::span<const std::optional<std::string_view>> encoded_asc_keys)
-    noexcept {
+uint64_t HashOptionalRowKeys(std::span<const std::optional<std::string_view>>
+                                 encoded_asc_keys) noexcept {
   static constexpr std::string_view kNullKey(&kNullAscMarker, 1);
 
   if (encoded_asc_keys.size() <= 8) {
     std::array<std::string_view, 8> views;
     for (size_t i = 0; i < encoded_asc_keys.size(); ++i) {
-      views[i] = encoded_asc_keys[i].has_value() ? *encoded_asc_keys[i]
-                                                 : kNullKey;
+      views[i] =
+          encoded_asc_keys[i].has_value() ? *encoded_asc_keys[i] : kNullKey;
     }
-    return PartitionHashKey(
-        std::span<const std::string_view>(views.data(),
-                                          encoded_asc_keys.size()));
+    return PartitionHashKey(std::span<const std::string_view>(
+        views.data(), encoded_asc_keys.size()));
   }
 
   std::vector<std::string_view> views;
@@ -291,10 +289,10 @@ int CompareRowKeyToRangeBound(
   return 0;
 }
 
-bool RowMatchesPartitionBound(
-    PartitionStrategy strategy, const PartitionBoundSpec& bound,
-    std::span<const std::optional<std::string_view>> encoded_asc_keys)
-    noexcept {
+bool RowMatchesPartitionBound(PartitionStrategy strategy,
+                              const PartitionBoundSpec& bound,
+                              std::span<const std::optional<std::string_view>>
+                                  encoded_asc_keys) noexcept {
   if (bound.is_default) {
     return true;
   }
@@ -409,8 +407,8 @@ Result<PartitionDirectory> PartitionDirectory::Build(
     // adjacent overlap verification to a single O(P log P) pass after the loop
     // (avoiding O(P^2 log P) incremental re-sorts on large partition tables).
     if (!bound.is_default && dir.strategy_ == PartitionStrategy::RANGE) {
-      if (Status st = ValidateBoundStructure(dir.strategy_, dir.key_arity_,
-                                             bound);
+      if (Status st =
+              ValidateBoundStructure(dir.strategy_, dir.key_arity_, bound);
           !st.ok()) {
         return st;
       }
@@ -490,9 +488,8 @@ Status PartitionDirectory::ValidateNewBound(
 
   if (bound.is_default) {
     if (default_partition_id_ != 0) {
-      return Status::Error(
-          SqlState::INVALID_OBJECT_DEFINITION,
-          "partitioned table already has a default partition");
+      return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
+                           "partitioned table already has a default partition");
     }
     return Status::Ok();
   }

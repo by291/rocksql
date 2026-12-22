@@ -77,9 +77,8 @@ bool ForEachChildExprImpl(ExprRef& expr, Fn& fn) {
       std::conditional_t<kIsConst, const JsonScalarExpr, JsonScalarExpr>;
   using JsonSerializeT =
       std::conditional_t<kIsConst, const JsonSerializeExpr, JsonSerializeExpr>;
-  using JsonIsPredT =
-      std::conditional_t<kIsConst, const JsonIsPredicateExpr,
-                         JsonIsPredicateExpr>;
+  using JsonIsPredT = std::conditional_t<kIsConst, const JsonIsPredicateExpr,
+                                         JsonIsPredicateExpr>;
   using JsonObjectAggT =
       std::conditional_t<kIsConst, const JsonObjectAggExpr, JsonObjectAggExpr>;
   using JsonArrayAggT =

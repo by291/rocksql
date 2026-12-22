@@ -231,11 +231,11 @@ TEST(CommonUtilsTest, BinaryCodecVarintRoundTripAndErrors) {
   pos = 0;
   uint32_t u32_out = 0;
   uint64_t u64_out = 0;
-  EXPECT_FALSE(binary_codec::ReadVarintU32(trunc, sizeof(trunc), &pos,
-                                           &u32_out));
+  EXPECT_FALSE(
+      binary_codec::ReadVarintU32(trunc, sizeof(trunc), &pos, &u32_out));
   EXPECT_EQ(pos, 0u);
-  EXPECT_FALSE(binary_codec::ReadVarintU64(trunc, sizeof(trunc), &pos,
-                                           &u64_out));
+  EXPECT_FALSE(
+      binary_codec::ReadVarintU64(trunc, sizeof(trunc), &pos, &u64_out));
   EXPECT_EQ(pos, 0u);
 
   // Overflowing 5th byte (> 0x0F) for U32 fails without advancing `*pos`.
@@ -247,8 +247,7 @@ TEST(CommonUtilsTest, BinaryCodecVarintRoundTripAndErrors) {
 
   // Overflowing 10th byte (> 0x01) for U64 fails without advancing `*pos`.
   const uint8_t u64_overflow[] = {
-      0x80u, 0x80u, 0x80u, 0x80u, 0x80u,
-      0x80u, 0x80u, 0x80u, 0x80u, 0x02u,
+      0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x02u,
   };
   pos = 0;
   EXPECT_FALSE(binary_codec::ReadVarintU64(u64_overflow, sizeof(u64_overflow),
@@ -263,8 +262,8 @@ TEST(CommonUtilsTest, BinaryCodecVarintRoundTripAndErrors) {
   EXPECT_EQ(pos, 0u);
 
   const uint8_t u64_too_long[] = {
-      0x80u, 0x80u, 0x80u, 0x80u, 0x80u,
-      0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x01u,
+      0x80u, 0x80u, 0x80u, 0x80u, 0x80u, 0x80u,
+      0x80u, 0x80u, 0x80u, 0x80u, 0x01u,
   };
   pos = 0;
   EXPECT_FALSE(binary_codec::ReadVarintU64(u64_too_long, sizeof(u64_too_long),

@@ -94,8 +94,7 @@ class AppendOnlyWriteBuffer {
   };
 
   [[nodiscard]] Status PromoteToDirectPax();
-  [[nodiscard]] Status AppendRowToDirectStream(
-      std::span<const Value> user_row);
+  [[nodiscard]] Status AppendRowToDirectStream(std::span<const Value> user_row);
   [[nodiscard]] Result<int64_t> NextBatchedRowId();
   [[nodiscard]] uint32_t ResolveActiveStageStorageId() const noexcept;
   void ReleaseBufferedRows() noexcept;

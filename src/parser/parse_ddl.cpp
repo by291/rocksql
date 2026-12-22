@@ -594,9 +594,8 @@ Status ApplyColumnConstraint(const PgQuery__Constraint& constraint,
             "GENERATED ALWAYS AS (...) VIRTUAL columns (specify STORED)");
       }
       if (constraint.raw_expr == nullptr) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Parser: GENERATED constraint missing raw_expr");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Parser: GENERATED constraint missing raw_expr");
       }
 
       auto expr = ParseExpr(constraint.raw_expr);
@@ -1516,9 +1515,8 @@ Result<std::unique_ptr<ast::Statement>> ParseAlterTableStmt(
         action.col_name = std::string(PbStr(cmd.name));
         action.if_exists = (cmd.missing_ok != 0);
         if (action.col_name.empty()) {
-          return Status::Error(
-              SqlState::INTERNAL_ERROR,
-              "Parser: AT_DropExpression missing column name");
+          return Status::Error(SqlState::INTERNAL_ERROR,
+                               "Parser: AT_DropExpression missing column name");
         }
         break;
       }
@@ -2091,8 +2089,8 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   }
 
   const auto with_nodes = PbNodes(stmt.options, stmt.n_options);
-  if (!with_nodes.empty() && !is_hnsw && !is_bm25 && !is_trigram &&
-      !is_graph && !is_gist) {
+  if (!with_nodes.empty() && !is_hnsw && !is_bm25 && !is_trigram && !is_graph &&
+      !is_gist) {
     return Unsupported("WITH storage options in CREATE INDEX");
   }
 

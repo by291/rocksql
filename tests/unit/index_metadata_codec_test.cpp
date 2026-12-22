@@ -183,7 +183,8 @@ TEST(IndexMetadataCodecTest, TableStatsIndexStatsRoundTrip) {
   auto raw_res = catalog_detail::SerializeTableStatsProto(stats);
   ASSERT_TRUE(raw_res.ok()) << raw_res.status().message();
 
-  auto dec_res = catalog_detail::DeserializeTableStatsProto(raw_res.value(), tbl);
+  auto dec_res =
+      catalog_detail::DeserializeTableStatsProto(raw_res.value(), tbl);
   ASSERT_TRUE(dec_res.ok()) << dec_res.status().message();
   const TableStats& decoded = dec_res.value();
 

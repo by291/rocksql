@@ -382,12 +382,12 @@ std::string FormatPhysicalExpr(const PhysicalExpr* expr,
           (je.op == JsonQueryOp::EXISTS)
               ? "JSON_EXISTS"
               : ((je.op == JsonQueryOp::VALUE) ? "JSON_VALUE" : "JSON_QUERY");
-      std::string out = fmt::format(
-          "{}({}, {}", name,
-          FormatPhysicalExpr(je.context_expr.get(), input_schema, false,
-                             subplan_labels),
-          FormatPhysicalExpr(je.path_expr.get(), input_schema, false,
-                             subplan_labels));
+      std::string out =
+          fmt::format("{}({}, {}", name,
+                      FormatPhysicalExpr(je.context_expr.get(), input_schema,
+                                         false, subplan_labels),
+                      FormatPhysicalExpr(je.path_expr.get(), input_schema,
+                                         false, subplan_labels));
       if (!je.passing.empty()) {
         out += " PASSING ";
         for (size_t i = 0; i < je.passing.size(); ++i) {
@@ -433,8 +433,7 @@ std::string FormatPhysicalAggSpec(const PhysicalAggSpec& agg,
             "{} {} NULLS {}",
             FormatPhysicalExpr(ob.expr.get(), input_schema, false,
                                subplan_labels),
-            ob.is_desc ? "DESC" : "ASC",
-            ob.nulls_first ? "FIRST" : "LAST"));
+            ob.is_desc ? "DESC" : "ASC", ob.nulls_first ? "FIRST" : "LAST"));
       }
       order_suffix = fmt::format(" ORDER BY {}", fmt::join(obs, ", "));
     }
@@ -992,9 +991,8 @@ std::string FormatNodeLine(
               ? std::string_view("<unknown>")
               : std::string_view(scan.index.index_name);
       const GinIndexSpec* gin_spec = scan.index.SpecAs<GinIndexSpec>();
-      const GinOpClassKind opclass = (gin_spec != nullptr)
-                                         ? gin_spec->opclass
-                                         : GinOpClassKind::JSONB_OPS;
+      const GinOpClassKind opclass =
+          (gin_spec != nullptr) ? gin_spec->opclass : GinOpClassKind::JSONB_OPS;
 
       std::string out = fmt::format(
           "GinIndexScan on {} using {} (opclass={}, terms={}, cols={}", tbl,
@@ -1806,9 +1804,8 @@ std::string FormatNodeLine(
       std::vector<std::string> locf_names;
       std::vector<std::string> interp_names;
       for (const PhysicalGapfillFillSpec& fs : gf.fill_specs) {
-        const std::string expr_str =
-            FormatPhysicalExpr(fs.input_expr.get(), child_schema, false,
-                               subplan_labels);
+        const std::string expr_str = FormatPhysicalExpr(
+            fs.input_expr.get(), child_schema, false, subplan_labels);
         if (fs.func_kind == PhysicalGapfillFuncKind::LOCF) {
           locf_names.push_back(expr_str);
         } else {
@@ -2203,19 +2200,20 @@ void AppendPlanLines(
                StorageFormat::COLUMNAR_PAX);
       const bool has_columnar_stats =
           (tel->segments_pruned > 0 || tel->row_groups_total > 0 ||
-           tel->row_groups_pruned_zonemap > 0 || tel->row_groups_pruned_rf > 0 ||
+           tel->row_groups_pruned_zonemap > 0 ||
+           tel->row_groups_pruned_rf > 0 ||
            tel->mini_blocks_skipped_late_mat > 0 ||
            tel->delta_rows_merged > 0 || tel->patch_rows_merged > 0 ||
            tel->stage_rows_scanned > 0 || tel->cold_tombstones_applied > 0 ||
            tel->pax_bytes_read > 0 || tel->fell_back_to_row_store);
       if (is_columnar_scan || has_columnar_stats) {
-        fmt::format_to(
-            out,
-            " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
-            "pax_bytes={} delta_rows={} segments_pruned={}",
-            tel->row_groups_total, tel->row_groups_pruned_zonemap,
-            tel->row_groups_pruned_rf, tel->mini_blocks_skipped_late_mat,
-            tel->pax_bytes_read, tel->delta_rows_merged, tel->segments_pruned);
+        fmt::format_to(out,
+                       " (columnar: row_groups={}/{}/{} mini_blocks_skipped={} "
+                       "pax_bytes={} delta_rows={} segments_pruned={}",
+                       tel->row_groups_total, tel->row_groups_pruned_zonemap,
+                       tel->row_groups_pruned_rf,
+                       tel->mini_blocks_skipped_late_mat, tel->pax_bytes_read,
+                       tel->delta_rows_merged, tel->segments_pruned);
         if (tel->patch_rows_merged > 0 || tel->cold_tombstones_applied > 0) {
           fmt::format_to(out, " patch_rows={} cold_tombstones={}",
                          tel->patch_rows_merged, tel->cold_tombstones_applied);
@@ -2286,8 +2284,7 @@ void AppendPlanLines(
         }
       }
 
-      const bool is_gin_scan =
-          (node.kind == PhysicalPlanKind::GIN_INDEX_SCAN);
+      const bool is_gin_scan = (node.kind == PhysicalPlanKind::GIN_INDEX_SCAN);
       const bool has_gin_stats =
           (tel->gin_seeks > 0 || tel->gin_postings > 0 ||
            tel->gin_candidates > 0 || tel->gin_recheck_filtered > 0 ||
@@ -2315,12 +2312,9 @@ void AppendPlanLines(
           (node.kind == PhysicalPlanKind::SPATIAL_JOIN);
       const bool has_spatial_stats =
           (tel->spatial_rtree_nodes_visited > 0 ||
-           tel->spatial_bbox_candidates > 0 ||
-           tel->spatial_delta_scanned > 0 ||
-           tel->spatial_mvcc_filtered > 0 ||
-           tel->spatial_refine_rejected > 0 ||
-           tel->spatial_prepared_hits > 0 ||
-           tel->spatial_fallback_exact);
+           tel->spatial_bbox_candidates > 0 || tel->spatial_delta_scanned > 0 ||
+           tel->spatial_mvcc_filtered > 0 || tel->spatial_refine_rejected > 0 ||
+           tel->spatial_prepared_hits > 0 || tel->spatial_fallback_exact);
       if (is_spatial_join) {
         fmt::format_to(
             out,

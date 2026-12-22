@@ -171,10 +171,10 @@ bool ReadExactFdWithTimeout(int fd, void* data, size_t len, int timeout_ms) {
       return false;
     }
     const int rem = std::max(
-        1, static_cast<int>(
-               std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
-                                                                     now)
-                   .count()));
+        1,
+        static_cast<int>(std::chrono::duration_cast<std::chrono::milliseconds>(
+                             deadline - now)
+                             .count()));
     struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN;
@@ -336,20 +336,21 @@ TEST(ColumnarStage2ATest,
   auto sess = db->CreateSession();
 
   // 1. Standalone table with composite `columnar_order_by`.
-  MustExec(sess.get(),
-           "CREATE TABLE metrics ("
-           "  id INT PRIMARY KEY, "
-           "  dev TEXT, "
-           "  ts BIGINT, "
-           "  extra INT"
-           ") WITH (columnar_mode = 'replica', columnar_order_by = 'dev, ts DESC')");
+  MustExec(
+      sess.get(),
+      "CREATE TABLE metrics ("
+      "  id INT PRIMARY KEY, "
+      "  dev TEXT, "
+      "  ts BIGINT, "
+      "  extra INT"
+      ") WITH (columnar_mode = 'replica', columnar_order_by = 'dev, ts DESC')");
 
   // Check `pg_class.reloptions` and `pg_catalog.rocksql_columnar_replicas`.
   {
-    QueryResult rel_qr = MustExec(
-        sess.get(),
-        "SELECT reloptions::TEXT FROM pg_catalog.pg_class "
-        "WHERE relname = 'metrics'");
+    QueryResult rel_qr =
+        MustExec(sess.get(),
+                 "SELECT reloptions::TEXT FROM pg_catalog.pg_class "
+                 "WHERE relname = 'metrics'");
     ASSERT_EQ(rel_qr.rows.size(), 1u);
     const std::string relopts = rel_qr.rows[0][0].GetText();
     EXPECT_NE(relopts.find("columnar_order_by=dev, ts DESC"), std::string::npos)
@@ -358,7 +359,8 @@ TEST(ColumnarStage2ATest,
     QueryResult tel_qr = MustExec(
         sess.get(),
         "SELECT replica_id, order_by, sorted_segments, ledger_segments "
-        "FROM pg_catalog.rocksql_columnar_replicas WHERE table_name = 'metrics'");
+        "FROM pg_catalog.rocksql_columnar_replicas WHERE table_name = "
+        "'metrics'");
     ASSERT_EQ(tel_qr.rows.size(), 1u);
     EXPECT_EQ(tel_qr.rows[0][1].GetText(), "dev, ts DESC");
     EXPECT_EQ(tel_qr.rows[0][2].GetInt8(), 0);
@@ -374,9 +376,9 @@ TEST(ColumnarStage2ATest,
 
   // 2. `DROP COLUMN` on a sort-key column rejects with `2BP01`, while dropping
   //    an unrelated column succeeds.
-  EXPECT_EQ(ExecStatus(sess.get(), "ALTER TABLE metrics DROP COLUMN ts")
-                .sql_state(),
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  EXPECT_EQ(
+      ExecStatus(sess.get(), "ALTER TABLE metrics DROP COLUMN ts").sql_state(),
+      SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
   MustExec(sess.get(), "ALTER TABLE metrics DROP COLUMN extra");
 
   // 3. Pure `columnar_order_by` `ALTER TABLE SET` runs O(1) inside an explicit
@@ -387,10 +389,10 @@ TEST(ColumnarStage2ATest,
   MustExec(sess.get(), "COMMIT");
 
   {
-    QueryResult tel_qr = MustExec(
-        sess.get(),
-        "SELECT replica_id, order_by "
-        "FROM pg_catalog.rocksql_columnar_replicas WHERE table_name = 'metrics'");
+    QueryResult tel_qr = MustExec(sess.get(),
+                                  "SELECT replica_id, order_by "
+                                  "FROM pg_catalog.rocksql_columnar_replicas "
+                                  "WHERE table_name = 'metrics'");
     ASSERT_EQ(tel_qr.rows.size(), 1u);
     EXPECT_EQ(tel_qr.rows[0][0].GetInt8(), orig_replica_id);
     EXPECT_EQ(tel_qr.rows[0][1].GetText(), "ts DESC");
@@ -398,32 +400,34 @@ TEST(ColumnarStage2ATest,
 
   // Now `dev` can be dropped while `ts` is still protected.
   MustExec(sess.get(), "ALTER TABLE metrics DROP COLUMN dev");
-  EXPECT_EQ(ExecStatus(sess.get(), "ALTER TABLE metrics DROP COLUMN ts")
-                .sql_state(),
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  EXPECT_EQ(
+      ExecStatus(sess.get(), "ALTER TABLE metrics DROP COLUMN ts").sql_state(),
+      SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
   // `RESET (columnar_order_by)` inside explicit txn clears sort key and unlocks
   // `DROP COLUMN ts`.
   MustExec(sess.get(), "BEGIN");
   MustExec(sess.get(), "ALTER TABLE metrics RESET (columnar_order_by)");
   MustExec(sess.get(), "COMMIT");
-  EXPECT_EQ(MustExec(sess.get(),
-                     "SELECT order_by FROM pg_catalog.rocksql_columnar_replicas "
-                     "WHERE table_name = 'metrics'")
-                .rows[0][0]
-                .GetText(),
-            "");
+  EXPECT_EQ(
+      MustExec(sess.get(),
+               "SELECT order_by FROM pg_catalog.rocksql_columnar_replicas "
+               "WHERE table_name = 'metrics'")
+          .rows[0][0]
+          .GetText(),
+      "");
   MustExec(sess.get(), "ALTER TABLE metrics DROP COLUMN ts");
 
   // 4. Partitioned parent inheritance, mixed child propagation & DROP guard.
-  MustExec(sess.get(),
-           "CREATE TABLE p_ev ("
-           "  ts INT NOT NULL, "
-           "  id INT NOT NULL, "
-           "  grp TEXT, "
-           "  PRIMARY KEY (ts, id)"
-           ") PARTITION BY RANGE (ts) "
-           "WITH (columnar_mode = 'replica', columnar_order_by = 'grp, ts DESC')");
+  MustExec(
+      sess.get(),
+      "CREATE TABLE p_ev ("
+      "  ts INT NOT NULL, "
+      "  id INT NOT NULL, "
+      "  grp TEXT, "
+      "  PRIMARY KEY (ts, id)"
+      ") PARTITION BY RANGE (ts) "
+      "WITH (columnar_mode = 'replica', columnar_order_by = 'grp, ts DESC')");
   MustExec(sess.get(),
            "CREATE TABLE p_ev_1 PARTITION OF p_ev "
            "FOR VALUES FROM (0) TO (100)");
@@ -431,15 +435,16 @@ TEST(ColumnarStage2ATest,
            "CREATE TABLE p_ev_none PARTITION OF p_ev "
            "FOR VALUES FROM (100) TO (200) WITH (columnar_mode = 'none')");
 
-  EXPECT_EQ(MustExec(sess.get(),
-                     "SELECT order_by FROM pg_catalog.rocksql_columnar_replicas "
-                     "WHERE table_name = 'p_ev_1'")
-                .rows[0][0]
-                .GetText(),
-            "grp, ts DESC");
-  EXPECT_EQ(ExecStatus(sess.get(), "ALTER TABLE p_ev DROP COLUMN grp")
-                .sql_state(),
-            SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
+  EXPECT_EQ(
+      MustExec(sess.get(),
+               "SELECT order_by FROM pg_catalog.rocksql_columnar_replicas "
+               "WHERE table_name = 'p_ev_1'")
+          .rows[0][0]
+          .GetText(),
+      "grp, ts DESC");
+  EXPECT_EQ(
+      ExecStatus(sess.get(), "ALTER TABLE p_ev DROP COLUMN grp").sql_state(),
+      SqlState::DEPENDENT_OBJECTS_STILL_EXIST);
 
   // Pure `columnar_order_by` ALTER on parent succeeds in explicit txn, updates
   // `p_ev_1`, and skips `p_ev_none` cleanly!
@@ -447,12 +452,13 @@ TEST(ColumnarStage2ATest,
   MustExec(sess.get(), "ALTER TABLE p_ev SET (columnar_order_by = 'ts')");
   MustExec(sess.get(), "COMMIT");
 
-  EXPECT_EQ(MustExec(sess.get(),
-                     "SELECT order_by FROM pg_catalog.rocksql_columnar_replicas "
-                     "WHERE table_name = 'p_ev_1'")
-                .rows[0][0]
-                .GetText(),
-            "ts");
+  EXPECT_EQ(
+      MustExec(sess.get(),
+               "SELECT order_by FROM pg_catalog.rocksql_columnar_replicas "
+               "WHERE table_name = 'p_ev_1'")
+          .rows[0][0]
+          .GetText(),
+      "ts");
   MustExec(sess.get(), "ALTER TABLE p_ev DROP COLUMN grp");
 
   // Guard 1: `ALTER COLUMN ... TYPE` to an unsupported sort-key type (`JSONB`)
@@ -500,31 +506,33 @@ TEST(ColumnarStage2ATest,
 
   // Create replica initially unsorted so we verify online `ALTER SET` + bare
   // `VACUUM;` auto-reclustering.
-  MustExec(sess.get(),
-           "CREATE TABLE events ("
-           "  id INT PRIMARY KEY, "
-           "  device TEXT, "
-           "  ts INT, "
-           "  payload TEXT"
-           ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
+  MustExec(
+      sess.get(),
+      "CREATE TABLE events ("
+      "  id INT PRIMARY KEY, "
+      "  device TEXT, "
+      "  ts INT, "
+      "  payload TEXT"
+      ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
 
   // Insert 400 interleaved rows (`ts` in `[100, 499]`) and flush -> unsorted.
   MustExec(sess.get(), "BEGIN");
   for (int i = 0; i < 400; ++i) {
     const int ts = 100 + ((i * 37) % 400);
-    MustExec(sess.get(),
-             "INSERT INTO events VALUES (" + std::to_string(i) + ", 'dev_" +
-                 std::to_string(i % 5) + "', " + std::to_string(ts) + ", 'p_" +
-                 std::to_string(i) + "')");
+    MustExec(sess.get(), "INSERT INTO events VALUES (" + std::to_string(i) +
+                             ", 'dev_" + std::to_string(i % 5) + "', " +
+                             std::to_string(ts) + ", 'p_" + std::to_string(i) +
+                             "')");
   }
   MustExec(sess.get(), "COMMIT");
   ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   {
-    QueryResult tel = MustExec(
-        sess.get(),
-        "SELECT segment_count, sorted_segments, order_by "
-        "FROM pg_catalog.rocksql_columnar_replicas WHERE table_name = 'events'");
+    QueryResult tel =
+        MustExec(sess.get(),
+                 "SELECT segment_count, sorted_segments, order_by "
+                 "FROM pg_catalog.rocksql_columnar_replicas WHERE table_name = "
+                 "'events'");
     ASSERT_EQ(tel.rows.size(), 1u);
     EXPECT_EQ(tel.rows[0][0].GetInt8(), 1);
     EXPECT_EQ(tel.rows[0][1].GetInt8(), 0);
@@ -539,10 +547,11 @@ TEST(ColumnarStage2ATest,
   MustExec(sess.get(), "VACUUM");
 
   {
-    QueryResult tel = MustExec(
-        sess.get(),
-        "SELECT segment_count, sorted_segments, order_by "
-        "FROM pg_catalog.rocksql_columnar_replicas WHERE table_name = 'events'");
+    QueryResult tel =
+        MustExec(sess.get(),
+                 "SELECT segment_count, sorted_segments, order_by "
+                 "FROM pg_catalog.rocksql_columnar_replicas WHERE table_name = "
+                 "'events'");
     ASSERT_EQ(tel.rows.size(), 1u);
     EXPECT_EQ(tel.rows[0][0].GetInt8(), 1);
     EXPECT_EQ(tel.rows[0][1].GetInt8(), 1);
@@ -554,10 +563,10 @@ TEST(ColumnarStage2ATest,
   MustExec(sess.get(), "BEGIN");
   for (int i = 400; i < 800; ++i) {
     const int ts = 1000 + ((i * 29) % 400);
-    MustExec(sess.get(),
-             "INSERT INTO events VALUES (" + std::to_string(i) + ", 'dev_" +
-                 std::to_string(i % 5) + "', " + std::to_string(ts) + ", 'p_" +
-                 std::to_string(i) + "')");
+    MustExec(sess.get(), "INSERT INTO events VALUES (" + std::to_string(i) +
+                             ", 'dev_" + std::to_string(i % 5) + "', " +
+                             std::to_string(ts) + ", 'p_" + std::to_string(i) +
+                             "')");
   }
   MustExec(sess.get(), "COMMIT");
   ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
@@ -670,13 +679,13 @@ TEST(ColumnarStage2ATest,
       auto txn = db->txn_manager()->Begin();
       TableCatalogEntry updated = *tbl_res.value();
       updated.pax_ledger_artifact_id = artifact_id;
-      ASSERT_TRUE(db->catalog()
-                      ->StageTableMutationInTxn(
-                          txn.get(),
-                          std::make_shared<const TableCatalogEntry>(
-                              std::move(updated)),
-                          TableOverlayMutationFlags{.replica_only = true})
-                      .ok());
+      ASSERT_TRUE(
+          db->catalog()
+              ->StageTableMutationInTxn(
+                  txn.get(),
+                  std::make_shared<const TableCatalogEntry>(std::move(updated)),
+                  TableOverlayMutationFlags{.replica_only = true})
+              .ok());
       ASSERT_TRUE(txn->CommitStatement().ok());
       ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
     }
@@ -725,8 +734,8 @@ TEST(ColumnarStage2ATest,
     {
       auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                            AccessMode::READ_ONLY);
-      auto res = RunLedgerScanCollectIds(db->columnar_manager(), live_tbl,
-                                         rtxn.get());
+      auto res =
+          RunLedgerScanCollectIds(db->columnar_manager(), live_tbl, rtxn.get());
       ASSERT_TRUE(res.ok()) << res.status().message();
       EXPECT_EQ(res.value().first, (std::vector<int32_t>{1, 2, 3, 4, 5, 6}));
       EXPECT_EQ(res.value().second.segments_pruned, 0u);
@@ -829,8 +838,8 @@ TEST(ColumnarStage2ATest,
     {
       auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                            AccessMode::READ_ONLY);
-      auto res = RunLedgerScanCollectIds(db->columnar_manager(), live_tbl,
-                                         rtxn.get());
+      auto res =
+          RunLedgerScanCollectIds(db->columnar_manager(), live_tbl, rtxn.get());
       ASSERT_FALSE(res.ok());
       EXPECT_EQ(res.status().sql_state(), SqlState::DATA_CORRUPTED);
       db->txn_manager()->Abort(rtxn.get());
@@ -867,8 +876,9 @@ int RunStage2ASigkillChild(const std::string& data_dir, int pipe_fd,
   auto sess = db->CreateSession();
 
   if (stage == "pre_wal_orphan") {
-    auto r1 = sess->Execute("CREATE TABLE t_led (id INT PRIMARY KEY, grp INT, "
-                            "ts INT, note TEXT)");
+    auto r1 = sess->Execute(
+        "CREATE TABLE t_led (id INT PRIMARY KEY, grp INT, "
+        "ts INT, note TEXT)");
     if (!r1.ok()) {
       return 42;
     }
@@ -1042,7 +1052,8 @@ TEST(ColumnarStage2ATest,
     std::vector<std::string> argv_storage = {
         exe,
         "--gtest_filter=ColumnarStage2ATest."
-        "SigkillCrashRecoveryPreWalOrphanPostWalGroupCommitAndBarrierCompaction",
+        "SigkillCrashRecoveryPreWalOrphanPostWalGroupCommitAndBarrierCompactio"
+        "n",
         "--gtest_brief=1",
     };
     std::vector<char*> argv;
@@ -1096,8 +1107,7 @@ TEST(ColumnarStage2ATest,
 
     int wstatus = 0;
     while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
-    ASSERT_TRUE(got_signal)
-        << "stage=" << stage << " wstatus=" << wstatus;
+    ASSERT_TRUE(got_signal) << "stage=" << stage << " wstatus=" << wstatus;
     ASSERT_TRUE(WIFSIGNALED(wstatus)) << "stage=" << stage;
     EXPECT_EQ(WTERMSIG(wstatus), SIGKILL) << "stage=" << stage;
   };
@@ -1160,8 +1170,8 @@ TEST(ColumnarStage2ATest,
     auto led_tbl = db->catalog()->GetTable("public", "t_led").value();
     auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                          AccessMode::READ_ONLY);
-    auto scan_res = RunLedgerScanCollectIds(db->columnar_manager(), led_tbl,
-                                            rtxn.get());
+    auto scan_res =
+        RunLedgerScanCollectIds(db->columnar_manager(), led_tbl, rtxn.get());
     ASSERT_TRUE(scan_res.ok()) << scan_res.status().message();
     EXPECT_EQ(scan_res.value().first, (std::vector<int32_t>{10, 11}));
     db->txn_manager()->Abort(rtxn.get());
@@ -1205,8 +1215,8 @@ TEST(ColumnarStage2ATest,
 
     auto rtxn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
                                          AccessMode::READ_ONLY);
-    auto scan_res = RunLedgerScanCollectIds(db->columnar_manager(), led_tbl,
-                                            rtxn.get());
+    auto scan_res =
+        RunLedgerScanCollectIds(db->columnar_manager(), led_tbl, rtxn.get());
     ASSERT_TRUE(scan_res.ok()) << scan_res.status().message();
     EXPECT_EQ(scan_res.value().first, (std::vector<int32_t>{10, 11, 12}));
     db->txn_manager()->Abort(rtxn.get());

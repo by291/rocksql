@@ -75,8 +75,9 @@ Result<IndexCatalogEntry> BackfillInlineIndexInTxn(
   detail::BuildFullTableSchemaTypes(table, &full_schema, &all_col_indices);
 
   const size_t total_cols = table.columns.size();
-  const size_t user_cols =
-      (table.has_hidden_rowid && total_cols > 0) ? (total_cols - 1) : total_cols;
+  const size_t user_cols = (table.has_hidden_rowid && total_cols > 0)
+                               ? (total_cols - 1)
+                               : total_cols;
   std::vector<LogicalType> user_schema(
       full_schema.begin(),
       full_schema.begin() + static_cast<std::ptrdiff_t>(user_cols));
@@ -106,8 +107,8 @@ Result<IndexCatalogEntry> BackfillInlineIndexInTxn(
   const size_t dedup_budget_bytes =
       (cfg_spill_bytes == 0)
           ? kMaxUniqueDedupBufferBytes
-          : static_cast<size_t>(
-                std::min<uint64_t>(cfg_spill_bytes, kMaxUniqueDedupBufferBytes));
+          : static_cast<size_t>(std::min<uint64_t>(cfg_spill_bytes,
+                                                   kMaxUniqueDedupBufferBytes));
 
   std::string spill_dir = txn->spill_config().spill_dir;
   if (spill_dir.empty() && !ctx.spill_dir.empty()) {
@@ -205,10 +206,10 @@ Result<IndexCatalogEntry> BackfillInlineIndexInTxn(
         break;
       }
       for (const std::string& gk : keys_res.value()) {
-        if (Status st = txn->BufferPut(
-                KeyCodec::EncodeGinIndexKey(write_sid, compiled.index_id, gk,
-                                            pk_vals),
-                std::string{}, WriteIntent::INSERT);
+        if (Status st =
+                txn->BufferPut(KeyCodec::EncodeGinIndexKey(
+                                   write_sid, compiled.index_id, gk, pk_vals),
+                               std::string{}, WriteIntent::INSERT);
             !st.ok()) {
           backfill_st = std::move(st);
           break;
@@ -274,9 +275,9 @@ Result<IndexCatalogEntry> BackfillInlineIndexInTxn(
             break;
           }
         }
-        if (Status st = txn->BufferPut(std::move(entry.key),
-                                       std::move(entry.val),
-                                       WriteIntent::INSERT);
+        if (Status st =
+                txn->BufferPut(std::move(entry.key), std::move(entry.val),
+                               WriteIntent::INSERT);
             !st.ok()) {
           backfill_st = std::move(st);
           break;

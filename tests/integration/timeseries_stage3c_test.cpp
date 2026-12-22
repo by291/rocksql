@@ -168,16 +168,16 @@ TEST(TimeSeriesStage3CTest, LifecycleRealtimeToggleAndViewsOverMatview) {
   constexpr std::string_view kGroundTruth =
       "SELECT time_bucket('1 hour', ts) AS b, dev, COUNT(*) AS cnt, "
       "SUM(temp) AS total FROM metrics GROUP BY 1, 2 ORDER BY 1, 2";
-  ExpectExactParity(env.session.get(),
-                    "SELECT * FROM mv_hourly ORDER BY 1, 2", kGroundTruth);
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_hourly ORDER BY 1, 2",
+                    kGroundTruth);
 
   // 2. Insert live tail row at `02:20:00 >= W` -> `realtime = on` fuses
   //    immediately, while `realtime = off` serves only materialized history
   //    until REFRESH advances `W`!
   MustExec(env.session.get(),
            "INSERT INTO metrics VALUES ('2025-01-01 02:20:00', 3, 99.0)");
-  ExpectExactParity(env.session.get(),
-                    "SELECT * FROM mv_hourly ORDER BY 1, 2", kGroundTruth);
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_hourly ORDER BY 1, 2",
+                    kGroundTruth);
 
   MustExec(env.session.get(),
            "ALTER MATERIALIZED VIEW mv_hourly SET (realtime = off)");
@@ -188,8 +188,8 @@ TEST(TimeSeriesStage3CTest, LifecycleRealtimeToggleAndViewsOverMatview) {
                    std::memory_order_release);
   MustExec(env.session.get(),
            "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_hourly");
-  ExpectExactParity(env.session.get(),
-                    "SELECT * FROM mv_hourly ORDER BY 1, 2", kGroundTruth);
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_hourly ORDER BY 1, 2",
+                    kGroundTruth);
 
   // 3. `REFRESH ... WITH NO DATA`: `realtime = off` rejects with `55000`,
   //    while `realtime = on` still computes live from source!
@@ -202,8 +202,8 @@ TEST(TimeSeriesStage3CTest, LifecycleRealtimeToggleAndViewsOverMatview) {
 
   MustExec(env.session.get(),
            "ALTER MATERIALIZED VIEW mv_hourly RESET (realtime)");
-  ExpectExactParity(env.session.get(),
-                    "SELECT * FROM mv_hourly ORDER BY 1, 2", kGroundTruth);
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_hourly ORDER BY 1, 2",
+                    kGroundTruth);
   MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_hourly WITH DATA");
 
   // 4. Rename MV cleanly when no dependent view exists, then create a regular
@@ -216,10 +216,10 @@ TEST(TimeSeriesStage3CTest, LifecycleRealtimeToggleAndViewsOverMatview) {
   MustExec(env.session.get(),
            "CREATE VIEW v_over_mv AS SELECT dev, SUM(total) AS s "
            "FROM mv_hourly_v2 GROUP BY dev");
-  EXPECT_EQ(QueryToLines(env.session.get(),
-                         "SELECT * FROM v_over_mv ORDER BY dev")
-                .size(),
-            3u);
+  EXPECT_EQ(
+      QueryToLines(env.session.get(), "SELECT * FROM v_over_mv ORDER BY dev")
+          .size(),
+      3u);
 
   auto r_rename_dep = env.session->Execute(
       "ALTER MATERIALIZED VIEW mv_hourly_v2 RENAME TO mv_hourly_v3");
@@ -245,24 +245,26 @@ TEST(TimeSeriesStage3CTest, AllEightWritePathsAndCopyFromDirtyTracking) {
   // Parent & partitioned child table (covering INSERT, ON CONFLICT, UPDATE,
   // DELETE, cross-partition UPDATE, FK CASCADE, ATTACH PARTITION with column
   // order drift, DETACH PARTITION, child vs root TRUNCATE, and COPY FROM).
-  MustExec(env.session.get(),
-           "CREATE TABLE parents (pid INT PRIMARY KEY)");
+  MustExec(env.session.get(), "CREATE TABLE parents (pid INT PRIMARY KEY)");
   MustExec(env.session.get(), "INSERT INTO parents VALUES (1), (2)");
 
-  MustExec(env.session.get(),
-           "CREATE TABLE events ("
-           "  id INT NOT NULL,"
-           "  ts TIMESTAMP NOT NULL,"
-           "  pid INT REFERENCES parents(pid) ON DELETE CASCADE ON UPDATE CASCADE,"
-           "  val INT NOT NULL,"
-           "  PRIMARY KEY (ts, id)"
-           ") PARTITION BY RANGE (ts)");
-  MustExec(env.session.get(),
-           "CREATE TABLE events_d1 PARTITION OF events "
-           "FOR VALUES FROM ('2025-01-01 00:00:00') TO ('2025-01-02 00:00:00')");
-  MustExec(env.session.get(),
-           "CREATE TABLE events_d2 PARTITION OF events "
-           "FOR VALUES FROM ('2025-01-02 00:00:00') TO ('2025-01-03 00:00:00')");
+  MustExec(
+      env.session.get(),
+      "CREATE TABLE events ("
+      "  id INT NOT NULL,"
+      "  ts TIMESTAMP NOT NULL,"
+      "  pid INT REFERENCES parents(pid) ON DELETE CASCADE ON UPDATE CASCADE,"
+      "  val INT NOT NULL,"
+      "  PRIMARY KEY (ts, id)"
+      ") PARTITION BY RANGE (ts)");
+  MustExec(
+      env.session.get(),
+      "CREATE TABLE events_d1 PARTITION OF events "
+      "FOR VALUES FROM ('2025-01-01 00:00:00') TO ('2025-01-02 00:00:00')");
+  MustExec(
+      env.session.get(),
+      "CREATE TABLE events_d2 PARTITION OF events "
+      "FOR VALUES FROM ('2025-01-02 00:00:00') TO ('2025-01-03 00:00:00')");
 
   MustExec(env.session.get(),
            "CREATE MATERIALIZED VIEW mv_events WITH ("
@@ -275,8 +277,8 @@ TEST(TimeSeriesStage3CTest, AllEightWritePathsAndCopyFromDirtyTracking) {
       "FROM events GROUP BY 1 ORDER BY 1";
   auto verify_after_refresh = [&]() {
     MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_events");
-    ExpectExactParity(env.session.get(),
-                      "SELECT * FROM mv_events ORDER BY 1", kTruth);
+    ExpectExactParity(env.session.get(), "SELECT * FROM mv_events ORDER BY 1",
+                      kTruth);
   };
 
   // Path 1: INSERT + ON CONFLICT DO UPDATE (both same-bucket & cross-bucket).
@@ -293,12 +295,14 @@ TEST(TimeSeriesStage3CTest, AllEightWritePathsAndCopyFromDirtyTracking) {
   verify_after_refresh();
 
   // Path 3 & 5: UPDATE same-partition + cross-partition migration.
-  MustExec(env.session.get(),
-           "UPDATE events SET ts = '2025-01-01 03:10:00', val = 25 WHERE id = 2");
+  MustExec(
+      env.session.get(),
+      "UPDATE events SET ts = '2025-01-01 03:10:00', val = 25 WHERE id = 2");
   verify_after_refresh();
 
-  MustExec(env.session.get(),
-           "UPDATE events SET ts = '2025-01-02 04:10:00', val = 60 WHERE id = 1");
+  MustExec(
+      env.session.get(),
+      "UPDATE events SET ts = '2025-01-02 04:10:00', val = 60 WHERE id = 1");
   verify_after_refresh();
 
   // Path 4: DELETE by PK (must preserve `ts` against column pruning & disable
@@ -326,9 +330,10 @@ TEST(TimeSeriesStage3CTest, AllEightWritePathsAndCopyFromDirtyTracking) {
   MustExec(env.session.get(),
            "INSERT INTO events_d3 (id, ts, pid, val) VALUES "
            "(10, '2025-01-03 05:15:00', 1, 77)");
-  MustExec(env.session.get(),
-           "ALTER TABLE events ATTACH PARTITION events_d3 "
-           "FOR VALUES FROM ('2025-01-03 00:00:00') TO ('2025-01-04 00:00:00')");
+  MustExec(
+      env.session.get(),
+      "ALTER TABLE events ATTACH PARTITION events_d3 "
+      "FOR VALUES FROM ('2025-01-03 00:00:00') TO ('2025-01-04 00:00:00')");
   verify_after_refresh();
 
   // DETACH PARTITION intentionally preserves already-materialized rollups!
@@ -351,11 +356,10 @@ TEST(TimeSeriesStage3CTest, AllEightWritePathsAndCopyFromDirtyTracking) {
            "COPY events FROM '" + csv_path.string() + "' (FORMAT csv)");
   MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_events");
   // Verify the newly copied bucket `2025-01-01 06:00:00` equals 300.
-  EXPECT_EQ(
-      QueryToLines(env.session.get(),
-                   "SELECT cnt, s FROM mv_events "
-                   "WHERE b = '2025-01-01 06:00:00'"),
-      std::vector<std::string>{"2|300"});
+  EXPECT_EQ(QueryToLines(env.session.get(),
+                         "SELECT cnt, s FROM mv_events "
+                         "WHERE b = '2025-01-01 06:00:00'"),
+            std::vector<std::string>{"2|300"});
 
   // Path 8: Child TRUNCATE emits bounded dirty range (preserves other days),
   // whereas root TRUNCATE emits `full_resync`!
@@ -458,11 +462,11 @@ TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
 
   // Refresh strictly up to `2025-03-10 00:00:00-04` so 2025-03-08 & 2025-03-09
   // are materialized while 2025-03-10 stays in the live DST-padded tail!
-  QueryResult r_cnt = MustExec(
-      env.session.get(),
-      "SELECT rocksql_refresh_continuous_aggregate("
-      "  'mv_ny_daily', '2025-03-08 00:00:00-05'::timestamptz, "
-      "  '2025-03-10 00:00:00-04'::timestamptz)");
+  QueryResult r_cnt =
+      MustExec(env.session.get(),
+               "SELECT rocksql_refresh_continuous_aggregate("
+               "  'mv_ny_daily', '2025-03-08 00:00:00-05'::timestamptz, "
+               "  '2025-03-10 00:00:00-04'::timestamptz)");
   ASSERT_EQ(r_cnt.rows.size(), 1u);
   EXPECT_EQ(r_cnt.rows[0][0].GetInt8(), 2);
 
@@ -474,8 +478,9 @@ TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
   // 2. `INT8` bucket domain (and verify `HAVING` is rejected with `0A000`).
   MustExec(env.session.get(),
            "CREATE TABLE seq_events (tick BIGINT NOT NULL, v INT NOT NULL)");
-  MustExec(env.session.get(),
-           "INSERT INTO seq_events VALUES (5, 10), (15, 20), (105, 1), (205, 50)");
+  MustExec(
+      env.session.get(),
+      "INSERT INTO seq_events VALUES (5, 10), (15, 20), (105, 1), (205, 50)");
   auto r_having = env.session->Execute(
       "CREATE MATERIALIZED VIEW mv_having WITH (continuous = on) AS "
       "SELECT time_bucket(100::bigint, tick) AS b, SUM(v) AS s "
@@ -488,10 +493,9 @@ TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
            "  continuous = on, realtime = on, refresh_lag = '0'"
            ") AS SELECT time_bucket(100::bigint, tick) AS b, SUM(v) AS s "
            "FROM seq_events GROUP BY 1");
-  ExpectExactParity(
-      env.session.get(), "SELECT * FROM mv_int8 ORDER BY 1",
-      "SELECT time_bucket(100::bigint, tick) AS b, SUM(v) AS s "
-      "FROM seq_events GROUP BY 1 ORDER BY 1");
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_int8 ORDER BY 1",
+                    "SELECT time_bucket(100::bigint, tick) AS b, SUM(v) AS s "
+                    "FROM seq_events GROUP BY 1 ORDER BY 1");
 
   // 3. Transaction / read-only / partial-unpopulated guards on
   //    `rocksql_refresh_continuous_aggregate` and `REFRESH` / `CREATE WITH DATA`.
@@ -503,8 +507,7 @@ TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
   MustExec(env.session.get(), "ROLLBACK");
 
   MustExec(env.session.get(), "BEGIN");
-  auto r_ref_in_txn =
-      env.session->Execute("REFRESH MATERIALIZED VIEW mv_int8");
+  auto r_ref_in_txn = env.session->Execute("REFRESH MATERIALIZED VIEW mv_int8");
   ASSERT_FALSE(r_ref_in_txn.ok());
   EXPECT_EQ(r_ref_in_txn.status().sql_state(),
             SqlState::ACTIVE_SQL_TRANSACTION);
@@ -513,7 +516,8 @@ TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
   MustExec(env.session.get(), "BEGIN");
   auto r_create_data_txn = env.session->Execute(
       "CREATE MATERIALIZED VIEW mv_tx_bad WITH (continuous = on) AS "
-      "SELECT time_bucket(100::bigint, tick) AS b, COUNT(*) FROM seq_events GROUP BY 1");
+      "SELECT time_bucket(100::bigint, tick) AS b, COUNT(*) FROM seq_events "
+      "GROUP BY 1");
   ASSERT_FALSE(r_create_data_txn.ok());
   EXPECT_EQ(r_create_data_txn.status().sql_state(),
             SqlState::ACTIVE_SQL_TRANSACTION);
@@ -529,7 +533,8 @@ TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
 
   // Partial start window on unpopulated MV rejects with `55000`.
   auto r_partial = env.session->Execute(
-      "SELECT rocksql_refresh_continuous_aggregate('mv_tx_ok', 100::bigint, 300::bigint)");
+      "SELECT rocksql_refresh_continuous_aggregate('mv_tx_ok', 100::bigint, "
+      "300::bigint)");
   ASSERT_FALSE(r_partial.ok());
   EXPECT_EQ(r_partial.status().sql_state(),
             SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
@@ -577,9 +582,10 @@ TEST(TimeSeriesStage3CTest, RawTtlClampingTieredRollupSealingAndCatalogViews) {
            ") AS SELECT time_bucket('1 hour', ts) AS b, dev, SUM(val) AS s "
            "FROM raw_ts GROUP BY 1, 2");
 
-  EXPECT_EQ(QueryToLines(env.session.get(), "SELECT * FROM mv_rollup ORDER BY 1")
-                .size(),
-            3u);
+  EXPECT_EQ(
+      QueryToLines(env.session.get(), "SELECT * FROM mv_rollup ORDER BY 1")
+          .size(),
+      3u);
 
   // Advance clock to `2025-01-05 12:00:00` and run partition maintenance:
   //   - Raw partition for `2025-01-01` & `2025-01-02` are TTL-dropped (recording
@@ -599,25 +605,23 @@ TEST(TimeSeriesStage3CTest, RawTtlClampingTieredRollupSealingAndCatalogViews) {
            "SELECT rocksql_refresh_continuous_aggregate("
            "  'mv_rollup', '2025-01-01 00:00:00'::timestamp, "
            "  '2025-01-04 00:00:00'::timestamp)");
-  const auto kept = QueryToLines(
-      env.session.get(),
-      "SELECT s FROM mv_rollup WHERE b = '2025-01-01 01:00:00'");
+  const auto kept =
+      QueryToLines(env.session.get(),
+                   "SELECT s FROM mv_rollup WHERE b = '2025-01-01 01:00:00'");
   ASSERT_EQ(kept.size(), 1u);
   EXPECT_EQ(kept[0], "100");
 
   // Verify `pg_class.relkind = 'm'`, `pg_catalog.rocksql_continuous_aggregates`,
   // and `rocksql_pax_encoding_stats` remapped to `public.mv_rollup` (never
   // leaking `pg_rocksql_internal.__cagg_*`).
-  EXPECT_EQ(
-      QueryToLines(env.session.get(),
-                   "SELECT relkind FROM pg_catalog.pg_class "
-                   "WHERE relname = 'mv_rollup'"),
-      std::vector<std::string>{"m"});
-  EXPECT_TRUE(
-      QueryToLines(env.session.get(),
-                   "SELECT relname FROM pg_catalog.pg_class "
-                   "WHERE relname LIKE '__cagg_%'")
-          .empty());
+  EXPECT_EQ(QueryToLines(env.session.get(),
+                         "SELECT relkind FROM pg_catalog.pg_class "
+                         "WHERE relname = 'mv_rollup'"),
+            std::vector<std::string>{"m"});
+  EXPECT_TRUE(QueryToLines(env.session.get(),
+                           "SELECT relname FROM pg_catalog.pg_class "
+                           "WHERE relname LIKE '__cagg_%'")
+                  .empty());
 
   const auto cagg_stats = QueryToLines(
       env.session.get(),
@@ -627,17 +631,18 @@ TEST(TimeSeriesStage3CTest, RawTtlClampingTieredRollupSealingAndCatalogViews) {
   ASSERT_EQ(cagg_stats.size(), 1u);
   EXPECT_EQ(cagg_stats[0], "mv_rollup|t|t|t");
 
-  const auto enc_stats = QueryToLines(
-      env.session.get(),
-      "SELECT DISTINCT schema_name, table_name "
-      "FROM pg_catalog.rocksql_pax_encoding_stats "
-      "WHERE table_name = 'mv_rollup'");
+  const auto enc_stats =
+      QueryToLines(env.session.get(),
+                   "SELECT DISTINCT schema_name, table_name "
+                   "FROM pg_catalog.rocksql_pax_encoding_stats "
+                   "WHERE table_name = 'mv_rollup'");
   ASSERT_EQ(enc_stats.size(), 1u);
   EXPECT_EQ(enc_stats[0], "public|mv_rollup");
   EXPECT_TRUE(
-      QueryToLines(env.session.get(),
-                   "SELECT table_name FROM pg_catalog.rocksql_pax_encoding_stats "
-                   "WHERE schema_name = 'pg_rocksql_internal'")
+      QueryToLines(
+          env.session.get(),
+          "SELECT table_name FROM pg_catalog.rocksql_pax_encoding_stats "
+          "WHERE schema_name = 'pg_rocksql_internal'")
           .empty());
 
   env.db->SetPartitionClockForTest(nullptr);
@@ -682,8 +687,9 @@ TEST(TimeSeriesStage3CTest, SourceTableDdlGuardsAndCascadeTeardown) {
            "CREATE VIEW s_ts.v_dep AS SELECT * FROM s_ts.mv_src");
   MustExec(env.session.get(), "DROP TABLE s_ts.src CASCADE");
   EXPECT_TRUE(
-      QueryToLines(env.session.get(),
-                   "SELECT view_name FROM pg_catalog.rocksql_continuous_aggregates")
+      QueryToLines(
+          env.session.get(),
+          "SELECT view_name FROM pg_catalog.rocksql_continuous_aggregates")
           .empty());
   EXPECT_FALSE(env.session->Execute("SELECT * FROM s_ts.v_dep").ok());
 
@@ -696,8 +702,9 @@ TEST(TimeSeriesStage3CTest, SourceTableDdlGuardsAndCascadeTeardown) {
            "FROM s_ts.src2 GROUP BY 1");
   MustExec(env.session.get(), "DROP SCHEMA s_ts CASCADE");
   EXPECT_TRUE(
-      QueryToLines(env.session.get(),
-                   "SELECT view_name FROM pg_catalog.rocksql_continuous_aggregates")
+      QueryToLines(
+          env.session.get(),
+          "SELECT view_name FROM pg_catalog.rocksql_continuous_aggregates")
           .empty());
 }
 
@@ -713,8 +720,8 @@ TEST(TimeSeriesStage3CTest, GucBackgroundWorkerAndConcurrentOltpStress) {
       QueryToLines(env.session.get(), "SHOW rocksql.cagg_refresh_interval_ms"),
       std::vector<std::string>{"50"});
   MustExec(env.session.get(), "BEGIN");
-  auto r_local = env.session->Execute(
-      "SET LOCAL rocksql.cagg_refresh_interval_ms = 100");
+  auto r_local =
+      env.session->Execute("SET LOCAL rocksql.cagg_refresh_interval_ms = 100");
   ASSERT_FALSE(r_local.ok());
   EXPECT_EQ(r_local.status().sql_state(), SqlState::CANT_CHANGE_RUNTIME_PARAM);
   MustExec(env.session.get(), "ROLLBACK");
@@ -751,10 +758,10 @@ TEST(TimeSeriesStage3CTest, GucBackgroundWorkerAndConcurrentOltpStress) {
         const std::string ts = std::string("2025-01-01 ") +
                                (hour < 10 ? "0" : "") + std::to_string(hour) +
                                ":15:00";
-        auto r = s->Execute("INSERT INTO stream_m VALUES (" +
-                            std::to_string(id) + ", '" + ts + "', " +
-                            std::to_string((i % 3) + 1) + ", " +
-                            std::to_string(i + 1) + ")");
+        auto r =
+            s->Execute("INSERT INTO stream_m VALUES (" + std::to_string(id) +
+                       ", '" + ts + "', " + std::to_string((i % 3) + 1) + ", " +
+                       std::to_string(i + 1) + ")");
         if (!r.ok()) {
           ++writer_errors;
         }
@@ -811,13 +818,13 @@ TEST(TimeSeriesStage3CTest, GucBackgroundWorkerAndConcurrentOltpStress) {
   constexpr std::string_view kTruth =
       "SELECT time_bucket('1 hour', ts) AS b, dev, COUNT(*) AS cnt, "
       "SUM(val) AS s FROM stream_m GROUP BY 1, 2 ORDER BY 1, 2";
-  ExpectExactParity(env.session.get(),
-                    "SELECT * FROM mv_stream ORDER BY 1, 2", kTruth);
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_stream ORDER BY 1, 2",
+                    kTruth);
 
   MustExec(env.session.get(),
            "ALTER MATERIALIZED VIEW mv_stream SET (realtime = off)");
-  ExpectExactParity(env.session.get(),
-                    "SELECT * FROM mv_stream ORDER BY 1, 2", kTruth);
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_stream ORDER BY 1, 2",
+                    kTruth);
 }
 
 // -----------------------------------------------------------------------------
@@ -847,36 +854,36 @@ TEST(TimeSeriesStage3CTest, ReviewFixRegressions) {
   MustExec(env.session.get(),
            "INSERT INTO r_trunc VALUES (2, '2025-03-15 04:15:00', 77)");
   MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_trunc");
-  ExpectExactParity(
-      env.session.get(), "SELECT * FROM mv_trunc ORDER BY 1",
-      "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
-      "FROM r_trunc GROUP BY 1 ORDER BY 1");
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_trunc ORDER BY 1",
+                    "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+                    "FROM r_trunc GROUP BY 1 ORDER BY 1");
 
   // 8b. Direct child-partition prepared DELETE cached BEFORE CAGG creation
   //     must invalidate on `CREATE MATERIALIZED VIEW` so `ts_col` is preserved.
   MustExec(env.session.get(),
            "CREATE TABLE r_part (id INT, ts TIMESTAMP NOT NULL, val INT, "
            "PRIMARY KEY (id, ts)) PARTITION BY RANGE (ts)");
-  MustExec(env.session.get(),
-           "CREATE TABLE r_part_p1 PARTITION OF r_part "
-           "FOR VALUES FROM ('2025-01-01 00:00:00') TO ('2025-01-02 00:00:00')");
+  MustExec(
+      env.session.get(),
+      "CREATE TABLE r_part_p1 PARTITION OF r_part "
+      "FOR VALUES FROM ('2025-01-01 00:00:00') TO ('2025-01-02 00:00:00')");
   MustExec(env.session.get(),
            "INSERT INTO r_part VALUES "
            "(1, '2025-01-01 01:00:00', 10), "
            "(2, '2025-01-01 01:10:00', 20), "
            "(3, '2025-01-01 01:20:00', 30)");
-  ASSERT_TRUE(env.session
-                  ->Parse("del_child", "DELETE FROM r_part_p1 WHERE id = $1",
-                          {23u})
-                  .ok());
+  ASSERT_TRUE(
+      env.session
+          ->Parse("del_child", "DELETE FROM r_part_p1 WHERE id = $1", {23u})
+          .ok());
   // Warm PlanCache past generic-plan threshold while no CAGG exists (`ts_col`
   // pruned, pk-only fast path).
   for (int i = 0; i < 6; ++i) {
     const int target_id = (i == 0) ? 1 : 999;
-    ASSERT_TRUE(env.session
-                    ->BindValues("p_del", "del_child",
-                                 {Value::MakeInt4(target_id)})
-                    .ok());
+    ASSERT_TRUE(
+        env.session
+            ->BindValues("p_del", "del_child", {Value::MakeInt4(target_id)})
+            .ok());
     auto ex = env.session->ExecutePortal("p_del", /*max_rows=*/0);
     ASSERT_TRUE(ex.ok()) << ex.status().message();
     ASSERT_TRUE(env.session->ClosePortal("p_del").ok());
@@ -897,10 +904,9 @@ TEST(TimeSeriesStage3CTest, ReviewFixRegressions) {
     ASSERT_TRUE(env.session->ClosePortal("p_del2").ok());
   }
   MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_part");
-  ExpectExactParity(
-      env.session.get(), "SELECT * FROM mv_part ORDER BY 1",
-      "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
-      "FROM r_part GROUP BY 1 ORDER BY 1");
+  ExpectExactParity(env.session.get(), "SELECT * FROM mv_part ORDER BY 1",
+                    "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+                    "FROM r_part GROUP BY 1 ORDER BY 1");
 
   // 8c. Non-orderable GROUP BY key (`JSONB`) must be excluded from backing
   //     `columnar_order_by` so `COLD` PAX sealing succeeds cleanly.
@@ -923,10 +929,9 @@ TEST(TimeSeriesStage3CTest, ReviewFixRegressions) {
   ASSERT_TRUE(pm_stats.ok()) << pm_stats.status().message();
   EXPECT_EQ(pm_stats.value().errors, 0u);
   EXPECT_GE(pm_stats.value().partitions_sealed, 1u);
-  ExpectExactParity(
-      env.session.get(), "SELECT b, s FROM mv_json ORDER BY 1, 2",
-      "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
-      "FROM r_json GROUP BY 1, meta ORDER BY 1, 2");
+  ExpectExactParity(env.session.get(), "SELECT b, s FROM mv_json ORDER BY 1, 2",
+                    "SELECT time_bucket('1 hour', ts) AS b, SUM(val) AS s "
+                    "FROM r_json GROUP BY 1, meta ORDER BY 1, 2");
   env.db->SetPartitionClockForTest(nullptr);
 
   // 8d. `REPEATABLE READ` concurrent `DROP TABLE RESTRICT` after another

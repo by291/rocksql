@@ -418,21 +418,20 @@ Status DrainOrderedTrackers(HashAggState* state) {
     }
 
     const AggregateExecSpec& spec = state->agg_specs[j];
-    if (Status st = ot->DrainInto(
-            [&](int64_t gid_i64, const std::vector<const Vector*>& arg_ptrs,
-                size_t batch_row_idx) -> Status {
-              if (gid_i64 < 0 ||
-                  static_cast<size_t>(gid_i64) >= state->groups.size()) {
-                return Status::Error(
-                    SqlState::INTERNAL_ERROR,
-                    "HashAgg: ordered aggregate tuple references invalid group");
-              }
-              HashAggGroupState& grp =
-                  state->groups[static_cast<size_t>(gid_i64)];
-              return UpdateAggSlotWithTracking(
-                  state, spec, arg_ptrs, batch_row_idx,
-                  grp.state_buf + spec.state_offset);
-            });
+    if (Status st = ot->DrainInto([&](int64_t gid_i64,
+                                      const std::vector<const Vector*>
+                                          & arg_ptrs,
+                                      size_t batch_row_idx) -> Status {
+          if (gid_i64 < 0 ||
+              static_cast<size_t>(gid_i64) >= state->groups.size()) {
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "HashAgg: ordered aggregate tuple references invalid group");
+          }
+          HashAggGroupState& grp = state->groups[static_cast<size_t>(gid_i64)];
+          return UpdateAggSlotWithTracking(state, spec, arg_ptrs, batch_row_idx,
+                                           grp.state_buf + spec.state_offset);
+        });
         !st.ok()) {
       return st;
     }

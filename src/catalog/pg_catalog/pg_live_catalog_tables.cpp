@@ -354,9 +354,9 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
     }
     elems.push_back(
         Value::MakeText(std::string("columnar_compression=") + comp_name));
-    elems.push_back(Value::MakeText(
-        "columnar_row_group_rows=" +
-        std::to_string(opts.row_group_target_rows)));
+    elems.push_back(
+        Value::MakeText("columnar_row_group_rows=" +
+                        std::to_string(opts.row_group_target_rows)));
     if (!opts.order_by_col_ids.empty() &&
         opts.order_by_col_ids.size() == opts.order_by_desc.size()) {
       std::string ob = "columnar_order_by=";
@@ -404,13 +404,14 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
 
   if (tbl.toast_options.toast_threshold !=
       ToastStorageOptions::kDefaultToastThreshold) {
-    elems.push_back(Value::MakeText(
-        "toast_threshold=" + std::to_string(tbl.toast_options.toast_threshold)));
+    elems.push_back(
+        Value::MakeText("toast_threshold=" +
+                        std::to_string(tbl.toast_options.toast_threshold)));
   }
   if (tbl.toast_options.compression != ToastCompression::LZ4) {
-    elems.push_back(Value::MakeText(
-        std::string("toast_compression=") +
-        std::string(ToastCodec::CompressionName(tbl.toast_options.compression))));
+    elems.push_back(Value::MakeText(std::string("toast_compression=") +
+                                    std::string(ToastCodec::CompressionName(
+                                        tbl.toast_options.compression))));
   }
 
   if (tbl.partition_policy.has_value()) {
@@ -425,9 +426,9 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
           "retention=" + FormatPartitionIntervalValue(pol.retention)));
     }
     if (pol.tier_after.is_set) {
-      elems.push_back(Value::MakeText(
-          "columnar_tier_after=" +
-          FormatPartitionIntervalValue(pol.tier_after)));
+      elems.push_back(
+          Value::MakeText("columnar_tier_after=" +
+                          FormatPartitionIntervalValue(pol.tier_after)));
     }
     if ((pol.partition_interval.is_set &&
          pol.partition_interval.is_time_interval) ||
@@ -536,8 +537,8 @@ std::vector<Value> MakePgClassRow(
     int64_t oid, const std::string& relname, int64_t relnamespace,
     int64_t relam, bool relhasindex, std::string relkind, int32_t relnatts,
     int32_t relchecks, double reltuples, std::string relreplident,
-    std::optional<Value> reloptions = std::nullopt,
-    bool relispartition = false, bool relhassubclass = false,
+    std::optional<Value> reloptions = std::nullopt, bool relispartition = false,
+    bool relhassubclass = false,
     std::optional<std::string> relpartbound = std::nullopt,
     bool relispopulated = true) {
   const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
@@ -611,11 +612,10 @@ std::vector<std::vector<Value>> MaterializePgClass(
     const bool is_part_parent = tbl->IsPartitionedParent();
     const bool is_part_child = tbl->IsPartitionChild();
     const int64_t tbl_relam =
-        is_part_parent
-            ? 0
-            : (tbl->columnar_mode == ColumnarStorageMode::APPEND_ONLY
-                   ? kPgPaxTableAmOid
-                   : kPgHeapTableAmOid);
+        is_part_parent ? 0
+                       : (tbl->columnar_mode == ColumnarStorageMode::APPEND_ONLY
+                              ? kPgPaxTableAmOid
+                              : kPgHeapTableAmOid);
     const bool has_subclass =
         is_part_parent && !catalog.GetChildPartitionIds(tbl->table_id).empty();
     std::optional<std::string> part_bound_str;
@@ -624,22 +624,22 @@ std::vector<std::vector<Value>> MaterializePgClass(
                                                 *tbl->partition_bound);
     }
 
-    const std::vector<Value> tbl_row = MakePgClassRow(
-        PgTableOid(tbl->table_id), tbl->table_name, ns_oid, tbl_relam,
-        has_index, is_part_parent ? "p" : "r", natts, nchecks, reltuples, "d",
-        MakeTableRelOptionsArray(*tbl), is_part_child, has_subclass,
-        std::move(part_bound_str));
+    const std::vector<Value> tbl_row =
+        MakePgClassRow(PgTableOid(tbl->table_id), tbl->table_name, ns_oid,
+                       tbl_relam, has_index, is_part_parent ? "p" : "r", natts,
+                       nchecks, reltuples, "d", MakeTableRelOptionsArray(*tbl),
+                       is_part_child, has_subclass, std::move(part_bound_str));
     rows.push_back(ProjectVirtualRow(tbl_row, projected_col_indices));
 
     // Emit the explicit primary-key index (`relkind = 'I'` on partitioned
     // parents, `'i'` on concrete tables) when present, using `EffectivePkName()`
     // so custom and rename-frozen PK names match PostgreSQL.
     if (has_pk) {
-      const std::vector<Value> pk_row = MakePgClassRow(
-          PgPkIndexOid(tbl->table_id), tbl->EffectivePkName(), ns_oid,
-          kBtreeAmOid, false, is_part_parent ? "I" : "i",
-          static_cast<int32_t>(tbl->pk_col_indices.size()), 0, reltuples, "n",
-          std::nullopt, is_part_child);
+      const std::vector<Value> pk_row =
+          MakePgClassRow(PgPkIndexOid(tbl->table_id), tbl->EffectivePkName(),
+                         ns_oid, kBtreeAmOid, false, is_part_parent ? "I" : "i",
+                         static_cast<int32_t>(tbl->pk_col_indices.size()), 0,
+                         reltuples, "n", std::nullopt, is_part_child);
       rows.push_back(ProjectVirtualRow(pk_row, projected_col_indices));
     }
 
@@ -706,9 +706,9 @@ std::vector<std::vector<Value>> MaterializePgClass(
     mv_opts.push_back(
         Value::MakeText(mv->policy.realtime ? "realtime=on" : "realtime=off"));
     if (mv->policy.refresh_interval_ms > 0) {
-      mv_opts.push_back(Value::MakeText(
-          "refresh_interval_ms=" +
-          std::to_string(mv->policy.refresh_interval_ms)));
+      mv_opts.push_back(
+          Value::MakeText("refresh_interval_ms=" +
+                          std::to_string(mv->policy.refresh_interval_ms)));
     }
     const Value relopts = Value::MakeArray(
         LogicalType::Array(LogicalType{TypeId::TEXT}), std::move(mv_opts));
@@ -917,9 +917,9 @@ std::vector<std::vector<Value>> MaterializePgAttribute(
           Value::MakeBool(false),             // atthasmissing
           Value::MakeText(attidentity_str),   // attidentity
           Value::MakeText(attgenerated_str),  // attgenerated
-          Value::MakeBool(false),            // attisdropped
-          Value::MakeBool(true),             // attislocal
-          Value::MakeInt4(0),                // attinhcount
+          Value::MakeBool(false),             // attisdropped
+          Value::MakeBool(true),              // attislocal
+          Value::MakeInt4(0),                 // attinhcount
           Value::MakeInt8(meta.attcollation),
       };
       rows.push_back(ProjectVirtualRow(full_row, projected_col_indices));

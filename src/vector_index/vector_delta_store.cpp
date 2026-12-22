@@ -136,6 +136,8 @@ void VectorDeltaStore::PruneAtOrBelow(uint64_t cutoff_ts) noexcept {
   map_.PruneAtOrBelow(cutoff_ts);
 }
 
-void VectorDeltaStore::Clear() noexcept { map_.Clear(); }
+void VectorDeltaStore::Clear() noexcept {
+  map_.Clear();
+}
 
 }  // namespace rocksql

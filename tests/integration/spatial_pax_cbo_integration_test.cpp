@@ -227,9 +227,9 @@ class SpatialPaxCboIntegrationTest : public ::testing::Test {
     const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ = fs::temp_directory_path() /
-                fmt::format("rocksql_spatial_pax_cbo_{}_{}", info->name(),
-                            nonce);
+    root_dir_ =
+        fs::temp_directory_path() /
+        fmt::format("rocksql_spatial_pax_cbo_{}_{}", info->name(), nonce);
     db_dir_ = root_dir_ / "db";
     std::error_code ec;
     fs::remove_all(root_dir_, ec);
@@ -354,8 +354,9 @@ class SpatialPaxCboIntegrationTest : public ::testing::Test {
 
     if (require_rg_pruned_zm) {
       EXPECT_GT(rg_stats->pruned_zonemap, 0u)
-          << label << "\nExpected row_groups_pruned_zonemap > 0 for SQL: "
-          << sql << "\nPlan:\n"
+          << label
+          << "\nExpected row_groups_pruned_zonemap > 0 for SQL: " << sql
+          << "\nPlan:\n"
           << plan;
     }
     if (require_mb_skipped) {
@@ -383,8 +384,7 @@ class SpatialPaxCboIntegrationTest : public ::testing::Test {
     const auto row_rows =
         CanonicalizeRows(row_qr, sess.effective_timezone().get(), true);
     EXPECT_EQ(col_rows, row_rows)
-        << label << "\nPAX vs RowStore mismatch for SQL: " << sql
-        << "\nPlan:\n"
+        << label << "\nPAX vs RowStore mismatch for SQL: " << sql << "\nPlan:\n"
         << plan;
   }
 
@@ -472,7 +472,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "      ST_MakeEnvelope("
          "        100.0 + ((g - 16385) / 4096) * 10.0 + ((g - 1) % 50) * 0.01,"
          "        (((g - 1) / 50) % 50) * 0.01,"
-         "        100.0 + ((g - 16385) / 4096) * 10.0 + ((g - 1) % 50) * 0.01 + 0.40,"
+         "        100.0 + ((g - 16385) / 4096) * 10.0 + ((g - 1) % 50) * 0.01 "
+         "+ 0.40,"
          "        (((g - 1) / 50) % 50) * 0.01 + 0.40,"
          "        4326)"
          "    ELSE "
@@ -496,7 +497,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
   const auto base_rg = ParseColumnarRowGroups(base_plan);
   ASSERT_TRUE(base_rg.has_value()) << base_plan;
   ASSERT_EQ(base_rg->total, 2u) << base_plan;
-  EXPECT_EQ(ScalarText(*sess, "SELECT COUNT(*) FROM pax_spatial_2lvl"), "32768");
+  EXPECT_EQ(ScalarText(*sess, "SELECT COUNT(*) FROM pax_spatial_2lvl"),
+            "32768");
 
   struct PredicateCase {
     std::string_view label;
@@ -508,32 +510,39 @@ TEST_F(SpatialPaxCboIntegrationTest,
   // pruning RG 1 at RowGroup level AND Mini-Blocks 1..3 inside RG 0.
   const std::vector<PredicateCase> cases = {
       {"bbox_overlaps",
-       "geom && 'SRID=4326;POLYGON((0 0, 0.3 0, 0.3 0.3, 0 0.3, 0 0))'::geometry",
+       "geom && 'SRID=4326;POLYGON((0 0, 0.3 0, 0.3 0.3, 0 0.3, 0 "
+       "0))'::geometry",
        true},
       {"st_intersects",
-       "ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 0.3 0, 0.3 0.3, 0 0.3, 0 0))'::geometry)",
+       "ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 0.3 0, 0.3 0.3, 0 0.3, 0 "
+       "0))'::geometry)",
        true},
-      {"st_contains",
-       "ST_Contains(geom, 'SRID=4326;POINT(0.2 0.2)'::geometry)", true},
+      {"st_contains", "ST_Contains(geom, 'SRID=4326;POINT(0.2 0.2)'::geometry)",
+       true},
       {"st_within",
-       "ST_Within(geom, 'SRID=4326;POLYGON((-0.1 -0.1, 0.5 -0.1, 0.5 0.5, -0.1 0.5, -0.1 -0.1))'::geometry)",
+       "ST_Within(geom, 'SRID=4326;POLYGON((-0.1 -0.1, 0.5 -0.1, 0.5 0.5, -0.1 "
+       "0.5, -0.1 -0.1))'::geometry)",
        true},
-      {"st_covers",
-       "ST_Covers(geom, 'SRID=4326;POINT(0.0 0.2)'::geometry)", true},
+      {"st_covers", "ST_Covers(geom, 'SRID=4326;POINT(0.0 0.2)'::geometry)",
+       true},
       {"st_coveredby",
-       "ST_CoveredBy(geom, 'SRID=4326;POLYGON((0 0, 0.4 0, 0.4 0.4, 0 0.4, 0 0))'::geometry)",
+       "ST_CoveredBy(geom, 'SRID=4326;POLYGON((0 0, 0.4 0, 0.4 0.4, 0 0.4, 0 "
+       "0))'::geometry)",
        true},
       {"st_touches",
-       "ST_Touches(geom, 'SRID=4326;POLYGON((0.4 0, 0.6 0, 0.6 0.4, 0.4 0.4, 0.4 0))'::geometry)",
+       "ST_Touches(geom, 'SRID=4326;POLYGON((0.4 0, 0.6 0, 0.6 0.4, 0.4 0.4, "
+       "0.4 0))'::geometry)",
        true},
       {"st_crosses",
        "ST_Crosses(geom, 'SRID=4326;LINESTRING(-0.1 0.2, 0.5 0.2)'::geometry)",
        true},
       {"st_overlaps",
-       "ST_Overlaps(geom, 'SRID=4326;POLYGON((0.2 0.2, 0.6 0.2, 0.6 0.6, 0.2 0.6, 0.2 0.2))'::geometry)",
+       "ST_Overlaps(geom, 'SRID=4326;POLYGON((0.2 0.2, 0.6 0.2, 0.6 0.6, 0.2 "
+       "0.6, 0.2 0.2))'::geometry)",
        true},
       {"st_equals",
-       "ST_Equals(geom, 'SRID=4326;POLYGON((0 0, 0.4 0, 0.4 0.4, 0 0.4, 0 0))'::geometry)",
+       "ST_Equals(geom, 'SRID=4326;POLYGON((0 0, 0.4 0, 0.4 0.4, 0 0.4, 0 "
+       "0))'::geometry)",
        true},
       {"st_dwithin",
        "ST_DWithin(geom, 'SRID=4326;POINT(0.2 0.2)'::geometry, 0.05)", true},
@@ -543,14 +552,14 @@ TEST_F(SpatialPaxCboIntegrationTest,
       {"st_within_reversed",
        "ST_Within('SRID=4326;POINT(0.2 0.2)'::geometry, geom)", true},
       {"st_dwithinsphere_antimeridian",
-       "ST_DWithinSphere(geom, 'SRID=4326;POINT(-179.95 0.2)'::geometry, 25000.0)",
+       "ST_DWithinSphere(geom, 'SRID=4326;POINT(-179.95 0.2)'::geometry, "
+       "25000.0)",
        true},
   };
 
   for (const PredicateCase& tc : cases) {
-    const std::string sql =
-        fmt::format("SELECT id FROM pax_spatial_2lvl WHERE {}",
-                    tc.predicate_sql);
+    const std::string sql = fmt::format(
+        "SELECT id FROM pax_spatial_2lvl WHERE {}", tc.predicate_sql);
     AssertColumnarSpatialParity(*sess, sql, /*require_rg_pruned_zm=*/true,
                                 /*require_mb_skipped=*/true,
                                 tc.expect_non_empty, tc.label);
@@ -571,55 +580,55 @@ TEST_F(SpatialPaxCboIntegrationTest,
           std::string_view query_sql,
           const std::vector<std::optional<std::string>>& params,
           bool expect_non_empty) {
-    ExecOk(*sess, fmt::format("SET plan_cache_mode = {}", mode));
-    ExecOk(*sess, "SET enable_columnar_scan = on");
-    ASSERT_TRUE(sess->Parse(std::string(stmt_name), query_sql, {}).ok());
+        ExecOk(*sess, fmt::format("SET plan_cache_mode = {}", mode));
+        ExecOk(*sess, "SET enable_columnar_scan = on");
+        ASSERT_TRUE(sess->Parse(std::string(stmt_name), query_sql, {}).ok());
 
-    const std::string exp_name = std::string(stmt_name) + "_exp";
-    ASSERT_TRUE(
-        sess->Parse(exp_name,
-                    fmt::format("EXPLAIN (ANALYZE, BUFFERS) {}", query_sql), {})
-            .ok());
-    ASSERT_TRUE(sess->BindText("", exp_name, params).ok());
-    auto exp_res = sess->ExecutePortal("", /*max_rows=*/0);
-    ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
-    std::string exp_text;
-    for (const auto& row : exp_res.value().rows) {
-      if (!row.empty() && !row[0].IsNull()) {
-        exp_text += row[0].GetText();
-        exp_text.push_back('\n');
-      }
-    }
-    EXPECT_NE(exp_text.find("ColumnarScan"), std::string::npos)
-        << stmt_name << " (" << mode << ")\n"
-        << exp_text;
-    const auto rg = ParseColumnarRowGroups(exp_text);
-    ASSERT_TRUE(rg.has_value()) << stmt_name << "\n" << exp_text;
-    EXPECT_GT(rg->pruned_zonemap, 0u) << stmt_name << "\n" << exp_text;
-    const auto mb = ParseTelemetryUint64(exp_text, "mini_blocks_skipped");
-    ASSERT_TRUE(mb.has_value()) << stmt_name << "\n" << exp_text;
-    EXPECT_GT(*mb, 0u) << stmt_name << "\n" << exp_text;
+        const std::string exp_name = std::string(stmt_name) + "_exp";
+        ASSERT_TRUE(
+            sess->Parse(exp_name,
+                        fmt::format("EXPLAIN (ANALYZE, BUFFERS) {}", query_sql),
+                        {})
+                .ok());
+        ASSERT_TRUE(sess->BindText("", exp_name, params).ok());
+        auto exp_res = sess->ExecutePortal("", /*max_rows=*/0);
+        ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
+        std::string exp_text;
+        for (const auto& row : exp_res.value().rows) {
+          if (!row.empty() && !row[0].IsNull()) {
+            exp_text += row[0].GetText();
+            exp_text.push_back('\n');
+          }
+        }
+        EXPECT_NE(exp_text.find("ColumnarScan"), std::string::npos)
+            << stmt_name << " (" << mode << ")\n"
+            << exp_text;
+        const auto rg = ParseColumnarRowGroups(exp_text);
+        ASSERT_TRUE(rg.has_value()) << stmt_name << "\n" << exp_text;
+        EXPECT_GT(rg->pruned_zonemap, 0u) << stmt_name << "\n" << exp_text;
+        const auto mb = ParseTelemetryUint64(exp_text, "mini_blocks_skipped");
+        ASSERT_TRUE(mb.has_value()) << stmt_name << "\n" << exp_text;
+        EXPECT_GT(*mb, 0u) << stmt_name << "\n" << exp_text;
 
-    ASSERT_TRUE(sess->BindText("", std::string(stmt_name), params).ok());
-    auto col_res = sess->ExecutePortal("", /*max_rows=*/0);
-    ASSERT_TRUE(col_res.ok()) << col_res.status().message();
+        ASSERT_TRUE(sess->BindText("", std::string(stmt_name), params).ok());
+        auto col_res = sess->ExecutePortal("", /*max_rows=*/0);
+        ASSERT_TRUE(col_res.ok()) << col_res.status().message();
 
-    ExecOk(*sess, "SET enable_columnar_scan = off");
-    ASSERT_TRUE(sess->BindText("", std::string(stmt_name), params).ok());
-    auto row_res = sess->ExecutePortal("", /*max_rows=*/0);
-    ASSERT_TRUE(row_res.ok()) << row_res.status().message();
-    ExecOk(*sess, "SET enable_columnar_scan = on");
+        ExecOk(*sess, "SET enable_columnar_scan = off");
+        ASSERT_TRUE(sess->BindText("", std::string(stmt_name), params).ok());
+        auto row_res = sess->ExecutePortal("", /*max_rows=*/0);
+        ASSERT_TRUE(row_res.ok()) << row_res.status().message();
+        ExecOk(*sess, "SET enable_columnar_scan = on");
 
-    if (expect_non_empty) {
-      EXPECT_FALSE(col_res.value().rows.empty()) << stmt_name;
-    }
-    EXPECT_EQ(
-        CanonicalizeRowValues(col_res.value().rows,
-                              sess->effective_timezone().get(), true),
-        CanonicalizeRowValues(row_res.value().rows,
-                              sess->effective_timezone().get(), true))
-        << stmt_name << " (" << mode << ")";
-  };
+        if (expect_non_empty) {
+          EXPECT_FALSE(col_res.value().rows.empty()) << stmt_name;
+        }
+        EXPECT_EQ(CanonicalizeRowValues(col_res.value().rows,
+                                        sess->effective_timezone().get(), true),
+                  CanonicalizeRowValues(row_res.value().rows,
+                                        sess->effective_timezone().get(), true))
+            << stmt_name << " (" << mode << ")";
+      };
 
   check_prepared_pruning(
       "ps_int_custom", "force_custom_plan",
@@ -629,11 +638,10 @@ TEST_F(SpatialPaxCboIntegrationTest,
       "ps_int_generic", "force_generic_plan",
       "SELECT id FROM pax_spatial_2lvl WHERE ST_Intersects(geom, $1::geometry)",
       {MakeBoxEwkt(20.0, 0.0, 20.3, 0.3, 4326)}, true);
-  check_prepared_pruning(
-      "ps_sphere_generic", "force_generic_plan",
-      "SELECT id FROM pax_spatial_2lvl "
-      "WHERE ST_DWithinSphere(geom, $1::geometry, 25000.0)",
-      {"SRID=4326;POINT(-179.95 0.2)"}, true);
+  check_prepared_pruning("ps_sphere_generic", "force_generic_plan",
+                         "SELECT id FROM pax_spatial_2lvl "
+                         "WHERE ST_DWithinSphere(geom, $1::geometry, 25000.0)",
+                         {"SRID=4326;POINT(-179.95 0.2)"}, true);
 }
 
 // =============================================================================
@@ -673,7 +681,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "FROM generate_series(1, 8192) AS g");
 
   // Insert >16 KB TOASTed polygons in both RowGroups.
-  const std::string toast_west = MakeLargePolygonEwkt(1050, 0.5, 0.5, 0.25, 4326);
+  const std::string toast_west =
+      MakeLargePolygonEwkt(1050, 0.5, 0.5, 0.25, 4326);
   const std::string toast_east =
       MakeLargePolygonEwkt(1050, 40.5, 0.5, 0.25, 4326);
   ExecOk(*admin,
@@ -690,7 +699,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
 
   const std::string west_box = MakeBoxEwkt(0.2, 0.2, 0.8, 0.8, 4326);
   const std::string west_sql = fmt::format(
-      "SELECT id FROM pax_htap_parity WHERE ST_Intersects(geom, '{}'::geometry)",
+      "SELECT id FROM pax_htap_parity WHERE ST_Intersects(geom, "
+      "'{}'::geometry)",
       west_box);
   const std::string west_toast_sql =
       "SELECT id, ST_Area(geom) FROM pax_htap_parity "
@@ -712,14 +722,14 @@ TEST_F(SpatialPaxCboIntegrationTest,
 
   // Post-flush DeltaStore DML (without flushing PAX yet): INSERT, UPDATE,
   // DELETE across TOASTed, EMPTY, NULL, and matching/disjoint points.
-  ExecOk(*admin,
-         fmt::format(
-             "INSERT INTO pax_htap_parity VALUES "
-             "(9001, 'SRID=4326;POINT(0.5 0.5)', 'p1', 'p2', 'p3', 'p4'),"
-             "(9002, '{}', 'p1', 'p2', 'p3', 'p4'),"
-             "(9003, 'SRID=4326;POINT EMPTY', 'p1', 'p2', 'p3', 'p4'),"
-             "(9004, NULL, 'p1', 'p2', 'p3', 'p4')",
-             MakeLargePolygonEwkt(1050, 0.52, 0.52, 0.20, 4326)));
+  ExecOk(
+      *admin,
+      fmt::format("INSERT INTO pax_htap_parity VALUES "
+                  "(9001, 'SRID=4326;POINT(0.5 0.5)', 'p1', 'p2', 'p3', 'p4'),"
+                  "(9002, '{}', 'p1', 'p2', 'p3', 'p4'),"
+                  "(9003, 'SRID=4326;POINT EMPTY', 'p1', 'p2', 'p3', 'p4'),"
+                  "(9004, NULL, 'p1', 'p2', 'p3', 'p4')",
+                  MakeLargePolygonEwkt(1050, 0.52, 0.52, 0.20, 4326)));
   ExecOk(*admin,
          "UPDATE pax_htap_parity SET geom = 'SRID=4326;POINT(0.5 0.5)' "
          "WHERE id = 4112");
@@ -777,11 +787,11 @@ TEST_F(SpatialPaxCboIntegrationTest,
   ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   ExecOk(*s_rr, "SET enable_columnar_scan = on");
-  const auto rr_col = CanonicalizeRows(
-      ExecOk(*s_rr, west_sql), s_rr->effective_timezone().get(), true);
+  const auto rr_col = CanonicalizeRows(ExecOk(*s_rr, west_sql),
+                                       s_rr->effective_timezone().get(), true);
   ExecOk(*s_rr, "SET enable_columnar_scan = off");
-  const auto rr_row = CanonicalizeRows(
-      ExecOk(*s_rr, west_sql), s_rr->effective_timezone().get(), true);
+  const auto rr_row = CanonicalizeRows(ExecOk(*s_rr, west_sql),
+                                       s_rr->effective_timezone().get(), true);
   EXPECT_EQ(rr_col, rr_baseline);
   EXPECT_EQ(rr_row, rr_baseline);
   ExecOk(*s_rr, "COMMIT");
@@ -826,7 +836,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
     ExecOk(*s2, "UPDATE doctors_geo SET on_call = false WHERE id = 2");
     ExecOk(*s1, "COMMIT");
     const Status st2 = ExecErr(*s2, "COMMIT");
-    EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE) << st2.message();
+    EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE)
+        << st2.message();
     (void)s2->Execute("ROLLBACK");
   }
 
@@ -859,7 +870,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
            "(9902, true, 'SRID=4326;POINT(80.5 80.5)', 'a', 'b', 'c', 'd')");
     ExecOk(*s1, "COMMIT");
     const Status st2 = ExecErr(*s2, "COMMIT");
-    EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE) << st2.message();
+    EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE)
+        << st2.message();
     (void)s2->Execute("ROLLBACK");
   }
 }
@@ -874,16 +886,17 @@ TEST_F(SpatialPaxCboIntegrationTest,
   auto sess = db_->CreateSession();
 
   auto create_wide_table = [&](std::string_view name) {
-    ExecOk(*sess,
-           fmt::format(
-               "CREATE TABLE {} ("
-               "  id INT PRIMARY KEY,"
-               "  x INT NOT NULL,"
-               "  geom GEOMETRY,"
-               "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-               ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
-               "        columnar_row_group_rows = 8192)",
-               name));
+    ExecOk(
+        *sess,
+        fmt::format(
+            "CREATE TABLE {} ("
+            "  id INT PRIMARY KEY,"
+            "  x INT NOT NULL,"
+            "  geom GEOMETRY,"
+            "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
+            ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
+            "        columnar_row_group_rows = 8192)",
+            name));
   };
 
   const std::string box_0_1 = MakeBoxEwkt(0.0, 0.0, 1.0, 1.0, 4326);
@@ -1050,11 +1063,11 @@ TEST_F(SpatialPaxCboIntegrationTest,
 
   // Faulting 3rd argument (`1.0 / 0.0`) with `NULL` query geometry must still
   // raise `22012` identically on `COLUMNAR_PAX` and `ROW_ROCKSDB`.
-  AssertColumnarFaultParity(
-      *sess,
-      "SELECT id FROM pax_3vl_nonnull "
-      "WHERE ST_DWithin(geom, NULL::geometry, 1.0 / 0.0)",
-      SqlState::DIVISION_BY_ZERO, "3vl_null_geom_faulting_radius");
+  AssertColumnarFaultParity(*sess,
+                            "SELECT id FROM pax_3vl_nonnull "
+                            "WHERE ST_DWithin(geom, NULL::geometry, 1.0 / 0.0)",
+                            SqlState::DIVISION_BY_ZERO,
+                            "3vl_null_geom_faulting_radius");
 
   // Nullable RG 1 containing `(geom = NULL, x = 0)`: must NOT prune RG 1 and
   // must raise `22012` identically on PAX and RowStore.
@@ -1122,7 +1135,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  repeat('p', 64), repeat('q', 64), repeat('r', 64), repeat('s', 64) "
          "FROM generate_series(1, 32768) AS g");
 
-  ExecOk(*sess, "CREATE INDEX idx_htap_places_geom ON htap_places USING gist (geom)");
+  ExecOk(*sess,
+         "CREATE INDEX idx_htap_places_geom ON htap_places USING gist (geom)");
   ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
   ExecOk(*sess, "ANALYZE htap_places");
@@ -1138,7 +1152,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
   const std::string disjoint_sql =
       "SELECT id FROM htap_places "
       "WHERE ST_Intersects(geom, "
-      "'SRID=4326;POLYGON((-50 -50, -40 -50, -40 -40, -50 -40, -50 -50))'::geometry)";
+      "'SRID=4326;POLYGON((-50 -50, -40 -50, -40 -40, -50 -40, -50 "
+      "-50))'::geometry)";
   const std::string outlier_sql =
       "SELECT id FROM htap_places "
       "WHERE ST_Intersects(geom, "
@@ -1183,11 +1198,10 @@ TEST_F(SpatialPaxCboIntegrationTest,
     ExecOk(*sess, "SET enable_columnar_scan = on");
     ExecOk(*sess, "SET enable_seqscan = on");
     const std::string p_pax = ExplainText(*sess, sql);
-    EXPECT_NE(p_pax.find("ColumnarScan"), std::string::npos)
-        << label << "\n"
-        << p_pax;
-    const auto r_pax = CanonicalizeRows(
-        ExecOk(*sess, sql), sess->effective_timezone().get(), true);
+    EXPECT_NE(p_pax.find("ColumnarScan"), std::string::npos) << label << "\n"
+                                                             << p_pax;
+    const auto r_pax = CanonicalizeRows(ExecOk(*sess, sql),
+                                        sess->effective_timezone().get(), true);
 
     ExecOk(*sess, "SET spatial.enable_indexscan = off");
     ExecOk(*sess, "SET enable_columnar_scan = off");
@@ -1196,11 +1210,10 @@ TEST_F(SpatialPaxCboIntegrationTest,
     EXPECT_EQ(p_row.find("SpatialIndexScan"), std::string::npos)
         << label << "\n"
         << p_row;
-    EXPECT_EQ(p_row.find("ColumnarScan"), std::string::npos)
-        << label << "\n"
-        << p_row;
-    const auto r_row = CanonicalizeRows(
-        ExecOk(*sess, sql), sess->effective_timezone().get(), true);
+    EXPECT_EQ(p_row.find("ColumnarScan"), std::string::npos) << label << "\n"
+                                                             << p_row;
+    const auto r_row = CanonicalizeRows(ExecOk(*sess, sql),
+                                        sess->effective_timezone().get(), true);
 
     ExecOk(*sess, "RESET spatial.enable_indexscan");
     ExecOk(*sess, "RESET enable_columnar_scan");
@@ -1233,13 +1246,14 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  geom GEOMETRY NOT NULL,"
          "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
          ")");
-  ExecOk(*sess,
-         "INSERT INTO auto_geo "
-         "SELECT "
-         "  g,"
-         "  ST_SetSRID(ST_MakePoint((g % 50) * 0.2, ((g / 50) % 20) * 0.5), 4326),"
-         "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
-         "FROM generate_series(1, 1000) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO auto_geo "
+      "SELECT "
+      "  g,"
+      "  ST_SetSRID(ST_MakePoint((g % 50) * 0.2, ((g / 50) % 20) * 0.5), 4326),"
+      "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
+      "FROM generate_series(1, 1000) AS g");
   ExecOk(*sess, "CREATE INDEX idx_auto_geo_geom ON auto_geo USING gist (geom)");
   ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
   ExecOk(*sess, "ANALYZE auto_geo");
@@ -1309,8 +1323,9 @@ TEST_F(SpatialPaxCboIntegrationTest,
   // [0, 2] x [0, 2] is disjoint from [100, 110] x [100, 110] -> rows ~ 1).
   const std::string old_plan = ExplainText(
       *sess,
-      fmt::format("SELECT id FROM auto_geo WHERE ST_Intersects(geom, '{}'::geometry)",
-                  old_box));
+      fmt::format(
+          "SELECT id FROM auto_geo WHERE ST_Intersects(geom, '{}'::geometry)",
+          old_box));
   const auto est_old = ParseTelemetryUint64(old_plan, "rows");
   ASSERT_TRUE(est_old.has_value()) << old_plan;
   EXPECT_LE(*est_old, 2u) << old_plan;

@@ -243,12 +243,13 @@ Status ColumnarManager::RecoverOnOpen() {
                    KV("segment_id", entry.segment_id),
                    KV("filename", entry.pax_filename),
                    KV("msg", reader_res.status().message()));
-          return Status::Errorf(
-              SqlState::DATA_CORRUPTED,
-              "missing or corrupt authoritative PAX segment {} (artifact_id={}, "
-              "segment_id={}): {}",
-              entry.pax_filename, entry.artifact_id, entry.segment_id,
-              reader_res.status().message());
+          return Status::Errorf(SqlState::DATA_CORRUPTED,
+                                "missing or corrupt authoritative PAX segment "
+                                "{} (artifact_id={}, "
+                                "segment_id={}): {}",
+                                entry.pax_filename, entry.artifact_id,
+                                entry.segment_id,
+                                reader_res.status().message());
         }
       }
 
@@ -273,9 +274,8 @@ Status ColumnarManager::RecoverOnOpen() {
             }
             const std::string name = it->path().filename().string();
             const bool is_tmp = (name.find(".tmp") != std::string::npos);
-            const bool is_pax =
-                (name.size() >= 4 &&
-                 name.compare(name.size() - 4, 4, ".pax") == 0);
+            const bool is_pax = (name.size() >= 4 &&
+                                 name.compare(name.size() - 4, 4, ".pax") == 0);
             if (is_tmp || (is_pax && !expected_filenames.contains(name))) {
               to_remove.push_back(it->path());
             }
@@ -415,11 +415,10 @@ Status ColumnarManager::RecoverOnOpen() {
 
       // If incremental replay encountered any error, fall through to a clean
       // full snapshot rebuild rather than leaving a partial replica.
-      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_tail_replay_failed",
-               KV("table_id", table->table_id),
-               KV("replica_id", runtime.replica_id),
-               KV("reason", tail_st.message()),
-               KV("falling_back_to_rebuild", true));
+      RSQL_LOG(
+          COLUMNAR, WARN, "columnar_recovery_tail_replay_failed",
+          KV("table_id", table->table_id), KV("replica_id", runtime.replica_id),
+          KV("reason", tail_st.message()), KV("falling_back_to_rebuild", true));
       logged_rebuild_cause = true;
       // Re-subscribe cleanly since `sub` was moved into `replica`.
       replica->StopAndDetach();
@@ -434,13 +433,12 @@ Status ColumnarManager::RecoverOnOpen() {
     // versions past `applied_ts + 1`, record the GC-gap cause at WARN before
     // running a full snapshot rebuild.
     if (!logged_rebuild_cause && valid_manifest) {
-      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_rebuild_required",
-               KV("table_id", table->table_id),
-               KV("replica_id", runtime.replica_id),
-               KV("reason", "gc_history_gap"),
-               KV("applied_ts", loaded_applied_ts),
-               KV("full_history_ts_low", full_history_ts_low),
-               KV("recovered_ts", recovered_ts));
+      RSQL_LOG(
+          COLUMNAR, WARN, "columnar_recovery_rebuild_required",
+          KV("table_id", table->table_id), KV("replica_id", runtime.replica_id),
+          KV("reason", "gc_history_gap"), KV("applied_ts", loaded_applied_ts),
+          KV("full_history_ts_low", full_history_ts_low),
+          KV("recovered_ts", recovered_ts));
     }
 
     // Branch 3: Missing/corrupt manifest, segment checksum failure, storage_id
@@ -1194,8 +1192,8 @@ Status ColumnarManager::FlushReplica(uint32_t table_id) {
     RSQL_LOG(COLUMNAR, WARN, "columnar_flush_blob_gc_rebuild",
              KV("table_id", rep->table_id()),
              KV("replica_id", rep->replica_id()), KV("err", st.message()));
-    return rep->RebuildFromStorage(table, storage_, txn_mgr_->CurrentTimestamp(),
-                                   nullptr);
+    return rep->RebuildFromStorage(table, storage_,
+                                   txn_mgr_->CurrentTimestamp(), nullptr);
   }
   return st;
 }
@@ -1456,8 +1454,7 @@ Result<std::vector<PinnedLedgerSegment>> ColumnarManager::PinLedgerSegments(
     }
 
     if (PaxSegmentReader::CanPruneSortedSegmentByLedgerBounds(
-            entry, pushed_predicates, pushed_rfs) !=
-        ZoneMapPruneResult::KEEP) {
+            entry, pushed_predicates, pushed_rfs) != ZoneMapPruneResult::KEEP) {
       if (segments_pruned_out != nullptr) {
         ++(*segments_pruned_out);
       }
@@ -1523,8 +1520,8 @@ Result<std::vector<PinnedLedgerSegment>> ColumnarManager::PinLedgerSegments(
     }
     pinned.push_back(PinnedLedgerSegment{
         .entry = std::move(ryow_entry),
-        .reader = std::shared_ptr<PaxSegmentReader>(
-            std::move(reader_res).value()),
+        .reader =
+            std::shared_ptr<PaxSegmentReader>(std::move(reader_res).value()),
         .is_uncommitted_ryow = true,
     });
   }
@@ -1763,11 +1760,10 @@ void ColumnarManager::CollectPaxEncodingStats(
               ? 0.0
               : static_cast<double>(raw_logical) / static_cast<double>(denom);
     } else {
-      row.compression_ratio =
-          (acc.encoded_bytes == 0)
-              ? 0.0
-              : static_cast<double>(acc.encoded_bytes) /
-                    static_cast<double>(denom);
+      row.compression_ratio = (acc.encoded_bytes == 0)
+                                  ? 0.0
+                                  : static_cast<double>(acc.encoded_bytes) /
+                                        static_cast<double>(denom);
     }
     out->push_back(std::move(row));
   }

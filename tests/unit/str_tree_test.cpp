@@ -193,8 +193,8 @@ TEST(StrTreeTest, BuildSizesDeterminismAndValidation) {
                        size_t{1000}, size_t{10000}}) {
     const auto input = MakeMixedItems(count, 100 + count);
     auto built = StrTree::Build(input, kDefaultStrTreeNodeCapacity);
-    ASSERT_TRUE(built.ok()) << "count=" << count << ": "
-                            << built.status().message();
+    ASSERT_TRUE(built.ok())
+        << "count=" << count << ": " << built.status().message();
     VerifyTreeInvariants(built.value(), input);
   }
 
@@ -239,13 +239,15 @@ TEST(StrTreeTest, BuildSizesDeterminismAndValidation) {
   }
 
   // Invalid node_capacity rejected with SQLSTATE 22023 (even on empty items).
-  for (uint16_t bad_cap : {uint16_t{0}, uint16_t{3}, uint16_t{65}, uint16_t{256}}) {
+  for (uint16_t bad_cap :
+       {uint16_t{0}, uint16_t{3}, uint16_t{65}, uint16_t{256}}) {
     auto res_empty = StrTree::Build({}, bad_cap);
     ASSERT_FALSE(res_empty.ok()) << "bad_cap=" << bad_cap;
-    EXPECT_EQ(res_empty.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+    EXPECT_EQ(res_empty.status().sql_state(),
+              SqlState::INVALID_PARAMETER_VALUE);
 
-    auto res_one = StrTree::Build(
-        {StrTreeItem{BBox2D{0.0, 0.0, 1.0, 1.0}, 1}}, bad_cap);
+    auto res_one =
+        StrTree::Build({StrTreeItem{BBox2D{0.0, 0.0, 1.0, 1.0}, 1}}, bad_cap);
     ASSERT_FALSE(res_one.ok()) << "bad_cap=" << bad_cap;
     EXPECT_EQ(res_one.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
   }
@@ -262,8 +264,8 @@ TEST(StrTreeTest, BuildSizesDeterminismAndValidation) {
       BBox2D{pos_inf, 0.0, pos_inf, 1.0},
       BBox2D{neg_inf, 0.0, 1.0, 1.0},
       BBox2D{0.0, 0.0, 1.0, pos_inf},
-      BBox2D{5.0, 0.0, 4.0, 1.0},          // inverted X
-      BBox2D{0.0, 5.0, 1.0, 4.0},          // inverted Y
+      BBox2D{5.0, 0.0, 4.0, 1.0},                  // inverted X
+      BBox2D{0.0, 5.0, 1.0, 4.0},                  // inverted Y
       BBox2D{pos_inf, pos_inf, neg_inf, neg_inf},  // empty bbox
   };
   for (size_t idx = 0; idx < bad_bboxes.size(); ++idx) {
@@ -274,29 +276,27 @@ TEST(StrTreeTest, BuildSizesDeterminismAndValidation) {
 }
 
 TEST(StrTreeTest, QueryBBoxParityEarlyStopAndDeepStackOverflow) {
-  auto verify_query_parity = [](const StrTree& tree,
-                                const std::vector<StrTreeItem>& items,
-                                const BBox2D& q,
-                                uint64_t* out_visited = nullptr) {
-    std::vector<uint64_t> actual;
-    uint64_t visited = 0;
-    tree.QueryBBox(
-        q, [&](uint64_t id) { actual.push_back(id); }, &visited);
-    if (out_visited != nullptr) {
-      *out_visited = visited;
-    }
-    EXPECT_LE(visited, tree.node_count());
+  auto verify_query_parity =
+      [](const StrTree& tree, const std::vector<StrTreeItem>& items,
+         const BBox2D& q, uint64_t* out_visited = nullptr) {
+        std::vector<uint64_t> actual;
+        uint64_t visited = 0;
+        tree.QueryBBox(q, [&](uint64_t id) { actual.push_back(id); }, &visited);
+        if (out_visited != nullptr) {
+          *out_visited = visited;
+        }
+        EXPECT_LE(visited, tree.node_count());
 
-    std::vector<uint64_t> expected;
-    for (const auto& item : items) {
-      if (BBoxOverlaps(item.bbox, q)) {
-        expected.push_back(item.payload_id);
-      }
-    }
-    std::sort(actual.begin(), actual.end());
-    std::sort(expected.begin(), expected.end());
-    EXPECT_EQ(actual, expected);
-  };
+        std::vector<uint64_t> expected;
+        for (const auto& item : items) {
+          if (BBoxOverlaps(item.bbox, q)) {
+            expected.push_back(item.payload_id);
+          }
+        }
+        std::sort(actual.begin(), actual.end());
+        std::sort(expected.begin(), expected.end());
+        EXPECT_EQ(actual, expected);
+      };
 
   // Empty tree query returns immediately with 0 visited nodes.
   {
@@ -341,9 +341,9 @@ TEST(StrTreeTest, QueryBBoxParityEarlyStopAndDeepStackOverflow) {
 
     // Invalid / inverted / NaN query boxes produce 0 hits and 0 visits.
     const double qnan = std::numeric_limits<double>::quiet_NaN();
-    for (const BBox2D& bad_q : {BBox2D{qnan, 0.0, 1.0, 1.0},
-                                BBox2D{10.0, 0.0, 5.0, 1.0},
-                                BBox2D{0.0, 10.0, 1.0, 5.0}}) {
+    for (const BBox2D& bad_q :
+         {BBox2D{qnan, 0.0, 1.0, 1.0}, BBox2D{10.0, 0.0, 5.0, 1.0},
+          BBox2D{0.0, 10.0, 1.0, 5.0}}) {
       uint64_t bad_visited = 999;
       std::vector<uint64_t> bad_hits;
       tree.QueryBBox(
@@ -401,24 +401,22 @@ TEST(StrTreeTest, QueryBBoxParityEarlyStopAndDeepStackOverflow) {
 
     // Leaf 0 & Leaf 1 -> Internal 2 (covering 0..1), then alternating
     // Leaf(i) + Internal(prev_internal, prev_leaf) up to depth 71.
-    nodes.push_back(
-        StrTreeNode{items[0].bbox, 0u, kStrTreeLeafFlag | 1u});
-    nodes.push_back(
-        StrTreeNode{items[1].bbox, 1u, kStrTreeLeafFlag | 1u});
+    nodes.push_back(StrTreeNode{items[0].bbox, 0u, kStrTreeLeafFlag | 1u});
+    nodes.push_back(StrTreeNode{items[1].bbox, 1u, kStrTreeLeafFlag | 1u});
     BBox2D cur_bbox = UnionBoxes(items[0].bbox, items[1].bbox);
     nodes.push_back(StrTreeNode{cur_bbox, 0u, 2u});
 
     for (uint32_t i = 2; i < kNumItems; ++i) {
       const uint32_t prev_internal = static_cast<uint32_t>(nodes.size() - 1u);
-      nodes.push_back(
-          StrTreeNode{items[i].bbox, i, kStrTreeLeafFlag | 1u});
+      nodes.push_back(StrTreeNode{items[i].bbox, i, kStrTreeLeafFlag | 1u});
       cur_bbox = UnionBoxes(cur_bbox, items[i].bbox);
       nodes.push_back(StrTreeNode{cur_bbox, prev_internal, 2u});
     }
 
     auto deep_res = StrTree::FromRawBuffers(4, std::move(nodes), items);
     ASSERT_TRUE(deep_res.ok()) << deep_res.status().message();
-    verify_query_parity(deep_res.value(), items, BBox2D{0.0, 0.0, 100.0, 100.0});
+    verify_query_parity(deep_res.value(), items,
+                        BBox2D{0.0, 0.0, 100.0, 100.0});
     verify_query_parity(deep_res.value(), items, BBox2D{0.2, 0.2, 0.8, 0.8});
   }
 }
@@ -570,10 +568,10 @@ TEST(StrTreeTest, FromRawBuffersRoundTripAndCorruptionRejection) {
   for (size_t count : {size_t{0}, size_t{1}, size_t{16}, size_t{500}}) {
     const auto input = MakeMixedItems(count, 700 + count);
     auto built = StrTree::Build(input, 8).value();
-    auto restored = StrTree::FromRawBuffers(
-        built.node_capacity(), built.nodes(), built.items());
-    ASSERT_TRUE(restored.ok()) << "count=" << count << ": "
-                               << restored.status().message();
+    auto restored = StrTree::FromRawBuffers(built.node_capacity(),
+                                            built.nodes(), built.items());
+    ASSERT_TRUE(restored.ok())
+        << "count=" << count << ": " << restored.status().message();
     EXPECT_EQ(restored.value().nodes(), built.nodes());
     EXPECT_EQ(restored.value().items(), built.items());
     EXPECT_EQ(restored.value().extent_bbox(), built.extent_bbox());
@@ -589,8 +587,7 @@ TEST(StrTreeTest, FromRawBuffersRoundTripAndCorruptionRejection) {
   ASSERT_FALSE(valid_nodes[root_idx].is_leaf());
 
   auto expect_bad_raw = [](uint16_t cap, std::vector<StrTreeNode> nodes,
-                           std::vector<StrTreeItem> items,
-                           const char* label) {
+                           std::vector<StrTreeItem> items, const char* label) {
     auto res = StrTree::FromRawBuffers(cap, std::move(nodes), std::move(items));
     ASSERT_FALSE(res.ok()) << "Expected failure for: " << label;
     EXPECT_EQ(res.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE)
@@ -819,8 +816,10 @@ TEST(StrTreeTest, BBoxIntersectionAndExpandEuclidean) {
   }
 
   // Disjoint, inverted, and NaN boxes return std::nullopt.
-  EXPECT_FALSE(BBoxIntersection(base, BBox2D{10.1, 0.0, 12.0, 10.0}).has_value());
-  EXPECT_FALSE(BBoxIntersection(base, BBox2D{0.0, -5.0, 10.0, -0.1}).has_value());
+  EXPECT_FALSE(
+      BBoxIntersection(base, BBox2D{10.1, 0.0, 12.0, 10.0}).has_value());
+  EXPECT_FALSE(
+      BBoxIntersection(base, BBox2D{0.0, -5.0, 10.0, -0.1}).has_value());
   const double qnan = std::numeric_limits<double>::quiet_NaN();
   EXPECT_FALSE(BBoxIntersection(base, BBox2D{qnan, 0.0, 1.0, 1.0}).has_value());
   EXPECT_FALSE(BBoxIntersection(base, BBox2D{5.0, 0.0, 1.0, 1.0}).has_value());
@@ -847,17 +846,21 @@ TEST(StrTreeTest, BBoxIntersectionAndExpandEuclidean) {
 
   const double pos_inf = std::numeric_limits<double>::infinity();
   const double dmax = std::numeric_limits<double>::max();
-  EXPECT_FALSE(ExpandBBoxEuclidean(BBox2D{0.0, 0.0, dmax, 1.0}, dmax).has_value());
-  EXPECT_FALSE(ExpandBBoxEuclidean(BBox2D{-dmax, 0.0, 0.0, 1.0}, dmax).has_value());
+  EXPECT_FALSE(
+      ExpandBBoxEuclidean(BBox2D{0.0, 0.0, dmax, 1.0}, dmax).has_value());
+  EXPECT_FALSE(
+      ExpandBBoxEuclidean(BBox2D{-dmax, 0.0, 0.0, 1.0}, dmax).has_value());
   EXPECT_FALSE(ExpandBBoxEuclidean(base, pos_inf).has_value());
   EXPECT_FALSE(ExpandBBoxEuclidean(base, qnan).has_value());
   EXPECT_FALSE(ExpandBBoxEuclidean(base, -1.0).has_value());
-  EXPECT_FALSE(ExpandBBoxEuclidean(BBox2D{5.0, 0.0, 1.0, 1.0}, 1.0).has_value());
+  EXPECT_FALSE(
+      ExpandBBoxEuclidean(BBox2D{5.0, 0.0, 1.0, 1.0}, 1.0).has_value());
 }
 
 TEST(StrTreeTest, BBoxMinSphericalDistMetersAndExpandSpherical) {
   EXPECT_DOUBLE_EQ(kWgs84MeanRadiusMeters, 6371008.8);
-  EXPECT_DOUBLE_EQ(geometry_ops::kWgs84MeanRadiusMeters, kWgs84MeanRadiusMeters);
+  EXPECT_DOUBLE_EQ(geometry_ops::kWgs84MeanRadiusMeters,
+                   kWgs84MeanRadiusMeters);
 
   // Overlapping boxes yield 0.0.
   EXPECT_DOUBLE_EQ(BBoxMinSphericalDistMeters(BBox2D{10.0, 20.0, 12.0, 22.0},
@@ -941,8 +944,10 @@ TEST(StrTreeTest, BBoxMinSphericalDistMetersAndExpandSpherical) {
       const BBox2D target{bx0, by0, bx1, by1};
 
       // Sample interior/corner point p inside target.
-      std::uniform_real_distribution<double> px_dist(target.min_x, target.max_x);
-      std::uniform_real_distribution<double> py_dist(target.min_y, target.max_y);
+      std::uniform_real_distribution<double> px_dist(target.min_x,
+                                                     target.max_x);
+      std::uniform_real_distribution<double> py_dist(target.min_y,
+                                                     target.max_y);
       const double px = px_dist(rng);
       const double py = py_dist(rng);
 
@@ -1024,9 +1029,8 @@ TEST(StrTreeTest, BBoxMinSphericalDistMetersAndExpandSpherical) {
           if (n_boxes == 2u) {
             covered = covered || BBoxOverlaps(out[1], pt_box);
           }
-          EXPECT_TRUE(covered)
-              << "q=(" << qx << "," << qy << ") p=(" << px << "," << py
-              << ") r=" << r_m;
+          EXPECT_TRUE(covered) << "q=(" << qx << "," << qy << ") p=(" << px
+                               << "," << py << ") r=" << r_m;
         }
       }
     }
@@ -1055,8 +1059,8 @@ TEST(StrTreeTest, KnnCursorSphericalMetricAndClipBBoxModes) {
       StrTreeItem{BBox2D{179.0, 0.0, 179.0, 0.0}, 2u}, 179.0, 0.0});
   dataset.push_back(ItemWithSample{
       StrTreeItem{BBox2D{180.0, 89.9, 180.0, 89.9}, 3u}, 180.0, 89.9});
-  dataset.push_back(ItemWithSample{
-      StrTreeItem{BBox2D{0.0, 88.0, 0.0, 88.0}, 4u}, 0.0, 88.0});
+  dataset.push_back(
+      ItemWithSample{StrTreeItem{BBox2D{0.0, 88.0, 0.0, 88.0}, 4u}, 0.0, 88.0});
 
   for (uint64_t id = 5; id <= 1000; ++id) {
     const double x = lon_d(rng);
@@ -1064,8 +1068,8 @@ TEST(StrTreeTest, KnnCursorSphericalMetricAndClipBBoxModes) {
     if (id % 3 == 0) {
       const double x1 = std::min(180.0, x + span_d(rng));
       const double y1 = std::min(90.0, y + span_d(rng));
-      dataset.push_back(ItemWithSample{
-          StrTreeItem{BBox2D{x, y, x1, y1}, id}, (x + x1) * 0.5, (y + y1) * 0.5});
+      dataset.push_back(ItemWithSample{StrTreeItem{BBox2D{x, y, x1, y1}, id},
+                                       (x + x1) * 0.5, (y + y1) * 0.5});
     } else {
       dataset.push_back(
           ItemWithSample{StrTreeItem{BBox2D{x, y, x, y}, id}, x, y});
@@ -1099,10 +1103,9 @@ TEST(StrTreeTest, KnnCursorSphericalMetricAndClipBBoxModes) {
         if (clip_bbox.has_value() && !BBoxOverlaps(item.bbox, *clip_bbox)) {
           continue;
         }
-        const double d =
-            (metric == StrTreeDistanceMetric::SPHERICAL_METERS)
-                ? BBoxMinSphericalDistMeters(query_bbox, item.bbox)
-                : BBoxMinDistSq(query_bbox, item.bbox);
+        const double d = (metric == StrTreeDistanceMetric::SPHERICAL_METERS)
+                             ? BBoxMinSphericalDistMeters(query_bbox, item.bbox)
+                             : BBoxMinDistSq(query_bbox, item.bbox);
         expected.push_back(BruteRow{d, item.payload_id});
       }
       std::sort(expected.begin(), expected.end(),
@@ -1131,9 +1134,9 @@ TEST(StrTreeTest, KnnCursorSphericalMetricAndClipBBoxModes) {
 
       if (metric == StrTreeDistanceMetric::SPHERICAL_METERS) {
         const auto& sample = dataset[id - 1u];
-        const double haversine = geometry_ops::HaversineMeters(
-            query_bbox.min_x, query_bbox.min_y, sample.sample_x,
-            sample.sample_y);
+        const double haversine =
+            geometry_ops::HaversineMeters(query_bbox.min_x, query_bbox.min_y,
+                                          sample.sample_x, sample.sample_y);
         EXPECT_LE(dist, haversine) << "payload_id=" << id;
       }
       actual.push_back(BruteRow{dist, id});
@@ -1230,9 +1233,8 @@ TEST(StrTreeTest, KnnCursorSphericalMetricAndClipBBoxModes) {
 
   // Disjoint clip_bbox visits 0 nodes when disjoint from root extent.
   {
-    StrTreeKnnCursor disjoint_cur(&tree, q_mid,
-                                  StrTreeDistanceMetric::EUCLIDEAN_SQ,
-                                  disjoint_clip);
+    StrTreeKnnCursor disjoint_cur(
+        &tree, q_mid, StrTreeDistanceMetric::EUCLIDEAN_SQ, disjoint_clip);
     EXPECT_TRUE(disjoint_cur.Empty());
     uint64_t id = 0;
     double dist = 0.0;
@@ -1267,8 +1269,7 @@ TEST(StrTreeTest, SphericalMicroHardeningDateLineAndAntipode) {
 
   // Near-antipodal and exact-antipodal bounds stay <= HaversineMeters and
   // clamped below the antipodal singularity.
-  const double kMaxBound =
-      (std::numbers::pi - 1e-6) * kWgs84MeanRadiusMeters;
+  const double kMaxBound = (std::numbers::pi - 1e-6) * kWgs84MeanRadiusMeters;
   const BBox2D origin{0.0, 0.0, 0.0, 0.0};
   const BBox2D antipode{180.0, 0.0, 180.0, 0.0};
   const double antipode_lb = BBoxMinSphericalDistMeters(origin, antipode);

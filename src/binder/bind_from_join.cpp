@@ -286,10 +286,10 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     if (!allow_internal &&
         (table->is_internal_backing ||
          table->schema_name == Catalog::kInternalSchemaName)) {
-      return Status::Error(
-          SqlState::INSUFFICIENT_PRIVILEGE,
-          "permission denied for internal relation \"" + table->schema_name +
-              "." + table->table_name + "\"");
+      return Status::Error(SqlState::INSUFFICIENT_PRIVILEGE,
+                           "permission denied for internal relation \"" +
+                               table->schema_name + "." + table->table_name +
+                               "\"");
     }
     Status st = AddRelationBinding(
         out_ctx, TableBinding{table->schema_name, table->table_name, tr.alias,
@@ -468,9 +468,9 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
           backing_res.value();
 
       Status st = AddRelationBinding(
-          out_ctx, TableBinding{mv->schema_name, mv->view_name, tr.alias,
-                                MakeBaseTableColumns(*backing_tbl),
-                                table_index});
+          out_ctx,
+          TableBinding{mv->schema_name, mv->view_name, tr.alias,
+                       MakeBaseTableColumns(*backing_tbl), table_index});
       if (!st.ok()) {
         return st;
       }
@@ -585,17 +585,17 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     for (uint32_t i = 0; i < static_cast<uint32_t>(mv->columns.size()); ++i) {
       left_sel->select_list.push_back(BoundSelectItem{
           mv->columns[i].name,
-          std::make_unique<BoundColumnRefExpr>(
-              ColumnBinding{left_tbl_idx, i}, mv->columns[i].type,
-              mv->columns[i].name),
+          std::make_unique<BoundColumnRefExpr>(ColumnBinding{left_tbl_idx, i},
+                                               mv->columns[i].type,
+                                               mv->columns[i].name),
       });
     }
     const uint32_t b_idx = mv->bucket_spec.bucket_col_idx;
     left_sel->where_expr = std::make_unique<BoundBinaryExpr>(
         BinaryOp::LT, LogicalType{TypeId::BOOLEAN},
-        std::make_unique<BoundColumnRefExpr>(
-            ColumnBinding{left_tbl_idx, b_idx}, mv->columns[b_idx].type,
-            mv->columns[b_idx].name),
+        std::make_unique<BoundColumnRefExpr>(ColumnBinding{left_tbl_idx, b_idx},
+                                             mv->columns[b_idx].type,
+                                             mv->columns[b_idx].name),
         std::make_unique<BoundConstantExpr>(w_val));
 
     // Build Right Branch: defining query with `ts_col >= W` (or DST-padded
@@ -650,7 +650,8 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
           std::make_unique<BoundColumnRefExpr>(
               ColumnBinding{src_ref.table_index, ts_col_idx}, ts_type,
               mv->bucket_spec.ts_col_name),
-          std::make_unique<BoundConstantExpr>(Value::MakeTimestampTz(padded_w)));
+          std::make_unique<BoundConstantExpr>(
+              Value::MakeTimestampTz(padded_w)));
       auto bucket_ge_w = std::make_unique<BoundBinaryExpr>(
           BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
           right_sel->select_list[b_idx].expr->Clone(),
@@ -658,8 +659,7 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
       std::vector<std::unique_ptr<BoundExpr>> args;
       args.push_back(std::move(ts_ge_pad));
       args.push_back(std::move(bucket_ge_w));
-      tail_pred =
-          std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(args));
+      tail_pred = std::make_unique<BoundBoolExpr>(BoolOp::AND, std::move(args));
     } else {
       tail_pred = std::make_unique<BoundBinaryExpr>(
           BinaryOp::GTE, LogicalType{TypeId::BOOLEAN},
@@ -689,9 +689,9 @@ Result<std::unique_ptr<BoundTableRef>> BindCatalogOrVirtualTable(
     for (uint32_t i = 0; i < static_cast<uint32_t>(mv->columns.size()); ++i) {
       union_sel->select_list.push_back(BoundSelectItem{
           mv->columns[i].name,
-          std::make_unique<BoundColumnRefExpr>(
-              ColumnBinding{union_tbl_idx, i}, mv->columns[i].type,
-              mv->columns[i].name),
+          std::make_unique<BoundColumnRefExpr>(ColumnBinding{union_tbl_idx, i},
+                                               mv->columns[i].type,
+                                               mv->columns[i].name),
       });
     }
 

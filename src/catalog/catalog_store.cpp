@@ -754,9 +754,9 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
         }
         if (can_upsert_latest) {
           for (const IndexCatalogEntry& idx : latest_old->indexes) {
-            if (const auto it = base->index_loc_by_name.find(
-                    CatalogSchemaObjectView{latest_old->schema_name,
-                                            idx.index_name});
+            if (const auto it =
+                    base->index_loc_by_name.find(CatalogSchemaObjectView{
+                        latest_old->schema_name, idx.index_name});
                 it != base->index_loc_by_name.end() &&
                 collides_other(it->second.table_id)) {
               can_upsert_latest = false;
@@ -812,9 +812,9 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
       }
 
       for (const IndexCatalogEntry& idx : adopted_tbl->indexes) {
-        if (const auto it = base->index_loc_by_name.find(
-                CatalogSchemaObjectView{adopted_tbl->schema_name,
-                                        idx.index_name});
+        if (const auto it =
+                base->index_loc_by_name.find(CatalogSchemaObjectView{
+                    adopted_tbl->schema_name, idx.index_name});
             it != base->index_loc_by_name.end()) {
           schedule_stale_reconcile(it->second.table_id, adopted_tid);
         }
@@ -822,8 +822,8 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
 
       if (adopted_tbl->parent_table_id != 0 &&
           adopted_tbl->partition_bound.has_value()) {
-        if (const auto pit =
-                base->partitions_by_parent_id.find(adopted_tbl->parent_table_id);
+        if (const auto pit = base->partitions_by_parent_id.find(
+                adopted_tbl->parent_table_id);
             pit != base->partitions_by_parent_id.end()) {
           for (uint32_t old_child_tid : pit->second) {
             if (old_child_tid == adopted_tid ||
@@ -897,7 +897,8 @@ std::shared_ptr<const CatalogSnapshot> CatalogStore::BuildRyowSnapshot(
   // adopted auto-partition deltas first, followed by uncommitted `0x03` deltas.
   auto merged = std::make_shared<CatalogSnapshot>(*base);
   if (!adopted_deltas.empty()) {
-    if (const Status merge_st = merged->ApplyIncrementalMetaDelta(adopted_deltas);
+    if (const Status merge_st =
+            merged->ApplyIncrementalMetaDelta(adopted_deltas);
         !merge_st.ok()) {
       RSQL_LOG(TXN, ERROR, "catalog_adopted_partition_overlay_fallback",
                KV("txn_id", txn.txn_id()), KV("sqlstate", merge_st.sql_state()),

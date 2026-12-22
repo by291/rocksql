@@ -583,11 +583,11 @@ Status FkEnforcer::FinalizeAndVerify() {
                 return st;
               }
             }
-            const uint64_t na_bytes =
-                sizeof(NoActionCheckItem) + EstimateStringBytes(item.fk.name) +
-                EstimateU32VecBytes(item.fk.col_ids) +
-                EstimateU32VecBytes(item.fk.ref_col_ids) +
-                fk_detail::EstimateValueVecBytes(old_key);
+            const uint64_t na_bytes = sizeof(NoActionCheckItem) +
+                                      EstimateStringBytes(item.fk.name) +
+                                      EstimateU32VecBytes(item.fk.col_ids) +
+                                      EstimateU32VecBytes(item.fk.ref_col_ids) +
+                                      fk_detail::EstimateValueVecBytes(old_key);
             if (Status st = deferred_no_action_res_.TryAdd(na_bytes);
                 !st.ok()) {
               return st;

@@ -925,9 +925,9 @@ TEST(Bm25SegmentTest, TextIndexManagerGen2Parity) {
       aid_bm25,
       std::make_shared<Bm25IndexSpec>(TextTokenizerKind::STANDARD, 1.2f, 0.75f,
                                       std::vector<float>{1.0f, 2.0f}));
-  const IndexCatalogEntry tri_entry = create_text_idx(
-      "idx_txt_tri", {{1, false}}, IndexAccessMethod::TRIGRAM, aid_tri,
-      std::make_shared<TrigramIndexSpec>(3u, true));
+  const IndexCatalogEntry tri_entry =
+      create_text_idx("idx_txt_tri", {{1, false}}, IndexAccessMethod::TRIGRAM,
+                      aid_tri, std::make_shared<TrigramIndexSpec>(3u, true));
   tbl = cat->GetTable("public", "txt_docs").value();
 
   ChangeStream::Subscription bm25_sub =
@@ -1043,8 +1043,7 @@ TEST(Bm25SegmentTest, TextIndexManagerGen2Parity) {
     upd->next_col_id = 4u;
     upd->RefreshEvolutionLayouts();
     TableOverlayMutationFlags flags;
-    ASSERT_TRUE(
-        cat->StageTableMutationInTxn(ddl_txn.get(), upd, flags).ok());
+    ASSERT_TRUE(cat->StageTableMutationInTxn(ddl_txn.get(), upd, flags).ok());
     ASSERT_TRUE(ddl_txn->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(ddl_txn.get(), cat.get()).ok());
   }
@@ -1069,13 +1068,12 @@ TEST(Bm25SegmentTest, TextIndexManagerGen2Parity) {
   EXPECT_EQ(tri_idx->active_gen(), tri_gen_before);
   EXPECT_EQ(tri_idx->table()->schema_version, tbl_v2->schema_version);
 
-  const auto dnf =
-      trigram_query::ExtractTrigramsFromLike("%schema_refresh_trigram%", 3u,
-                                             true);
+  const auto dnf = trigram_query::ExtractTrigramsFromLike(
+      "%schema_refresh_trigram%", 3u, true);
   TrigramIndexSearchSnapshot snap;
   ASSERT_TRUE(tri_idx->SnapshotForTrigramDnf(txn_mgr.CurrentTimestamp(), dnf,
-                                              /*ryow_superseded_pks=*/nullptr,
-                                              &snap));
+                                             /*ryow_superseded_pks=*/nullptr,
+                                             &snap));
   EXPECT_EQ(snap.delta_matches.size(), 1u);
 
   mgr.Stop();

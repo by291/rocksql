@@ -436,9 +436,9 @@ Status GraphIndexManager::DoPrebuildSnapshotToDir(
   }
   ScopedSidecarReservation guard(memory_pool_, seg_bytes);
 
-  if (Status st = SaveGraphSegmentAndManifest(dir, artifact_id, /*gen=*/1u,
-                                              snapshot_ts, snapshot_ts,
-                                              built.value());
+  if (Status st =
+          SaveGraphSegmentAndManifest(dir, artifact_id, /*gen=*/1u, snapshot_ts,
+                                      snapshot_ts, built.value());
       !st.ok()) {
     cleanup_dir();
     return st;
@@ -509,7 +509,8 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::RecoverSingleIndex(
             std::move(snap_res.value().segment));
         durable_ts = man.durable_applied_ts;
         active_gen = man.active_gen;
-        min_vis_snap_ts = std::max(min_vis_snap_ts, man.min_visible_snapshot_ts);
+        min_vis_snap_ts =
+            std::max(min_vis_snap_ts, man.min_visible_snapshot_ts);
         loaded_from_disk = true;
       } else {
         RSQL_LOG(OPS, WARN, "graph_index_recover_corrupt_snapshot_rebuild",
@@ -529,9 +530,9 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::RecoverSingleIndex(
     }
     const uint64_t next_gen = (prev_gen > 0u) ? (prev_gen + 1u) : 1u;
     min_vis_snap_ts = std::max(min_vis_snap_ts, recovered_ts);
-    if (Status st = SaveGraphSegmentAndManifest(
-            dir, artifact_id, next_gen, recovered_ts, min_vis_snap_ts,
-            built.value());
+    if (Status st = SaveGraphSegmentAndManifest(dir, artifact_id, next_gen,
+                                                recovered_ts, min_vis_snap_ts,
+                                                built.value());
         !st.ok()) {
       return st;
     }
@@ -555,8 +556,8 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::RecoverSingleIndex(
   // Zero-WAL raw delta tail replay for `(durable_ts, recovered_ts]`.
   GraphDeltaStore recovered_delta(decoder.schema(), seg_ptr.get());
   if (loaded_from_disk && durable_ts < recovered_ts) {
-    Status st = ReplayDeltaTailIntoDeltaStore(
-        *table, decoder, durable_ts + 1u, recovered_ts, &recovered_delta);
+    Status st = ReplayDeltaTailIntoDeltaStore(*table, decoder, durable_ts + 1u,
+                                              recovered_ts, &recovered_delta);
     if (!st.ok()) {
       if (ToastCodec::IsMissingBlobError(st)) {
         RSQL_LOG(OPS, WARN, "graph_index_recovery_tail_blob_gc_rebuild",
@@ -598,9 +599,8 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::RecoverSingleIndex(
   return std::make_shared<GraphIndex>(
       std::move(table), index_entry, *spec, decoder, dir, memory_pool_,
       reserved ? std::move(seg_ptr) : nullptr, durable_ts,
-      std::max(durable_ts, recovered_ts), active_gen,
-      reserved ? seg_bytes : 0u, reserved ? delta_bytes : 0u, std::move(sub),
-      min_vis_snap_ts,
+      std::max(durable_ts, recovered_ts), active_gen, reserved ? seg_bytes : 0u,
+      reserved ? delta_bytes : 0u, std::move(sub), min_vis_snap_ts,
       reserved ? std::optional<GraphDeltaStore>(std::move(recovered_delta))
                : std::nullopt,
       /*start_evicted=*/!reserved, artifact_io_gate_, init_nodes, init_live,
@@ -712,8 +712,8 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::ActivatePrebuiltInternal(
             "graph activation tail history pruned; caller must fall back to "
             "post-commit rebuild");
       }
-      if (Status st = ReplayDeltaTailIntoIndex(
-              gidx, replay_tbl, backfill_read_ts + 1u, tail_end);
+      if (Status st = ReplayDeltaTailIntoIndex(gidx, replay_tbl,
+                                               backfill_read_ts + 1u, tail_end);
           !st.ok()) {
         slk.unlock();
         gidx->MarkDroppingAndClose();
@@ -769,8 +769,8 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::DoBuildFreshIndex(
       sub.Close();
       return std::shared_ptr<GraphIndex>{};
     }
-    if (Status st = SaveGraphSegmentAndManifest(dir, artifact_id, /*gen=*/1u,
-                                                snap_ts, snap_ts, built.value());
+    if (Status st = SaveGraphSegmentAndManifest(
+            dir, artifact_id, /*gen=*/1u, snap_ts, snap_ts, built.value());
         !st.ok()) {
       sub.Close();
       return st;
@@ -983,12 +983,11 @@ Status GraphIndexManager::DoReloadOne(const std::shared_ptr<GraphIndex>& idx,
       return false;
     }
 
-    auto built = BuildSegmentFromSnapshot(
-        *table, *entry, recovered_ts, [&]() -> Status {
-          return reload_aborted()
-                     ? Status::Error(SqlState::QUERY_CANCELED,
-                                     "graph index reload aborted")
-                     : Status::Ok();
+    auto built =
+        BuildSegmentFromSnapshot(*table, *entry, recovered_ts, [&]() -> Status {
+          return reload_aborted() ? Status::Error(SqlState::QUERY_CANCELED,
+                                                  "graph index reload aborted")
+                                  : Status::Ok();
         });
     if (!built.ok()) {
       idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
@@ -1012,9 +1011,9 @@ Status GraphIndexManager::DoReloadOne(const std::shared_ptr<GraphIndex>& idx,
       }
 
       min_vis_ts = std::max(min_vis_ts, recovered_ts);
-      if (Status st = SaveGraphSegmentAndManifest(
-              dir, artifact_id, next_gen, recovered_ts, min_vis_ts,
-              built.value());
+      if (Status st = SaveGraphSegmentAndManifest(dir, artifact_id, next_gen,
+                                                  recovered_ts, min_vis_ts,
+                                                  built.value());
           !st.ok()) {
         idx->AbortReloadToEvicted(reload_epoch, kReloadFailBackoffNs,
                                   st.message());

@@ -199,7 +199,8 @@ TEST(ArtifactIoGateTest,
 // MvccPkDeltaMap
 // -----------------------------------------------------------------------------
 
-TEST(MvccPkDeltaMapTest, DescendingChainsDedupVisibilityAndPruneByteAccounting) {
+TEST(MvccPkDeltaMapTest,
+     DescendingChainsDedupVisibilityAndPruneByteAccounting) {
   using DeltaMap = MvccPkDeltaMap<TestDeltaVersion, TestDeltaExtraBytes>;
   DeltaMap map;
 
@@ -255,8 +256,7 @@ TEST(MvccPkDeltaMapTest, DescendingChainsDedupVisibilityAndPruneByteAccounting) 
   EXPECT_EQ(map.ResolveVisible("missing_pk", 100), nullptr);
 
   // Overwrite `commit_ts = 20` with a larger payload and verify exact delta.
-  TestDeltaVersion v20_large{.commit_ts = 20,
-                             .payload = std::string(128, 'L')};
+  TestDeltaVersion v20_large{.commit_ts = 20, .payload = std::string(128, 'L')};
   const uint64_t v20_large_cap = v20_large.payload.capacity();
   ASSERT_GT(v20_large_cap, v20_init_cap);
   map.InsertVersion(pk_a, std::move(v20_large));
@@ -290,10 +290,10 @@ TEST(MvccPkDeltaMapTest, DescendingChainsDedupVisibilityAndPruneByteAccounting) 
   EXPECT_GE(stored_pk_b_cap, pk_b.size());
   EXPECT_EQ(map.KeyCount(), 2u);
   EXPECT_EQ(map.VersionCount(), 5u);
-  EXPECT_EQ(map.EstimatedBytes(),
-            expected_bytes + stored_pk_b_cap +
-                DeltaMap::kPerKeyMapOverheadBytes +
-                2u * sizeof(TestDeltaVersion) + b5_cap + b20_cap);
+  EXPECT_EQ(map.EstimatedBytes(), expected_bytes + stored_pk_b_cap +
+                                      DeltaMap::kPerKeyMapOverheadBytes +
+                                      2u * sizeof(TestDeltaVersion) + b5_cap +
+                                      b20_cap);
 
   // `PruneAtOrBelow(20)` leaves only `pk_a@30` and removes `pk_b` completely.
   map.PruneAtOrBelow(20);
@@ -330,10 +330,9 @@ TEST_F(SidecarBinaryFrameTest, RoundTripAndCorruptionRejection) {
 
   // 1. Round-trip via `WriteFramedFile`.
   const std::string path_copy = FilePath("copy.bin");
-  ASSERT_TRUE(
-      sidecar_frame::WriteFramedFile(path_copy, kMagic, kVersion, kFlags,
-                                     payload)
-          .ok());
+  ASSERT_TRUE(sidecar_frame::WriteFramedFile(path_copy, kMagic, kVersion,
+                                             kFlags, payload)
+                  .ok());
 
   const auto read_copy =
       sidecar_frame::ReadFramedFile(path_copy, kMagic, kVersion);
@@ -349,10 +348,11 @@ TEST_F(SidecarBinaryFrameTest, RoundTripAndCorruptionRejection) {
   const std::string path_inplace = FilePath("inplace.bin");
   std::vector<uint8_t> buf = sidecar_frame::BeginFramedBuffer(payload.size());
   ASSERT_EQ(buf.size(), sidecar_frame::kFrameHeaderBytes);
-  EXPECT_GE(buf.capacity(), sidecar_frame::kFrameOverheadBytes + payload.size());
+  EXPECT_GE(buf.capacity(),
+            sidecar_frame::kFrameOverheadBytes + payload.size());
   buf.insert(buf.end(), payload.begin(), payload.end());
-  ASSERT_TRUE(sidecar_frame::FinalizeAndWriteFramedFile(
-                  path_inplace, kMagic, kVersion, kFlags, &buf)
+  ASSERT_TRUE(sidecar_frame::FinalizeAndWriteFramedFile(path_inplace, kMagic,
+                                                        kVersion, kFlags, &buf)
                   .ok());
   EXPECT_EQ(buf.size(), sidecar_frame::kFrameOverheadBytes + payload.size());
 
@@ -367,9 +367,9 @@ TEST_F(SidecarBinaryFrameTest, RoundTripAndCorruptionRejection) {
 
   // Empty payload round-trip.
   const std::string path_empty = FilePath("empty.bin");
-  ASSERT_TRUE(sidecar_frame::WriteFramedFile(path_empty, kMagic, kVersion, 0u,
-                                             {})
-                  .ok());
+  ASSERT_TRUE(
+      sidecar_frame::WriteFramedFile(path_empty, kMagic, kVersion, 0u, {})
+          .ok());
   const auto read_empty =
       sidecar_frame::ReadFramedFile(path_empty, kMagic, kVersion);
   ASSERT_TRUE(read_empty.ok()) << read_empty.status().message();
@@ -391,8 +391,8 @@ TEST_F(SidecarBinaryFrameTest, RoundTripAndCorruptionRejection) {
     ASSERT_LT(byte_offset, good_bytes.size());
     std::vector<uint8_t> corrupted = good_bytes;
     corrupted[byte_offset] ^= 0x01u;
-    const std::string p = FilePath(std::string("corrupt_") +
-                                   std::string(label) + ".bin");
+    const std::string p =
+        FilePath(std::string("corrupt_") + std::string(label) + ".bin");
     WriteRawBytes(p, corrupted);
     const auto res = sidecar_frame::ReadFramedFile(p, kMagic, kVersion);
     EXPECT_FALSE(res.ok()) << "expected corruption failure for " << label

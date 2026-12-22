@@ -816,8 +816,8 @@ Status HandleAddPrimaryKey(const TableCatalogEntry& cur,
                      /*check_relation_ns=*/true, cat_view, cur.schema_name);
   }
 
-  if (Status cold_st = CheckNoAuthoritativePaxForRowRewrite(
-          cur, cat_view, "ADD PRIMARY KEY");
+  if (Status cold_st = CheckNoAuthoritativePaxForRowRewrite(cur, cat_view,
+                                                            "ADD PRIMARY KEY");
       !cold_st.ok()) {
     return cold_st;
   }
@@ -1156,8 +1156,9 @@ Status HandleSetOrResetRelOptions(
       (opts.columnar_compression.has_value() ||
        opts.columnar_row_group_rows.has_value() || touches_order_by)) {
     if (touches_order_by) {
-      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                           "columnar_order_by requires columnar_mode != 'none'");
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_order_by requires columnar_mode != 'none'");
     }
     if (opts.columnar_mode.has_value() &&
         *opts.columnar_mode == ColumnarStorageMode::NONE) {
@@ -2033,9 +2034,9 @@ Result<DdlResult> ExecuteAlterTableStatement(const ast::AlterTableStmt& stmt,
         }
 
         std::string unused_child_name = child_cur.table_name;
-        Status child_st = dispatch_single_action(
-            child_cur, *child_act_ptr, &unused_child_name,
-            child_add_overrides_ptr);
+        Status child_st =
+            dispatch_single_action(child_cur, *child_act_ptr,
+                                   &unused_child_name, child_add_overrides_ptr);
         if (!child_st.ok()) {
           return child_st;
         }

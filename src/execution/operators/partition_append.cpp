@@ -101,21 +101,19 @@ struct DynamicKeyDomain {
               [](const Value& a, const Value& b) {
                 return CompareNonNullPgValues(a, b) < 0;
               });
-    candidates.erase(
-        std::unique(candidates.begin(), candidates.end(),
-                    [](const Value& a, const Value& b) {
-                      return CompareNonNullPgValues(a, b) == 0;
-                    }),
-        candidates.end());
+    candidates.erase(std::unique(candidates.begin(), candidates.end(),
+                                 [](const Value& a, const Value& b) {
+                                   return CompareNonNullPgValues(a, b) == 0;
+                                 }),
+                     candidates.end());
 
     if (in_vals.has_value()) {
       std::vector<Value> merged;
       for (const Value& c : candidates) {
-        auto it = std::lower_bound(
-            in_vals->begin(), in_vals->end(), c,
-            [](const Value& a, const Value& b) {
-              return CompareNonNullPgValues(a, b) < 0;
-            });
+        auto it = std::lower_bound(in_vals->begin(), in_vals->end(), c,
+                                   [](const Value& a, const Value& b) {
+                                     return CompareNonNullPgValues(a, b) < 0;
+                                   });
         if (it != in_vals->end() && CompareNonNullPgValues(*it, c) == 0) {
           merged.push_back(c);
         }
@@ -206,22 +204,23 @@ struct DynamicKeyDomain {
   }
 };
 
-[[nodiscard]] Result<Value> EvalDynamicScalarExpr(
-    const PhysicalExpr& expr, const ExecContext* exec_ctx) {
+[[nodiscard]] Result<Value> EvalDynamicScalarExpr(const PhysicalExpr& expr,
+                                                  const ExecContext* exec_ctx) {
   DataChunk empty_chunk;
   empty_chunk.Initialize({}, 1);
   empty_chunk.SetCardinality(1);
   Vector out_vec(expr.return_type, 1);
-  if (Status st = ExpressionExecutor::Evaluate(expr, empty_chunk, &out_vec,
-                                               exec_ctx);
+  if (Status st =
+          ExpressionExecutor::Evaluate(expr, empty_chunk, &out_vec, exec_ctx);
       !st.ok()) {
     return st;
   }
   return out_vec.GetValue(0);
 }
 
-[[nodiscard]] std::optional<Value> CoerceDynamicValue(
-    const Value& v, const LogicalType& target, const TimeZoneSpec* tz) {
+[[nodiscard]] std::optional<Value> CoerceDynamicValue(const Value& v,
+                                                      const LogicalType& target,
+                                                      const TimeZoneSpec* tz) {
   if (v.IsNull()) {
     return std::nullopt;
   }
@@ -733,10 +732,9 @@ PhysicalPartitionAppendSource::ComputeActiveBranches() const {
           (n_children >= surviving_count)
               ? static_cast<uint32_t>(n_children - surviving_count)
               : 0u;
-      telemetry_->AddPartitionStats(plan_node_,
-                                    plan_node_->total_partition_count,
-                                    plan_node_->statically_pruned_count,
-                                    pruned_dyn);
+      telemetry_->AddPartitionStats(
+          plan_node_, plan_node_->total_partition_count,
+          plan_node_->statically_pruned_count, pruned_dyn);
     }
   };
 
@@ -1272,8 +1270,7 @@ PhysicalPartitionAppendSource::CreateGlobalSourceState(
 
 std::unique_ptr<PhysicalSource>
 PhysicalPartitionAppendSource::CreateWorkerSource(
-    std::shared_ptr<GlobalSourceState> global_state,
-    uint32_t worker_id) const {
+    std::shared_ptr<GlobalSourceState> global_state, uint32_t worker_id) const {
   auto state = std::static_pointer_cast<PartitionAppendGlobalState>(
       std::move(global_state));
   std::unique_ptr<PhysicalSource> delegated_worker;

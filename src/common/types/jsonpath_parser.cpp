@@ -32,8 +32,8 @@ CompiledJsonPath::CompiledJsonPath(std::unique_ptr<Impl> impl) noexcept
     : impl_(std::move(impl)) {}
 CompiledJsonPath::~CompiledJsonPath() = default;
 CompiledJsonPath::CompiledJsonPath(CompiledJsonPath&&) noexcept = default;
-CompiledJsonPath& CompiledJsonPath::operator=(
-    CompiledJsonPath&&) noexcept = default;
+CompiledJsonPath& CompiledJsonPath::operator=(CompiledJsonPath&&) noexcept =
+    default;
 
 bool CompiledJsonPath::is_strict() const noexcept {
   return impl_ != nullptr && impl_->is_strict;
@@ -199,33 +199,33 @@ enum class TokKind : uint8_t {
   STRING,
   NUMBER,
   VARIABLE,
-  DOLLAR,      // `$`
-  AT,          // `@`
-  DOT,         // `.`
-  DOT_STAR,    // `.*` (distinguished at parser level via DOT + STAR)
-  STAR,        // `*`
-  STAR_STAR,   // `**`
-  LBRACKET,    // `[`
-  RBRACKET,    // `]`
-  LBRACE,      // `{`
-  RBRACE,      // `}`
-  LPAREN,      // `(`
-  RPAREN,      // `)`
-  COMMA,       // `,`
-  QUESTION,    // `?`
-  PLUS,        // `+`
-  MINUS,       // `-`
-  SLASH,       // `/`
-  PERCENT,     // `%`
-  BANG,        // `!`
-  AND_AND,     // `&&`
-  OR_OR,       // `||`
-  EQ_EQ,       // `==`
-  NOT_EQ,      // `!=` or `<>`
-  LT,          // `<`
-  LTE,         // `<=`
-  GT,          // `>`
-  GTE,         // `>=`
+  DOLLAR,     // `$`
+  AT,         // `@`
+  DOT,        // `.`
+  DOT_STAR,   // `.*` (distinguished at parser level via DOT + STAR)
+  STAR,       // `*`
+  STAR_STAR,  // `**`
+  LBRACKET,   // `[`
+  RBRACKET,   // `]`
+  LBRACE,     // `{`
+  RBRACE,     // `}`
+  LPAREN,     // `(`
+  RPAREN,     // `)`
+  COMMA,      // `,`
+  QUESTION,   // `?`
+  PLUS,       // `+`
+  MINUS,      // `-`
+  SLASH,      // `/`
+  PERCENT,    // `%`
+  BANG,       // `!`
+  AND_AND,    // `&&`
+  OR_OR,      // `||`
+  EQ_EQ,      // `==`
+  NOT_EQ,     // `!=` or `<>`
+  LT,         // `<`
+  LTE,        // `<=`
+  GT,         // `>`
+  GTE,        // `>=`
 };
 
 struct Token {
@@ -439,10 +439,9 @@ class JsonPathLexer {
                IsIdentContinue(static_cast<unsigned char>(input_[pos_]))) {
           ++pos_;
         }
-        tokens.push_back(
-            Token{TokKind::IDENT,
-                  std::string(input_.substr(id_start, pos_ - id_start)),
-                  start});
+        tokens.push_back(Token{
+            TokKind::IDENT,
+            std::string(input_.substr(id_start, pos_ - id_start)), start});
         continue;
       }
 
@@ -571,8 +570,9 @@ class JsonPathLexer {
           pos_ += 2;
           const uint32_t cp = static_cast<uint32_t>((h1 << 4) | h2);
           if (cp == 0u) {
-            return Status::Error(SqlState::UNTRANSLATABLE_CHARACTER,
-                                 "\\x00 cannot be converted to text in jsonpath");
+            return Status::Error(
+                SqlState::UNTRANSLATABLE_CHARACTER,
+                "\\x00 cannot be converted to text in jsonpath");
           }
           AppendUtf8Codepoint(cp, &out);
           break;
@@ -705,8 +705,9 @@ class JsonPathLexer {
         if (digit_count == 0 || prev_underscore ||
             (pos_ < input_.size() &&
              IsIdentContinue(static_cast<unsigned char>(input_[pos_])))) {
-          return Status::Error(SqlState::SYNTAX_ERROR,
-                               "invalid non-decimal integer literal in jsonpath");
+          return Status::Error(
+              SqlState::SYNTAX_ERROR,
+              "invalid non-decimal integer literal in jsonpath");
         }
         std::string dec =
             ConvertBaseToDecimal(input_.substr(dstart, pos_ - dstart), base);
@@ -793,8 +794,7 @@ class JsonPathLexer {
       }
     }
 
-    if (pos_ < input_.size() &&
-        (input_[pos_] == 'e' || input_[pos_] == 'E')) {
+    if (pos_ < input_.size() && (input_[pos_] == 'e' || input_[pos_] == 'E')) {
       clean.push_back('e');
       ++pos_;
       if (pos_ < input_.size() &&
@@ -831,7 +831,8 @@ class JsonPathLexer {
 class JsonPathParser {
  public:
   explicit JsonPathParser(std::vector<Token> tokens)
-      : tokens_(std::move(tokens)), impl_(std::make_unique<CompiledJsonPath::Impl>()) {}
+      : tokens_(std::move(tokens)),
+        impl_(std::make_unique<CompiledJsonPath::Impl>()) {}
 
   [[nodiscard]] static bool EqualsAsciiIgnoreCase(std::string_view a,
                                                   std::string_view b) noexcept {
@@ -1075,7 +1076,8 @@ class JsonPathParser {
 
       ++pos_;  // `(`
       auto maybe_pred = ParseExprOrPredicate(/*allow_pred=*/true);
-      if (maybe_pred.ok() && IsPredicateOp(impl_->nodes[maybe_pred.value()].op) &&
+      if (maybe_pred.ok() &&
+          IsPredicateOp(impl_->nodes[maybe_pred.value()].op) &&
           Match(TokKind::RPAREN)) {
         return MaybeParseIsUnknown(maybe_pred.value());
       }
@@ -1204,10 +1206,10 @@ class JsonPathParser {
               flags_mask |= text_utils::kJsonPathRegexX;
               break;
             default:
-              return Status::Error(
-                  SqlState::INVALID_PARAMETER_VALUE,
-                  "unrecognized flag character \"" + std::string(1, fc) +
-                      "\" in LIKE_REGEX predicate");
+              return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                                   "unrecognized flag character \"" +
+                                       std::string(1, fc) +
+                                       "\" in LIKE_REGEX predicate");
           }
         }
       }
@@ -1218,9 +1220,9 @@ class JsonPathParser {
         return re_res.status();
       }
       const uint32_t re_idx = static_cast<uint32_t>(impl_->regexes.size());
-      impl_->regexes.push_back(CompiledRegexEntry{
-          std::move(pattern), std::move(flags_text), flags_mask,
-          std::move(re_res).value()});
+      impl_->regexes.push_back(
+          CompiledRegexEntry{std::move(pattern), std::move(flags_text),
+                             flags_mask, std::move(re_res).value()});
 
       JsonPathNode n;
       n.op = JsonPathOp::LIKE_REGEX;
@@ -1283,10 +1285,10 @@ class JsonPathParser {
     while (Peek().kind == TokKind::STAR || Peek().kind == TokKind::SLASH ||
            Peek().kind == TokKind::PERCENT) {
       const TokKind k = Advance().kind;
-      const JsonPathOp op = (k == TokKind::STAR)
-                                ? JsonPathOp::MUL
-                                : ((k == TokKind::SLASH) ? JsonPathOp::DIV
-                                                         : JsonPathOp::MOD);
+      const JsonPathOp op =
+          (k == TokKind::STAR)
+              ? JsonPathOp::MUL
+              : ((k == TokKind::SLASH) ? JsonPathOp::DIV : JsonPathOp::MOD);
       auto rhs = ParseUnary();
       if (!rhs.ok()) {
         return rhs.status();
@@ -1522,8 +1524,7 @@ class JsonPathParser {
       }
       const std::string& txt = Advance().text;
       uint32_t v = 0;
-      auto [ptr, ec] =
-          std::from_chars(txt.data(), txt.data() + txt.size(), v);
+      auto [ptr, ec] = std::from_chars(txt.data(), txt.data() + txt.size(), v);
       if (ec != std::errc{} || ptr != txt.data() + txt.size()) {
         return Status::Error(SqlState::SYNTAX_ERROR,
                              "invalid level integer in .**{...}");
@@ -1670,17 +1671,15 @@ class JsonPathParser {
     } else if (name == "boolean") {
       n.op = JsonPathOp::METHOD_BOOLEAN;
     } else {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "syntax error in jsonpath: unrecognized method '." +
-              std::string(name) + "()'");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "syntax error in jsonpath: unrecognized method '." +
+                               std::string(name) + "()'");
     }
 
     if (!Match(TokKind::RPAREN)) {
-      return Status::Error(
-          SqlState::SYNTAX_ERROR,
-          "syntax error in jsonpath: method '." + std::string(name) +
-              "()' takes no arguments");
+      return Status::Error(SqlState::SYNTAX_ERROR,
+                           "syntax error in jsonpath: method '." +
+                               std::string(name) + "()' takes no arguments");
     }
     return AddNode(std::move(n));
   }
@@ -1891,7 +1890,8 @@ void FormatNodeIterative(const CompiledJsonPath::Impl& impl, uint32_t root_idx,
         stack.push_back(FormatWorkItem::MakeText("null"));
         break;
       case JsonPathOp::LIT_BOOL:
-        stack.push_back(FormatWorkItem::MakeText(n.bool_val ? "true" : "false"));
+        stack.push_back(
+            FormatWorkItem::MakeText(n.bool_val ? "true" : "false"));
         break;
       case JsonPathOp::LIT_NUMBER:
         stack.push_back(FormatWorkItem::MakeText(n.string_val));
@@ -1945,7 +1945,8 @@ void FormatNodeIterative(const CompiledJsonPath::Impl& impl, uint32_t root_idx,
             (!n.any_min_is_last && n.any_min_level == 0 && n.any_max_is_last);
         if (!is_default_all) {
           suffix.push_back('{');
-          suffix += n.any_min_is_last ? "last" : std::to_string(n.any_min_level);
+          suffix +=
+              n.any_min_is_last ? "last" : std::to_string(n.any_min_level);
           const bool same_bounds = (n.any_min_is_last == n.any_max_is_last &&
                                     n.any_min_level == n.any_max_level);
           if (!same_bounds) {

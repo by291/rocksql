@@ -141,10 +141,8 @@ void RasterizeBBox(const BBox2D& b, const BBox2D& grid_extent, double extent_w,
   // (including overflowing extents) uniformly with axis weight `1.0`.
   const uint32_t eff_ix1 = weight_x ? ix1 : ix0;
   const uint32_t eff_iy1 = weight_y ? iy1 : iy0;
-  const double step_x =
-      weight_x ? (extent_w / static_cast<double>(nx)) : 0.0;
-  const double step_y =
-      weight_y ? (extent_h / static_cast<double>(ny)) : 0.0;
+  const double step_x = weight_x ? (extent_w / static_cast<double>(nx)) : 0.0;
+  const double step_y = weight_y ? (extent_h / static_cast<double>(ny)) : 0.0;
   double added_weight = 0.0;
 
   for (uint32_t iy = iy0; iy <= eff_iy1; ++iy) {
@@ -157,9 +155,8 @@ void RasterizeBBox(const BBox2D& b, const BBox2D& grid_extent, double extent_w,
           (iy + 1u == ny)
               ? grid_extent.max_y
               : (grid_extent.min_y + step_y * static_cast<double>(iy + 1u));
-      const double oy =
-          std::max(0.0, std::min(clip.max_y, cell_y1) -
-                            std::max(clip.min_y, cell_y0));
+      const double oy = std::max(
+          0.0, std::min(clip.max_y, cell_y1) - std::max(clip.min_y, cell_y0));
       wy = oy / ch;
       if (!(wy > 0.0) || !std::isfinite(wy)) {
         continue;
@@ -177,9 +174,8 @@ void RasterizeBBox(const BBox2D& b, const BBox2D& grid_extent, double extent_w,
             (ix + 1u == nx)
                 ? grid_extent.max_x
                 : (grid_extent.min_x + step_x * static_cast<double>(ix + 1u));
-        const double ox =
-            std::max(0.0, std::min(clip.max_x, cell_x1) -
-                              std::max(clip.min_x, cell_x0));
+        const double ox = std::max(
+            0.0, std::min(clip.max_x, cell_x1) - std::max(clip.min_x, cell_x0));
         wx = ox / cw;
         if (!(wx > 0.0) || !std::isfinite(wx)) {
           continue;
@@ -250,16 +246,17 @@ void SpatialStatsAccumulator::Observe(std::string_view rsg1_bytes,
   }
   ++sampled_non_empty_;
 
-  if (!reservoir_capped_ && bbox_reservoir_.size() < kMaxSpatialStatsReservoir) {
+  if (!reservoir_capped_ &&
+      bbox_reservoir_.size() < kMaxSpatialStatsReservoir) {
     if (bbox_reservoir_.size() < bbox_reservoir_.capacity()) {
       bbox_reservoir_.push_back(b);
       return;
     }
 
     const size_t cur_cap = bbox_reservoir_.capacity();
-    const size_t target_cap = std::min<size_t>(
-        kMaxSpatialStatsReservoir,
-        std::max<size_t>(size_t{64}, cur_cap * size_t{2}));
+    const size_t target_cap =
+        std::min<size_t>(kMaxSpatialStatsReservoir,
+                         std::max<size_t>(size_t{64}, cur_cap * size_t{2}));
     const uint64_t add_bytes =
         static_cast<uint64_t>(target_cap - cur_cap) * sizeof(BBox2D);
 
@@ -274,7 +271,8 @@ void SpatialStatsAccumulator::Observe(std::string_view rsg1_bytes,
 
     // Memory headroom is tight: try a smaller growth step before freezing the
     // reservoir capacity and falling through to Vitter replacement.
-    const size_t step = std::max<size_t>(size_t{1}, (target_cap - cur_cap) / 4u);
+    const size_t step =
+        std::max<size_t>(size_t{1}, (target_cap - cur_cap) / 4u);
     const size_t fallback_cap =
         std::min<size_t>(kMaxSpatialStatsReservoir, cur_cap + step);
     const uint64_t fallback_bytes =

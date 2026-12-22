@@ -192,8 +192,9 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
   }
 
   if ((type_word & (kWkbFlagZ | kWkbFlagM)) != 0u) {
-    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                         "3D (Z) and measured (M) WKB geometries are not supported");
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "3D (Z) and measured (M) WKB geometries are not supported");
   }
 
   if ((type_word & kWkbFlagSrid) != 0u) {
@@ -218,8 +219,9 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
 
   const uint32_t raw_type = type_word & kWkbTypeMask;
   if (raw_type >= 1000u && raw_type <= 3999u) {
-    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                         "3D (Z) and measured (M) ISO WKB geometries are not supported");
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "3D (Z) and measured (M) ISO WKB geometries are not supported");
   }
   if (raw_type < 1u || raw_type > 7u) {
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
@@ -251,8 +253,9 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
         return Status::Ok();
       }
       if (!std::isfinite(x) || !std::isfinite(y)) {
-        return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                             "non-finite coordinate is not allowed in geometry");
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "non-finite coordinate is not allowed in geometry");
       }
 
       x = NormalizeZero(x);
@@ -292,8 +295,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
                                "truncated WKB Polygon ring point count");
         }
         binary_codec::AppendU32Le(out_wkb, npts);
-        if (Status st = ParseWkbPointSeq(buf, pos, is_le, npts, bbox, has_coords,
-                                         out_wkb);
+        if (Status st = ParseWkbPointSeq(buf, pos, is_le, npts, bbox,
+                                         has_coords, out_wkb);
             !st.ok()) {
           return st;
         }
@@ -539,8 +542,9 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
     }
     const auto& pts = ring_node.array_elems;
     if (pts.size() < 4u) {
-      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                           "GeoJSON Polygon ring must have at least 4 positions");
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "GeoJSON Polygon ring must have at least 4 positions");
     }
 
     double first_x = 0.0;
@@ -622,8 +626,9 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
 
   const jsonb::JsonbNode* coords_node = FindObjectMember(node, "coordinates");
   if (coords_node == nullptr || coords_node->kind != jsonb::JsonbKind::ARRAY) {
-    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                         "GeoJSON geometry missing array \"coordinates\" member");
+    return Status::Error(
+        SqlState::INVALID_PARAMETER_VALUE,
+        "GeoJSON geometry missing array \"coordinates\" member");
   }
 
   if (type_name == "Point") {
@@ -661,7 +666,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
       out_wkb->push_back(0x01);
       binary_codec::AppendU32Le(out_wkb,
                                 static_cast<uint32_t>(GeometrySubtype::POINT));
-      if (Status st = AppendGeoJsonPointCoords(pt_node, bbox, has_coords, out_wkb);
+      if (Status st =
+              AppendGeoJsonPointCoords(pt_node, bbox, has_coords, out_wkb);
           !st.ok()) {
         return st;
       }
@@ -722,8 +728,8 @@ void AppendRsg1Header(GeometrySubtype subtype, int32_t srid, bool is_empty,
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          "failed to format GeoJSON float64 coordinate");
   }
-  auto num_res =
-      jsonb::ParseJsonbNumber(std::string_view(buf, static_cast<size_t>(ptr - buf)));
+  auto num_res = jsonb::ParseJsonbNumber(
+      std::string_view(buf, static_cast<size_t>(ptr - buf)));
   if (!num_res.ok()) {
     return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
                          num_res.status().message());
@@ -1024,8 +1030,9 @@ Result<GeometryHeader> ReadHeader(std::string_view rsg1) {
                           version_flags & kGeomFormatVersionMask);
   }
   if ((version_flags & (kGeomFlagHasZ | kGeomFlagHasM)) != 0u) {
-    return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                         "3D (Z) and measured (M) geometries are not supported");
+    return Status::Error(
+        SqlState::FEATURE_NOT_SUPPORTED,
+        "3D (Z) and measured (M) geometries are not supported");
   }
 
   const uint8_t sub_raw = static_cast<uint8_t>(rsg1[1]);
@@ -1111,10 +1118,10 @@ Result<std::string> EncodeFromWkb(std::string_view wkb_or_ewkb,
   std::string canonical_wkb;
   canonical_wkb.reserve(wkb_or_ewkb.size());
 
-  if (Status st = ParseWkbGeometryRec(wkb_or_ewkb, &pos, /*depth=*/0,
-                                      /*is_top_level=*/true, &subtype,
-                                      &embedded_srid, &bbox, &has_coords,
-                                      &canonical_wkb);
+  if (Status st =
+          ParseWkbGeometryRec(wkb_or_ewkb, &pos, /*depth=*/0,
+                              /*is_top_level=*/true, &subtype, &embedded_srid,
+                              &bbox, &has_coords, &canonical_wkb);
       !st.ok()) {
     return st;
   }
@@ -1174,9 +1181,8 @@ Result<std::string> EncodeEnvelope(double xmin, double ymin, double xmax,
                          "non-finite bound is not allowed in envelope");
   }
   if (xmin > xmax || ymin > ymax) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "invalid envelope bounds: xmin > xmax or ymin > ymax");
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "invalid envelope bounds: xmin > xmax or ymin > ymax");
   }
 
   xmin = NormalizeZero(xmin);
@@ -1192,8 +1198,8 @@ Result<std::string> EncodeEnvelope(double xmin, double ymin, double xmax,
   if (xmin == xmax || ymin == ymax) {
     std::string out;
     out.reserve(kGeomHeaderBytes + 41u);
-    AppendRsg1Header(GeometrySubtype::LINESTRING, srid, /*is_empty=*/false, bbox,
-                     &out);
+    AppendRsg1Header(GeometrySubtype::LINESTRING, srid, /*is_empty=*/false,
+                     bbox, &out);
     out.push_back(0x01);
     binary_codec::AppendU32Le(
         &out, static_cast<uint32_t>(GeometrySubtype::LINESTRING));
@@ -1288,8 +1294,7 @@ Result<std::string> ParseText(std::string_view text, int32_t override_srid) {
     return wkb_res.status();
   }
 
-  const int32_t final_srid =
-      (override_srid >= 0) ? override_srid : parsed_srid;
+  const int32_t final_srid = (override_srid >= 0) ? override_srid : parsed_srid;
   return EncodeFromWkb(wkb_res.value(), final_srid);
 }
 
@@ -1409,8 +1414,7 @@ Result<std::string> FormatGeoJson(std::string_view rsg1) {
                          "trailing bytes in canonical WKB");
   }
 
-  return jsonb::FormatBinaryToText(
-      jsonb::EncodeNodeToBinary(node_res.value()));
+  return jsonb::FormatBinaryToText(jsonb::EncodeNodeToBinary(node_res.value()));
 }
 
 Result<std::string> WithSrid(std::string_view rsg1, int32_t new_srid) {
@@ -1464,18 +1468,16 @@ Status ValidateTypmod(std::string_view rsg1, GeometrySubtype expected_subtype,
 
   if (expected_subtype != GeometrySubtype::ANY &&
       hdr.subtype != expected_subtype) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "Geometry type ({}) does not match column type ({})",
-        GeometrySubtypeName(hdr.subtype),
-        GeometrySubtypeName(expected_subtype));
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "Geometry type ({}) does not match column type ({})",
+                          GeometrySubtypeName(hdr.subtype),
+                          GeometrySubtypeName(expected_subtype));
   }
 
   if (expected_srid != 0 && hdr.srid != expected_srid) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "Geometry SRID ({}) does not match column SRID ({})", hdr.srid,
-        expected_srid);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "Geometry SRID ({}) does not match column SRID ({})",
+                          hdr.srid, expected_srid);
   }
 
   return Status::Ok();

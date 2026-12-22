@@ -145,12 +145,11 @@ Result<std::optional<JsonbColumnStats>> BuildJsonbColumnStatsFromReservoir(
     keys_all.push_back(JsonbKeyFreq{k, static_cast<double>(cnt) / denom});
   }
   if (keys_all.size() > kMaxJsonbStatTopEntries) {
-    std::nth_element(keys_all.begin(),
-                     keys_all.begin() + kMaxJsonbStatTopEntries, keys_all.end(),
-                     [](const JsonbKeyFreq& a, const JsonbKeyFreq& b) {
-                       return (a.freq != b.freq) ? (a.freq > b.freq)
-                                                 : (a.key < b.key);
-                     });
+    std::nth_element(
+        keys_all.begin(), keys_all.begin() + kMaxJsonbStatTopEntries,
+        keys_all.end(), [](const JsonbKeyFreq& a, const JsonbKeyFreq& b) {
+          return (a.freq != b.freq) ? (a.freq > b.freq) : (a.key < b.key);
+        });
     keys_all.resize(kMaxJsonbStatTopEntries);
   }
   double min_top_key_freq = 1.0;
@@ -170,17 +169,16 @@ Result<std::optional<JsonbColumnStats>> BuildJsonbColumnStatsFromReservoir(
   std::vector<JsonbPathValFreq> paths_all;
   paths_all.reserve(path_doc_counts.size());
   for (const auto& [h, cnt] : path_doc_counts) {
-    paths_all.push_back(
-        JsonbPathValFreq{h, static_cast<double>(cnt) / denom});
+    paths_all.push_back(JsonbPathValFreq{h, static_cast<double>(cnt) / denom});
   }
   if (paths_all.size() > kMaxJsonbStatTopEntries) {
-    std::nth_element(
-        paths_all.begin(), paths_all.begin() + kMaxJsonbStatTopEntries,
-        paths_all.end(),
-        [](const JsonbPathValFreq& a, const JsonbPathValFreq& b) {
-          return (a.freq != b.freq) ? (a.freq > b.freq)
-                                    : (a.path_hash < b.path_hash);
-        });
+    std::nth_element(paths_all.begin(),
+                     paths_all.begin() + kMaxJsonbStatTopEntries,
+                     paths_all.end(),
+                     [](const JsonbPathValFreq& a, const JsonbPathValFreq& b) {
+                       return (a.freq != b.freq) ? (a.freq > b.freq)
+                                                 : (a.path_hash < b.path_hash);
+                     });
     paths_all.resize(kMaxJsonbStatTopEntries);
   }
   double min_top_path_freq = 1.0;
@@ -302,8 +300,7 @@ uint64_t EstimateValueByteWidth(const Value& val, int depth = 0) noexcept {
     case TypeId::JSONB:
       return std::min<uint64_t>(kMaxSingleValueWidth, val.GetJsonb().size());
     case TypeId::JSONPATH:
-      return std::min<uint64_t>(kMaxSingleValueWidth,
-                                val.GetJsonpath().size());
+      return std::min<uint64_t>(kMaxSingleValueWidth, val.GetJsonpath().size());
     case TypeId::VECTOR:
       return std::min<uint64_t>(kMaxSingleValueWidth,
                                 val.GetVectorBytes().size());
@@ -1175,9 +1172,9 @@ void BuildMultiColMcv(
         mm_changed = true;
       }
       if (mm_changed) {
-        if (Status st = SyncTrackedDelta(EstimateMinMaxBytes(*acc),
-                                         &acc->tracked_minmax_bytes,
-                                         reservation);
+        if (Status st =
+                SyncTrackedDelta(EstimateMinMaxBytes(*acc),
+                                 &acc->tracked_minmax_bytes, reservation);
             !st.ok()) {
           return st;
         }
@@ -1203,9 +1200,9 @@ void BuildMultiColMcv(
             acc->distinct_keys);
         (void)SyncTrackedDelta(0u, &acc->tracked_distinct_bytes, reservation);
       } else {
-        Status st = SyncTrackedDelta(
-            EstimateDistinctMapBytes(acc->distinct_keys),
-            &acc->tracked_distinct_bytes, reservation);
+        Status st =
+            SyncTrackedDelta(EstimateDistinctMapBytes(acc->distinct_keys),
+                             &acc->tracked_distinct_bytes, reservation);
         if (!st.ok()) {
           acc->distinct_capped = true;
           acc->distinct_at_cap =
@@ -1290,7 +1287,8 @@ void BuildMultiColMcv(
           static_cast<uint64_t>(sizeof(std::string) + bin.size());
       if (!acc->jsonb_sample_capped &&
           acc->jsonb_docs.size() < kJsonbAnalyzeSampleDocs) {
-        if (acc->tracked_jsonb_bytes + doc_bytes <= kJsonbColReservoirSoftBytes &&
+        if (acc->tracked_jsonb_bytes + doc_bytes <=
+                kJsonbColReservoirSoftBytes &&
             reservation->TryAdd(doc_bytes).ok()) {
           acc->tracked_jsonb_bytes += doc_bytes;
           acc->jsonb_docs.push_back(bin);
@@ -1360,16 +1358,16 @@ void BuildMultiColMcv(
       resolved_ndv = d;
     }
   } else {
-    const uint64_t cap_ndv =
-        (acc->distinct_at_cap > 0u) ? acc->distinct_at_cap : kMaxExactNdvSamples;
+    const uint64_t cap_ndv = (acc->distinct_at_cap > 0u) ? acc->distinct_at_cap
+                                                         : kMaxExactNdvSamples;
     const double scaled =
         static_cast<double>(cap_ndv) *
         (static_cast<double>(est_non_null) /
          static_cast<double>(std::max<uint64_t>(1u, acc->non_null_at_cap)));
-    const uint64_t est = (!std::isfinite(scaled) ||
-                          scaled >= static_cast<double>(est_non_null))
-                             ? est_non_null
-                             : static_cast<uint64_t>(std::llround(scaled));
+    const uint64_t est =
+        (!std::isfinite(scaled) || scaled >= static_cast<double>(est_non_null))
+            ? est_non_null
+            : static_cast<uint64_t>(std::llround(scaled));
     resolved_ndv = std::clamp(est, cap_ndv, std::max(cap_ndv, est_non_null));
   }
 
@@ -1383,9 +1381,8 @@ void BuildMultiColMcv(
 // remaining Phase 1 buffers on `acc`.
 [[nodiscard]] Result<ColumnStats> FinalizeColumnStatsFromAccum(
     ColumnStatsAccumulator* acc, uint32_t col_id, LogicalType col_type,
-    uint64_t denom_rows, uint64_t resolved_ndv,
-    TrackedReservation* reservation, const ExecContext* exec_ctx,
-    const std::atomic<bool>* stop_flag) {
+    uint64_t denom_rows, uint64_t resolved_ndv, TrackedReservation* reservation,
+    const ExecContext* exec_ctx, const std::atomic<bool>* stop_flag) {
   ColumnStats cs;
   cs.col_id = col_id;
   cs.null_frac = (denom_rows == 0u)
@@ -1399,8 +1396,8 @@ void BuildMultiColMcv(
 
   const double non_null_frac = std::clamp(1.0 - cs.null_frac, 0.0, 1.0);
   if (col_type.id != TypeId::GEOMETRY) {
-    if (Status st = BuildMcvAndHistogram(acc, non_null_frac, cs.ndv, &cs,
-                                         reservation);
+    if (Status st =
+            BuildMcvAndHistogram(acc, non_null_frac, cs.ndv, &cs, reservation);
         !st.ok()) {
       return st;
     }
@@ -1632,8 +1629,7 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
   }
   uint64_t total_raw_scanned_bytes = 0u;
 
-  auto accumulate_scanned_row =
-      [&](std::span<const Value> row_vals) -> Status {
+  auto accumulate_scanned_row = [&](std::span<const Value> row_vals) -> Status {
     for (size_t c = 0; c < user_col_count; ++c) {
       if (Status st = AccumulateSingleColumnValue(
               row_vals[c], &out.accs[c], &encoded_key, &rng,
@@ -1747,8 +1743,7 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
               }
             } else if (old_bytes > new_bytes) {
               const uint64_t sub = old_bytes - new_bytes;
-              const uint64_t rel =
-                  std::min(sub, out.tracked_row_sample_bytes);
+              const uint64_t rel = std::min(sub, out.tracked_row_sample_bytes);
               out.reservation.Release(rel);
               out.tracked_row_sample_bytes -= rel;
             }
@@ -1825,86 +1820,87 @@ Result<TableAnalyzeSample> ScanAndSampleTable(
       return cold_st;
     }
   } else {
-  // Unified single-path scan loop across all planned ranges (`1` full range
-  // for small tables; `K` disjoint byte-weighted buckets for sampled tables).
-  const SessionActivity* activity =
-      (exec_ctx != nullptr) ? exec_ctx->services.activity : nullptr;
-  for (const auto& [range_lo, range_hi] : plan.ranges) {
-    std::unique_ptr<TxnIterator> iter =
-        txn.ScanRange(range_lo, range_hi, ScanDirection::FORWARD,
-                      kOlapScanReadOptions, activity);
-    if (!iter) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "ScanAndSampleTable failed to open MVCC range iterator");
-    }
-
-    uint64_t bucket_rows = 0u;
-    uint64_t bucket_raw_bytes = 0u;
-    bool stopped_early = false;
-    std::string last_scanned_key;
-    TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
-                                    kOlapScanReadOptions);
-
-    for (; iter->Valid(); iter->Next()) {
-      if (plan.is_sampled && bucket_rows >= max_rows_per_bucket &&
-          (bucket_raw_bytes >= kMinBucketScanRawBytes ||
-           bucket_rows >= hard_cap_per_bucket)) {
-        stopped_early = true;
-        break;
+    // Unified single-path scan loop across all planned ranges (`1` full range
+    // for small tables; `K` disjoint byte-weighted buckets for sampled tables).
+    const SessionActivity* activity =
+        (exec_ctx != nullptr) ? exec_ctx->services.activity : nullptr;
+    for (const auto& [range_lo, range_hi] : plan.ranges) {
+      std::unique_ptr<TxnIterator> iter =
+          txn.ScanRange(range_lo, range_hi, ScanDirection::FORWARD,
+                        kOlapScanReadOptions, activity);
+      if (!iter) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ScanAndSampleTable failed to open MVCC range iterator");
       }
 
-      if ((out.rows_scanned % kAnalyzeCancelCheckStride) == 0) {
-        if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag); !st.ok()) {
+      uint64_t bucket_rows = 0u;
+      uint64_t bucket_raw_bytes = 0u;
+      bool stopped_early = false;
+      std::string last_scanned_key;
+      TxnToastResolver toast_resolver(&txn, /*include_statement=*/false,
+                                      kOlapScanReadOptions);
+
+      for (; iter->Valid(); iter->Next()) {
+        if (plan.is_sampled && bucket_rows >= max_rows_per_bucket &&
+            (bucket_raw_bytes >= kMinBucketScanRawBytes ||
+             bucket_rows >= hard_cap_per_bucket)) {
+          stopped_early = true;
+          break;
+        }
+
+        if ((out.rows_scanned % kAnalyzeCancelCheckStride) == 0) {
+          if (Status st = CheckAnalyzeCancelled(exec_ctx, stop_flag);
+              !st.ok()) {
+            return st;
+          }
+          if (effective_budget != nullptr && out.rows_scanned > 0) {
+            effective_budget->OnBatchCheckpoint(
+                kAnalyzeCancelCheckStride, /*spilled_now=*/false,
+                &budget_last_clock_ns, &budget_chunk_counter);
+          }
+        }
+
+        auto decoded = DecodeTableRow(table, iter->Value(), full_schema,
+                                      projected_cols, &toast_resolver);
+        if (!decoded.ok()) {
+          return decoded.status();
+        }
+
+        ++out.rows_scanned;
+        ++bucket_rows;
+        if (plan.is_sampled) {
+          const std::string_view lk = iter->LogicalKey();
+          const std::string_view val = iter->Value();
+          const uint64_t entry_bytes =
+              static_cast<uint64_t>(lk.size() + val.size() + sizeof(uint64_t));
+          bucket_raw_bytes += entry_bytes;
+          total_raw_scanned_bytes += entry_bytes;
+          if (bucket_rows >= max_rows_per_bucket) {
+            last_scanned_key.assign(lk.data(), lk.size());
+          }
+        }
+
+        if (Status st = accumulate_scanned_row(decoded.value()); !st.ok()) {
           return st;
         }
-        if (effective_budget != nullptr && out.rows_scanned > 0) {
-          effective_budget->OnBatchCheckpoint(
-              kAnalyzeCancelCheckStride, /*spilled_now=*/false,
-              &budget_last_clock_ns, &budget_chunk_counter);
-        }
       }
 
-      auto decoded = DecodeTableRow(table, iter->Value(), full_schema,
-                                    projected_cols, &toast_resolver);
-      if (!decoded.ok()) {
-        return decoded.status();
+      if (!iter->status().ok()) {
+        return iter->status();
       }
 
-      ++out.rows_scanned;
-      ++bucket_rows;
       if (plan.is_sampled) {
-        const std::string_view lk = iter->LogicalKey();
-        const std::string_view val = iter->Value();
-        const uint64_t entry_bytes =
-            static_cast<uint64_t>(lk.size() + val.size() + sizeof(uint64_t));
-        bucket_raw_bytes += entry_bytes;
-        total_raw_scanned_bytes += entry_bytes;
-        if (bucket_rows >= max_rows_per_bucket) {
-          last_scanned_key.assign(lk.data(), lk.size());
+        if (stopped_early && !last_scanned_key.empty() &&
+            range_lo <= last_scanned_key) {
+          actual_scanned_subranges.push_back(KeyRangeSpec{
+              range_lo, std::move(last_scanned_key), /*inclusive_end=*/true});
+        } else {
+          actual_scanned_subranges.push_back(
+              KeyRangeSpec{range_lo, range_hi, /*inclusive_end=*/false});
         }
       }
-
-      if (Status st = accumulate_scanned_row(decoded.value()); !st.ok()) {
-        return st;
-      }
     }
-
-    if (!iter->status().ok()) {
-      return iter->status();
-    }
-
-    if (plan.is_sampled) {
-      if (stopped_early && !last_scanned_key.empty() &&
-          range_lo <= last_scanned_key) {
-        actual_scanned_subranges.push_back(KeyRangeSpec{
-            range_lo, std::move(last_scanned_key), /*inclusive_end=*/true});
-      } else {
-        actual_scanned_subranges.push_back(
-            KeyRangeSpec{range_lo, range_hi, /*inclusive_end=*/false});
-      }
-    }
-  }
   }
 
   // Finalize `row_count` and `scale_factor`: exact count when `!is_sampled`, or
@@ -1995,18 +1991,19 @@ Result<TableStats> BuildTableStatsFromSample(
   // grouping reclaims 100% of NDV memory up front.
   std::vector<uint64_t> resolved_ndvs(user_col_count, 0u);
   for (size_t c = 0; c < user_col_count; ++c) {
-    resolved_ndvs[c] = ExtractAndReleaseNdv(&sample.accs[c], sample.is_sampled,
-                                            sample.scale_factor,
-                                            &sample.reservation);
+    resolved_ndvs[c] =
+        ExtractAndReleaseNdv(&sample.accs[c], sample.is_sampled,
+                             sample.scale_factor, &sample.reservation);
   }
-  std::vector<std::vector<uint64_t>> resolved_idx_ndvs(sample.index_accs.size());
+  std::vector<std::vector<uint64_t>> resolved_idx_ndvs(
+      sample.index_accs.size());
   for (size_t ii = 0; ii < sample.index_accs.size(); ++ii) {
     auto& iacc = sample.index_accs[ii];
     resolved_idx_ndvs[ii].resize(iacc.expr_keys.size(), 0u);
     for (size_t ki = 0; ki < iacc.expr_keys.size(); ++ki) {
-      resolved_idx_ndvs[ii][ki] = ExtractAndReleaseNdv(
-          &iacc.expr_keys[ki].acc, sample.is_sampled, sample.scale_factor,
-          &sample.reservation);
+      resolved_idx_ndvs[ii][ki] =
+          ExtractAndReleaseNdv(&iacc.expr_keys[ki].acc, sample.is_sampled,
+                               sample.scale_factor, &sample.reservation);
     }
   }
 

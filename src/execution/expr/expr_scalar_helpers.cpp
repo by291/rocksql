@@ -399,7 +399,8 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       opts.use_tz = false;
       opts.tz = (tz != nullptr) ? tz : UtcTimeZone().get();
       if (op == BinaryOp::JSON_PATH_MATCH) {
-        auto res = jsonpath::EvalJsonPathMatch(lhs_bin, *compiled.value(), opts);
+        auto res =
+            jsonpath::EvalJsonPathMatch(lhs_bin, *compiled.value(), opts);
         if (!res.ok()) {
           return res.status();
         }

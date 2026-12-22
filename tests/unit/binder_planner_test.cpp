@@ -599,7 +599,8 @@ TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
         "  g_any GEOMETRY,"
         "  g_pt4326 GEOMETRY(Point, 4326),"
         "  g_srid GEOMETRY(Geometry, 4326),"
-        "  g_def GEOMETRY(Point, 4326) DEFAULT ('LINESTRING(0 0, 1 1)'::geometry),"
+        "  g_def GEOMETRY(Point, 4326) DEFAULT ('LINESTRING(0 0, 1 "
+        "1)'::geometry),"
         "  b BYTEA"
         ");"
         "CREATE TABLE geo_src (id INT PRIMARY KEY, g_any GEOMETRY);");
@@ -652,9 +653,14 @@ TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
     auto* sel = static_cast<const BoundSelect*>(bound.value().get());
     ASSERT_EQ(sel->select_list.size(), 8u);
     const LogicalType expected[] = {
-        geom_any,    geom_pt4326,   LogicalType{TypeId::BYTEA},
-        geom_any,    geom_pt4326,   geom_poly4326,
-        geom_any,    LogicalType{TypeId::TEXT},
+        geom_any,
+        geom_pt4326,
+        LogicalType{TypeId::BYTEA},
+        geom_any,
+        geom_pt4326,
+        geom_poly4326,
+        geom_any,
+        LogicalType{TypeId::TEXT},
     };
     for (size_t i = 0; i < 8; ++i) {
       EXPECT_EQ(sel->select_list[i].expr->kind, BoundExprKind::CAST) << i;
@@ -797,8 +803,7 @@ TEST(BinderPlannerTest, GeometryTypmodBindingAndCasts) {
         "VALUES (1, 'SRID=4326;POINT(1 2)'::geometry(Point, 4326)) "
         "ON CONFLICT (id) DO UPDATE SET g_pt4326 = geo_tbl.g_any");
     ASSERT_TRUE(upsert_stmt.ok()) << upsert_stmt.status().message();
-    auto b_upsert =
-        Binder::Bind(*upsert_stmt.value()[0], env.catalog->View());
+    auto b_upsert = Binder::Bind(*upsert_stmt.value()[0], env.catalog->View());
     ASSERT_TRUE(b_upsert.ok()) << b_upsert.status().message();
     auto* ins = static_cast<const BoundInsert*>(b_upsert.value().get());
     ASSERT_TRUE(ins->on_conflict.has_value());
@@ -871,7 +876,8 @@ TEST(BinderPlannerTest, SpatialAndArrayOverlapAndDistanceBinding) {
                     .ok());
   }
 
-  auto bind_select = [&](std::string_view sql) -> Result<std::unique_ptr<BoundStatement>> {
+  auto bind_select =
+      [&](std::string_view sql) -> Result<std::unique_ptr<BoundStatement>> {
     auto p = Parser::Parse(sql);
     if (!p.ok()) {
       return p.status();
@@ -879,9 +885,9 @@ TEST(BinderPlannerTest, SpatialAndArrayOverlapAndDistanceBinding) {
     return Binder::Bind(*p.value()[0], env.catalog->View());
   };
 
-  auto bind_select_with_params =
-      [&](std::string_view sql, const std::vector<LogicalType>& hints,
-          std::vector<LogicalType>* out_params)
+  auto bind_select_with_params = [&](std::string_view sql,
+                                     const std::vector<LogicalType>& hints,
+                                     std::vector<LogicalType>* out_params)
       -> Result<std::unique_ptr<BoundStatement>> {
     auto p = Parser::Parse(sql);
     if (!p.ok()) {
@@ -1121,8 +1127,7 @@ TEST(BinderPlannerTest, SpatialAndArrayOverlapAndDistanceBinding) {
     expect_scalar_func(b_chk.value().get(), "st_bbox_overlaps", "&&",
                        LogicalType{TypeId::BOOLEAN});
 
-    ASSERT_TRUE(
-        created_tbl.value()->columns[2].generated_expr_sql.has_value());
+    ASSERT_TRUE(created_tbl.value()->columns[2].generated_expr_sql.has_value());
     auto gen_ast =
         Parser::ParseExpr(*created_tbl.value()->columns[2].generated_expr_sql);
     ASSERT_TRUE(gen_ast.ok()) << gen_ast.status().message();

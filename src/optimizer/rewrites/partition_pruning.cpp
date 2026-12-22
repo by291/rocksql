@@ -106,8 +106,8 @@ constexpr size_t kMaxHashCartesianTuples = 256;
       *saw_param = true;
       return true;
     case BoundExprKind::CAST:
-      return IsPureParamRhsExpr(static_cast<const BoundCastExpr&>(*expr).arg.get(),
-                                saw_param);
+      return IsPureParamRhsExpr(
+          static_cast<const BoundCastExpr&>(*expr).arg.get(), saw_param);
     case BoundExprKind::UNARY:
       return IsPureParamRhsExpr(
           static_cast<const BoundUnaryExpr&>(*expr).arg.get(), saw_param);
@@ -220,10 +220,10 @@ bool TryExtractSingleKeyInListFromOr(
 // Tightens `domains[k]` from a single atomic (non-`AND`, non-`OR`) predicate.
 // Returns `false` if the predicate evaluates to a static contradiction (`FALSE`
 // or `col = NULL`), `true` otherwise.
-bool ApplyAtomicPredicateToDomains(
-    const BoundExpr* expr, uint64_t table_index,
-    std::span<const uint32_t> key_col_indices,
-    std::span<const LogicalType> key_types, std::vector<ValueDomain>* domains) {
+bool ApplyAtomicPredicateToDomains(const BoundExpr* expr, uint64_t table_index,
+                                   std::span<const uint32_t> key_col_indices,
+                                   std::span<const LogicalType> key_types,
+                                   std::vector<ValueDomain>* domains) {
   if (expr == nullptr) {
     return true;
   }
@@ -837,9 +837,9 @@ void ExtractDynamicPrunePredicates(
 
 // Recursively walks the logical tree, accumulating enclosing `LogicalFilter`
 // conjuncts directly above each partitioned `LogicalGet`.
-void PrunePartitionsRecursive(
-    LogicalPlanNode* node, std::vector<const BoundExpr*> active_conjuncts,
-    const CatalogView& catalog) {
+void PrunePartitionsRecursive(LogicalPlanNode* node,
+                              std::vector<const BoundExpr*> active_conjuncts,
+                              const CatalogView& catalog) {
   if (node == nullptr) {
     return;
   }

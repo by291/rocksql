@@ -169,7 +169,8 @@ namespace {
 class TempSpillDir {
  public:
   explicit TempSpillDir(std::string_view prefix) {
-    const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto now =
+        std::chrono::steady_clock::now().time_since_epoch().count();
     path_ = std::filesystem::temp_directory_path() /
             (std::string(prefix) + "_" + std::to_string(now));
     std::error_code ec;
@@ -282,9 +283,9 @@ using PairMultiset = std::vector<std::pair<int32_t, int32_t>>;
 
 [[nodiscard]] Result<PairMultiset> RunSpatialJoinPlan(
     const PhysicalSpatialJoinNode& plan, const ExecContext* ctx) {
-  auto exec_res = PipelineBuilder::BuildExecutor(
-      plan, /*txn=*/nullptr, /*catalog=*/nullptr, /*collect_telemetry=*/true,
-      ctx);
+  auto exec_res =
+      PipelineBuilder::BuildExecutor(plan, /*txn=*/nullptr, /*catalog=*/nullptr,
+                                     /*collect_telemetry=*/true, ctx);
   if (!exec_res.ok()) {
     return exec_res.status();
   }
@@ -296,8 +297,8 @@ using PairMultiset = std::vector<std::pair<int32_t, int32_t>>;
   const auto rows = exec->TakeResultRows();
   PairMultiset out;
   out.reserve(rows.size());
-  const bool is_semi_or_anti = (plan.join_type == JoinType::SEMI ||
-                                plan.join_type == JoinType::ANTI);
+  const bool is_semi_or_anti =
+      (plan.join_type == JoinType::SEMI || plan.join_type == JoinType::ANTI);
   for (const auto& row : rows) {
     if (is_semi_or_anti) {
       out.emplace_back(-1, row[0].IsNull() ? -1 : row[0].GetInt4());
@@ -461,8 +462,10 @@ class CollectingParallelSink final : public PhysicalSink {
   [[nodiscard]] Result<SinkResult> Consume(const DataChunk& chunk) override {
     std::lock_guard<std::mutex> lk(*mu_);
     for (size_t r = 0; r < chunk.size(); ++r) {
-      const int32_t bid = chunk.data(0).IsNull(r) ? -1 : chunk.data(0).GetInt4(r);
-      const int32_t pid = chunk.data(2).IsNull(r) ? -1 : chunk.data(2).GetInt4(r);
+      const int32_t bid =
+          chunk.data(0).IsNull(r) ? -1 : chunk.data(0).GetInt4(r);
+      const int32_t pid =
+          chunk.data(2).IsNull(r) ? -1 : chunk.data(2).GetInt4(r);
       out_->emplace_back(bid, pid);
     }
     return SinkResult::NEED_MORE_INPUT;
@@ -511,8 +514,7 @@ TEST(SpatialJoinOperatorTest, AllTwelvePredicatesAndSixJoinTypesParity) {
   };
 
   const std::vector<std::vector<Value>> probe_rows = {
-      {Value::MakeInt4(101), Value::MakeInt4(10),
-       MakePointVal(5.0, 5.0, 4326)},
+      {Value::MakeInt4(101), Value::MakeInt4(10), MakePointVal(5.0, 5.0, 4326)},
       {Value::MakeInt4(102), Value::MakeInt4(20),
        MakePointVal(10.0, 5.0, 4326)},
       {Value::MakeInt4(103), Value::MakeInt4(10),
@@ -582,7 +584,8 @@ TEST(SpatialJoinOperatorTest, AllTwelvePredicatesAndSixJoinTypesParity) {
           ASSERT_TRUE(actual.ok())
               << "pred=" << SpatialPredSqlName(pred)
               << " jt=" << static_cast<int>(jt) << " bf=" << build_first
-              << " res=" << with_residual << " err=" << actual.status().message();
+              << " res=" << with_residual
+              << " err=" << actual.status().message();
 
           const PairMultiset expected = ComputeOraclePairs(
               jt, pred, build_rows, probe_rows, rad, with_residual);
@@ -602,8 +605,7 @@ TEST(SpatialJoinOperatorTest, AllTwelvePredicatesAndSixJoinTypesParity) {
   };
   for (const auto& b_rows : {empty_build, null_build}) {
     for (JoinType jt : all_joins) {
-      const bool build_first =
-          (jt != JoinType::SEMI && jt != JoinType::ANTI);
+      const bool build_first = (jt != JoinType::SEMI && jt != JoinType::ANTI);
       PhysicalSpatialJoinNode node(
           jt, SpatialPredKind::INTERSECTS, MakeColRef(2, geom_t, "bgeom"),
           MakeColRef(2, geom_t, "pgeom"), /*probe_radius=*/nullptr,
@@ -696,8 +698,8 @@ TEST(SpatialJoinOperatorTest, ParallelProbeAndPreparedGeometryCacheHits) {
 
   for (JoinType jt : {JoinType::INNER, JoinType::LEFT}) {
     detail::PipelineTelemetryTable telemetry;
-    PhysicalValuesNode dummy_node(MakeSchema({{"id", LogicalType{TypeId::INT4}}}),
-                                  {});
+    PhysicalValuesNode dummy_node(
+        MakeSchema({{"id", LogicalType{TypeId::INT4}}}), {});
     {
       auto state =
           std::make_shared<SpatialJoinState>(&ctx, &telemetry, &dummy_node);
@@ -722,8 +724,8 @@ TEST(SpatialJoinOperatorTest, ParallelProbeAndPreparedGeometryCacheHits) {
       EXPECT_EQ(probe_op->NeedsParallelDrain(), jt == JoinType::LEFT);
 
       global_points->cursor.store(0, std::memory_order_relaxed);
-      auto src = std::make_unique<ParallelPointSource>(global_points,
-                                                       probe_types);
+      auto src =
+          std::make_unique<ParallelPointSource>(global_points, probe_types);
       auto sink_out = std::make_unique<CollectingParallelSink>();
       CollectingParallelSink* sink_raw = sink_out.get();
 
@@ -761,10 +763,10 @@ TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
   SpillEngine spill_engine(spill_dir.path().string());
 
   const LogicalType geom_t = LogicalType::Geometry(GeometrySubtype::ANY, 0);
-  const std::vector<LogicalType> build_types{
-      LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
-  const std::vector<LogicalType> probe_types{
-      LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
+  const std::vector<LogicalType> build_types{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::TEXT}, geom_t};
+  const std::vector<LogicalType> probe_types{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::TEXT}, geom_t};
 
   // 240 wide 20-vertex polygon rows (~600B each -> ~144 KiB total >> 16 KiB
   // block budget under `work_mem = 64 KiB`, producing multiple build blocks).
@@ -774,7 +776,7 @@ TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
   for (int32_t i = 0; i < 240; ++i) {
     const double cx = static_cast<double>(i % 20) * 5.0;
     const double cy = static_cast<double>(i / 20) * 5.0;
-    Value g = (i == 238) ? MakeGeomVal("POINT EMPTY", 4326)
+    Value g = (i == 238)   ? MakeGeomVal("POINT EMPTY", 4326)
               : (i == 239) ? Value::Null(geom_t)
                            : MakeRegularPolygonVal(cx, cy, 3.0, 20, 4326);
     build_rows.push_back({Value::MakeInt4(i), Value::MakeText(pad), g});
@@ -786,23 +788,19 @@ TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
   for (int32_t i = 0; i < 116; ++i) {
     const double x = static_cast<double>(i % 15) * 6.0;
     const double y = static_cast<double>(i / 15) * 7.0;
-    probe_rows.push_back(
-        {Value::MakeInt4(1000 + i), Value::MakeText("q"),
-         MakePointVal(x, y, 4326)});
+    probe_rows.push_back({Value::MakeInt4(1000 + i), Value::MakeText("q"),
+                          MakePointVal(x, y, 4326)});
   }
   // Unmatched far-away point, EMPTY point, and NULL point.
-  probe_rows.push_back(
-      {Value::MakeInt4(2001), Value::MakeText("q"),
-       MakePointVal(500.0, 500.0, 4326)});
-  probe_rows.push_back(
-      {Value::MakeInt4(2002), Value::MakeText("q"),
-       MakeGeomVal("POINT EMPTY", 4326)});
+  probe_rows.push_back({Value::MakeInt4(2001), Value::MakeText("q"),
+                        MakePointVal(500.0, 500.0, 4326)});
+  probe_rows.push_back({Value::MakeInt4(2002), Value::MakeText("q"),
+                        MakeGeomVal("POINT EMPTY", 4326)});
   probe_rows.push_back(
       {Value::MakeInt4(2003), Value::MakeText("q"), Value::Null(geom_t)});
   // Point guaranteed to overlap multiple polygons across distinct blocks.
-  probe_rows.push_back(
-      {Value::MakeInt4(2004), Value::MakeText("q"),
-       MakePointVal(10.0, 10.0, 4326)});
+  probe_rows.push_back({Value::MakeInt4(2004), Value::MakeText("q"),
+                        MakePointVal(10.0, 10.0, 4326)});
 
   DataChunk build_chunk;
   build_chunk.Initialize(build_types, build_rows.size());
@@ -837,11 +835,11 @@ TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
     const bool is_semi_anti = (jt == JoinType::SEMI || jt == JoinType::ANTI);
     const bool build_first = !is_semi_anti;
     const std::vector<LogicalType> out_types =
-        is_semi_anti ? probe_types
-                     : std::vector<LogicalType>{
-                           LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
-                           geom_t, LogicalType{TypeId::INT4},
-                           LogicalType{TypeId::TEXT}, geom_t};
+        is_semi_anti
+            ? probe_types
+            : std::vector<LogicalType>{
+                  LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t,
+                  LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
 
     {
       auto state = std::make_shared<SpatialJoinState>(&ctx);
@@ -906,8 +904,8 @@ TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
       std::sort(actual.begin(), actual.end());
       const PairMultiset expected = ComputeOraclePairs(
           jt, SpatialPredKind::INTERSECTS, build_rows, probe_rows, 0.0, false);
-      EXPECT_EQ(actual, expected) << "spill mismatch for jt="
-                                  << static_cast<int>(jt);
+      EXPECT_EQ(actual, expected)
+          << "spill mismatch for jt=" << static_cast<int>(jt);
     }
 
     EXPECT_EQ(spill_engine.GetStats().active_stream_files, 0u);
@@ -971,8 +969,8 @@ TEST(SpatialJoinOperatorTest,
   {
     ExecContext spill_ctx = ctx;
     spill_ctx.config.work_mem_bytes = kMinWorkMemBytes;
-    const std::vector<LogicalType> b_types{
-        LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
+    const std::vector<LogicalType> b_types{LogicalType{TypeId::INT4},
+                                           LogicalType{TypeId::TEXT}, geom_t};
     const std::string pad(300, 'S');
 
     auto state = std::make_shared<SpatialJoinState>(&spill_ctx);
@@ -1087,7 +1085,8 @@ TEST(SpatialJoinOperatorTest,
         {Value::MakeInt4(1), Value::MakeInt4(1), MakePointVal(0.0, 0.0, 4326)},
     };
     const std::vector<std::vector<Value>> p_oob = {
-        {Value::MakeInt4(10), Value::MakeInt4(2), MakePointVal(200.0, 0.0, 4326)},
+        {Value::MakeInt4(10), Value::MakeInt4(2),
+         MakePointVal(200.0, 0.0, 4326)},
     };
 
     PhysicalSpatialJoinNode oob_neg_node(
@@ -1155,8 +1154,7 @@ TEST(SpatialJoinOperatorTest,
     const std::vector<std::vector<Value>> b_rows = {
         {Value::MakeInt4(1), Value::MakeInt4(1), MakePointVal(0.0, 0.0, 0)},
         {Value::MakeInt4(2), Value::MakeInt4(1), MakePointVal(10.0, 0.0, 0)},
-        {Value::MakeInt4(3), Value::MakeInt4(1),
-         MakeGeomVal("POINT EMPTY", 0)},
+        {Value::MakeInt4(3), Value::MakeInt4(1), MakeGeomVal("POINT EMPTY", 0)},
         {Value::MakeInt4(4), Value::MakeInt4(1), Value::Null(geom_t)},
     };
     const std::vector<std::vector<Value>> p_rows = {
@@ -1262,8 +1260,8 @@ TEST(SpatialJoinOperatorTest,
   {
     ExecContext spill_ctx = ctx;
     spill_ctx.config.work_mem_bytes = kMinWorkMemBytes;
-    const std::vector<LogicalType> b_types{
-        LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
+    const std::vector<LogicalType> b_types{LogicalType{TypeId::INT4},
+                                           LogicalType{TypeId::TEXT}, geom_t};
     const std::string pad(300, 'E');
 
     auto state = std::make_shared<SpatialJoinState>(&spill_ctx);
@@ -1272,9 +1270,9 @@ TEST(SpatialJoinOperatorTest,
     state->output_build_first = true;
     state->build_types = b_types;
     state->probe_types = b_types;
-    state->output_types = {LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT},
-                           geom_t, LogicalType{TypeId::INT4},
-                           LogicalType{TypeId::TEXT}, geom_t};
+    state->output_types = {
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t,
+        LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
 
     SpatialJoinBuildSink sink(state, MakeColRef(2, geom_t, "bg"), &spill_ctx);
     DataChunk bc;
@@ -1337,16 +1335,20 @@ TEST(SpatialJoinOperatorTest,
   //    including geometries whose BBox overlaps BOTH split query boxes).
   {
     const std::vector<std::vector<Value>> b_rows = {
-        {Value::MakeInt4(1), Value::MakeInt4(1), MakePointVal(179.9, 0.0, 4326)},
-        {Value::MakeInt4(2), Value::MakeInt4(1), MakePointVal(-179.9, 0.0, 4326)},
-        {Value::MakeInt4(3), Value::MakeInt4(1), MakePointVal(170.0, 0.0, 4326)},
+        {Value::MakeInt4(1), Value::MakeInt4(1),
+         MakePointVal(179.9, 0.0, 4326)},
+        {Value::MakeInt4(2), Value::MakeInt4(1),
+         MakePointVal(-179.9, 0.0, 4326)},
+        {Value::MakeInt4(3), Value::MakeInt4(1),
+         MakePointVal(170.0, 0.0, 4326)},
         {Value::MakeInt4(4), Value::MakeInt4(1),
          MakeGeomVal("MULTIPOINT((-179.9 0), (179.9 0))", 4326)},
         {Value::MakeInt4(5), Value::MakeInt4(1),
          MakeGeomVal("LINESTRING(-179.9 0, 179.9 0)", 4326)},
     };
     const std::vector<std::vector<Value>> p_rows = {
-        {Value::MakeInt4(10), Value::MakeInt4(1), MakePointVal(-179.9, 0.0, 4326)},
+        {Value::MakeInt4(10), Value::MakeInt4(1),
+         MakePointVal(-179.9, 0.0, 4326)},
     };
     PhysicalSpatialJoinNode node(
         JoinType::INNER, SpatialPredKind::DWITHIN_SPHERE,
@@ -1422,7 +1424,8 @@ TEST(SpatialJoinOperatorTest,
   spill_ctx.services.memory_pool = &root_pool;
   spill_ctx.services.spill_engine = &spill_engine;
   spill_ctx.config.spill_dir = spill_dir.path().string();
-  spill_ctx.config.work_mem_bytes = kMinWorkMemBytes;  // 64 KiB -> 16 KiB blocks
+  spill_ctx.config.work_mem_bytes =
+      kMinWorkMemBytes;  // 64 KiB -> 16 KiB blocks
 
   const LogicalType geom_t = LogicalType::Geometry(GeometrySubtype::ANY, 0);
   const std::string pad(280, 'W');
@@ -1441,18 +1444,16 @@ TEST(SpatialJoinOperatorTest,
       for (size_t r = 0; r < ch.size(); ++r) {
         if (output_build_first) {
           const int32_t bid = ch.data(0).IsNull(r) ? -1 : ch.data(0).GetInt4(r);
-          const int32_t pid =
-              ch.data(build_col_count).IsNull(r)
-                  ? -1
-                  : ch.data(build_col_count).GetInt4(r);
+          const int32_t pid = ch.data(build_col_count).IsNull(r)
+                                  ? -1
+                                  : ch.data(build_col_count).GetInt4(r);
           out_pairs->emplace_back(bid, pid);
         } else {
           const size_t probe_col_count = out_types.size() - build_col_count;
           const int32_t pid = ch.data(0).IsNull(r) ? -1 : ch.data(0).GetInt4(r);
-          const int32_t bid =
-              ch.data(probe_col_count).IsNull(r)
-                  ? -1
-                  : ch.data(probe_col_count).GetInt4(r);
+          const int32_t bid = ch.data(probe_col_count).IsNull(r)
+                                  ? -1
+                                  : ch.data(probe_col_count).GetInt4(r);
           out_pairs->emplace_back(bid, pid);
         }
       }
@@ -1488,8 +1489,8 @@ TEST(SpatialJoinOperatorTest,
   //    NUMERIC + NULL/-1/+Inf, and `ST_DWithinSphere` with antimeridian
   //    MULTIPOINT dedup).
   {
-    const std::vector<LogicalType> b_types{
-        LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
+    const std::vector<LogicalType> b_types{LogicalType{TypeId::INT4},
+                                           LogicalType{TypeId::TEXT}, geom_t};
     const size_t n_build = 100;
     DataChunk bc;
     bc.Initialize(b_types, n_build);
@@ -1514,9 +1515,9 @@ TEST(SpatialJoinOperatorTest,
     };
 
     for (size_t i = 0; i < rad_types.size(); ++i) {
-      const std::vector<LogicalType> p_types{
-          LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t,
-          rad_types[i]};
+      const std::vector<LogicalType> p_types{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::TEXT}, geom_t,
+                                             rad_types[i]};
       std::vector<LogicalType> out_types = b_types;
       out_types.insert(out_types.end(), p_types.begin(), p_types.end());
 
@@ -1575,7 +1576,7 @@ TEST(SpatialJoinOperatorTest,
                       .ok());
       probe_op.Close();
 
-      const PairMultiset expected{{9, 10}, {10, 10}, {11, 10},
+      const PairMultiset expected{{9, 10},  {10, 10}, {11, 10},
                                   {94, 13}, {95, 13}, {96, 13}};
       EXPECT_EQ(actual, expected) << "spilled DWITHIN rad_type idx=" << i;
     }
@@ -1636,9 +1637,9 @@ TEST(SpatialJoinOperatorTest,
   // 2. Spilled multi-tenant `residual_condition_ != nullptr` (Branch B uses
   //    per-block `resident_summary` under spill).
   {
-    const std::vector<LogicalType> row_types{
-        LogicalType{TypeId::INT4}, LogicalType{TypeId::INT4},
-        LogicalType{TypeId::TEXT}, geom_t};
+    const std::vector<LogicalType> row_types{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::TEXT}, geom_t};
     std::vector<LogicalType> out_types = row_types;
     out_types.insert(out_types.end(), row_types.begin(), row_types.end());
 
@@ -1650,8 +1651,8 @@ TEST(SpatialJoinOperatorTest,
       bc.data(0).SetInt4(r, static_cast<int32_t>(r));
       bc.data(1).SetInt4(r, first_half ? 1 : 2);
       bc.data(2).SetText(r, pad);
-      bc.data(3).SetValue(
-          r, MakePointVal(static_cast<double>(r), 0.0, first_half ? 4326 : 3857));
+      bc.data(3).SetValue(r, MakePointVal(static_cast<double>(r), 0.0,
+                                          first_half ? 4326 : 3857));
     }
     bc.SetCardinality(n_build);
 
@@ -1720,8 +1721,8 @@ TEST(SpatialJoinOperatorTest,
   //    (exercises `else` branches in compact match/unmatched emitters) AND
   //    multi-batch probe flush inside `Execute()` before `Drain()`.
   {
-    const std::vector<LogicalType> row_types{
-        LogicalType{TypeId::INT4}, LogicalType{TypeId::TEXT}, geom_t};
+    const std::vector<LogicalType> row_types{LogicalType{TypeId::INT4},
+                                             LogicalType{TypeId::TEXT}, geom_t};
     std::vector<LogicalType> out_types = row_types;
     out_types.insert(out_types.end(), row_types.begin(), row_types.end());
 
@@ -1732,8 +1733,8 @@ TEST(SpatialJoinOperatorTest,
     bc.Initialize(row_types, n_build);
     for (size_t r = 0; r < n_build; ++r) {
       Value g = MakePointVal(static_cast<double>(r), 0.0, 4326);
-      b_rows.push_back({Value::MakeInt4(static_cast<int32_t>(r)),
-                        Value::MakeText(pad), g});
+      b_rows.push_back(
+          {Value::MakeInt4(static_cast<int32_t>(r)), Value::MakeText(pad), g});
       bc.data(0).SetInt4(r, static_cast<int32_t>(r));
       bc.data(1).SetText(r, pad);
       bc.data(2).SetValue(r, g);
@@ -1751,8 +1752,8 @@ TEST(SpatialJoinOperatorTest,
       for (size_t k = 0; k < 50; ++k) {
         const size_t idx = ci * 50 + k;
         // First 60 match build [0..59]; remaining 40 are unmatched.
-        const double px =
-            (idx < 60) ? static_cast<double>(idx) : static_cast<double>(idx + 500);
+        const double px = (idx < 60) ? static_cast<double>(idx)
+                                     : static_cast<double>(idx + 500);
         Value g = MakePointVal(px, 0.0, 4326);
         p_rows.push_back({Value::MakeInt4(static_cast<int32_t>(1000 + idx)),
                           Value::MakeText(pad), g});

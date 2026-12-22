@@ -321,10 +321,9 @@ namespace index_scan_detail {
 
   for (size_t c = 0; c < covering_slots.size(); ++c) {
     if (covering_slots[c].is_partition_table_id) {
-      chunk->data(c).SetValue(
-          dst_row,
-          Value::MakeInt4(
-              static_cast<int32_t>(covering_slots[c].partition_table_id)));
+      chunk->data(c).SetValue(dst_row,
+                              Value::MakeInt4(static_cast<int32_t>(
+                                  covering_slots[c].partition_table_id)));
     }
   }
 
@@ -375,8 +374,7 @@ void FlushIndexScanProfile(detail::PipelineTelemetryTable* telemetry,
   }
 
   const uint64_t fetches = (toast_fetches != nullptr) ? *toast_fetches : 0u;
-  const uint64_t bytes =
-      (toast_bytes_read != nullptr) ? *toast_bytes_read : 0u;
+  const uint64_t bytes = (toast_bytes_read != nullptr) ? *toast_bytes_read : 0u;
   if (fetches > 0 || bytes > 0) {
     telemetry->AddToastStats(plan_node, fetches, bytes);
     if (toast_fetches != nullptr) {

@@ -89,7 +89,8 @@ void AppendCanonicalVectorKey(const Vector& vec, size_t row_idx,
       builder.AppendJsonb(vec.GetJsonb(row_idx));
       return;
     case TypeId::JSONPATH:
-      assert(false && "AppendCanonicalVectorKey called on non-orderable JSONPATH");
+      assert(false &&
+             "AppendCanonicalVectorKey called on non-orderable JSONPATH");
       return;
     case TypeId::VECTOR:
       builder.AppendValue(vec.GetValue(row_idx));
@@ -690,10 +691,10 @@ Status DecodeLiveRowBatchColumnsToChunk(
             return Status::Ok();
           }
 
-          return Status::Errorf(
-              SqlState::INTERNAL_ERROR,
-              "DecodeLiveRowBatchColumnsToChunk: unknown TOAST cell tag 0x{:02x}",
-              tag);
+          return Status::Errorf(SqlState::INTERNAL_ERROR,
+                                "DecodeLiveRowBatchColumnsToChunk: unknown "
+                                "TOAST cell tag 0x{:02x}",
+                                tag);
         },
         [&](size_t pos, const Value& default_val) -> Status {
           dst->data(out_slots[pos]).SetValue(dst_row, default_val);
@@ -790,9 +791,8 @@ Status DecodeLiveRowBatchToChunk(
           .out_col_idx = static_cast<uint32_t>(c),
       };
     }
-    targets =
-        std::span<const ProjectedColumnTarget>(stack_targets,
-                                               projected_col_indices.size());
+    targets = std::span<const ProjectedColumnTarget>(
+        stack_targets, projected_col_indices.size());
   } else {
     heap_targets.reserve(projected_col_indices.size());
     for (size_t c = 0; c < projected_col_indices.size(); ++c) {

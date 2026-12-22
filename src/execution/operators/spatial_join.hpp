@@ -66,10 +66,11 @@ struct PipelineTelemetryTable;
 // Accumulated SRID and geographic-coordinate summary across a build block or
 // the entire build input, enabling O(1) fault-parity checks during Probe.
 struct SpatialBuildSummary {
-  int32_t uniform_srid = 0;          // 0 = none/zero-only, >0 = single, -1 = mixed
-  bool has_non_null_geom = false;    // true iff >= 1 non-NULL geometry exists
-  bool has_non_geo_srid = false;     // true iff any non-NULL srid not in {0, 4326}
-  bool has_out_of_geo_bounds = false;// true iff any non-EMPTY outside [-180,180]x[-90,90]
+  int32_t uniform_srid = 0;  // 0 = none/zero-only, >0 = single, -1 = mixed
+  bool has_non_null_geom = false;  // true iff >= 1 non-NULL geometry exists
+  bool has_non_geo_srid = false;  // true iff any non-NULL srid not in {0, 4326}
+  bool has_out_of_geo_bounds =
+      false;  // true iff any non-EMPTY outside [-180,180]x[-90,90]
 
   // Incorporates one validated non-NULL `RSG1` header into this summary.
   void MergeHeader(const GeometryHeader& hdr) noexcept {
@@ -78,9 +79,8 @@ struct SpatialBuildSummary {
     if (hdr.srid != 0 && hdr.srid != 4326) {
       has_non_geo_srid = true;
     }
-    if (!hdr.is_empty() &&
-        (hdr.bbox.min_x < -180.0 || hdr.bbox.max_x > 180.0 ||
-         hdr.bbox.min_y < -90.0 || hdr.bbox.max_y > 90.0)) {
+    if (!hdr.is_empty() && (hdr.bbox.min_x < -180.0 || hdr.bbox.max_x > 180.0 ||
+                            hdr.bbox.min_y < -90.0 || hdr.bbox.max_y > 90.0)) {
       has_out_of_geo_bounds = true;
     }
   }
@@ -292,11 +292,10 @@ class SpatialJoinProbeOp final : public PhysicalOperator {
   // Executes steps 1-5 (NULL short-circuit, `ReadHeader`, empty-build check,
   // O(1) parity gate with Branch A / Branch B, fast paths, and `StrTree`
   // query + antimeridian 2-box dedup) for one probe row.
-  [[nodiscard]] Status PrepareProbeCandidates(bool probe_is_null,
-                                              std::string_view probe_rsg1,
-                                              std::optional<double> radius_opt,
-                                              const SpatialBuildSummary& summary,
-                                              PreparedProbeState* out_state);
+  [[nodiscard]] Status PrepareProbeCandidates(
+      bool probe_is_null, std::string_view probe_rsg1,
+      std::optional<double> radius_opt, const SpatialBuildSummary& summary,
+      PreparedProbeState* out_state);
 
   // Evaluates exact spatial predicate (with leaf BBox pruning and worker-local
   // `PreparedGeometryLruCache`) for one resident build row.

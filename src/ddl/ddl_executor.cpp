@@ -262,15 +262,15 @@ void LogOnlineSidecarIndexCreated(const CreateIndexRequest& req,
     }
     case IndexAccessMethod::BM25: {
       const Bm25IndexSpec* bm25_spec = req.SpecAs<Bm25IndexSpec>();
-      RSQL_LOG(AUDIT, INFO, "ddl_create_bm25_index", KV("conn_id", conn_id),
-               KV("txn_id", txn_id), KV("schema", req.schema_name),
-               KV("index", req.index_name), KV("table", req.table_name),
-               KV("artifact_id", artifact_id),
-               KV("tokenizer",
-                  TextTokenizerName(bm25_spec != nullptr
-                                        ? bm25_spec->tokenizer
-                                        : TextTokenizerKind::STANDARD)),
-               KV("elapsed_ms", LogFixed2{elapsed_ms}));
+      RSQL_LOG(
+          AUDIT, INFO, "ddl_create_bm25_index", KV("conn_id", conn_id),
+          KV("txn_id", txn_id), KV("schema", req.schema_name),
+          KV("index", req.index_name), KV("table", req.table_name),
+          KV("artifact_id", artifact_id),
+          KV("tokenizer", TextTokenizerName(bm25_spec != nullptr
+                                                ? bm25_spec->tokenizer
+                                                : TextTokenizerKind::STANDARD)),
+          KV("elapsed_ms", LogFixed2{elapsed_ms}));
       return;
     }
     case IndexAccessMethod::GRAPH: {
@@ -298,11 +298,10 @@ void LogOnlineSidecarIndexCreated(const CreateIndexRequest& req,
           KV("txn_id", txn_id), KV("schema", req.schema_name),
           KV("index", req.index_name), KV("table", req.table_name),
           KV("artifact_id", artifact_id),
-          KV("opclass",
-             SpatialOpClassName(
-                 spatial_spec != nullptr
-                     ? spatial_spec->opclass
-                     : SpatialOpClassKind::GIST_GEOMETRY_OPS_2D)),
+          KV("opclass", SpatialOpClassName(
+                            spatial_spec != nullptr
+                                ? spatial_spec->opclass
+                                : SpatialOpClassKind::GIST_GEOMETRY_OPS_2D)),
           KV("node_capacity", spatial_spec != nullptr
                                   ? spatial_spec->node_capacity
                                   : kDefaultSpatialNodeCapacity),
@@ -1112,15 +1111,14 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return mv_res.status();
     }
 
-    RSQL_LOG(AUDIT, INFO, "ddl_create_materialized_view",
-             KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
-             KV("in_txn", ctx.in_explicit_txn),
-             KV("schema", create.request.schema_name),
-             KV("matview", create.request.view_name),
-             KV("skip_data", create.skip_data),
-             KV("already_exists", already_exists),
-             KV("cols", create.request.columns.size()),
-             KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+    RSQL_LOG(
+        AUDIT, INFO, "ddl_create_materialized_view", KV("conn_id", ctx.conn_id),
+        KV("txn_id", txn_id), KV("in_txn", ctx.in_explicit_txn),
+        KV("schema", create.request.schema_name),
+        KV("matview", create.request.view_name),
+        KV("skip_data", create.skip_data), KV("already_exists", already_exists),
+        KV("cols", create.request.columns.size()),
+        KV("elapsed_ms", LogFixed2{elapsed_ms()}));
     DdlResult res;
     res.command_tag = "SELECT 0";
     if (!already_exists) {
@@ -1236,9 +1234,9 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       const auto ordered_dep_views =
           cat_view.CollectTransitiveDependentViewsReverseTopo(seed_dep_views);
       for (const auto& dep_v : ordered_dep_views) {
-        if (Status st = catalog->DropViewInTxn(dep_v->schema_name,
-                                               dep_v->view_name,
-                                               /*if_exists=*/false, txn);
+        if (Status st =
+                catalog->DropViewInTxn(dep_v->schema_name, dep_v->view_name,
+                                       /*if_exists=*/false, txn);
             !st.ok()) {
           return st;
         }

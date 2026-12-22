@@ -272,8 +272,7 @@ struct SpatialOptTestEnv {
   }
 };
 
-TEST(SpatialOptimizerTest,
-     TwelvePredicatesSymmetryDnfAndDisjointExclusion) {
+TEST(SpatialOptimizerTest, TwelvePredicatesSymmetryDnfAndDisjointExclusion) {
   SpatialOptTestEnv env("rocksql_spatial_opt_preds");
   auto created = env.CreatePlacesTable("places", /*geom_nullable=*/true,
                                        /*add_second_geom=*/true);
@@ -324,13 +323,13 @@ TEST(SpatialOptimizerTest,
     auto plan = env.PlanSql("SELECT id FROM places WHERE " + tc.where_sql);
     const auto* scan = static_cast<const PhysicalSpatialIndexScanNode*>(
         FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
-    ASSERT_NE(scan, nullptr) << tc.where_sql << "\n" << FormatExplainTree(*plan);
+    ASSERT_NE(scan, nullptr) << tc.where_sql << "\n"
+                             << FormatExplainTree(*plan);
     EXPECT_EQ(scan->mode, SpatialScanMode::PREDICATE_FILTER) << tc.where_sql;
     EXPECT_EQ(scan->indexed_col_idx, 3u) << tc.where_sql;
     ASSERT_EQ(scan->predicate_dnf.size(), 1u) << tc.where_sql;
     ASSERT_EQ(scan->predicate_dnf[0].size(), 1u) << tc.where_sql;
-    EXPECT_EQ(scan->predicate_dnf[0][0].kind, tc.expected_kind)
-        << tc.where_sql;
+    EXPECT_EQ(scan->predicate_dnf[0][0].kind, tc.expected_kind) << tc.where_sql;
     EXPECT_NE(scan->residual_filter, nullptr) << tc.where_sql;
   }
 
@@ -351,7 +350,8 @@ TEST(SpatialOptimizerTest,
   // OR DNF multi-branch (`pred=dnf(2)` in EXPLAIN).
   {
     auto plan = env.PlanSql(
-        "SELECT id FROM places WHERE ST_Intersects(geom, 'POINT(1 2)'::geometry) "
+        "SELECT id FROM places WHERE ST_Intersects(geom, 'POINT(1 "
+        "2)'::geometry) "
         "OR ST_DWithin(geom, 'POINT(5 5)'::geometry, 10)");
     const auto* scan = static_cast<const PhysicalSpatialIndexScanNode*>(
         FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
@@ -377,7 +377,8 @@ TEST(SpatialOptimizerTest,
   // ST_Disjoint is anti-selective and must stay on SeqScan.
   {
     auto plan = env.PlanSql(
-        "SELECT id FROM places WHERE ST_Disjoint(geom, 'POINT(1 2)'::geometry)");
+        "SELECT id FROM places WHERE ST_Disjoint(geom, 'POINT(1 "
+        "2)'::geometry)");
     EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN),
               nullptr)
         << FormatExplainTree(*plan);
@@ -597,11 +598,13 @@ TEST(SpatialOptimizerTest, EuclideanAndSphericalKnnWithDistanceEmitAndWindow) {
 
 TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
   SpatialOptTestEnv env("rocksql_spatial_opt_nulls_empty");
-  auto nullable_tbl = env.CreatePlacesTable("places_null", /*geom_nullable=*/true);
+  auto nullable_tbl =
+      env.CreatePlacesTable("places_null", /*geom_nullable=*/true);
   env.SeedStats(*nullable_tbl.table, /*row_count=*/10000, /*tenant_ndv=*/1000,
                 /*cat_ndv=*/5);
 
-  auto nonnull_tbl = env.CreatePlacesTable("places_nn", /*geom_nullable=*/false);
+  auto nonnull_tbl =
+      env.CreatePlacesTable("places_nn", /*geom_nullable=*/false);
   env.SeedStats(*nonnull_tbl.table, /*row_count=*/10000, /*tenant_ndv=*/1000,
                 /*cat_ndv=*/5);
 
@@ -609,8 +612,8 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
 
   // 1. Nullable column without filter under `NULLS FIRST` -> rejected.
   {
-    auto plan = env.PlanSql("SELECT id FROM places_null ORDER BY geom <-> " + q +
-                            " ASC NULLS FIRST LIMIT 10");
+    auto plan = env.PlanSql("SELECT id FROM places_null ORDER BY geom <-> " +
+                            q + " ASC NULLS FIRST LIMIT 10");
     EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN),
               nullptr)
         << FormatExplainTree(*plan);
@@ -652,8 +655,7 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
     if (const auto* s = static_cast<const PhysicalSpatialIndexScanNode*>(
             FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
         s != nullptr) {
-      EXPECT_NE(s->mode, SpatialScanMode::KNN_TOPK)
-          << FormatExplainTree(*plan);
+      EXPECT_NE(s->mode, SpatialScanMode::KNN_TOPK) << FormatExplainTree(*plan);
     }
   }
 
@@ -670,8 +672,7 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
     if (const auto* s = static_cast<const PhysicalSpatialIndexScanNode*>(
             FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
         s != nullptr) {
-      EXPECT_NE(s->mode, SpatialScanMode::KNN_TOPK)
-          << FormatExplainTree(*plan);
+      EXPECT_NE(s->mode, SpatialScanMode::KNN_TOPK) << FormatExplainTree(*plan);
     }
   }
 
@@ -751,9 +752,9 @@ TEST(SpatialOptimizerTest, NullsFirstAndStEqualsEmptyGuards) {
     dense_stats.column_stats.push_back(std::move(geom_cs));
     ASSERT_TRUE(env.catalog->UpdateTableStats(dense_stats).ok());
 
-    auto plan = env.PlanSql(
-        "SELECT id FROM places_null WHERE ST_Equals(geom, " + q +
-        ") ORDER BY geom <-> " + q + " ASC NULLS FIRST LIMIT 10");
+    auto plan =
+        env.PlanSql("SELECT id FROM places_null WHERE ST_Equals(geom, " + q +
+                    ") ORDER BY geom <-> " + q + " ASC NULLS FIRST LIMIT 10");
     const auto* scan = static_cast<const PhysicalSpatialIndexScanNode*>(
         FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
     ASSERT_NE(scan, nullptr) << FormatExplainTree(*plan);
@@ -798,8 +799,8 @@ TEST(SpatialOptimizerTest, GucMvccDescWideOrAndTwoColGuards) {
     OptimizerConfig cfg;
     cfg.toggles.enable_indexscan = false;
 
-    auto f_plan = env.PlanSql(
-        "SELECT id FROM places_big WHERE geom && " + q, cfg);
+    auto f_plan =
+        env.PlanSql("SELECT id FROM places_big WHERE geom && " + q, cfg);
     EXPECT_EQ(
         FindNodeOfKind(f_plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN),
         nullptr);
@@ -882,15 +883,16 @@ TEST(SpatialOptimizerTest, GucMvccDescWideOrAndTwoColGuards) {
   }
 }
 
-TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) {
+TEST(SpatialOptimizerTest,
+     SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) {
   SpatialOptTestEnv env("rocksql_spatial_opt_grid_sel");
   auto created = env.CreatePlacesTable("places");
   const TableCatalogEntry& tbl = *created.table;
 
   auto estimate_where = [&](const std::string& where_sql,
                             const std::vector<LogicalType>& param_hints = {},
-                            const std::vector<Value>* sample_params = nullptr)
-      -> double {
+                            const std::vector<Value>* sample_params =
+                                nullptr) -> double {
     const std::string sql = "SELECT id FROM places WHERE " + where_sql;
     auto stmts = Parser::Parse(sql);
     EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
@@ -972,7 +974,8 @@ TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) 
     const double hotspot_sel = estimate_where(
         "geom && 'POLYGON((20 20,30 20,30 30,20 30,20 20))'::geometry");
     const double sparse_sel = estimate_where(
-        "geom && 'POLYGON((140 140,150 140,150 150,140 150,140 140))'::geometry");
+        "geom && 'POLYGON((140 140,150 140,150 150,140 150,140 "
+        "140))'::geometry");
     EXPECT_NEAR(hotspot_sel, 0.50, 1e-3);
     EXPECT_NEAR(sparse_sel, 0.005, 1e-4);
     EXPECT_GT(hotspot_sel, sparse_sel * 50.0);
@@ -999,24 +1002,27 @@ TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) 
     // NULL query, NULL radius, and negative radius return exact floor 1/N.
     EXPECT_NEAR(estimate_where("ST_Intersects(geom, NULL::geometry)"),
                 floor_sel, 1e-6);
-    EXPECT_NEAR(
-        estimate_where("ST_DWithin(geom, 'POINT(25 25)'::geometry, NULL::float8)"),
-        floor_sel, 1e-6);
+    EXPECT_NEAR(estimate_where(
+                    "ST_DWithin(geom, 'POINT(25 25)'::geometry, NULL::float8)"),
+                floor_sel, 1e-6);
     EXPECT_NEAR(
         estimate_where("ST_DWithin(geom, 'POINT(25 25)'::geometry, -10.0)"),
         floor_sel, 1e-6);
 
     // NaN radius -> 0.05 heuristic; +Inf radius -> 1.0 - null_frac; EMPTY query
     // with +Inf radius still returns floor 1/N.
-    EXPECT_NEAR(estimate_where(
-                    "ST_DWithin(geom, 'POINT(25 25)'::geometry, 'NaN'::float8)"),
-                0.05, 1e-6);
-    EXPECT_NEAR(estimate_where(
-                    "ST_DWithin(geom, 'POINT(25 25)'::geometry, 'Infinity'::float8)"),
-                1.0, 1e-6);
-    EXPECT_NEAR(estimate_where(
-                    "ST_DWithin(geom, 'POINT EMPTY'::geometry, 'Infinity'::float8)"),
-                floor_sel, 1e-6);
+    EXPECT_NEAR(
+        estimate_where(
+            "ST_DWithin(geom, 'POINT(25 25)'::geometry, 'NaN'::float8)"),
+        0.05, 1e-6);
+    EXPECT_NEAR(
+        estimate_where(
+            "ST_DWithin(geom, 'POINT(25 25)'::geometry, 'Infinity'::float8)"),
+        1.0, 1e-6);
+    EXPECT_NEAR(
+        estimate_where(
+            "ST_DWithin(geom, 'POINT EMPTY'::geometry, 'Infinity'::float8)"),
+        floor_sel, 1e-6);
 
     // Unresolvable generic $1 params fall back to predicate-class heuristics,
     // while sample_params resolve accurately to floor on disjoint query.
@@ -1027,8 +1033,8 @@ TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) 
         estimate_where("ST_Contains(geom, $1)", {LogicalType::Geometry()}),
         0.02, 1e-6);
     EXPECT_NEAR(
-        estimate_where("ST_Equals(geom, $1)", {LogicalType::Geometry()}),
-        0.005, 1e-6);
+        estimate_where("ST_Equals(geom, $1)", {LogicalType::Geometry()}), 0.005,
+        1e-6);
 
     const std::string far_rsg1 =
         geometry_codec::EncodePoint(999.0, 999.0, 0).value();
@@ -1123,9 +1129,8 @@ TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) 
     empty_ss.sampled_non_empty = 0;
     empty_ss.sampled_empty = 500;
     seed_spatial_stats(/*row_count=*/10000, /*null_frac=*/0.0, empty_ss);
-    EXPECT_NEAR(estimate_where(
-                    "ST_DWithin(geom, 'POINT(0 0)'::geometry, "
-                    "'Infinity'::float8)"),
+    EXPECT_NEAR(estimate_where("ST_DWithin(geom, 'POINT(0 0)'::geometry, "
+                               "'Infinity'::float8)"),
                 1.0 / 10000.0, 1e-6);
 
     // 100% NULL column clamps all floor paths cleanly to 0.0.
@@ -1136,14 +1141,14 @@ TEST(SpatialOptimizerTest, SpatialGridSelectivityEstimatorAccuracyAndEdgeCases) 
         estimate_where("ST_DWithin(geom, 'POINT(0 0)'::geometry, -1.0)"), 0.0);
     EXPECT_DOUBLE_EQ(
         estimate_where("ST_Intersects(geom, 'POINT EMPTY'::geometry)"), 0.0);
-    EXPECT_DOUBLE_EQ(
-        estimate_where("ST_DWithin(geom, 'POINT(0 0)'::geometry, "
-                       "'Infinity'::float8)"),
-        0.0);
+    EXPECT_DOUBLE_EQ(estimate_where("ST_DWithin(geom, 'POINT(0 0)'::geometry, "
+                                    "'Infinity'::float8)"),
+                     0.0);
   }
 }
 
-TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate) {
+TEST(SpatialOptimizerTest,
+     UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate) {
   SpatialOptTestEnv env("rocksql_spatial_opt_htap_crossover");
 
   auto attach_ready_pax = [&](uint32_t table_id, uint32_t rg_rows) {
@@ -1261,9 +1266,9 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
     force_spatial_cfg.toggles.enable_columnar_scan = false;
     force_spatial_cfg.toggles.enable_seqscan = false;
     auto forced_plan = env.PlanSql(mixed_or_sql, force_spatial_cfg);
-    const auto* sscan = static_cast<const PhysicalSpatialIndexScanNode*>(
-        FindNodeOfKind(forced_plan.get(),
-                       PhysicalPlanKind::SPATIAL_INDEX_SCAN));
+    const auto* sscan =
+        static_cast<const PhysicalSpatialIndexScanNode*>(FindNodeOfKind(
+            forced_plan.get(), PhysicalPlanKind::SPATIAL_INDEX_SCAN));
     ASSERT_NE(sscan, nullptr) << FormatExplainTree(*forced_plan);
     EXPECT_GT(sscan->spatial_selectivity, 0.50);
     EXPECT_LT(sscan->filter_selectivity, 0.10);
@@ -1280,8 +1285,8 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
       MakeCol("geom", LogicalType::Geometry(), /*nullable=*/true),
   };
   req.pk_column_names = {"id"};
-  auto pax_tbl_res = test_helpers::TestCreateTable(env.catalog.get(),
-                                                   env.txn_mgr.get(), req);
+  auto pax_tbl_res =
+      test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), req);
   ASSERT_TRUE(pax_tbl_res.ok()) << pax_tbl_res.status().message();
   attach_ready_pax(pax_tbl_res.value()->table_id, /*rg_rows=*/16384);
   seed_uniform_50k(*pax_tbl_res.value());
@@ -1314,8 +1319,8 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
 TEST(SpatialOptimizerTest, SpatialJoin2dGridSelectivityAccuracy) {
   SpatialOptTestEnv env("rocksql_spatial_opt_join_grid_sel");
 
-  auto create_join_tbl = [&](const std::string& name)
-      -> std::shared_ptr<const TableCatalogEntry> {
+  auto create_join_tbl =
+      [&](const std::string& name) -> std::shared_ptr<const TableCatalogEntry> {
     CreateTableRequest req;
     req.schema_name = "public";
     req.table_name = name;
@@ -1325,8 +1330,8 @@ TEST(SpatialOptimizerTest, SpatialJoin2dGridSelectivityAccuracy) {
         MakeCol("geom", LogicalType::Geometry(), /*nullable=*/true),
     };
     req.pk_column_names = {"id"};
-    auto res =
-        test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), req);
+    auto res = test_helpers::TestCreateTable(env.catalog.get(),
+                                             env.txn_mgr.get(), req);
     EXPECT_TRUE(res.ok()) << res.status().message();
     return res.value();
   };
@@ -1391,8 +1396,7 @@ TEST(SpatialOptimizerTest, SpatialJoin2dGridSelectivityAccuracy) {
   };
 
   auto estimate_join_on = [&](const std::string& on_sql) -> double {
-    const std::string sql =
-        "SELECT a.id FROM sj_a a JOIN sj_b b ON " + on_sql;
+    const std::string sql = "SELECT a.id FROM sj_a a JOIN sj_b b ON " + on_sql;
     auto stmts = Parser::Parse(sql);
     EXPECT_TRUE(stmts.ok()) << sql << ": " << stmts.status().message();
     auto bound = Binder::Bind(*stmts.value()[0], env.catalog->View());
@@ -1474,14 +1478,10 @@ TEST(SpatialOptimizerTest, SpatialJoin2dGridSelectivityAccuracy) {
   seed_grid(*tbl_b, 10000, 0.0,
             make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0));
   {
-    const double neg_r =
-        estimate_join_on("ST_DWithin(a.geom, b.geom, -5.0)");
-    const double zero_r =
-        estimate_join_on("ST_DWithin(a.geom, b.geom, 0.0)");
-    const double small_r =
-        estimate_join_on("ST_DWithin(a.geom, b.geom, 1.0)");
-    const double large_r =
-        estimate_join_on("ST_DWithin(a.geom, b.geom, 20.0)");
+    const double neg_r = estimate_join_on("ST_DWithin(a.geom, b.geom, -5.0)");
+    const double zero_r = estimate_join_on("ST_DWithin(a.geom, b.geom, 0.0)");
+    const double small_r = estimate_join_on("ST_DWithin(a.geom, b.geom, 1.0)");
+    const double large_r = estimate_join_on("ST_DWithin(a.geom, b.geom, 20.0)");
     const double inf_r =
         estimate_join_on("ST_DWithin(a.geom, b.geom, 'Infinity'::float8)");
     EXPECT_LE(neg_r, 1e-5);
@@ -1568,8 +1568,7 @@ TEST(SpatialOptimizerTest, SpatialJoin2dGridSelectivityAccuracy) {
               1e-6);
   EXPECT_NEAR(estimate_join_on("ST_Contains(a.geom, b.geom)"), 0.02 * 0.8,
               1e-6);
-  EXPECT_NEAR(estimate_join_on("ST_Equals(a.geom, b.geom)"), 0.005 * 0.8,
-              1e-6);
+  EXPECT_NEAR(estimate_join_on("ST_Equals(a.geom, b.geom)"), 0.005 * 0.8, 1e-6);
 
   seed_grid(*tbl_a, 10000, 0.2,
             make_uniform_grid(BBox2D{0.0, 0.0, 100.0, 100.0}, 10000, 0));
@@ -1749,10 +1748,12 @@ struct SpatialJoinTableInfo {
   std::shared_ptr<const TableCatalogEntry> table;
 };
 
-SpatialJoinTableInfo CreateSpatialJoinTable(
-    SpatialOptTestEnv& env, const std::string& table_name,
-    GeometrySubtype subtype, int32_t srid, uint64_t row_count,
-    uint64_t region_ndv, bool seed_spatial_grid = false) {
+SpatialJoinTableInfo CreateSpatialJoinTable(SpatialOptTestEnv& env,
+                                            const std::string& table_name,
+                                            GeometrySubtype subtype,
+                                            int32_t srid, uint64_t row_count,
+                                            uint64_t region_ndv,
+                                            bool seed_spatial_grid = false) {
   CreateTableRequest req;
   req.schema_name = "public";
   req.table_name = table_name;
@@ -2035,9 +2036,8 @@ TEST(SpatialOptimizerTest, SpatialJoinLoweringAllJoinTypesAndOrientations) {
     EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN),
               nullptr)
         << FormatExplainTree(*plan);
-    EXPECT_NE(
-        FindNodeOfKind(plan.get(), PhysicalPlanKind::NESTED_LOOP_JOIN),
-        nullptr)
+    EXPECT_NE(FindNodeOfKind(plan.get(), PhysicalPlanKind::NESTED_LOOP_JOIN),
+              nullptr)
         << FormatExplainTree(*plan);
   }
 
@@ -2066,9 +2066,8 @@ TEST(SpatialOptimizerTest, SpatialJoinLoweringAllJoinTypesAndOrientations) {
     EXPECT_EQ(FindNodeOfKind(plan.get(), PhysicalPlanKind::SPATIAL_JOIN),
               nullptr)
         << FormatExplainTree(*plan);
-    EXPECT_NE(
-        FindNodeOfKind(plan.get(), PhysicalPlanKind::NESTED_LOOP_JOIN),
-        nullptr)
+    EXPECT_NE(FindNodeOfKind(plan.get(), PhysicalPlanKind::NESTED_LOOP_JOIN),
+              nullptr)
         << FormatExplainTree(*plan);
   }
 }
@@ -2108,8 +2107,8 @@ TEST(SpatialOptimizerTest, SpatialJoinSixWayMixedEquiCompetition) {
     ASSERT_NE(sj, nullptr) << FormatExplainTree(*plan);
     EXPECT_EQ(sj->pred_kind, SpatialPredKind::INTERSECTS);
     ASSERT_NE(sj->residual_condition, nullptr) << FormatExplainTree(*plan);
-    EXPECT_TRUE(ExprContainsBinaryOp(sj->residual_condition.get(),
-                                     BinaryOp::EQ))
+    EXPECT_TRUE(
+        ExprContainsBinaryOp(sj->residual_condition.get(), BinaryOp::EQ))
         << FormatExplainTree(*plan);
   }
 

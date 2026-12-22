@@ -1038,8 +1038,7 @@ TEST(HnswGraphTest, VectorIndexSchemaRefreshWithoutResync) {
     upd->next_col_id = 3u;
     upd->RefreshEvolutionLayouts();
     TableOverlayMutationFlags flags;
-    ASSERT_TRUE(
-        cat->StageTableMutationInTxn(ddl_txn.get(), upd, flags).ok());
+    ASSERT_TRUE(cat->StageTableMutationInTxn(ddl_txn.get(), upd, flags).ok());
     ASSERT_TRUE(ddl_txn->CommitStatement().ok());
     ASSERT_TRUE(txn_mgr.Commit(ddl_txn.get(), cat.get()).ok());
   }
@@ -1057,10 +1056,9 @@ TEST(HnswGraphTest, VectorIndexSchemaRefreshWithoutResync) {
         KeyCodec::EncodeTableLogicalKey(tbl_v2->table_id, pk);
     const std::vector<Value> row = {
         Value::MakeInt4(42),
-        Value::MakeVector(
-            std::string(reinterpret_cast<const char*>(raw_vec),
-                        sizeof(raw_vec)),
-            3),
+        Value::MakeVector(std::string(reinterpret_cast<const char*>(raw_vec),
+                                      sizeof(raw_vec)),
+                          3),
         Value::MakeText("after_add_column"),
     };
     const std::string val =
@@ -1077,8 +1075,8 @@ TEST(HnswGraphTest, VectorIndexSchemaRefreshWithoutResync) {
   EXPECT_EQ(vidx->table()->schema_version, tbl_v2->schema_version);
 
   VectorIndexSearchSnapshot snap;
-  ASSERT_TRUE(vidx->SnapshotForSearch(txn_mgr.CurrentTimestamp(), raw_vec,
-                                      &snap));
+  ASSERT_TRUE(
+      vidx->SnapshotForSearch(txn_mgr.CurrentTimestamp(), raw_vec, &snap));
   EXPECT_EQ(snap.delta_candidates.size(), 1u);
 
   mgr.Stop();

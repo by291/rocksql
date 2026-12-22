@@ -36,8 +36,7 @@ struct Statement;
 // `KvDirectPlan`. Returns `nullptr` if `stmt` is not eligible for direct KV
 // execution (caller falls back to normal SQL binding/planning).
 [[nodiscard]] std::shared_ptr<const KvDirectPlan> TryCompileKvDirectPlan(
-    const ast::Statement& stmt,
-    std::span<const LogicalType> param_hints = {});
+    const ast::Statement& stmt, std::span<const LogicalType> param_hints = {});
 
 // Executes `plan` directly against `store`, enforcing read-only guards and
 // exact SQL NULL / `is_strict` / error-code parity with `src/function/builtins/kv.cpp`.

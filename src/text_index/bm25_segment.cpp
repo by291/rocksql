@@ -396,8 +396,7 @@ bool Bm25Segment::DocHasTerm(uint32_t doc_id,
 EffectiveBm25Stats Bm25Segment::ComputeEffectiveStats(
     uint64_t read_ts, uint64_t seg_applied_ts,
     const std::vector<std::string>& unique_positive_terms,
-    const ankerl::unordered_dense::set<std::string,
-                                       TransparentStringHash,
+    const ankerl::unordered_dense::set<std::string, TransparentStringHash,
                                        std::equal_to<>>& superseded_pks,
     uint64_t extra_live_docs, double extra_weighted_len,
     std::span<const uint64_t> extra_term_dfs) const {

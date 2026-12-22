@@ -129,7 +129,8 @@ struct LifecycleTestDb {
   }
 };
 
-TEST(PartitionLifecycleTest, AutoCreateOnInsertCopyUpsertAndCrossPartitionUpdate) {
+TEST(PartitionLifecycleTest,
+     AutoCreateOnInsertCopyUpsertAndCrossPartitionUpdate) {
   LifecycleTestDb t("auto_dml");
 
   // Reference table for inherited outgoing FK enforcement.
@@ -186,16 +187,14 @@ TEST(PartitionLifecycleTest, AutoCreateOnInsertCopyUpsertAndCrossPartitionUpdate
   }
 
   // Inherited outgoing FK and CHECK constraints are enforced on auto children.
-  EXPECT_EQ(
-      t.ExecStatus("INSERT INTO events VALUES "
-                   "('2026-03-10 09:00:00+00', 3, 999, 50)")
-          .sql_state(),
-      SqlState::FOREIGN_KEY_VIOLATION);
-  EXPECT_EQ(
-      t.ExecStatus("INSERT INTO events VALUES "
-                   "('2026-03-10 09:00:00+00', 4, 1, -5)")
-          .sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(t.ExecStatus("INSERT INTO events VALUES "
+                         "('2026-03-10 09:00:00+00', 3, 999, 50)")
+                .sql_state(),
+            SqlState::FOREIGN_KEY_VIOLATION);
+  EXPECT_EQ(t.ExecStatus("INSERT INTO events VALUES "
+                         "('2026-03-10 09:00:00+00', 4, 1, -5)")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
 
   // `COPY FROM` into a brand-new day (`2026-03-12`) auto-creates a 3rd child!
   const std::filesystem::path csv_path = t.copy_dir / "events.csv";
@@ -219,8 +218,7 @@ TEST(PartitionLifecycleTest, AutoCreateOnInsertCopyUpsertAndCrossPartitionUpdate
 
   // `UPDATE` moving a row into a brand-new day (`2026-03-14`) auto-creates a
   // 5th child!
-  t.MustExec(
-      "UPDATE events SET ts = '2026-03-14 12:00:00+00' WHERE id = 2");
+  t.MustExec("UPDATE events SET ts = '2026-03-14 12:00:00+00' WHERE id = 2");
   EXPECT_EQ(t.db->catalog()->GetChildPartitionIds(parent->table_id).size(), 5u);
   EXPECT_EQ(t.ScalarInt("SELECT count(*) FROM events"), 4);
 
@@ -228,7 +226,8 @@ TEST(PartitionLifecycleTest, AutoCreateOnInsertCopyUpsertAndCrossPartitionUpdate
   t.MustExec(
       "CREATE TABLE buckets (k INT NOT NULL, label TEXT, PRIMARY KEY (k)) "
       "PARTITION BY RANGE (k) WITH (partition_interval = 100)");
-  t.MustExec("INSERT INTO buckets VALUES (-50, 'neg'), (0, 'zero'), (250, 'p')");
+  t.MustExec(
+      "INSERT INTO buckets VALUES (-50, 'neg'), (0, 'zero'), (250, 'p')");
   auto b_parent = t.db->catalog()->GetTable("public", "buckets").value();
   EXPECT_EQ(t.db->catalog()->GetChildPartitionIds(b_parent->table_id).size(),
             3u);
@@ -281,8 +280,7 @@ TEST(PartitionLifecycleTest,
   //    auto-partition `INSERT`) fails immediately with `55000`.
   t.MustExec("BEGIN");
   t.MustExec("ALTER TABLE metrics ADD COLUMN extra INT");
-  Status self_st =
-      t.ExecStatus("INSERT INTO metrics VALUES (410, 4, 400, 1)");
+  Status self_st = t.ExecStatus("INSERT INTO metrics VALUES (410, 4, 400, 1)");
   EXPECT_EQ(self_st.sql_state(), SqlState::OBJECT_NOT_IN_PREREQUISITE_STATE);
   t.MustExec("ROLLBACK");
 
@@ -371,9 +369,9 @@ TEST(PartitionLifecycleTest, LongParentNameAlphabeticalInversionZeroDeadlock) {
   threads.emplace_back([&]() {
     auto s = t.db->CreateSession();
     for (int i = 0; i < 6; ++i) {
-      (void)t.ExecStatus("ALTER TABLE " + parent_name +
-                             " SET (partition_interval = 100)",
-                         s.get());
+      (void)t.ExecStatus(
+          "ALTER TABLE " + parent_name + " SET (partition_interval = 100)",
+          s.get());
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
   });
@@ -592,7 +590,8 @@ TEST(PartitionLifecycleTest, OnlineAlterTableSetResetPolicyWithChildren) {
   t.MustExec(
       "ALTER TABLE sensor SET (retention = '14 days', toast_threshold = 4096)");
 
-  auto child = t.db->catalog()->GetTable("public", "sensor__p_20260401").value();
+  auto child =
+      t.db->catalog()->GetTable("public", "sensor__p_20260401").value();
   EXPECT_EQ(child->toast_options.toast_threshold, 4096u);
 
   // Concurrent `REPEATABLE READ` writer commits cleanly with zero `40001`!
@@ -616,9 +615,10 @@ TEST(PartitionLifecycleTest, OnlineAlterTableSetResetPolicyWithChildren) {
   EXPECT_FALSE(p_reset->partition_policy.has_value());
 
   t.MustExec("CREATE TABLE sensor_def PARTITION OF sensor DEFAULT");
-  EXPECT_EQ(t.ExecStatus("ALTER TABLE sensor SET (partition_interval = '1 day')")
-                .sql_state(),
-            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      t.ExecStatus("ALTER TABLE sensor SET (partition_interval = '1 day')")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
 }
 
 TEST(PartitionLifecycleTest,
@@ -635,9 +635,9 @@ TEST(PartitionLifecycleTest,
   QueryResult show_guc = t.MustExec("SHOW partition_maintenance_interval_ms");
   ASSERT_EQ(show_guc.rows.size(), 1u);
   EXPECT_EQ(show_guc.rows[0][0].ToPgText(), "50");
-  EXPECT_TRUE(
-      t.db->resource_scheduler()->GetSnapshot()
-          .partition_maintenance_thread_running);
+  EXPECT_TRUE(t.db->resource_scheduler()
+                  ->GetSnapshot()
+                  .partition_maintenance_thread_running);
 
   t.db->SetPartitionClockForTest(
       [&fake_now]() { return fake_now.load(std::memory_order_acquire); });
@@ -665,10 +665,10 @@ TEST(PartitionLifecycleTest,
       auto s = t.db->CreateSession();
       for (int i = 0; i < kRowsPerWorker; ++i) {
         const int day = 10 + (i % 6);  // Aug 10 .. Aug 15
-        const std::string sql =
-            "INSERT INTO stream_ev VALUES ('2026-08-" + std::to_string(day) +
-            " 12:00:00+00', " + std::to_string(w) + ", " + std::to_string(i) +
-            ")";
+        const std::string sql = "INSERT INTO stream_ev VALUES ('2026-08-" +
+                                std::to_string(day) + " 12:00:00+00', " +
+                                std::to_string(w) + ", " + std::to_string(i) +
+                                ")";
         Status st = t.ExecStatus(sql, s.get());
         if (!st.ok()) {
           failures.fetch_add(1, std::memory_order_relaxed);
@@ -815,7 +815,8 @@ TEST(PartitionLifecycleTest,
       "WITH (partition_interval = '1 day', partition_precreate = 0)");
   t.MustExec(
       "CREATE TABLE detach_ev__p_20260401 PARTITION OF detach_ev "
-      "FOR VALUES FROM ('2026-04-01 12:00:00+00') TO ('2026-04-02 00:00:00+00')");
+      "FOR VALUES FROM ('2026-04-01 12:00:00+00') TO ('2026-04-02 "
+      "00:00:00+00')");
 
   auto rr_detach = t.db->CreateSession();
   ASSERT_TRUE(rr_detach->Execute("BEGIN ISOLATION LEVEL REPEATABLE READ").ok());
@@ -826,10 +827,8 @@ TEST(PartitionLifecycleTest,
   // Concurrently detach AND rename `detach_ev__p_20260401` so `old_tid` still
   // exists in `latest` (as a renamed standalone table) while both its old name
   // and its `[12:00, 24:00)` range are freed.
-  t.MustExec(
-      "ALTER TABLE detach_ev DETACH PARTITION detach_ev__p_20260401");
-  t.MustExec(
-      "ALTER TABLE detach_ev__p_20260401 RENAME TO detach_ev_archived");
+  t.MustExec("ALTER TABLE detach_ev DETACH PARTITION detach_ev__p_20260401");
+  t.MustExec("ALTER TABLE detach_ev__p_20260401 RENAME TO detach_ev_archived");
 
   // `rr_detach` inserts `'2026-04-01 06:00:00+00'` (missed `base`'s partial
   // range) -> triggers auto-creation of `detach_ev__p_20260401` (`[00:00,

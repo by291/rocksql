@@ -664,10 +664,9 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   const bool db_existed_before_open = std::filesystem::exists(
       std::filesystem::path(data_dir) / "CURRENT", exists_ec);
   if (exists_ec) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "RocksEngine::Open: failed to inspect '" + data_dir +
-            "/CURRENT': " + exists_ec.message());
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "RocksEngine::Open: failed to inspect '" + data_dir +
+                             "/CURRENT': " + exists_ec.message());
   }
 
   rocksdb::DBOptions db_options;
@@ -939,11 +938,11 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   // `full_history_ts_low` mutation runs against an existing database.
   if (db_existed_before_open) {
     std::string format_version;
-    const rocksdb::Status ver_st = db->Get(
-        rocksdb::ReadOptions(), cf_sys,
-        rocksdb::Slice(kSysFormatVersionKey.data(),
-                       kSysFormatVersionKey.size()),
-        &format_version);
+    const rocksdb::Status ver_st =
+        db->Get(rocksdb::ReadOptions(), cf_sys,
+                rocksdb::Slice(kSysFormatVersionKey.data(),
+                               kSysFormatVersionKey.size()),
+                &format_version);
     if (!ver_st.ok() && !ver_st.IsNotFound()) {
       cleanup_handles();
       return Status::Error(
@@ -1054,11 +1053,11 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   {
     if (db_existed_before_open) {
       std::string lease_val;
-      const rocksdb::Status lease_get_st = db->Get(
-          rocksdb::ReadOptions(), cf_sys,
-          rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
-                         Impl::kSysBlobIdLeaseKey.size()),
-          &lease_val);
+      const rocksdb::Status lease_get_st =
+          db->Get(rocksdb::ReadOptions(), cf_sys,
+                  rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
+                                 Impl::kSysBlobIdLeaseKey.size()),
+                  &lease_val);
       if (lease_get_st.ok()) {
         if (lease_val.size() != sizeof(uint64_t)) {
           cleanup_handles();
@@ -1066,8 +1065,8 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
               SqlState::INTERNAL_ERROR,
               "RocksEngine::Open: corrupt blob_id:next_lease payload length");
         }
-        blob_lease_base = std::max<uint64_t>(
-            1u, binary_codec::DecodeU64Le(lease_val.data()));
+        blob_lease_base =
+            std::max<uint64_t>(1u, binary_codec::DecodeU64Le(lease_val.data()));
       } else if (!lease_get_st.IsNotFound()) {
         cleanup_handles();
         return Status::Error(
@@ -1359,8 +1358,9 @@ Status RocksEngine::CompactKv(std::atomic<bool>* canceled) {
                          "RocksDB CompactKv canceled");
   }
   if (impl_ == nullptr || impl_->db == nullptr || impl_->cf_kv == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "RocksEngine::CompactKv called on uninitialized engine");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::CompactKv called on uninitialized engine");
   }
 
   // Force bottommost compaction so `KvTtlCompactionFilter` runs even on

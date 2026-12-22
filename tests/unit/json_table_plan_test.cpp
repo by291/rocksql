@@ -45,16 +45,16 @@ struct JsonTableTestEnv {
     txn_mgr = std::make_unique<TxnManager>(engine.get());
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
-    EXPECT_TRUE(test_helpers::TestCreateTable(
-                    catalog.get(), txn_mgr.get(),
-                    {"public",
-                     "docs",
-                     {{0, "id", {TypeId::INT4}, false},
-                      {1, "doc", {TypeId::JSONB}, true},
-                      {2, "raw_txt", {TypeId::TEXT}, true}},
-                     {"id"},
-                     false})
-                    .ok());
+    EXPECT_TRUE(
+        test_helpers::TestCreateTable(catalog.get(), txn_mgr.get(),
+                                      {"public",
+                                       "docs",
+                                       {{0, "id", {TypeId::INT4}, false},
+                                        {1, "doc", {TypeId::JSONB}, true},
+                                        {2, "raw_txt", {TypeId::TEXT}, true}},
+                                       {"id"},
+                                       false})
+            .ok());
   }
 
   ~JsonTableTestEnv() {
@@ -176,7 +176,8 @@ TEST(JsonTableBinderTest, BindsAllColumnKindsNestedPathsAndCloneEquality) {
 
   // Bare alias `AS jt` without column alias list preserves explicit column names.
   auto bare_alias = env.BindSelect(
-      "SELECT jt.x FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS jt");
+      "SELECT jt.x FROM JSON_TABLE('[1]', '$[*]' COLUMNS (x INT PATH '$')) AS "
+      "jt");
   ASSERT_TRUE(bare_alias.ok()) << bare_alias.status().message();
   const auto& jt2 =
       static_cast<const BoundJsonTableRef&>(*bare_alias.value()->from_ref);

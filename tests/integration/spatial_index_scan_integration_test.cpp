@@ -144,8 +144,7 @@ std::string CanonicalRowText(const std::vector<Value>& row,
 }
 
 std::vector<std::string> CanonicalizeRows(const QueryResult& qr,
-                                          const TimeZoneSpec* tz,
-                                          bool sorted) {
+                                          const TimeZoneSpec* tz, bool sorted) {
   std::vector<std::string> lines;
   lines.reserve(qr.rows.size());
   for (const auto& row : qr.rows) {
@@ -181,9 +180,9 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ = fs::temp_directory_path() /
-                fmt::format("rocksql_spatial_scan_integ_{}_{}", info->name(),
-                            nonce);
+    root_dir_ =
+        fs::temp_directory_path() /
+        fmt::format("rocksql_spatial_scan_integ_{}_{}", info->name(), nonce);
     db_dir_ = root_dir_ / "db";
     std::error_code ec;
     fs::remove_all(root_dir_, ec);
@@ -446,7 +445,8 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     ExecOk(sess, "SET spatial.enable_indexscan = off");
     const std::string plan_off = ExplainText(sess, sql);
     EXPECT_EQ(plan_off.find("SpatialIndexScan"), std::string::npos)
-        << "Expected non-spatial fallback when spatial.enable_indexscan = off:\n  "
+        << "Expected non-spatial fallback when spatial.enable_indexscan = "
+           "off:\n  "
         << sql << "\nPlan:\n"
         << plan_off;
     if (expect_spatial_index) {
@@ -457,7 +457,8 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
     } else {
       EXPECT_TRUE(plan_off.find("SeqScan") != std::string::npos ||
                   plan_off.find("using PRIMARY") != std::string::npos)
-          << "Expected SeqScan or PRIMARY scan when spatial.enable_indexscan = off:\n  "
+          << "Expected SeqScan or PRIMARY scan when spatial.enable_indexscan = "
+             "off:\n  "
           << sql << "\nPlan:\n"
           << plan_off;
     }
@@ -489,8 +490,8 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
       for (size_t i = 0; i < idx_res.rows.size(); ++i) {
         const Value& iv = idx_res.rows[i][dcol];
         const Value& sv = seq_res.rows[i][dcol];
-        EXPECT_EQ(iv.IsNull(), sv.IsNull()) << "NULL mismatch at row " << i
-                                            << " for:\n  " << label;
+        EXPECT_EQ(iv.IsNull(), sv.IsNull())
+            << "NULL mismatch at row " << i << " for:\n  " << label;
         if (iv.IsNull()) {
           if (nulls_first) {
             EXPECT_FALSE(seen_non_null)
@@ -500,13 +501,13 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
           seen_null = true;
         } else {
           if (!nulls_first) {
-            EXPECT_FALSE(seen_null) << "Non-NULL after NULL at row " << i
-                                    << " for:\n  " << label;
+            EXPECT_FALSE(seen_null)
+                << "Non-NULL after NULL at row " << i << " for:\n  " << label;
           }
           const double idist = iv.GetFloat8();
           const double sdist = sv.GetFloat8();
-          EXPECT_NEAR(idist, sdist, 1e-7) << "Distance mismatch at row " << i
-                                          << " for:\n  " << label;
+          EXPECT_NEAR(idist, sdist, 1e-7)
+              << "Distance mismatch at row " << i << " for:\n  " << label;
           if (seen_non_null) {
             EXPECT_GE(idist + 1e-12, prev_dist)
                 << "Non-monotonic distance at row " << i << " for:\n  "
@@ -728,8 +729,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
         poly_wkt = fmt::format(
             "SRID=4326;POLYGON(({0} {1}, {2} {1}, {2} {3}, {0} {3}, {0} {1}), "
             "({4} {5}, {4} {6}, {7} {6}, {7} {5}, {4} {5}))",
-            x0, y0, x0 + 6.0, y0 + 6.0, x0 + 1.5, y0 + 1.5, y0 + 4.5,
-            x0 + 4.5);
+            x0, y0, x0 + 6.0, y0 + 6.0, x0 + 1.5, y0 + 1.5, y0 + 4.5, x0 + 4.5);
       } else {
         const double x0 = u_coord(data_rng);
         const double y0 = u_coord(data_rng);
@@ -741,8 +741,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
 
     for (int id = 276; id <= 295; ++id) {
       const int idx = id - 276;
-      const double cx = (idx < 4) ? 0.0 : static_cast<double>((idx % 5) - 2) * 25.0;
-      const double cy = (idx < 4) ? 0.0 : static_cast<double>((idx / 5) - 2) * 15.0;
+      const double cx =
+          (idx < 4) ? 0.0 : static_cast<double>((idx % 5) - 2) * 25.0;
+      const double cy =
+          (idx < 4) ? 0.0 : static_cast<double>((idx / 5) - 2) * 15.0;
       const double r = (idx < 4) ? 26.0 : 4.5;
       const std::string poly = MakeLargePolygonEwkt(1050, cx, cy, r, 4326);
       auto rsg1 = geometry_codec::ParseText(poly);
@@ -779,28 +781,29 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT COUNT(*) FROM fuzz_geo "
       "WHERE geom && 'SRID=4326;POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))'",
       /*expect_spatial_index=*/true, "cols=[]");
-  AssertFilterParity(
-      *sess,
-      "SELECT COUNT(*) FROM fuzz_geo "
-      "WHERE (geom && 'SRID=4326;POINT(5 5)' AND "
-      "       geom && 'SRID=4326;POINT(4 4)') OR "
-      "      geom && 'SRID=4326;POINT(-20 0)'",
-      /*expect_spatial_index=*/true, "cols=[]");
+  AssertFilterParity(*sess,
+                     "SELECT COUNT(*) FROM fuzz_geo "
+                     "WHERE (geom && 'SRID=4326;POINT(5 5)' AND "
+                     "       geom && 'SRID=4326;POINT(4 4)') OR "
+                     "      geom && 'SRID=4326;POINT(-20 0)'",
+                     /*expect_spatial_index=*/true, "cols=[]");
 
   // Disjoint AND boxes: [-22,-18] and [18,22] are separated by 36 degrees,
   // yet wide lines, wide strips, and r=26 TOASTed polygons satisfy both!
   AssertFilterParity(
       *sess,
       "SELECT id FROM fuzz_geo "
-      "WHERE geom && 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, -22 2, -22 -2))' "
+      "WHERE geom && 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, -22 2, -22 "
+      "-2))' "
       "  AND geom && 'SRID=4326;POLYGON((18 -2, 22 -2, 22 2, 18 2, 18 -2))'",
       /*expect_spatial_index=*/true);
-  AssertFilterParity(
-      *sess,
-      "SELECT id FROM fuzz_geo "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, -22 2, -22 -2))') "
-      "  AND ST_Intersects(geom, 'SRID=4326;POLYGON((18 -2, 22 -2, 22 2, 18 2, 18 -2))')",
-      /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id FROM fuzz_geo "
+                     "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((-22 -2, "
+                     "-18 -2, -18 2, -22 2, -22 -2))') "
+                     "  AND ST_Intersects(geom, 'SRID=4326;POLYGON((18 -2, 22 "
+                     "-2, 22 2, 18 2, 18 -2))')",
+                     /*expect_spatial_index=*/true);
 
   // Filtered KNN over disjoint AND boxes (2D histogram estimates 0 rows, so
   // CBO legitimately chooses `mode=filter` + `TopN` over KNN heap setup;
@@ -808,11 +811,13 @@ TEST_F(SpatialIndexScanIntegrationTest,
   AssertKnnParity(
       *sess,
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fuzz_geo "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, -22 2, -22 -2))') "
+      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, "
+      "-22 2, -22 -2))') "
       "  AND geom && 'SRID=4326;POLYGON((18 -2, 22 -2, 22 2, 18 2, 18 -2))' "
       "ORDER BY d LIMIT 8",
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fuzz_geo "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, -22 2, -22 -2))') "
+      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((-22 -2, -18 -2, -18 2, "
+      "-22 2, -22 -2))') "
       "  AND geom && 'SRID=4326;POLYGON((18 -2, 22 -2, 22 2, 18 2, 18 -2))' "
       "ORDER BY d, id",
       /*dist_col_idx=*/1, /*expect_spatial_index=*/true,
@@ -837,14 +842,13 @@ TEST_F(SpatialIndexScanIntegrationTest,
     }
     EXPECT_TRUE(saw_toasted_row);
   }
-  AssertKnnParity(
-      *sess,
-      "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 15)') AS d "
-      "FROM fuzz_geo ORDER BY d LIMIT 6 OFFSET 2",
-      "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 15)') AS d "
-      "FROM fuzz_geo ORDER BY d, id",
-      /*dist_col_idx=*/1, /*expect_spatial_index=*/true, "offset=2",
-      /*offset=*/2);
+  AssertKnnParity(*sess,
+                  "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 15)') AS d "
+                  "FROM fuzz_geo ORDER BY d LIMIT 6 OFFSET 2",
+                  "SELECT id, ST_Distance(geom, 'SRID=4326;POINT(50 15)') AS d "
+                  "FROM fuzz_geo ORDER BY d, id",
+                  /*dist_col_idx=*/1, /*expect_spatial_index=*/true, "offset=2",
+                  /*offset=*/2);
 
   // 1b. >= 160 deterministic-seed randomized queries across all 12 predicates,
   //     argument symmetry, AND/OR DNF, KNN (<-> & ST_Distance), LIMIT/OFFSET,
@@ -857,7 +861,9 @@ TEST_F(SpatialIndexScanIntegrationTest,
   std::uniform_int_distribution<int> limit_dist(1, 20);
   std::uniform_int_distribution<int> offset_dist(0, 6);
 
-  auto rand_pt = [&]() { return MakePointEwkt(q_xy(rng), q_xy(rng), 4326); };
+  auto rand_pt = [&]() {
+    return MakePointEwkt(q_xy(rng), q_xy(rng), 4326);
+  };
   auto rand_box = [&]() {
     const double x0 = q_xy(rng);
     const double y0 = q_xy(rng);
@@ -884,24 +890,31 @@ TEST_F(SpatialIndexScanIntegrationTest,
         return flip_args ? fmt::format("'{}' && geom", q)
                          : fmt::format("geom && '{}'", q);
       }
-      case 1: return fmt_bin("ST_Intersects", rand_box());
-      case 2: return fmt_bin("ST_Contains", flip_args ? rand_box() : grid_pt());
-      case 3: return fmt_bin("ST_Within", flip_args ? grid_pt() : rand_box());
+      case 1:
+        return fmt_bin("ST_Intersects", rand_box());
+      case 2:
+        return fmt_bin("ST_Contains", flip_args ? rand_box() : grid_pt());
+      case 3:
+        return fmt_bin("ST_Within", flip_args ? grid_pt() : rand_box());
       case 4:
         return fmt_bin("ST_Covers",
                        flip_args ? rand_box() : MakePointEwkt(4.0, 2.0, 4326));
       case 5:
         return fmt_bin("ST_CoveredBy",
                        flip_args ? MakePointEwkt(4.0, 2.0, 4326) : rand_box());
-      case 6: return fmt_bin("ST_Touches", MakeBoxEwkt(4.0, 0.0, 8.0, 4.0, 4326));
-      case 7: return fmt_bin("ST_Crosses", rand_line());
-      case 8: return fmt_bin("ST_Overlaps", rand_box());
+      case 6:
+        return fmt_bin("ST_Touches", MakeBoxEwkt(4.0, 0.0, 8.0, 4.0, 4326));
+      case 7:
+        return fmt_bin("ST_Crosses", rand_line());
+      case 8:
+        return fmt_bin("ST_Overlaps", rand_box());
       case 9: {
         const std::string q =
             (rng() % 3 == 0)
                 ? std::string("SRID=4326;POINT EMPTY")
-                : ((rng() % 2 == 0) ? MakePointEwkt(5.0, 5.0, 4326)
-                                    : MakeBoxEwkt(-24.0, -8.0, 24.0, -6.5, 4326));
+                : ((rng() % 2 == 0)
+                       ? MakePointEwkt(5.0, 5.0, 4326)
+                       : MakeBoxEwkt(-24.0, -8.0, 24.0, -6.5, 4326));
         return fmt_bin("ST_Equals", q);
       }
       case 10: {
@@ -958,8 +971,8 @@ TEST_F(SpatialIndexScanIntegrationTest,
         if (b > 0) {
           cond += " OR ";
         }
-        cond += "(" + build_single_pred((i + b * 3) % 12, ((i + b) % 2) == 1) +
-                ")";
+        cond +=
+            "(" + build_single_pred((i + b * 3) % 12, ((i + b) % 2) == 1) + ")";
       }
       sql = fmt::format("SELECT id FROM fuzz_geo WHERE {}", cond);
     } else if (mode == 2) {
@@ -973,8 +986,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
           b1, b2, b3);
     } else {
       // Disjoint AND boxes on polygons/linestrings + optional cat filter.
-      const std::string left_box =
-          MakeBoxEwkt(-23.0, -4.0, -17.0, 4.0, 4326);
+      const std::string left_box = MakeBoxEwkt(-23.0, -4.0, -17.0, 4.0, 4326);
       const std::string right_box = MakeBoxEwkt(17.0, -4.0, 23.0, 4.0, 4326);
       sql = fmt::format(
           "SELECT id FROM fuzz_geo "
@@ -1005,9 +1017,8 @@ TEST_F(SpatialIndexScanIntegrationTest,
       where_clause =
           fmt::format("WHERE ST_DWithin(geom, '{}', {:.2f})", q, 18.0);
     } else if (i % 5 == 2) {
-      where_clause = fmt::format(
-          "WHERE ST_Intersects(geom, '{}') AND cat = {}", rand_box(),
-          cat_dist(rng));
+      where_clause = fmt::format("WHERE ST_Intersects(geom, '{}') AND cat = {}",
+                                 rand_box(), cat_dist(rng));
     } else if (i % 5 == 3) {
       where_clause = fmt::format("WHERE geom && '{}'", rand_box());
     } else if (i % 5 == 4) {
@@ -1017,21 +1028,20 @@ TEST_F(SpatialIndexScanIntegrationTest,
           "WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY') OR cat = 1";
     }
 
-    const std::string lim_off =
-        (off > 0) ? fmt::format("LIMIT {} OFFSET {}", k, off)
-                  : fmt::format("LIMIT {}", k);
-    const std::string oracle_sql = fmt::format(
-        "SELECT id, {} AS d FROM fuzz_geo {} ORDER BY d, id", dist_expr,
-        where_clause);
+    const std::string lim_off = (off > 0)
+                                    ? fmt::format("LIMIT {} OFFSET {}", k, off)
+                                    : fmt::format("LIMIT {}", k);
+    const std::string oracle_sql =
+        fmt::format("SELECT id, {} AS d FROM fuzz_geo {} ORDER BY d, id",
+                    dist_expr, where_clause);
 
     std::string sql;
     std::optional<size_t> dcol;
     std::string exp_substr;
     if (i % 3 == 0) {
       // Direct `emit_dist=true` via ORDER BY alias.
-      sql = fmt::format(
-          "SELECT id, {} AS d FROM fuzz_geo {} ORDER BY d {}", dist_expr,
-          where_clause, lim_off);
+      sql = fmt::format("SELECT id, {} AS d FROM fuzz_geo {} ORDER BY d {}",
+                        dist_expr, where_clause, lim_off);
       dcol = 1u;
       exp_substr = "emit_dist=true";
     } else if (i % 3 == 1) {
@@ -1097,7 +1107,8 @@ TEST_F(SpatialIndexScanIntegrationTest,
   ExecOk(*sess,
          "INSERT INTO gen_places (id, lon, lat, cat) "
          "VALUES (251, -100.001, 30.001, 1)");
-  ExecOk(*sess, "UPDATE gen_places SET lon = -100.002, lat = 30.002 WHERE id = 1");
+  ExecOk(*sess,
+         "UPDATE gen_places SET lon = -100.002, lat = 30.002 WHERE id = 1");
   ExecOk(*sess, "DELETE FROM gen_places WHERE id = 2");
 
   AssertFilterParity(
@@ -1106,11 +1117,11 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "WHERE ST_Within(geom, 'SRID=4326;POLYGON((-102 28, -98 28, -98 32, "
       "-102 32, -102 28))') AND cat = 1",
       /*expect_spatial_index=*/true);
-  AssertFilterParity(
-      *sess,
-      "SELECT COUNT(*) FROM gen_places "
-      "WHERE geom && 'SRID=4326;POLYGON((-105 25, -95 25, -95 35, -105 35, -105 25))'",
-      /*expect_spatial_index=*/true, "cols=[]");
+  AssertFilterParity(*sess,
+                     "SELECT COUNT(*) FROM gen_places "
+                     "WHERE geom && 'SRID=4326;POLYGON((-105 25, -95 25, -95 "
+                     "35, -105 35, -105 25))'",
+                     /*expect_spatial_index=*/true, "cols=[]");
   AssertFilterParity(
       *sess,
       "SELECT id FROM gen_places "
@@ -1151,8 +1162,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
   {
     std::string batch = "INSERT INTO globe_lbs VALUES ";
     bool first = true;
-    auto add_row = [&](int id, std::string_view region,
-                       std::string_view ewkt) {
+    auto add_row = [&](int id, std::string_view region, std::string_view ewkt) {
       if (!first) {
         batch += ", ";
       }
@@ -1169,13 +1179,13 @@ TEST_F(SpatialIndexScanIntegrationTest,
     }
 
     // Antimeridian (±180°) Pacific & Bering Strait points + polygons + lines.
-    add_row(301, "pacific", "'SRID=4326;POINT(179.95 -16.80)'");     // Taveuni W
-    add_row(302, "pacific", "'SRID=4326;POINT(-179.95 -16.80)'");    // Taveuni E
-    add_row(303, "pacific", "'SRID=4326;POINT(178.44 -18.14)'");     // Suva, Fiji
-    add_row(304, "pacific", "'SRID=4326;POINT(-175.20 -21.14)'");    // Tonga
-    add_row(305, "pacific", "'SRID=4326;POINT(-171.76 -13.83)'");    // Samoa
-    add_row(306, "bering", "'SRID=4326;POINT(177.50 64.73)'");       // Chukotka
-    add_row(307, "bering", "'SRID=4326;POINT(-178.80 51.88)'");      // Aleutians
+    add_row(301, "pacific", "'SRID=4326;POINT(179.95 -16.80)'");   // Taveuni W
+    add_row(302, "pacific", "'SRID=4326;POINT(-179.95 -16.80)'");  // Taveuni E
+    add_row(303, "pacific", "'SRID=4326;POINT(178.44 -18.14)'");   // Suva, Fiji
+    add_row(304, "pacific", "'SRID=4326;POINT(-175.20 -21.14)'");  // Tonga
+    add_row(305, "pacific", "'SRID=4326;POINT(-171.76 -13.83)'");  // Samoa
+    add_row(306, "bering", "'SRID=4326;POINT(177.50 64.73)'");     // Chukotka
+    add_row(307, "bering", "'SRID=4326;POINT(-178.80 51.88)'");    // Aleutians
     add_row(308, "pacific",
             "'SRID=4326;POLYGON((179.80 -17.0, 179.99 -17.0, 179.99 -16.6, "
             "179.80 -16.6, 179.80 -17.0))'");
@@ -1211,24 +1221,25 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT id, region FROM globe_lbs "
       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 -16.80)', 30000.0)",
       /*expect_spatial_index=*/true);
-  AssertFilterParity(
-      *sess,
-      "SELECT id, region FROM globe_lbs "
-      "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(-179.95 -16.80)', 30000.0)",
-      /*expect_spatial_index=*/true);
-  AssertFilterParity(
-      *sess,
-      "SELECT id FROM globe_lbs "
-      "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 -16.80)', 600000.0) "
-      "  AND region = 'pacific'",
-      /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id, region FROM globe_lbs "
+                     "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(-179.95 "
+                     "-16.80)', 30000.0)",
+                     /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id FROM globe_lbs "
+                     "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 "
+                     "-16.80)', 600000.0) "
+                     "  AND region = 'pacific'",
+                     /*expect_spatial_index=*/true);
   // Antimeridian 2-box `ST_DWithinSphere` AND another spatial box disjoint
   // from one arm (matches cross-arm linestring id=310).
   AssertFilterParity(
       *sess,
       "SELECT id FROM globe_lbs "
       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 -16.80)', 30000.0) "
-      "  AND ST_Intersects(geom, 'SRID=4326;POLYGON((-179.95 -16.9, -179.88 -16.9, "
+      "  AND ST_Intersects(geom, 'SRID=4326;POLYGON((-179.95 -16.9, -179.88 "
+      "-16.9, "
       "-179.88 -16.7, -179.95 -16.7, -179.95 -16.9))')",
       /*expect_spatial_index=*/true);
 
@@ -1258,17 +1269,20 @@ TEST_F(SpatialIndexScanIntegrationTest,
       {"SRID=4326;POINT(179.95 -16.80)", "", 8, 0, true, true},
       {"SRID=4326;POINT(-179.95 -16.80)", "", 6, 2, false, true},
       {"SRID=4326;POINT(179.95 -16.80)",
-       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 -16.80)', 900000.0)",
+       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 -16.80)', "
+       "900000.0)",
        5, 1, true, true},
       {"SRID=4326;POINT(179.95 -16.80)",
-       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 -16.80)', 900000.0) "
+       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(179.95 -16.80)', "
+       "900000.0) "
        "AND region = 'pacific'",
        5, 1, true, false},
       {"SRID=4326;POINT(0.0 89.5)", "", 5, 0, true, true},
       {"SRID=4326;POINT(0.0 -89.5)", "WHERE region = 'antarctic'", 3, 0, true,
        true},
       {"SRID=4326;POINT(179.0 60.0)",
-       "WHERE geom && 'SRID=4326;POLYGON((170 45, 180 45, 180 70, 170 70, 170 45))'",
+       "WHERE geom && 'SRID=4326;POLYGON((170 45, 180 45, 180 70, 170 70, 170 "
+       "45))'",
        4, 0, false, true},
   };
 
@@ -1278,9 +1292,9 @@ TEST_F(SpatialIndexScanIntegrationTest,
     const std::string lim_off =
         (kc.offset > 0) ? fmt::format("LIMIT {} OFFSET {}", kc.limit, kc.offset)
                         : fmt::format("LIMIT {}", kc.limit);
-    const std::string oracle_sql = fmt::format(
-        "SELECT id, {} AS d FROM globe_lbs {} ORDER BY d, id", dist_expr,
-        kc.where_sql);
+    const std::string oracle_sql =
+        fmt::format("SELECT id, {} AS d FROM globe_lbs {} ORDER BY d, id",
+                    dist_expr, kc.where_sql);
     const std::string sql =
         kc.emit_dist
             ? fmt::format("SELECT id, {} AS d FROM globe_lbs {} ORDER BY d {}",
@@ -1326,8 +1340,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(200 0)', 1000.0)",
       /*expect_spatial_index=*/true);
   AssertFilterParity(
-      *sess,
-      "SELECT id FROM fault_tbl WHERE geom && 'SRID=3857;POINT(0 0)'",
+      *sess, "SELECT id FROM fault_tbl WHERE geom && 'SRID=3857;POINT(0 0)'",
       /*expect_spatial_index=*/true);
   AssertKnnParity(
       *sess,
@@ -1392,11 +1405,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
 
   // ST_Equals(geom, 'POINT EMPTY') when table has NO EMPTY rows -> 0 rows
   // cleanly via index path.
-  AssertFilterParity(
-      *sess,
-      "SELECT id FROM fault_tbl "
-      "WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY')",
-      /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id FROM fault_tbl "
+                     "WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY')",
+                     /*expect_spatial_index=*/true);
 
   // NULL radius on `ST_DWithinSphere` with out-of-range query point `lon=200`
   // MUST return 0 rows (strict NULL short-circuit, zero 22023).
@@ -1405,11 +1417,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT id FROM fault_tbl "
       "WHERE ST_DWithinSphere(geom, 'SRID=4326;POINT(200 0)', NULL)",
       /*expect_spatial_index=*/true);
-  AssertFilterParity(
-      *sess,
-      "SELECT id FROM fault_tbl "
-      "WHERE ST_DWithin(geom, NULL, 'NaN'::float8)",
-      /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id FROM fault_tbl "
+                     "WHERE ST_DWithin(geom, NULL, 'NaN'::float8)",
+                     /*expect_spatial_index=*/true);
 
   // `NaN` radius and invalid geographic query `lon=200` MUST raise `22023`
   // identically on both `SpatialIndexScan` and `SeqScan`.
@@ -1440,18 +1451,16 @@ TEST_F(SpatialIndexScanIntegrationTest,
          "INSERT INTO fault_tbl VALUES "
          "(500, 1, 'SRID=3857;POINT(99999 99999)')");
   AssertFaultParity(
-      *sess,
-      "SELECT id FROM fault_tbl WHERE geom && 'SRID=4326;POINT(0 0)'",
+      *sess, "SELECT id FROM fault_tbl WHERE geom && 'SRID=4326;POINT(0 0)'",
       SqlState::INVALID_PARAMETER_VALUE);
   AssertFaultParity(
       *sess,
       "SELECT COUNT(*) FROM fault_tbl WHERE geom && 'SRID=4326;POINT(0 0)'",
       SqlState::INVALID_PARAMETER_VALUE);
-  AssertFaultParity(
-      *sess,
-      "SELECT id FROM fault_tbl "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POINT(0 0)')",
-      SqlState::INVALID_PARAMETER_VALUE);
+  AssertFaultParity(*sess,
+                    "SELECT id FROM fault_tbl "
+                    "WHERE ST_Intersects(geom, 'SRID=4326;POINT(0 0)')",
+                    SqlState::INVALID_PARAMETER_VALUE);
   AssertFaultParity(
       *sess,
       "SELECT id FROM fault_tbl ORDER BY geom <-> 'SRID=4326;POINT(0 0)' "
@@ -1473,11 +1482,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
       *sess,
       "SELECT COUNT(*) FROM fault_tbl WHERE geom && 'SRID=4326;POINT(0 0)'",
       SqlState::INVALID_PARAMETER_VALUE);
-  AssertFaultParity(
-      *sess,
-      "SELECT id FROM fault_tbl "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POINT(0 0)')",
-      SqlState::INVALID_PARAMETER_VALUE);
+  AssertFaultParity(*sess,
+                    "SELECT id FROM fault_tbl "
+                    "WHERE ST_Intersects(geom, 'SRID=4326;POINT(0 0)')",
+                    SqlState::INVALID_PARAMETER_VALUE);
   AssertFaultParity(
       *sess,
       "SELECT id FROM fault_tbl ORDER BY geom <-> 'SRID=4326;POINT(0 0)' "
@@ -1500,11 +1508,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT id FROM fault_tbl "
       "ORDER BY ST_DistanceSphere(geom, 'SRID=4326;POINT(0 0)') LIMIT 5",
       SqlState::INVALID_PARAMETER_VALUE);
-  AssertFilterParity(
-      *sess,
-      "SELECT id FROM fault_tbl "
-      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(0 0)', 1.0)",
-      /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id FROM fault_tbl "
+                     "WHERE ST_DWithin(geom, 'SRID=4326;POINT(0 0)', 1.0)",
+                     /*expect_spatial_index=*/true);
   ExecOk(*sess, "DELETE FROM fault_tbl WHERE id = 502");
   ExecOk(*sess, "VACUUM");
 
@@ -1514,16 +1521,14 @@ TEST_F(SpatialIndexScanIntegrationTest,
          "(601, 2, 'SRID=4326;POINT EMPTY'), "
          "(602, 2, 'SRID=4326;POLYGON EMPTY')");
 
-  AssertFilterParity(
-      *sess,
-      "SELECT id FROM fault_tbl "
-      "WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY')",
-      /*expect_spatial_index=*/true);
-  AssertFilterParity(
-      *sess,
-      "SELECT id FROM fault_tbl "
-      "WHERE ST_Equals(geom, 'SRID=4326;POINT(0 0)')",
-      /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id FROM fault_tbl "
+                     "WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY')",
+                     /*expect_spatial_index=*/true);
+  AssertFilterParity(*sess,
+                     "SELECT id FROM fault_tbl "
+                     "WHERE ST_Equals(geom, 'SRID=4326;POINT(0 0)')",
+                     /*expect_spatial_index=*/true);
 
   // Bare `NULLS FIRST` on nullable column MUST decline `SpatialIndexScan` so
   // `NULL` and `EMPTY` rows sort first.
@@ -1554,13 +1559,14 @@ TEST_F(SpatialIndexScanIntegrationTest,
         "ORDER BY d ASC NULLS FIRST LIMIT 5";
     const std::string eq_nf_plan = ExplainText(*sess, eq_nf_sql);
     EXPECT_EQ(eq_nf_plan.find("mode=knn"), std::string::npos) << eq_nf_plan;
-    AssertKnnParity(*sess, eq_nf_sql,
-                    "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d "
-                    "FROM fault_tbl WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY') "
-                    "ORDER BY d ASC NULLS FIRST, id",
-                    /*dist_col_idx=*/1, /*expect_spatial_index=*/true,
-                    /*expected_explain_substr=*/{}, /*offset=*/0,
-                    /*nulls_first=*/true, /*require_knn_mode=*/false);
+    AssertKnnParity(
+        *sess, eq_nf_sql,
+        "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d "
+        "FROM fault_tbl WHERE ST_Equals(geom, 'SRID=4326;POINT EMPTY') "
+        "ORDER BY d ASC NULLS FIRST, id",
+        /*dist_col_idx=*/1, /*expect_spatial_index=*/true,
+        /*expected_explain_substr=*/{}, /*offset=*/0,
+        /*nulls_first=*/true, /*require_knn_mode=*/false);
   }
 
   // `ST_Intersects(...)` excludes both NULL and EMPTY -> `NULLS FIRST` CAN
@@ -1568,10 +1574,12 @@ TEST_F(SpatialIndexScanIntegrationTest,
   AssertKnnParity(
       *sess,
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fault_tbl "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 3 0, 3 3, 0 3, 0 0))') "
+      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 3 0, 3 3, 0 3, 0 "
+      "0))') "
       "ORDER BY d ASC NULLS FIRST LIMIT 5",
       "SELECT id, geom <-> 'SRID=4326;POINT(0 0)' AS d FROM fault_tbl "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 3 0, 3 3, 0 3, 0 0))') "
+      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 3 0, 3 3, 0 3, 0 "
+      "0))') "
       "ORDER BY d ASC NULLS FIRST, id",
       /*dist_col_idx=*/1, /*expect_spatial_index=*/true,
       /*expected_explain_substr=*/{}, /*offset=*/0, /*nulls_first=*/true);
@@ -1645,8 +1653,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
     }
     ExecOk(*sess, batch);
   }
-  ExecOk(*sess,
-         "CREATE INDEX idx_prep_gist ON prep_places USING gist (geom)");
+  ExecOk(*sess, "CREATE INDEX idx_prep_gist ON prep_places USING gist (geom)");
   ExecOk(*sess, "ANALYZE prep_places");
 
   // 4a. Parameterized `$1` geometry + `$2` radius across normal / NULL /
@@ -1666,44 +1673,44 @@ TEST_F(SpatialIndexScanIntegrationTest,
                           "ORDER BY d LIMIT 5",
                           {})
                   .ok());
-  ASSERT_TRUE(sess->Parse("q_knn_param_exp",
-                          "EXPLAIN SELECT id, geom <-> $1 AS d FROM prep_places "
-                          "ORDER BY d LIMIT 5",
-                          {})
-                  .ok());
+  ASSERT_TRUE(
+      sess->Parse("q_knn_param_exp",
+                  "EXPLAIN SELECT id, geom <-> $1 AS d FROM prep_places "
+                  "ORDER BY d LIMIT 5",
+                  {})
+          .ok());
   ASSERT_TRUE(sess->Parse("q_knn_oracle",
                           "SELECT id, geom <-> $1 AS d FROM prep_places "
                           "ORDER BY d, id",
                           {})
                   .ok());
 
-  auto check_sph_param_parity = [&](std::optional<std::string> g,
-                                    std::optional<std::string> r,
-                                    std::optional<SqlState> expect_err =
-                                        std::nullopt) {
-    ExecOk(*sess, "SET spatial.enable_indexscan = on");
-    auto res_on = RunPreparedRaw(*sess, "q_sph_param", {g, r}, "p_on");
-    ExecOk(*sess, "SET spatial.enable_indexscan = off");
-    auto res_off = RunPreparedRaw(*sess, "q_sph_param", {g, r}, "p_off");
-    ExecOk(*sess, "SET spatial.enable_indexscan = on");
+  auto check_sph_param_parity =
+      [&](std::optional<std::string> g, std::optional<std::string> r,
+          std::optional<SqlState> expect_err = std::nullopt) {
+        ExecOk(*sess, "SET spatial.enable_indexscan = on");
+        auto res_on = RunPreparedRaw(*sess, "q_sph_param", {g, r}, "p_on");
+        ExecOk(*sess, "SET spatial.enable_indexscan = off");
+        auto res_off = RunPreparedRaw(*sess, "q_sph_param", {g, r}, "p_off");
+        ExecOk(*sess, "SET spatial.enable_indexscan = on");
 
-    if (expect_err.has_value()) {
-      ASSERT_FALSE(res_on.ok());
-      ASSERT_FALSE(res_off.ok());
-      EXPECT_EQ(res_on.status().sql_state(), *expect_err);
-      EXPECT_EQ(res_off.status().sql_state(), *expect_err);
-      return;
-    }
-    ASSERT_TRUE(res_on.ok()) << res_on.status().message();
-    ASSERT_TRUE(res_off.ok()) << res_off.status().message();
-    QueryResult qr_on;
-    qr_on.rows = std::move(res_on.value().rows);
-    QueryResult qr_off;
-    qr_off.rows = std::move(res_off.value().rows);
-    const TimeZoneSpec* tz = sess->effective_timezone().get();
-    EXPECT_EQ(CanonicalizeRows(qr_on, tz, /*sorted=*/true),
-              CanonicalizeRows(qr_off, tz, /*sorted=*/true));
-  };
+        if (expect_err.has_value()) {
+          ASSERT_FALSE(res_on.ok());
+          ASSERT_FALSE(res_off.ok());
+          EXPECT_EQ(res_on.status().sql_state(), *expect_err);
+          EXPECT_EQ(res_off.status().sql_state(), *expect_err);
+          return;
+        }
+        ASSERT_TRUE(res_on.ok()) << res_on.status().message();
+        ASSERT_TRUE(res_off.ok()) << res_off.status().message();
+        QueryResult qr_on;
+        qr_on.rows = std::move(res_on.value().rows);
+        QueryResult qr_off;
+        qr_off.rows = std::move(res_off.value().rows);
+        const TimeZoneSpec* tz = sess->effective_timezone().get();
+        EXPECT_EQ(CanonicalizeRows(qr_on, tz, /*sorted=*/true),
+                  CanonicalizeRows(qr_off, tz, /*sorted=*/true));
+      };
 
   // Warmup `q_sph_param` & `q_knn_param` under `plan_cache_mode = auto` (5
   // custom -> 6th adopts Generic) without GUC toggles resetting warmup counts.
@@ -1856,24 +1863,27 @@ TEST_F(SpatialIndexScanIntegrationTest,
   // Within `sess`'s older REPEATABLE READ snapshot: both filter and KNN plans
   // MUST decline `idx_mvcc_vis_gist` and execute cleanly without poisoning the
   // generic plan cache.
-  const std::string exp_old_f = ExplainText(
-      *sess,
-      "SELECT id FROM mvcc_vis "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))')");
+  const std::string exp_old_f =
+      ExplainText(*sess,
+                  "SELECT id FROM mvcc_vis "
+                  "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 2 0, 2 "
+                  "2, 0 2, 0 0))')");
   EXPECT_EQ(exp_old_f.find("SpatialIndexScan"), std::string::npos) << exp_old_f;
-  const std::string exp_old_k = ExplainText(
-      *sess,
-      "SELECT id FROM mvcc_vis ORDER BY geom <-> 'SRID=4326;POINT(0 0)' LIMIT 5");
+  const std::string exp_old_k =
+      ExplainText(*sess,
+                  "SELECT id FROM mvcc_vis ORDER BY geom <-> "
+                  "'SRID=4326;POINT(0 0)' LIMIT 5");
   EXPECT_EQ(exp_old_k.find("SpatialIndexScan"), std::string::npos) << exp_old_k;
 
-  ASSERT_TRUE(sess->Parse("q_rr_vis",
-                          "SELECT id FROM mvcc_vis WHERE ST_DWithin(geom, $1, 0.5)",
-                          {})
-                  .ok());
   ASSERT_TRUE(
-      sess->Parse("q_rr_vis_exp",
-                  "EXPLAIN SELECT id FROM mvcc_vis WHERE ST_DWithin(geom, $1, 0.5)",
-                  {})
+      sess->Parse("q_rr_vis",
+                  "SELECT id FROM mvcc_vis WHERE ST_DWithin(geom, $1, 0.5)", {})
+          .ok());
+  ASSERT_TRUE(
+      sess->Parse(
+              "q_rr_vis_exp",
+              "EXPLAIN SELECT id FROM mvcc_vis WHERE ST_DWithin(geom, $1, 0.5)",
+              {})
           .ok());
   {
     const std::string exp_rr_old_dw =
@@ -1891,10 +1901,11 @@ TEST_F(SpatialIndexScanIntegrationTest,
   ExecOk(*sess, "COMMIT");
 
   // Post-COMMIT transaction now sees `idx_mvcc_vis_gist` and caches Generic.
-  const std::string exp_new_f = ExplainText(
-      *sess,
-      "SELECT id FROM mvcc_vis "
-      "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))')");
+  const std::string exp_new_f =
+      ExplainText(*sess,
+                  "SELECT id FROM mvcc_vis "
+                  "WHERE ST_Intersects(geom, 'SRID=4326;POLYGON((0 0, 2 0, 2 "
+                  "2, 0 2, 0 0))')");
   EXPECT_NE(exp_new_f.find("SpatialIndexScan"), std::string::npos) << exp_new_f;
   AssertPreparedPlans(*sess, "q_rr_vis_exp", {"SRID=4326;POINT(2 0)"});
   auto rr_new_res = RunPreparedOk(*sess, "q_rr_vis", {"SRID=4326;POINT(2 0)"});
@@ -1940,12 +1951,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
   // 5a. Uncommitted RYOW (INSERT, UPDATE, DELETE, SAVEPOINT + mixed-SRID
   //     22023 + ROLLBACK TO SAVEPOINT + ROLLBACK).
   const std::string q_pt = "SRID=4326;POINT(10 4)";  // id=110 is at (10, 4).
-  const std::string ryow_knn_sql =
-      fmt::format("SELECT id, geom <-> '{}' AS d FROM htap_geo ORDER BY d LIMIT 3",
-                  q_pt);
-  const std::string ryow_knn_oracle =
-      fmt::format("SELECT id, geom <-> '{}' AS d FROM htap_geo ORDER BY d, id",
-                  q_pt);
+  const std::string ryow_knn_sql = fmt::format(
+      "SELECT id, geom <-> '{}' AS d FROM htap_geo ORDER BY d LIMIT 3", q_pt);
+  const std::string ryow_knn_oracle = fmt::format(
+      "SELECT id, geom <-> '{}' AS d FROM htap_geo ORDER BY d, id", q_pt);
   const std::string ryow_filt_sql = fmt::format(
       "SELECT id FROM htap_geo WHERE ST_DWithin(geom, '{}', 1.2)", q_pt);
   const std::string ryow_cnt_sql =
@@ -1996,10 +2005,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
   ASSERT_EQ(rr_snap_before.rows.size(), 3u);
   EXPECT_EQ(rr_snap_before.rows[0][0].GetInt4(), 110);
 
-  ExecOk(*s1,
-         "INSERT INTO htap_geo VALUES (9100, 2, 'SRID=4326;POINT(10 4)')");
-  ExecOk(*s1,
-         "UPDATE htap_geo SET geom = 'SRID=4326;POINT(-150 -70)' WHERE id = 110");
+  ExecOk(*s1, "INSERT INTO htap_geo VALUES (9100, 2, 'SRID=4326;POINT(10 4)')");
+  ExecOk(
+      *s1,
+      "UPDATE htap_geo SET geom = 'SRID=4326;POINT(-150 -70)' WHERE id = 110");
   ExecOk(*s1, "DELETE FROM htap_geo WHERE id = 111");
   // Mutate >20% of distant rows so `CompactEligible` triggers an active MVCC
   // compaction up to `OldestActiveReadTs()` while `s2` stays open.
@@ -2084,7 +2093,8 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT COUNT(*) FROM ssi_geo_a "
       "WHERE geom && 'SRID=4326;POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))'";
   const std::string ssi_read_b =
-      "SELECT id FROM ssi_geo_b ORDER BY geom <-> 'SRID=4326;POINT(0 0)' LIMIT 3";
+      "SELECT id FROM ssi_geo_b ORDER BY geom <-> 'SRID=4326;POINT(0 0)' LIMIT "
+      "3";
   EXPECT_NE(ExplainText(*s1, ssi_read_a).find("SpatialIndexScan"),
             std::string::npos);
   EXPECT_NE(ExplainText(*s2, ssi_read_b).find("SpatialIndexScan"),
@@ -2146,8 +2156,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
       << exp_hist_filt;
   AssertFilterParity(*s2, ryow_filt_sql, /*expect_spatial_index=*/true);
 
-  const std::string exp_hist_knn =
-      ExplainAnalyzeBuffersText(*s2, ryow_knn_sql);
+  const std::string exp_hist_knn = ExplainAnalyzeBuffersText(*s2, ryow_knn_sql);
   EXPECT_NE(exp_hist_knn.find("fallback=exact"), std::string::npos)
       << exp_hist_knn;
   QueryResult hist_top = ExecOk(*s2, ryow_knn_sql);
@@ -2183,16 +2192,16 @@ TEST_F(SpatialIndexScanIntegrationTest,
         const int pk = 2000 + w * 100 + iter;
         const double x = static_cast<double>((pk % 15));
         const double y = static_cast<double>((iter % 10));
-        auto ins = ws->Execute(fmt::format(
-            "INSERT INTO ssi_geo_a VALUES ({}, '{}')", pk,
-            MakePointEwkt(x, y, 4326)));
+        auto ins =
+            ws->Execute(fmt::format("INSERT INTO ssi_geo_a VALUES ({}, '{}')",
+                                    pk, MakePointEwkt(x, y, 4326)));
         if (!ins.ok()) {
           record_err("writer insert: " + ins.status().message());
           return;
         }
-        auto upd = ws->Execute(fmt::format(
-            "UPDATE ssi_geo_a SET geom = '{}' WHERE id = {}",
-            MakePointEwkt(x + 0.1, y + 0.1, 4326), pk));
+        auto upd = ws->Execute(
+            fmt::format("UPDATE ssi_geo_a SET geom = '{}' WHERE id = {}",
+                        MakePointEwkt(x + 0.1, y + 0.1, 4326), pk));
         if (!upd.ok()) {
           record_err("writer update: " + upd.status().message());
           return;
@@ -2204,11 +2213,12 @@ TEST_F(SpatialIndexScanIntegrationTest,
     workers.emplace_back([&, r]() {
       auto rs = db_->CreateSession();
       while (!stop_htap.load(std::memory_order_acquire)) {
-        const std::string q = (r == 0)
-            ? "SELECT id, ST_DistanceSphere(geom, 'SRID=4326;POINT(5 5)') AS d "
-              "FROM ssi_geo_a ORDER BY d LIMIT 5"
-            : "SELECT id FROM ssi_geo_a "
-              "WHERE ST_DWithin(geom, 'SRID=4326;POINT(5 5)', 3.0)";
+        const std::string q =
+            (r == 0) ? "SELECT id, ST_DistanceSphere(geom, 'SRID=4326;POINT(5 "
+                       "5)') AS d "
+                       "FROM ssi_geo_a ORDER BY d LIMIT 5"
+                     : "SELECT id FROM ssi_geo_a "
+                       "WHERE ST_DWithin(geom, 'SRID=4326;POINT(5 5)', 3.0)";
         auto res = rs->Execute(q);
         if (!res.ok() || res.value().empty()) {
           record_err("reader query failed");
@@ -2238,11 +2248,10 @@ TEST_F(SpatialIndexScanIntegrationTest,
   workers[2].join();
   workers[3].join();
   ASSERT_TRUE(conc_errors.empty()) << conc_errors.front();
-  AssertFilterParity(
-      *s1,
-      "SELECT id FROM ssi_geo_a "
-      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(5 5)', 3.0)",
-      /*expect_spatial_index=*/true);
+  AssertFilterParity(*s1,
+                     "SELECT id FROM ssi_geo_a "
+                     "WHERE ST_DWithin(geom, 'SRID=4326;POINT(5 5)', 3.0)",
+                     /*expect_spatial_index=*/true);
   AssertKnnParity(
       *s1,
       "SELECT id, ST_DistanceSphere(geom, 'SRID=4326;POINT(5 5)') AS d "
@@ -2266,12 +2275,11 @@ TEST_F(SpatialIndexScanIntegrationTest,
 
   auto populate_geo = [&](std::string_view tname, std::string_view iname,
                           double offset) {
-    ExecOk(*sess,
-           fmt::format("CREATE TABLE {} ("
-                       "  id INT PRIMARY KEY,"
-                       "  geom GEOMETRY NOT NULL"
-                       ")",
-                       tname));
+    ExecOk(*sess, fmt::format("CREATE TABLE {} ("
+                              "  id INT PRIMARY KEY,"
+                              "  geom GEOMETRY NOT NULL"
+                              ")",
+                              tname));
     std::string sql = fmt::format("INSERT INTO {} VALUES ", tname);
     for (int id = 1; id <= 250; ++id) {
       if (id > 1) {
@@ -2283,8 +2291,8 @@ TEST_F(SpatialIndexScanIntegrationTest,
                      MakePointEwkt(x, y, 4326));
     }
     ExecOk(*sess, sql);
-    ExecOk(*sess,
-           fmt::format("CREATE INDEX {} ON {} USING gist (geom)", iname, tname));
+    ExecOk(*sess, fmt::format("CREATE INDEX {} ON {} USING gist (geom)", iname,
+                              tname));
     ExecOk(*sess, fmt::format("ANALYZE {}", tname));
   };
 
@@ -2310,8 +2318,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
   // Add one post-backfill delta row so `delta_scanned > 0` is observable
   // alongside `refine_rejected > 0` (via a rotated diamond whose BBox corners
   // hit points like (0, 0) outside the diamond!).
-  ExecOk(*sess,
-         "INSERT INTO geo_a VALUES (251, 'SRID=4326;POINT(2.0 2.0)')");
+  ExecOk(*sess, "INSERT INTO geo_a VALUES (251, 'SRID=4326;POINT(2.0 2.0)')");
 
   const std::string diamond_sql =
       "SELECT id FROM geo_a "
@@ -2326,8 +2333,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
 
   // 6a. `EXPLAIN (ANALYZE, BUFFERS)` telemetry on resident index path.
   {
-    const std::string exp_filt =
-        ExplainAnalyzeBuffersText(*sess, diamond_sql);
+    const std::string exp_filt = ExplainAnalyzeBuffersText(*sess, diamond_sql);
     EXPECT_NE(exp_filt.find("SpatialIndexScan on geo_a using idx_geo_a"),
               std::string::npos)
         << exp_filt;
@@ -2405,7 +2411,8 @@ TEST_F(SpatialIndexScanIntegrationTest,
   // `idx_geo_a`; wait for any in-flight `RELOADING` state to settle cleanly
   // before flushing and re-evicting `idx_geo_a` deterministically via `geo_b`.
   ExecOk(*sess, "SET spatial.catchup_timeout_ms = 5000");
-  auto settle_res = db_->spatial_index_manager()->EnsureResident(idx_a_id, 5000);
+  auto settle_res =
+      db_->spatial_index_manager()->EnsureResident(idx_a_id, 5000);
   ASSERT_TRUE(settle_res.ok()) << settle_res.status().message();
   ASSERT_NE(idx_a->state(), SidecarResidencyState::RELOADING);
   ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
@@ -2444,8 +2451,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
       "SELECT id FROM geo_b "
       "WHERE ST_DWithin(geom, 'SRID=4326;POINT(502 502)', 2.5)";
   const std::string exp_b_oom = ExplainAnalyzeBuffersText(*sess, geo_b_sql);
-  EXPECT_NE(exp_b_oom.find("SpatialIndexScan"), std::string::npos)
-      << exp_b_oom;
+  EXPECT_NE(exp_b_oom.find("SpatialIndexScan"), std::string::npos) << exp_b_oom;
   EXPECT_NE(exp_b_oom.find("fallback=exact"), std::string::npos) << exp_b_oom;
   EXPECT_EQ(idx_b->state(), SidecarResidencyState::EVICTED);
   EXPECT_EQ(idx_a->state(), SidecarResidencyState::READY);

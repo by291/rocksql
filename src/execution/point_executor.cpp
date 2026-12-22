@@ -754,9 +754,9 @@ Result<bool> ExecutePointSelect(const PointPlan& plan, Transaction* txn,
             "ExecutePointSelect: ColumnarManager unavailable for cold tiered "
             "partition");
       }
-      const std::string_view raw_pk =
-          (pk_key.size() >= 6) ? std::string_view(pk_key).substr(6)
-                               : std::string_view{};
+      const std::string_view raw_pk = (pk_key.size() >= 6)
+                                          ? std::string_view(pk_key).substr(6)
+                                          : std::string_view{};
       auto cold_res = exec_ctx.services.columnar_manager->LookupColdRowByPk(
           *plan.table, txn, txn->read_ts(), raw_pk, plan.needed_col_indices,
           /*include_statement=*/false, kOltpScanReadOptions);

@@ -1278,14 +1278,11 @@ inline SubqueryTableExpr::SubqueryTableExpr(
 
 inline SubqueryTableExpr::~SubqueryTableExpr() = default;
 
-inline FuncCallExpr::FuncCallExpr(std::string name,
-                                  std::vector<std::unique_ptr<Expr>> arguments,
-                                  bool is_agg_star, bool is_agg_distinct,
-                                  std::unique_ptr<Expr> filter,
-                                  std::unique_ptr<WindowDef> window_over,
-                                  std::vector<std::string> named_args,
-                                  bool internal_op,
-                                  std::vector<OrderByItem> order_by)
+inline FuncCallExpr::FuncCallExpr(
+    std::string name, std::vector<std::unique_ptr<Expr>> arguments,
+    bool is_agg_star, bool is_agg_distinct, std::unique_ptr<Expr> filter,
+    std::unique_ptr<WindowDef> window_over, std::vector<std::string> named_args,
+    bool internal_op, std::vector<OrderByItem> order_by)
     : Expr(ExprKind::FUNC_CALL),
       func_name(std::move(name)),
       args(std::move(arguments)),
@@ -1299,7 +1296,8 @@ inline FuncCallExpr::FuncCallExpr(std::string name,
 
 inline FuncCallExpr::~FuncCallExpr() = default;
 
-inline JsonObjectAggExpr::JsonObjectAggExpr() : Expr(ExprKind::JSON_OBJECTAGG) {}
+inline JsonObjectAggExpr::JsonObjectAggExpr()
+    : Expr(ExprKind::JSON_OBJECTAGG) {}
 inline JsonObjectAggExpr::~JsonObjectAggExpr() = default;
 
 inline JsonArrayAggExpr::JsonArrayAggExpr() : Expr(ExprKind::JSON_ARRAYAGG) {}

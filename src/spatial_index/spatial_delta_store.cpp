@@ -133,11 +133,11 @@ void SpatialDeltaStore::CollectVisibleSnapshot(
   }
 
   if (live_entries_out != nullptr) {
-    std::sort(live_entries_out->begin(), live_entries_out->end(),
-              [](const SpatialDeltaLiveEntry& a,
-                 const SpatialDeltaLiveEntry& b) {
-                return a.logical_pk < b.logical_pk;
-              });
+    std::sort(
+        live_entries_out->begin(), live_entries_out->end(),
+        [](const SpatialDeltaLiveEntry& a, const SpatialDeltaLiveEntry& b) {
+          return a.logical_pk < b.logical_pk;
+        });
   }
   if (has_empty_out != nullptr) {
     *has_empty_out = any_empty;
@@ -189,6 +189,8 @@ void SpatialDeltaStore::PruneAtOrBelow(uint64_t cutoff_ts) noexcept {
   map_.PruneAtOrBelow(cutoff_ts);
 }
 
-void SpatialDeltaStore::Clear() noexcept { map_.Clear(); }
+void SpatialDeltaStore::Clear() noexcept {
+  map_.Clear();
+}
 
 }  // namespace rocksql

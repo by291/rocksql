@@ -439,7 +439,8 @@ class BloomProbingAndCursor final : public GinPkCursor {
     term_prefixes_.reserve(term_keys_.size());
     term_uppers_.reserve(term_keys_.size());
     for (const std::string& gk : term_keys_) {
-      std::string pref = KeyCodec::EncodeGinTermPrefix(read_sid_, index_id_, gk);
+      std::string pref =
+          KeyCodec::EncodeGinTermPrefix(read_sid_, index_id_, gk);
       std::string upper = KeyCodec::PrefixUpperBound(pref);
       term_prefixes_.push_back(std::move(pref));
       term_uppers_.push_back(std::move(upper));
@@ -921,7 +922,9 @@ PhysicalGinIndexScan::PhysicalGinIndexScan(
   }
 }
 
-PhysicalGinIndexScan::~PhysicalGinIndexScan() noexcept { Close(); }
+PhysicalGinIndexScan::~PhysicalGinIndexScan() noexcept {
+  Close();
+}
 
 void PhysicalGinIndexScan::FlushTelemetry() noexcept {
   if (telemetry_flushed_) {
@@ -949,13 +952,12 @@ Result<jsonb::GinQueryNode> PhysicalGinIndexScan::EvalGinScanExpr(
     const DataChunk& empty_one_row) {
   if (expr.kind == GinScanExprKind::PREDICATE) {
     if (expr.rhs_expr == nullptr) {
-      return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
-                                 {},
-                                 {}};
+      return jsonb::GinQueryNode{
+          jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
     }
     Vector rhs_vec(expr.rhs_expr->return_type, 1);
-    if (Status st = ExpressionExecutor::Evaluate(
-            *expr.rhs_expr, empty_one_row, &rhs_vec, exec_ctx_);
+    if (Status st = ExpressionExecutor::Evaluate(*expr.rhs_expr, empty_one_row,
+                                                 &rhs_vec, exec_ctx_);
         !st.ok()) {
       return st;
     }
@@ -992,12 +994,12 @@ Result<jsonb::GinQueryNode> PhysicalGinIndexScan::EvalGinScanExpr(
 
       if (path_val.IsNull() || (vars_val.has_value() && vars_val->IsNull()) ||
           (silent_val.has_value() && silent_val->IsNull())) {
-        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
+        return jsonb::GinQueryNode{
+            jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
       }
       if (path_val.Type().id != TypeId::JSONPATH) {
-        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
-                                   {},
-                                   {}};
+        return jsonb::GinQueryNode{
+            jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
       }
 
       std::optional<std::string_view> vars_sv;
@@ -1013,8 +1015,8 @@ Result<jsonb::GinQueryNode> PhysicalGinIndexScan::EvalGinScanExpr(
           silent_val.has_value() ? silent_val->GetBool() : expr.default_silent;
 
       return jsonpath::ExtractJsonPathGinQueryPlan(
-          opclass, expr.op == BinaryOp::JSON_PATH_MATCH,
-          path_val.GetJsonpath(), vars_sv, silent);
+          opclass, expr.op == BinaryOp::JSON_PATH_MATCH, path_val.GetJsonpath(),
+          vars_sv, silent);
     }
 
     return jsonb::ExtractGinQueryPlan(opclass, expr.op, rhs_vec.GetValue(0));
@@ -1179,9 +1181,9 @@ Status PhysicalGinIndexScan::InitializeOnce() {
     const std::string tbl_upper = KeyCodec::PrefixUpperBound(tbl_prefix);
     const SessionActivity* activity =
         (exec_ctx_ != nullptr) ? exec_ctx_->services.activity : nullptr;
-    fallback_iter_ = txn_->ScanRange(tbl_prefix, tbl_upper,
-                                     ScanDirection::FORWARD,
-                                     kOltpScanReadOptions, activity);
+    fallback_iter_ =
+        txn_->ScanRange(tbl_prefix, tbl_upper, ScanDirection::FORWARD,
+                        kOltpScanReadOptions, activity);
     if (!fallback_iter_) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,

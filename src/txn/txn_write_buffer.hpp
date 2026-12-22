@@ -420,8 +420,8 @@ class TxnWriteBuffer {
   // whose logical key begins with `prefix` in ascending key order.
   [[nodiscard]] Status ForEachCommittedInPrefix(
       std::string_view prefix,
-      const std::function<Status(std::string_view key, const WriteEntry& entry)>&
-          cb) const;
+      const std::function<Status(std::string_view key,
+                                 const WriteEntry& entry)>& cb) const;
 
   // Returns a sorted iterator over live committed keys in `[start_key,
   // end_key)` (empty `end_key` = unbounded) in either `FORWARD` or `BACKWARD`

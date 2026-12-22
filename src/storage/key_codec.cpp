@@ -393,11 +393,13 @@ void KeyCodec::EncodeValueAsc(const Value& val, std::string* out) {
       return;
 
     case TypeId::GEOMETRY:
-      EncodeTextChunks(EncodeGeometrySortableBytes(val.GetGeometryBytes()), out);
+      EncodeTextChunks(EncodeGeometrySortableBytes(val.GetGeometryBytes()),
+                       out);
       return;
 
     case TypeId::JSONPATH:
-      assert(false && "KeyCodec::EncodeValueAsc called on non-orderable JSONPATH");
+      assert(false &&
+             "KeyCodec::EncodeValueAsc called on non-orderable JSONPATH");
       return;
 
     case TypeId::ARRAY: {
@@ -641,8 +643,9 @@ Result<Value> KeyCodec::DecodeValueAsc(const LogicalType& type,
     }
 
     case TypeId::JSONPATH:
-      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                           "KeyCodec::DecodeValueAsc: JSONPATH is non-orderable");
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "KeyCodec::DecodeValueAsc: JSONPATH is non-orderable");
 
     case TypeId::ARRAY: {
       if (type.NestingDepth() > LogicalType::kMaxNestingDepth) {
@@ -2284,8 +2287,9 @@ Status KeyCodec::DecodeKeyCellUnboxed(const LogicalType& type, bool is_desc,
     }
 
     case TypeId::JSONPATH:
-      return Status::Error(SqlState::FEATURE_NOT_SUPPORTED,
-                           "KeyCodec::DecodeKeyCell: JSONPATH is non-orderable");
+      return Status::Error(
+          SqlState::FEATURE_NOT_SUPPORTED,
+          "KeyCodec::DecodeKeyCell: JSONPATH is non-orderable");
 
     case TypeId::JSONB: {
       if (!is_desc) {

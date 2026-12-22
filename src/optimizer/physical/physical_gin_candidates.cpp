@@ -185,9 +185,9 @@ bool IsGinRhsScanInvariant(const BoundExpr* expr) {
 // Matches a single leaf JSONB predicate (`@>`, `<@`, `?`, `?|`, `?&`, `@?`,
 // `@@`, `jsonb_path_exists[_tz]`, `jsonb_path_match[_tz]`) against the
 // canonical GIN target key.
-std::optional<BoundGinMatchNode> MatchGinLeaf(
-    const BoundExpr* expr, GinOpClassKind opclass,
-    const BoundExpr& canon_target) {
+std::optional<BoundGinMatchNode> MatchGinLeaf(const BoundExpr* expr,
+                                              GinOpClassKind opclass,
+                                              const BoundExpr& canon_target) {
   if (expr == nullptr) {
     return std::nullopt;
   }
@@ -492,12 +492,12 @@ jsonb::GinQueryNode SimulateStaticPlanRec(const BoundGinMatchNode& node,
         return make_dyn_term();
       }
       if (path_val->IsNull()) {
-        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
+        return jsonb::GinQueryNode{
+            jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
       }
       if (path_val->Type().id != TypeId::JSONPATH) {
-        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
-                                   {},
-                                   {}};
+        return jsonb::GinQueryNode{
+            jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
       }
 
       std::optional<Value> vars_val;
@@ -508,8 +508,8 @@ jsonb::GinQueryNode SimulateStaticPlanRec(const BoundGinMatchNode& node,
         if (!vars_val.has_value()) {
           vars_is_dynamic = true;
         } else if (vars_val->IsNull()) {
-          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
-                                     {}};
+          return jsonb::GinQueryNode{
+              jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
         } else if (vars_val->Type().id == TypeId::JSONB) {
           vars_sv = vars_val->GetJsonb();
         }
@@ -521,10 +521,11 @@ jsonb::GinQueryNode SimulateStaticPlanRec(const BoundGinMatchNode& node,
         auto s_val = TryEvalStaticRhs(node.silent_expr);
         if (!s_val.has_value()) {
           silent_is_dynamic = true;
-          silent = true;  // Check whether pushdown is possible when silent=true.
+          silent =
+              true;  // Check whether pushdown is possible when silent=true.
         } else if (s_val->IsNull()) {
-          return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::EMPTY_MATCH, {},
-                                     {}};
+          return jsonb::GinQueryNode{
+              jsonb::GinQueryNodeKind::EMPTY_MATCH, {}, {}};
         } else {
           silent = s_val->GetBool();
         }
@@ -532,9 +533,8 @@ jsonb::GinQueryNode SimulateStaticPlanRec(const BoundGinMatchNode& node,
 
       auto parsed = jsonpath::ParseJsonPath(path_val->GetJsonpath());
       if (!parsed.ok()) {
-        return jsonb::GinQueryNode{jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED,
-                                   {},
-                                   {}};
+        return jsonb::GinQueryNode{
+            jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
       }
 
       // If `vars` is dynamic (`$1`), statically check error parity first; if
@@ -592,8 +592,8 @@ StaticPlanSummary SummarizeStaticPlan(const BoundGinMatchNode& root,
   if (simp.kind == jsonb::GinQueryNodeKind::EMPTY_MATCH) {
     return StaticPlanSummary{false, true, 0};
   }
-  return StaticPlanSummary{false, false,
-                           std::max<uint32_t>(1u, jsonb::CountGinQueryTerms(simp))};
+  return StaticPlanSummary{
+      false, false, std::max<uint32_t>(1u, jsonb::CountGinQueryTerms(simp))};
 }
 
 // Estimates the selectivity of the GIN-matched sub-tree alone (excluding any
@@ -607,10 +607,9 @@ double EstimateGinMatchSelectivity(
     const SelectivityConfig& sel_cfg) {
   if (node.kind == GinScanExprKind::PREDICATE) {
     if (!is_expr_index && node.orig_pred != nullptr) {
-      return std::clamp(
-          CostModel::EstimateLogicalSelectivity(node.orig_pred, col_sources,
-                                                sel_cfg),
-          1e-6, 1.0);
+      return std::clamp(CostModel::EstimateLogicalSelectivity(
+                            node.orig_pred, col_sources, sel_cfg),
+                        1e-6, 1.0);
     }
     if (node.op == BinaryOp::JSON_CONTAINS ||
         node.op == BinaryOp::JSON_PATH_EXISTS ||
@@ -728,9 +727,9 @@ Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
     base_slots.emplace(get.bindings[i], get.projected_col_indices[i]);
   }
 
-  const uint64_t table_index =
-      !get.bindings.empty() ? get.bindings[0].table_index
-                            : ColumnBinding::kInvalidTableIndex;
+  const uint64_t table_index = !get.bindings.empty()
+                                   ? get.bindings[0].table_index
+                                   : ColumnBinding::kInvalidTableIndex;
 
   // Canonicalize top-level filter conjuncts once for partial-GIN implication.
   std::vector<const BoundExpr*> filter_conjuncts;
@@ -775,9 +774,8 @@ Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
 
   // Lower the full mandatory exact recheck predicate against base-table slots
   // once (reused across all competing GIN indexes on this table).
-  auto res_filt_res =
-      LowerBoundExprToPhysical(enclosing_filter.predicate.get(), base_slots,
-                               lctx);
+  auto res_filt_res = LowerBoundExprToPhysical(enclosing_filter.predicate.get(),
+                                               base_slots, lctx);
   if (!res_filt_res.ok()) {
     return res_filt_res.status();
   }
@@ -792,18 +790,17 @@ Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
       zero_output_cols ? std::vector<ColumnSchema>{} : get.schema;
   fetch_cols.insert(fetch_cols.end(), out_proj_cols.begin(),
                     out_proj_cols.end());
-  VisitBoundExpr(*enclosing_filter.predicate,
-                 [&](const BoundExpr& expr) -> VisitControl {
-                   if (expr.kind == BoundExprKind::COLUMN_REF) {
-                     const auto& ref =
-                         static_cast<const BoundColumnRefExpr&>(expr);
-                     if (auto it = binding_to_col.find(ref.binding);
-                         it != binding_to_col.end()) {
-                       fetch_cols.push_back(it->second);
-                     }
-                   }
-                   return VisitControl::CONTINUE;
-                 });
+  VisitBoundExpr(
+      *enclosing_filter.predicate, [&](const BoundExpr& expr) -> VisitControl {
+        if (expr.kind == BoundExprKind::COLUMN_REF) {
+          const auto& ref = static_cast<const BoundColumnRefExpr&>(expr);
+          if (auto it = binding_to_col.find(ref.binding);
+              it != binding_to_col.end()) {
+            fetch_cols.push_back(it->second);
+          }
+        }
+        return VisitControl::CONTINUE;
+      });
   std::sort(fetch_cols.begin(), fetch_cols.end());
   fetch_cols.erase(std::unique(fetch_cols.begin(), fetch_cols.end()),
                    fetch_cols.end());
@@ -871,18 +868,16 @@ Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
         }
       }
       const ColumnDef& col = get.table->columns[kc.col_idx];
-      auto ref = std::make_unique<BoundColumnRefExpr>(target_binding,
-                                                      kc.col_idx, col.type,
-                                                      col.name);
+      auto ref = std::make_unique<BoundColumnRefExpr>(
+          target_binding, kc.col_idx, col.type, col.name);
       canon_target = CanonicalizeExprForIndexMatch(*ref);
     }
     if (canon_target == nullptr) {
       continue;
     }
 
-    auto matched_opt =
-        MatchGinExprTree(enclosing_filter.predicate.get(), opclass,
-                         *canon_target);
+    auto matched_opt = MatchGinExprTree(enclosing_filter.predicate.get(),
+                                        opclass, *canon_target);
     if (!matched_opt.has_value()) {
       continue;
     }
@@ -893,8 +888,7 @@ Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
       continue;  // Decline non-prunable constant queries (e.g. `doc @> '{}'`)
     }
 
-    auto lowered_expr_res =
-        LowerGinMatchTree(*matched_opt, empty_slots, lctx);
+    auto lowered_expr_res = LowerGinMatchTree(*matched_opt, empty_slots, lctx);
     if (!lowered_expr_res.ok()) {
       return lowered_expr_res.status();
     }
@@ -920,8 +914,9 @@ Result<std::optional<LoweredPlan>> TryBuildGinFilterCandidate(
 
     auto gscan = std::make_unique<PhysicalGinIndexScanNode>(
         get.table, idx, std::move(lowered_expr_res).value(), out_proj_cols,
-        fetch_cols, out_schema, base_residual ? base_residual->Clone() : nullptr,
-        gin_sel, indexed_frac, summary.est_terms);
+        fetch_cols, out_schema,
+        base_residual ? base_residual->Clone() : nullptr, gin_sel, indexed_frac,
+        summary.est_terms);
     AnnotateNodeCost(gscan.get(), lctx, filt_props);
 
     if (gscan->estimated_cost < best_gin_cost) {

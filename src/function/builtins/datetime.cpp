@@ -1132,17 +1132,16 @@ Result<FunctionBindResult> ResolveDateBinFunc(const ScalarFunction& /*self*/,
 
   if (!IsBucketIntervalLike(a_stride) || !IsBucketTimestampLike(a_source) ||
       !IsBucketTimestampLike(a_origin)) {
-    return Status::Errorf(
-        SqlState::UNDEFINED_FUNCTION,
-        "function date_bin({}, {}, {}) does not exist", a_stride.type.Name(),
-        a_source.type.Name(), a_origin.type.Name());
+    return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                          "function date_bin({}, {}, {}) does not exist",
+                          a_stride.type.Name(), a_source.type.Name(),
+                          a_origin.type.Name());
   }
 
-  const LogicalType ts_type =
-      (a_source.type.id == TypeId::TIMESTAMPTZ ||
-       a_origin.type.id == TypeId::TIMESTAMPTZ)
-          ? LogicalType{TypeId::TIMESTAMPTZ}
-          : LogicalType{TypeId::TIMESTAMP};
+  const LogicalType ts_type = (a_source.type.id == TypeId::TIMESTAMPTZ ||
+                               a_origin.type.id == TypeId::TIMESTAMPTZ)
+                                  ? LogicalType{TypeId::TIMESTAMPTZ}
+                                  : LogicalType{TypeId::TIMESTAMP};
 
   std::vector<BoundArgAction> actions(3, BoundArgAction::Keep());
   actions[idx_stride] =
@@ -1395,10 +1394,10 @@ Result<FunctionBindResult> ResolveTimeBucketFunc(
         return st;
       }
     } else {
-      return Status::Errorf(
-          SqlState::UNDEFINED_FUNCTION,
-          "function time_bucket({}, {}, {}) does not exist",
-          a_width.type.Name(), a_ts.type.Name(), opt.type.Name());
+      return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
+                            "function time_bucket({}, {}, {}) does not exist",
+                            a_width.type.Name(), a_ts.type.Name(),
+                            opt.type.Name());
     }
   }
 
@@ -1443,10 +1442,9 @@ Result<FunctionBindResult> ResolveTimeBucketFunc(
         input.args[idx_offset].type.Name());
   }
 
-  const bool is_tz =
-      (a_ts.type.id == TypeId::TIMESTAMPTZ || idx_tz != kUnset ||
-       (idx_origin != kUnset &&
-        input.args[idx_origin].type.id == TypeId::TIMESTAMPTZ));
+  const bool is_tz = (a_ts.type.id == TypeId::TIMESTAMPTZ || idx_tz != kUnset ||
+                      (idx_origin != kUnset &&
+                       input.args[idx_origin].type.id == TypeId::TIMESTAMPTZ));
   const LogicalType ts_type =
       is_tz ? LogicalType{TypeId::TIMESTAMPTZ} : LogicalType{TypeId::TIMESTAMP};
 
@@ -1539,8 +1537,8 @@ Status EvalTimeBucketRow(const LogicalType& return_type,
   if (arg_vecs.size() == 3 && !has_explicit_tz) {
     const TypeId opt_id = arg_vecs[2].type().id;
     if (opt_id == TypeId::INTERVAL) {
-      auto off_res =
-          time_bucket_math::ValidateBucketOffset(arg_vecs[2].GetInterval(in_idx));
+      auto off_res = time_bucket_math::ValidateBucketOffset(
+          arg_vecs[2].GetInterval(in_idx));
       if (!off_res.ok()) {
         return off_res.status();
       }

@@ -169,7 +169,7 @@ bool ReadExactFdWithTimeout(int fd, void* data, size_t len, int timeout_ms) {
   char* p = static_cast<char*>(data);
   size_t off = 0;
   while (off < len) {
-    struct pollfd pfd {};
+    struct pollfd pfd{};
     pfd.fd = fd;
     pfd.events = POLLIN;
     const int prc = ::poll(&pfd, 1, timeout_ms);
@@ -289,12 +289,11 @@ TEST(ColumnarStage2BTest,
   MustExec(sess.get(), "ROLLBACK");
 
   // Combined options/actions with `columnar_tier` -> `0A000`.
-  EXPECT_EQ(
-      ExecStatus(sess.get(),
-                 "ALTER TABLE metrics_jan SET (columnar_tier = 'cold', "
-                 "columnar_compression = 'zstd')")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecStatus(sess.get(),
+                       "ALTER TABLE metrics_jan SET (columnar_tier = 'cold', "
+                       "columnar_compression = 'zstd')")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 
   // Non-child (parent) setting `columnar_tier` -> `22023`.
   EXPECT_EQ(
@@ -308,12 +307,12 @@ TEST(ColumnarStage2BTest,
 
   // Verify `pg_class.reloptions` and 13-column `pg_catalog.rocksql_columnar_tables`.
   {
-    QueryResult relopts = MustExec(
-        sess.get(),
-        "SELECT relname, array_to_string(reloptions, ',') "
-        "FROM pg_catalog.pg_class "
-        "WHERE relname IN ('metrics', 'metrics_jan', 'metrics_feb') "
-        "ORDER BY relname");
+    QueryResult relopts =
+        MustExec(sess.get(),
+                 "SELECT relname, array_to_string(reloptions, ',') "
+                 "FROM pg_catalog.pg_class "
+                 "WHERE relname IN ('metrics', 'metrics_jan', 'metrics_feb') "
+                 "ORDER BY relname");
     ASSERT_EQ(relopts.rows.size(), 3u);
     EXPECT_NE(relopts.rows[0][1].GetText().find("columnar_mode=tiered"),
               std::string::npos);
@@ -356,10 +355,10 @@ TEST(ColumnarStage2BTest,
 
   // 5. Row-rewriting ALTER rejects while `metrics_jan` is `COLD`, while O(1)
   //    metadata-only `ADD COLUMN` / `ADD CHECK` / `SET NOT NULL` succeed!
-  EXPECT_EQ(ExecStatus(sess.get(),
-                       "ALTER TABLE metrics ALTER COLUMN val TYPE TEXT")
-                .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      ExecStatus(sess.get(), "ALTER TABLE metrics ALTER COLUMN val TYPE TEXT")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
 
   MustExec(sess.get(), "ALTER TABLE metrics ADD COLUMN tag TEXT DEFAULT 'v1'");
   MustExec(sess.get(), "ALTER TABLE metrics ADD CHECK (val > 0)");
@@ -379,10 +378,10 @@ TEST(ColumnarStage2BTest,
       ExecStatus(sess.get(), "ALTER TABLE metrics SET (columnar_mode = 'none')")
           .sql_state(),
       SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(ExecStatus(sess.get(),
-                       "ALTER TABLE metrics DETACH PARTITION metrics_jan")
-                .sql_state(),
-            SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(
+      ExecStatus(sess.get(), "ALTER TABLE metrics DETACH PARTITION metrics_jan")
+          .sql_state(),
+      SqlState::FEATURE_NOT_SUPPORTED);
 
   // 7. `ATTACH PARTITION` rejects indexed child (`0A000`), accepts clean child.
   MustExec(sess.get(),
@@ -446,9 +445,10 @@ TEST(ColumnarStage2BTest,
            "columnar_tier_after = '7 days')");
   MustExec(sess.get(), "ALTER TABLE metrics_jan SET (columnar_tier = 'cold')");
 
-  const uint64_t jan_aid =
-      db->catalog()->GetTable("public", "metrics_jan").value()
-          ->pax_ledger_artifact_id;
+  const uint64_t jan_aid = db->catalog()
+                               ->GetTable("public", "metrics_jan")
+                               .value()
+                               ->pax_ledger_artifact_id;
   EXPECT_GT(db->catalog()->pax_segment_ledger()->ActiveSegmentCount(jan_aid),
             0u);
   MustExec(sess.get(), "DROP TABLE metrics_jan");
@@ -546,17 +546,18 @@ TEST(ColumnarStage2BTest,
   // Cold PK `PointSelect` hits cold `.pax` (both normal and TOAST row!).
   {
     QueryResult pt = MustExec(
-        sess.get(), "SELECT val, payload FROM metrics WHERE part_k = 10 AND id = 5");
+        sess.get(),
+        "SELECT val, payload FROM metrics WHERE part_k = 10 AND id = 5");
     ASSERT_EQ(pt.rows.size(), 1u);
     EXPECT_EQ(pt.rows[0][0].GetInt4(), 50);
     EXPECT_EQ(pt.rows[0][1].GetText(), big_toast_a);
   }
 
   // Duplicate PK `INSERT` on cold row -> `23505`.
-  EXPECT_EQ(ExecStatus(sess.get(),
-                       "INSERT INTO metrics VALUES (10, 5, 999, 'dup')")
-                .sql_state(),
-            SqlState::UNIQUE_VIOLATION);
+  EXPECT_EQ(
+      ExecStatus(sess.get(), "INSERT INTO metrics VALUES (10, 5, 999, 'dup')")
+          .sql_state(),
+      SqlState::UNIQUE_VIOLATION);
 
   // Late `INSERT`, `ON CONFLICT DO NOTHING`, and `ON CONFLICT DO UPDATE`.
   exec_both("INSERT INTO metrics VALUES (10, 21, 210, '" + big_toast_b + "')");
@@ -577,18 +578,20 @@ TEST(ColumnarStage2BTest,
   // same-statement overlapping PK shift `id = id + 1` on a gap-free slice!
   exec_both("UPDATE metrics SET val = 777, payload = '" + big_toast_c +
             "' WHERE part_k = 10 AND id = 7");
-  exec_both(
-      "UPDATE metrics SET id = 50 WHERE part_k = 10 AND id = 8");
+  exec_both("UPDATE metrics SET id = 50 WHERE part_k = 10 AND id = 8");
   exec_both("INSERT INTO metrics VALUES (10, 30, 300, 'shift_a')");
   exec_both("INSERT INTO metrics VALUES (10, 31, 310, 'shift_b')");
   exec_both("INSERT INTO metrics VALUES (10, 32, 320, 'shift_c')");
   exec_both(
-      "UPDATE metrics SET id = id + 1 WHERE part_k = 10 AND id BETWEEN 30 AND 32");
+      "UPDATE metrics SET id = id + 1 WHERE part_k = 10 AND id BETWEEN 30 AND "
+      "32");
   assert_oracle_equal("after_cold_updates_and_pk_shift");
 
   // Cross-partition moves: `COLD -> HOT` and `HOT -> COLD`.
-  exec_both("UPDATE metrics SET part_k = 110, id = 99 WHERE part_k = 10 AND id = 9");
-  exec_both("UPDATE metrics SET part_k = 10, id = 98 WHERE part_k = 110 AND id = 2");
+  exec_both(
+      "UPDATE metrics SET part_k = 110, id = 99 WHERE part_k = 10 AND id = 9");
+  exec_both(
+      "UPDATE metrics SET part_k = 10, id = 98 WHERE part_k = 110 AND id = 2");
   assert_oracle_equal("after_cross_partition_moves");
 
   // `DELETE` cold row -> verify invisible -> re-`INSERT` same PK!
@@ -599,7 +602,8 @@ TEST(ColumnarStage2BTest,
           .rows[0][0]
           .GetInt8(),
       0);
-  exec_both("INSERT INTO metrics VALUES (10, 1, 1001, 'reinserted_after_tomb')");
+  exec_both(
+      "INSERT INTO metrics VALUES (10, 1, 1001, 'reinserted_after_tomb')");
   assert_oracle_equal("after_cold_delete_and_reinsert");
 
   // Same-transaction `INSERT -> DELETE` (`COLD_DELETE_NEW`), `DELETE -> INSERT`,
@@ -611,7 +615,8 @@ TEST(ColumnarStage2BTest,
   MustExec(sess.get(), "DELETE FROM metrics WHERE part_k = 10 AND id = 2");
   MustExec(sess.get(), "ROLLBACK TO SAVEPOINT sp1");
   MustExec(sess.get(), "DELETE FROM metrics WHERE part_k = 10 AND id = 3");
-  MustExec(sess.get(), "INSERT INTO metrics VALUES (10, 3, 303, 'same_txn_reins')");
+  MustExec(sess.get(),
+           "INSERT INTO metrics VALUES (10, 3, 303, 'same_txn_reins')");
   MustExec(sess.get(), "COMMIT");
 
   MustExec(sess.get(),
@@ -621,8 +626,8 @@ TEST(ColumnarStage2BTest,
 
   // Verify `EXPLAIN ANALYZE` surfaces `patch_rows=` & `cold_tombstones=`.
   {
-    QueryResult ex = MustExec(
-        sess.get(), "EXPLAIN ANALYZE SELECT COUNT(*) FROM metrics_p1");
+    QueryResult ex =
+        MustExec(sess.get(), "EXPLAIN ANALYZE SELECT COUNT(*) FROM metrics_p1");
     std::string plan;
     for (const auto& r : ex.rows) {
       plan += r[0].GetText() + "\n";
@@ -758,8 +763,7 @@ TEST(ColumnarStage2BTest,
   // `ON DELETE SET NULL` sets `alerts.device_id = NULL` on cold row (1)!
   MustExec(s1.get(), "DELETE FROM devices WHERE device_id = 1");
   EXPECT_EQ(
-      MustExec(s1.get(),
-               "SELECT COUNT(*) FROM readings WHERE device_id = 1")
+      MustExec(s1.get(), "SELECT COUNT(*) FROM readings WHERE device_id = 1")
           .rows[0][0]
           .GetInt8(),
       0);
@@ -785,19 +789,20 @@ TEST(ColumnarStage2BTest,
 
   // 2. `REPEATABLE READ` snapshot isolation across cold mutations.
   MustExec(s1.get(), "BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ");
-  EXPECT_EQ(
-      MustExec(s1.get(), "SELECT val FROM readings WHERE part_k = 1 AND id = 20")
-          .rows[0][0]
-          .GetInt4(),
-      200);
-  MustExec(s2.get(), "UPDATE readings SET val = 250 WHERE part_k = 1 AND id = 20");
+  EXPECT_EQ(MustExec(s1.get(),
+                     "SELECT val FROM readings WHERE part_k = 1 AND id = 20")
+                .rows[0][0]
+                .GetInt4(),
+            200);
+  MustExec(s2.get(),
+           "UPDATE readings SET val = 250 WHERE part_k = 1 AND id = 20");
   // s1 still observes its snapshot value `200`, and attempting to update fails
   // with `40001` (`SERIALIZATION_FAILURE`).
-  EXPECT_EQ(
-      MustExec(s1.get(), "SELECT val FROM readings WHERE part_k = 1 AND id = 20")
-          .rows[0][0]
-          .GetInt4(),
-      200);
+  EXPECT_EQ(MustExec(s1.get(),
+                     "SELECT val FROM readings WHERE part_k = 1 AND id = 20")
+                .rows[0][0]
+                .GetInt4(),
+            200);
   EXPECT_EQ(
       ExecStatus(s1.get(),
                  "UPDATE readings SET val = 260 WHERE part_k = 1 AND id = 20")
@@ -816,8 +821,8 @@ TEST(ColumnarStage2BTest,
     int64_t s2_updated_rows = -1;
     Status s2_st = Status::Ok();
     std::thread t2([&]() {
-      auto bres = s2->Execute(
-          "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
+      auto bres =
+          s2->Execute("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
       if (!bres.ok()) {
         s2_st = bres.status();
       } else {
@@ -849,12 +854,11 @@ TEST(ColumnarStage2BTest,
     ASSERT_TRUE(s2_done.load(std::memory_order_acquire));
     ASSERT_TRUE(s2_st.ok()) << s2_st.message();
     EXPECT_EQ(s2_updated_rows, 1);
-    EXPECT_EQ(
-        MustExec(s1.get(),
-                 "SELECT val FROM readings WHERE part_k = 1 AND id = 30")
-            .rows[0][0]
-            .GetInt4(),
-        355);
+    EXPECT_EQ(MustExec(s1.get(),
+                       "SELECT val FROM readings WHERE part_k = 1 AND id = 30")
+                  .rows[0][0]
+                  .GetInt4(),
+              355);
   }
 
   // 3b. `READ COMMITTED` EPQ cold tombstone (`SKIP_ROW`, zero ghost resurrection).
@@ -866,8 +870,7 @@ TEST(ColumnarStage2BTest,
   int64_t s2_updated_rows = -1;
   Status s2_st = Status::Ok();
   std::thread t2([&]() {
-    auto bres = s2->Execute(
-        "BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
+    auto bres = s2->Execute("BEGIN TRANSACTION ISOLATION LEVEL READ COMMITTED");
     if (!bres.ok()) {
       s2_st = bres.status();
     } else {
@@ -910,9 +913,8 @@ TEST(ColumnarStage2BTest,
 
   // 4. Streaming `S_patch` O(1)-RAM fallback verification on a real cold child.
   for (int i = 100; i < 120; ++i) {
-    MustExec(s1.get(),
-             "INSERT INTO readings VALUES (1, " + std::to_string(i) + ", 3, " +
-                 std::to_string(i * 10) + ")");
+    MustExec(s1.get(), "INSERT INTO readings VALUES (1, " + std::to_string(i) +
+                           ", 3, " + std::to_string(i * 10) + ")");
   }
   {
     auto cold_tbl = db->catalog()->GetTable("public", "readings_p1").value();
@@ -1050,22 +1052,27 @@ TEST(ColumnarStage2BTest,
   ASSERT_TRUE(st1.ok()) << st1.status().message();
   EXPECT_EQ(st1.value().partitions_sealed, 1u);
   EXPECT_GE(st1.value().partitions_skipped_locked, 1u);
-  EXPECT_EQ(db->catalog()->GetTableById(p_jun01->table_id).value()->storage_tier,
-            PartitionStorageTier::COLD);
-  EXPECT_EQ(db->catalog()->GetTableById(p_jun02->table_id).value()->storage_tier,
-            PartitionStorageTier::HOT);
-  EXPECT_EQ(db->catalog()->GetTableById(p_jun10->table_id).value()->storage_tier,
-            PartitionStorageTier::HOT);
+  EXPECT_EQ(
+      db->catalog()->GetTableById(p_jun01->table_id).value()->storage_tier,
+      PartitionStorageTier::COLD);
+  EXPECT_EQ(
+      db->catalog()->GetTableById(p_jun02->table_id).value()->storage_tier,
+      PartitionStorageTier::HOT);
+  EXPECT_EQ(
+      db->catalog()->GetTableById(p_jun10->table_id).value()->storage_tier,
+      PartitionStorageTier::HOT);
 
   // Release s2's lock and run a second tick -> `p_jun02` seals cleanly.
   MustExec(s2.get(), "COMMIT");
   auto st2 = db->RunPartitionMaintenanceNow();
   ASSERT_TRUE(st2.ok()) << st2.status().message();
   EXPECT_EQ(st2.value().partitions_sealed, 1u);
-  EXPECT_EQ(db->catalog()->GetTableById(p_jun02->table_id).value()->storage_tier,
-            PartitionStorageTier::COLD);
-  EXPECT_EQ(db->catalog()->GetTableById(p_jun10->table_id).value()->storage_tier,
-            PartitionStorageTier::HOT);
+  EXPECT_EQ(
+      db->catalog()->GetTableById(p_jun02->table_id).value()->storage_tier,
+      PartitionStorageTier::COLD);
+  EXPECT_EQ(
+      db->catalog()->GetTableById(p_jun10->table_id).value()->storage_tier,
+      PartitionStorageTier::HOT);
 
   // Automatic `S_patch` re-compaction trigger via
   // `rocksql.tiered_patch_compact_rows`.
@@ -1123,8 +1130,10 @@ void RunStage2BSigkillChild(const std::string& data_dir, int pipe_fd,
     (void)sess->Execute(
         "CREATE TABLE crash_p1 PARTITION OF crash_t "
         "FOR VALUES FROM (0) TO (100)");
-    (void)sess->Execute("INSERT INTO crash_t VALUES (1, 1, 'alpha'), "
-                        "(1, 2, '" + big_val + "'), (1, 3, 'gamma')");
+    (void)sess->Execute(
+        "INSERT INTO crash_t VALUES (1, 1, 'alpha'), "
+        "(1, 2, '" +
+        big_val + "'), (1, 3, 'gamma')");
 
     const char ready = 'R';
     WriteExactFd(pipe_fd, &ready, 1);
@@ -1138,7 +1147,8 @@ void RunStage2BSigkillChild(const std::string& data_dir, int pipe_fd,
 
   if (stage == "post_seal_and_patch") {
     ::unsetenv(kEnvCrashPoint);
-    if (!sess->Execute("ALTER TABLE crash_p1 SET (columnar_tier = 'cold')").ok()) {
+    if (!sess->Execute("ALTER TABLE crash_p1 SET (columnar_tier = 'cold')")
+             .ok()) {
       ::_exit(20);
     }
     const std::string big_patch(5500, 'P');
@@ -1151,7 +1161,8 @@ void RunStage2BSigkillChild(const std::string& data_dir, int pipe_fd,
              .ok()) {
       ::_exit(22);
     }
-    if (!sess->Execute("DELETE FROM crash_t WHERE part_k = 1 AND id = 3").ok()) {
+    if (!sess->Execute("DELETE FROM crash_t WHERE part_k = 1 AND id = 3")
+             .ok()) {
       ::_exit(23);
     }
     const char ready = 'R';
@@ -1173,7 +1184,8 @@ void RunStage2BSigkillChild(const std::string& data_dir, int pipe_fd,
 
   if (stage == "post_thaw") {
     ::unsetenv(kEnvCrashPoint);
-    if (!sess->Execute("ALTER TABLE crash_p1 SET (columnar_tier = 'hot')").ok()) {
+    if (!sess->Execute("ALTER TABLE crash_p1 SET (columnar_tier = 'hot')")
+             .ok()) {
       ::_exit(40);
     }
     const char ready = 'R';
@@ -1385,8 +1397,7 @@ TEST(ColumnarStage2BTest, SigkillCrashRecoverySealPatchAndThawStagingCleanup) {
 //         Zero TOAST Blob Leaks, Direct-Child Mode Guard, and GLOBAL_ADMIN GUCs
 // =============================================================================
 
-TEST(ColumnarStage2BTest,
-     OnlineConcurrentTailDeltasToastAndDirectChildGuard) {
+TEST(ColumnarStage2BTest, OnlineConcurrentTailDeltasToastAndDirectChildGuard) {
   ScopedTempDir dir("stage2b_online_tail_deltas");
   DbConfig cfg;
   cfg.data_dir = dir.path;
@@ -1410,11 +1421,10 @@ TEST(ColumnarStage2BTest,
   MustExec(s1.get(),
            "CREATE TABLE plain_p1 PARTITION OF plain_p "
            "FOR VALUES FROM (0) TO (100)");
-  EXPECT_EQ(
-      ExecStatus(s1.get(),
-                 "ALTER TABLE plain_p1 SET (columnar_mode = 'tiered')")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecStatus(s1.get(),
+                       "ALTER TABLE plain_p1 SET (columnar_mode = 'tiered')")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 
   MustExec(s1.get(),
            "CREATE TABLE tail_t ("
@@ -1430,19 +1440,17 @@ TEST(ColumnarStage2BTest,
       ExecStatus(s1.get(), "ALTER TABLE tail_p1 SET (columnar_mode = 'none')")
           .sql_state(),
       SqlState::FEATURE_NOT_SUPPORTED);
-  EXPECT_EQ(
-      ExecStatus(s1.get(), "ALTER TABLE tail_p1 RESET (columnar_mode)")
-          .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecStatus(s1.get(), "ALTER TABLE tail_p1 RESET (columnar_mode)")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
   EXPECT_EQ(
       ExecStatus(s1.get(), "ALTER TABLE tail_p1 SET (columnar_replica = true)")
           .sql_state(),
       SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(
-      ExecStatus(s1.get(),
-                 "ALTER TABLE tail_p1 SET (columnar_hot_replica = true)")
-          .sql_state(),
-      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(ExecStatus(s1.get(),
+                       "ALTER TABLE tail_p1 SET (columnar_hot_replica = true)")
+                .sql_state(),
+            SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(
       ExecStatus(s1.get(),
                  "ALTER TABLE tail_p1 SET (columnar_tier_after = '7 days')")
@@ -1451,10 +1459,10 @@ TEST(ColumnarStage2BTest,
 
   // 2. Verify `GLOBAL_ADMIN` semantics for `rocksql.tiered_patch_compact_*`.
   MustExec(s1.get(), "BEGIN");
-  EXPECT_EQ(ExecStatus(s1.get(),
-                       "SET LOCAL rocksql.tiered_patch_compact_rows = 128")
-                .sql_state(),
-            SqlState::CANT_CHANGE_RUNTIME_PARAM);
+  EXPECT_EQ(
+      ExecStatus(s1.get(), "SET LOCAL rocksql.tiered_patch_compact_rows = 128")
+          .sql_state(),
+      SqlState::CANT_CHANGE_RUNTIME_PARAM);
   MustExec(s1.get(), "ROLLBACK");
 
   MustExec(s1.get(), "SET rocksql.tiered_patch_compact_rows = 256");
@@ -1501,31 +1509,26 @@ TEST(ColumnarStage2BTest,
   const std::string toast_upd_thaw = make_incompressible(8, 6900);
   const std::string toast_ins_thaw = make_incompressible(9, 7000);
 
-  MustExec(s1.get(),
-           "INSERT INTO tail_t VALUES (10, 1, '" + toast_1 + "')");
-  MustExec(s1.get(),
-           "INSERT INTO tail_t VALUES (10, 2, '" + toast_2 + "')");
-  MustExec(s1.get(),
-           "INSERT INTO tail_t VALUES (10, 3, '" + toast_3 + "')");
+  MustExec(s1.get(), "INSERT INTO tail_t VALUES (10, 1, '" + toast_1 + "')");
+  MustExec(s1.get(), "INSERT INTO tail_t VALUES (10, 2, '" + toast_2 + "')");
+  MustExec(s1.get(), "INSERT INTO tail_t VALUES (10, 3, '" + toast_3 + "')");
 
   const uint32_t p1_tid =
       db->catalog()->GetTable("public", "tail_p1").value()->table_id;
 
   // --- 3a. Concurrent tail deltas during `SealPartitionToCold` ---
   bool seal_hook_fired = false;
-  db->tiered_storage()->SetPhase1CompleteHookForTest(
-      [&](std::string_view op) {
-        if (op != "seal" || seal_hook_fired) {
-          return;
-        }
-        seal_hook_fired = true;
-        MustExec(s2.get(),
-                 "UPDATE tail_t SET payload = '" + toast_upd_seal +
-                     "' WHERE part_k = 10 AND id = 1");
-        MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 2");
-        MustExec(s2.get(),
-                 "INSERT INTO tail_t VALUES (10, 4, '" + toast_ins_seal + "')");
-      });
+  db->tiered_storage()->SetPhase1CompleteHookForTest([&](std::string_view op) {
+    if (op != "seal" || seal_hook_fired) {
+      return;
+    }
+    seal_hook_fired = true;
+    MustExec(s2.get(), "UPDATE tail_t SET payload = '" + toast_upd_seal +
+                           "' WHERE part_k = 10 AND id = 1");
+    MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 2");
+    MustExec(s2.get(),
+             "INSERT INTO tail_t VALUES (10, 4, '" + toast_ins_seal + "')");
+  });
 
   auto seal_res = db->tiered_storage()->SealPartitionToCold(p1_tid);
   db->tiered_storage()->SetPhase1CompleteHookForTest(nullptr);
@@ -1554,20 +1557,17 @@ TEST(ColumnarStage2BTest,
 
   // --- 3b. Concurrent tail deltas during `CompactColdPartitionPatches` ---
   bool compact_hook_fired = false;
-  db->tiered_storage()->SetPhase1CompleteHookForTest(
-      [&](std::string_view op) {
-        if (op != "compact" || compact_hook_fired) {
-          return;
-        }
-        compact_hook_fired = true;
-        MustExec(s2.get(),
-                 "UPDATE tail_t SET payload = '" + toast_upd_compact +
-                     "' WHERE part_k = 10 AND id = 3");
-        MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 4");
-        MustExec(s2.get(),
-                 "INSERT INTO tail_t VALUES (10, 5, '" + toast_ins_compact +
-                     "')");
-      });
+  db->tiered_storage()->SetPhase1CompleteHookForTest([&](std::string_view op) {
+    if (op != "compact" || compact_hook_fired) {
+      return;
+    }
+    compact_hook_fired = true;
+    MustExec(s2.get(), "UPDATE tail_t SET payload = '" + toast_upd_compact +
+                           "' WHERE part_k = 10 AND id = 3");
+    MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 4");
+    MustExec(s2.get(),
+             "INSERT INTO tail_t VALUES (10, 5, '" + toast_ins_compact + "')");
+  });
 
   auto compact_res = db->tiered_storage()->CompactColdPartitionPatches(
       p1_tid, /*force_if_any_patch_or_stale_order=*/true);
@@ -1593,19 +1593,17 @@ TEST(ColumnarStage2BTest,
   // --- 3c. Concurrent tail deltas during `ThawPartitionToHot` (+ zero TOAST
   //     blob leak under `0x04[S_hot]`!) ---
   bool thaw_hook_fired = false;
-  db->tiered_storage()->SetPhase1CompleteHookForTest(
-      [&](std::string_view op) {
-        if (op != "thaw" || thaw_hook_fired) {
-          return;
-        }
-        thaw_hook_fired = true;
-        MustExec(s2.get(),
-                 "UPDATE tail_t SET payload = '" + toast_upd_thaw +
-                     "' WHERE part_k = 10 AND id = 1");
-        MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 5");
-        MustExec(s2.get(),
-                 "INSERT INTO tail_t VALUES (10, 6, '" + toast_ins_thaw + "')");
-      });
+  db->tiered_storage()->SetPhase1CompleteHookForTest([&](std::string_view op) {
+    if (op != "thaw" || thaw_hook_fired) {
+      return;
+    }
+    thaw_hook_fired = true;
+    MustExec(s2.get(), "UPDATE tail_t SET payload = '" + toast_upd_thaw +
+                           "' WHERE part_k = 10 AND id = 1");
+    MustExec(s2.get(), "DELETE FROM tail_t WHERE part_k = 10 AND id = 5");
+    MustExec(s2.get(),
+             "INSERT INTO tail_t VALUES (10, 6, '" + toast_ins_thaw + "')");
+  });
 
   auto thaw_res = db->tiered_storage()->ThawPartitionToHot(p1_tid);
   db->tiered_storage()->SetPhase1CompleteHookForTest(nullptr);
@@ -1638,8 +1636,8 @@ TEST(ColumnarStage2BTest,
         KeyCodec::EncodeBlobTablePrefix(p1_hot->effective_storage_id());
     const std::string blob_end = KeyCodec::PrefixUpperBound(blob_prefix);
     const uint64_t vis_ts = db->txn_manager()->CurrentTimestamp();
-    auto it = db->engine()->NewStorageIterator(
-        blob_prefix, vis_ts, blob_prefix, blob_end, kOlapScanReadOptions);
+    auto it = db->engine()->NewStorageIterator(blob_prefix, vis_ts, blob_prefix,
+                                               blob_end, kOlapScanReadOptions);
     ASSERT_NE(it, nullptr);
     size_t live_blob_count = 0;
     for (it->Seek(blob_prefix); it->Valid(); it->Next()) {

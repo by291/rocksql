@@ -137,9 +137,8 @@ constexpr uint64_t kMaxAggregateAppendOnlyBufferBytes =
     8ULL * 1024ULL * 1024ULL;
 
 [[nodiscard]] Status EnforceAppendOnlyChildMemoryCap(
-    const ankerl::unordered_dense::map<uint32_t,
-                                       std::unique_ptr<PhysicalInsert>>&
-        child_inserts,
+    const ankerl::unordered_dense::map<
+        uint32_t, std::unique_ptr<PhysicalInsert>>& child_inserts,
     const ExecContext* exec_ctx) {
   const uint64_t work_mem =
       (exec_ctx != nullptr && exec_ctx->config.work_mem_bytes > 0)
@@ -193,10 +192,10 @@ PhysicalPartitionInsert::PhysicalPartitionInsert(
     std::vector<CompiledInlineIndex> inline_indexes)
     : parent_table_(std::move(parent_table)),
       txn_(txn),
-      catalog_(catalog != nullptr
-                   ? catalog
-                   : (exec_ctx != nullptr ? exec_ctx->services.catalog
-                                          : nullptr)),
+      catalog_(
+          catalog != nullptr
+              ? catalog
+              : (exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr)),
       returning_state_(std::move(returning_state)),
       on_conflict_(std::move(on_conflict)),
       exec_ctx_(exec_ctx),
@@ -240,7 +239,8 @@ Result<uint32_t> PhysicalPartitionInsert::RouteKeyValues(
         "PhysicalPartitionInsert::RouteKeyValues called with null context");
   }
   if (*cached_dir == nullptr) {
-    *cached_dir = catalog_->GetPartitionDirectory(parent_table_->table_id, txn_);
+    *cached_dir =
+        catalog_->GetPartitionDirectory(parent_table_->table_id, txn_);
   }
 
   std::vector<std::string> enc_bufs(key_vals.size());
@@ -275,10 +275,9 @@ Result<uint32_t> PhysicalPartitionInsert::RouteKeyValues(
   }
 
   if (dest_tid == 0) {
-    return Status::Error(
-        SqlState::CHECK_VIOLATION,
-        "no partition of relation \"" + parent_table_->table_name +
-            "\" found for row");
+    return Status::Error(SqlState::CHECK_VIOLATION,
+                         "no partition of relation \"" +
+                             parent_table_->table_name + "\" found for row");
   }
   return dest_tid;
 }
@@ -290,8 +289,7 @@ Result<PhysicalInsert*> PhysicalPartitionInsert::GetOrCreateChildInsert(
     return it->second.get();
   }
 
-  auto child_res =
-      catalog_->GetTableById(child_tid, CatalogReadContext{txn_});
+  auto child_res = catalog_->GetTableById(child_tid, CatalogReadContext{txn_});
   if (!child_res.ok() || child_res.value() == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -612,10 +610,10 @@ PhysicalPartitionDelete::PhysicalPartitionDelete(
       has_from_clause_(has_from_clause),
       target_col_slots_(std::move(target_col_slots)),
       extra_returning_col_slots_(std::move(extra_returning_col_slots)),
-      catalog_(catalog != nullptr
-                   ? catalog
-                   : (exec_ctx != nullptr ? exec_ctx->services.catalog
-                                          : nullptr)),
+      catalog_(
+          catalog != nullptr
+              ? catalog
+              : (exec_ctx != nullptr ? exec_ctx->services.catalog : nullptr)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       inline_indexes_(std::move(inline_indexes)) {}
 
@@ -628,8 +626,7 @@ Result<PhysicalDelete*> PhysicalPartitionDelete::GetOrCreateChildDelete(
     return it->second.get();
   }
 
-  auto child_res =
-      catalog_->GetTableById(child_tid, CatalogReadContext{txn_});
+  auto child_res = catalog_->GetTableById(child_tid, CatalogReadContext{txn_});
   if (!child_res.ok() || child_res.value() == nullptr) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,

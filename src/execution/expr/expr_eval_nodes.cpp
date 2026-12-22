@@ -296,7 +296,8 @@ Status EvalJsonPathBinary(BinaryOp op, const Vector& left_vec,
   opts.silent = true;
   opts.use_tz = false;
   opts.tz = (ctx != nullptr) ? ctx->TimeZone() : UtcTimeZone().get();
-  opts.is_cancelled = (act != nullptr) ? &CheckJsonPathActivityCancelled : nullptr;
+  opts.is_cancelled =
+      (act != nullptr) ? &CheckJsonPathActivityCancelled : nullptr;
   opts.cancel_ctx = act;
 
   const bool is_match = (op == BinaryOp::JSON_PATH_MATCH);
@@ -307,7 +308,8 @@ Status EvalJsonPathBinary(BinaryOp op, const Vector& left_vec,
       expr_detail::SetConstantPreservingType(out, Value::Null());
       return Status::Ok();
     }
-    auto compiled = state->jsonpath_cache.GetOrCompile(right_vec.GetJsonpath(0));
+    auto compiled =
+        state->jsonpath_cache.GetOrCompile(right_vec.GetJsonpath(0));
     if (!compiled.ok()) {
       return compiled.status();
     }

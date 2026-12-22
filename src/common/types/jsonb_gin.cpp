@@ -278,7 +278,7 @@ void ExtractPathHashesRec(std::string_view bin, uint64_t path_h, size_t depth,
     case kTagPathHash:
       return 100u;  // 64-bit path+value hash: sharpest
     case kTagObjValHash:
-      return 90u;   // Long object property string value
+      return 90u;  // Long object property string value
     case kTagObjValStr:
       return 80u + static_cast<uint32_t>(std::min<size_t>(n.key.size(), 15u));
     case kTagKeyOrElemHash:
@@ -290,7 +290,7 @@ void ExtractPathHashesRec(std::string_view bin, uint64_t path_h, size_t depth,
     case kTagNull:
       return 15u;
     case kTagBool:
-      return 5u;    // Low cardinality (true/false)
+      return 5u;  // Low cardinality (true/false)
     default:
       return 20u;
   }
@@ -387,16 +387,15 @@ void ExtractPathHashesRec(std::string_view bin, uint64_t path_h, size_t depth,
       return GinQueryNode{GinQueryNodeKind::FULL_SCAN_REQUIRED, {}, {}};
     }
 
-    std::stable_sort(
-        deduped.begin(), deduped.end(),
-        [](const GinQueryNode& a, const GinQueryNode& b) {
-          const uint32_t ra = GinTermSelectivityRank(a);
-          const uint32_t rb = GinTermSelectivityRank(b);
-          if (ra != rb) {
-            return ra > rb;
-          }
-          return a.key < b.key;
-        });
+    std::stable_sort(deduped.begin(), deduped.end(),
+                     [](const GinQueryNode& a, const GinQueryNode& b) {
+                       const uint32_t ra = GinTermSelectivityRank(a);
+                       const uint32_t rb = GinTermSelectivityRank(b);
+                       if (ra != rb) {
+                         return ra > rb;
+                       }
+                       return a.key < b.key;
+                     });
     deduped.resize(kMaxGinQueryTerms);
   }
 
@@ -417,9 +416,9 @@ std::string EncodeGinObjectValueString(std::string_view s) {
   return EncodeGinStringWithTags(s, kTagObjValStr, kTagObjValHash);
 }
 
-uint64_t ComputeJsonbPathLeafHash(
-    std::span<const std::string_view> object_path, BinaryTag leaf_tag,
-    std::string_view canonical_payload) noexcept {
+uint64_t ComputeJsonbPathLeafHash(std::span<const std::string_view> object_path,
+                                  BinaryTag leaf_tag,
+                                  std::string_view canonical_payload) noexcept {
   uint64_t h = kGinPathSeed;
   for (std::string_view step : object_path) {
     h = MixPathStep(h, step);
@@ -657,9 +656,8 @@ GinQueryNode ExtractGinQueryPlan(GinOpClassKind opclass, BinaryOp op,
       node.kind = GinQueryNodeKind::OR;
       node.children.reserve(elems.size());
       for (const std::string& e : elems) {
-        node.children.push_back(
-            GinQueryNode{GinQueryNodeKind::TERM, EncodeGinKeyOrElemString(e),
-                         {}});
+        node.children.push_back(GinQueryNode{
+            GinQueryNodeKind::TERM, EncodeGinKeyOrElemString(e), {}});
       }
       return SimplifyGinQueryNode(std::move(node));
     }
@@ -677,9 +675,8 @@ GinQueryNode ExtractGinQueryPlan(GinOpClassKind opclass, BinaryOp op,
     node.kind = GinQueryNodeKind::AND;
     node.children.reserve(elems.size());
     for (const std::string& e : elems) {
-      node.children.push_back(
-          GinQueryNode{GinQueryNodeKind::TERM, EncodeGinKeyOrElemString(e),
-                       {}});
+      node.children.push_back(GinQueryNode{
+          GinQueryNodeKind::TERM, EncodeGinKeyOrElemString(e), {}});
     }
     return SimplifyGinQueryNode(std::move(node));
   }

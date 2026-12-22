@@ -153,8 +153,7 @@ StripIdentityGeometryCastAndMatchColT(const ExprT* expr) noexcept {
   using ET = ExprTraits<ExprT>;
   while (expr != nullptr && expr->kind == ET::Kind::CAST) {
     const auto* cast = static_cast<const typename ET::Cast*>(expr);
-    if (cast->arg != nullptr &&
-        cast->arg->return_type.id == TypeId::GEOMETRY &&
+    if (cast->arg != nullptr && cast->arg->return_type.id == TypeId::GEOMETRY &&
         cast->return_type.id == TypeId::GEOMETRY &&
         (cast->return_type == cast->arg->return_type ||
          (cast->return_type.GeomSubtype() == GeometrySubtype::ANY &&
@@ -282,8 +281,8 @@ StripIdentityGeometryCastAndMatchColT(const ExprT* expr) noexcept {
   double max_x = box.max_x + half_w;
   double min_y = box.min_y - half_h;
   double max_y = box.max_y + half_h;
-  if (!std::isfinite(min_x) || !std::isfinite(max_x) ||
-      !std::isfinite(min_y) || !std::isfinite(max_y)) {
+  if (!std::isfinite(min_x) || !std::isfinite(max_x) || !std::isfinite(min_y) ||
+      !std::isfinite(max_y)) {
     return box;
   }
   if (clamp_geographic) {
@@ -415,9 +414,8 @@ StripIdentityGeometryCastAndMatchColT(const ExprT* expr) noexcept {
   double d = a0 - b0;
   double del = delta;
   if (!std::isfinite(w_a) || !std::isfinite(w_b) || !std::isfinite(d)) {
-    const double coord_scale =
-        std::max({std::abs(a0), std::abs(a1), std::abs(b0), std::abs(b1),
-                  delta});
+    const double coord_scale = std::max(
+        {std::abs(a0), std::abs(a1), std::abs(b0), std::abs(b1), delta});
     if (!std::isfinite(coord_scale) || coord_scale <= 0.0) {
       return 0.0;
     }
@@ -530,8 +528,7 @@ double EstimateSpatialJoinGridSelectivityT(
     const typename Traits::Expr::ColumnRef& col_a,
     const typename Traits::Expr::ColumnRef& col_b, SpatialPredKind kind,
     const typename Traits::Expr::Expr* radius_expr,
-    const typename Traits::Map& col_sources,
-    const SelectivityConfig& sel_cfg) {
+    const typename Traits::Map& col_sources, const SelectivityConfig& sel_cfg) {
   const ColumnStatSource* src_a = nullptr;
   const ColumnStatSource* src_b = nullptr;
   typename Traits::Key key_a{};
@@ -559,12 +556,10 @@ double EstimateSpatialJoinGridSelectivityT(
     return 0.0;
   }
 
-  const bool has_rows_a =
-      (src_a != nullptr && src_a->table_stats != nullptr &&
-       src_a->table_stats->row_count > 0u);
-  const bool has_rows_b =
-      (src_b != nullptr && src_b->table_stats != nullptr &&
-       src_b->table_stats->row_count > 0u);
+  const bool has_rows_a = (src_a != nullptr && src_a->table_stats != nullptr &&
+                           src_a->table_stats->row_count > 0u);
+  const bool has_rows_b = (src_b != nullptr && src_b->table_stats != nullptr &&
+                           src_b->table_stats->row_count > 0u);
   double raw_floor = 1e-6;
   if (has_rows_a && has_rows_b) {
     const double prod =
@@ -699,14 +694,13 @@ double EstimateSpatialJoinGridSelectivityT(
         std::max(ss_a.observed_extent.min_y, ss_b.observed_extent.min_y);
     const double ov_max_y =
         std::min(ss_a.observed_extent.max_y, ss_b.observed_extent.max_y);
-    const double mid_lat =
-        std::clamp((ov_min_y <= ov_max_y)
-                       ? (0.5 * ov_min_y + 0.5 * ov_max_y)
-                       : (0.25 * (ss_a.observed_extent.min_y +
-                                  ss_a.observed_extent.max_y +
-                                  ss_b.observed_extent.min_y +
-                                  ss_b.observed_extent.max_y)),
-                   -90.0, 90.0);
+    const double mid_lat = std::clamp(
+        (ov_min_y <= ov_max_y)
+            ? (0.5 * ov_min_y + 0.5 * ov_max_y)
+            : (0.25 *
+               (ss_a.observed_extent.min_y + ss_a.observed_extent.max_y +
+                ss_b.observed_extent.min_y + ss_b.observed_extent.max_y)),
+        -90.0, 90.0);
     const double cos_lat =
         std::max(0.01, std::cos(mid_lat * (std::numbers::pi / 180.0)));
     delta_y = 0.5 * ss_a.avg_bbox_height + 0.5 * ss_b.avg_bbox_height +
@@ -717,10 +711,8 @@ double EstimateSpatialJoinGridSelectivityT(
     delta_x = 0.5 * std::max(ss_a.avg_bbox_width, ss_b.avg_bbox_width);
     delta_y = 0.5 * std::max(ss_a.avg_bbox_height, ss_b.avg_bbox_height);
   } else {
-    delta_x =
-        0.5 * ss_a.avg_bbox_width + 0.5 * ss_b.avg_bbox_width + radius;
-    delta_y =
-        0.5 * ss_a.avg_bbox_height + 0.5 * ss_b.avg_bbox_height + radius;
+    delta_x = 0.5 * ss_a.avg_bbox_width + 0.5 * ss_b.avg_bbox_width + radius;
+    delta_y = 0.5 * ss_a.avg_bbox_height + 0.5 * ss_b.avg_bbox_height + radius;
   }
 
   const uint32_t nx_a = ss_a.grid_nx;
@@ -788,8 +780,7 @@ double EstimateSpatialJoinGridSelectivityT(
       }
       double y_sum = 0.0;
       for (uint32_t j = 0; j < ny_a; ++j) {
-        const float ca =
-            ss_a.cell_counts[static_cast<size_t>(j) * nx_a + i];
+        const float ca = ss_a.cell_counts[static_cast<size_t>(j) * nx_a + i];
         if (ca <= 0.0f) {
           continue;
         }
@@ -799,8 +790,7 @@ double EstimateSpatialJoinGridSelectivityT(
           if (p_y <= 0.0) {
             continue;
           }
-          const float cb =
-              ss_b.cell_counts[static_cast<size_t>(v) * nx_b + u];
+          const float cb = ss_b.cell_counts[static_cast<size_t>(v) * nx_b + u];
           if (cb <= 0.0f) {
             continue;
           }
@@ -822,8 +812,7 @@ double EstimateSpatialJoinGridSelectivityT(
 template <typename Traits>
 std::optional<double> TryEstimateSpatialFuncSelectivityT(
     const typename Traits::Expr::ScalarFunc& sf,
-    const typename Traits::Map& col_sources,
-    const SelectivityConfig& sel_cfg) {
+    const typename Traits::Map& col_sources, const SelectivityConfig& sel_cfg) {
   using ET = typename Traits::Expr;
   if (sf.func == nullptr) {
     return std::nullopt;
@@ -896,7 +885,8 @@ std::optional<double> TryEstimateSpatialFuncSelectivityT(
   const double null_frac =
       (cs != nullptr) ? std::clamp(cs->null_frac, 0.0, 1.0) : 0.0;
   const double non_null = std::clamp(1.0 - null_frac, 0.0, 1.0);
-  const double floor_sel = std::clamp(1.0 / std::max(table_rows, 1.0), 0.0, 1.0);
+  const double floor_sel =
+      std::clamp(1.0 / std::max(table_rows, 1.0), 0.0, 1.0);
   const double clamped_floor = std::min(floor_sel, non_null);
   const double heuristic = non_null * SpatialPredicateHeuristic(kind);
 
@@ -1050,21 +1040,21 @@ std::optional<double> TryEstimateSpatialFuncSelectivity(
     const BoundScalarFuncExpr& sf, const std::vector<ColumnStatSource>& sources,
     SelectivityConfig sel_cfg) {
   return TryEstimateSpatialFuncSelectivityT<PhysicalColLookup>(sf, sources,
-                                                                 sel_cfg);
+                                                               sel_cfg);
 }
 
 std::optional<double> TryEstimateSpatialFuncSelectivity(
     const PhysicalScalarFuncExpr& sf,
     const std::vector<ColumnStatSource>& sources, SelectivityConfig sel_cfg) {
   return TryEstimateSpatialFuncSelectivityT<PhysicalExprColLookup>(sf, sources,
-                                                                     sel_cfg);
+                                                                   sel_cfg);
 }
 
 std::optional<double> TryEstimateSpatialFuncSelectivity(
     const BoundScalarFuncExpr& sf, const LogicalColumnStatMap& sources,
     SelectivityConfig sel_cfg) {
   return TryEstimateSpatialFuncSelectivityT<LogicalColLookup>(sf, sources,
-                                                                sel_cfg);
+                                                              sel_cfg);
 }
 
 }  // namespace rocksql::optimizer_detail

@@ -109,14 +109,10 @@ TEST_F(PaxClusteringSorterTest, MultiColumnAscDescAndNullOrdering) {
     double val;
   };
   const std::vector<InputRow> rows = {
-      {1, std::nullopt, 50, 1.0},
-      {2, "b", 100, 2.0},
-      {3, "a", 100, 3.0},
-      {4, "a", std::nullopt, 4.0},
-      {5, "a", 300, 5.0},
-      {6, "b", 200, 6.0},
-      {7, "a", 200, 7.0},
-      {8, std::nullopt, std::nullopt, 8.0},
+      {1, std::nullopt, 50, 1.0}, {2, "b", 100, 2.0},
+      {3, "a", 100, 3.0},         {4, "a", std::nullopt, 4.0},
+      {5, "a", 300, 5.0},         {6, "b", 200, 6.0},
+      {7, "a", 200, 7.0},         {8, std::nullopt, std::nullopt, 8.0},
   };
 
   for (const InputRow& r : rows) {
@@ -168,7 +164,8 @@ TEST_F(PaxClusteringSorterTest, MultiColumnAscDescAndNullOrdering) {
 
   EXPECT_TRUE(reader->Footer().is_sorted);
   EXPECT_FALSE(reader->Footer().uses_ledger_commit_ts);
-  EXPECT_EQ(reader->Footer().order_by_col_ids, (std::vector<uint32_t>{102, 103}));
+  EXPECT_EQ(reader->Footer().order_by_col_ids,
+            (std::vector<uint32_t>{102, 103}));
   EXPECT_EQ(reader->Footer().order_by_desc, (std::vector<bool>{false, true}));
 
   // Decode all `id` values in physical segment order across RowGroups.
@@ -183,8 +180,8 @@ TEST_F(PaxClusteringSorterTest, MultiColumnAscDescAndNullOrdering) {
           rg_meta.mini_block_rows, rg_meta.row_count - mb_start));
       Vector id_vec(LogicalType{TypeId::INT8}, mb_rows);
       ASSERT_TRUE(reader
-                      ->DecodeMiniBlockColumn(rg, mb, 101,
-                                              LogicalType{TypeId::INT8}, &id_vec)
+                      ->DecodeMiniBlockColumn(
+                          rg, mb, 101, LogicalType{TypeId::INT8}, &id_vec)
                       .ok());
       for (uint32_t i = 0; i < mb_rows; ++i) {
         emitted_ids.push_back(id_vec.GetValue(i).GetInt8());
@@ -250,8 +247,8 @@ TEST_F(PaxClusteringSorterTest,
         };
         const PaxSortRowOrigin origin{static_cast<uint32_t>(i % 3u),
                                       static_cast<uint64_t>(1000u + i)};
-        ASSERT_TRUE(sorter.AppendRow(pk, /*commit_ts=*/50 + i, vals, origin)
-                        .ok());
+        ASSERT_TRUE(
+            sorter.AppendRow(pk, /*commit_ts=*/50 + i, vals, origin).ok());
       }
     } else {
       constexpr size_t kBatchSize = 64;
@@ -288,7 +285,8 @@ TEST_F(PaxClusteringSorterTest,
           } else {
             chunk.data(2).SetValue(j, Value::MakeInt8(ts));
           }
-          chunk.data(3).SetValue(j, Value::MakeFloat8(static_cast<double>(i) * 0.5));
+          chunk.data(3).SetValue(
+              j, Value::MakeFloat8(static_cast<double>(i) * 0.5));
 
           pk_storage.push_back(EncodePk(tbl->table_id, id));
           pk_views.push_back(pk_storage.back());
@@ -312,16 +310,16 @@ TEST_F(PaxClusteringSorterTest,
     PaxSegmentWriter writer(tbl, /*segment_id=*/99, path, wopts, &pool);
     ASSERT_TRUE(writer.Open().ok());
 
-    ASSERT_TRUE(
-        sorter
-            .DrainTo(&writer,
-                     [&](PaxSortRowOrigin origin, uint64_t new_gid) {
-                       const uint64_t packed =
-                           (static_cast<uint64_t>(origin.src_seg_idx) << 32) |
-                           origin.src_gid;
-                       (*out_origin_map)[packed] = new_gid;
-                     })
-            .ok());
+    ASSERT_TRUE(sorter
+                    .DrainTo(&writer,
+                             [&](PaxSortRowOrigin origin, uint64_t new_gid) {
+                               const uint64_t packed =
+                                   (static_cast<uint64_t>(origin.src_seg_idx)
+                                    << 32) |
+                                   origin.src_gid;
+                               (*out_origin_map)[packed] = new_gid;
+                             })
+                    .ok());
     *out_did_spill = sorter.did_spill();
     EXPECT_EQ(sorter.total_rows(), kRowCount);
 
@@ -409,7 +407,8 @@ TEST_F(PaxClusteringSorterTest, UsesLedgerCommitTsZeroDiskOverheadAndZeroIo) {
   for (int64_t i = 0; i < 40; ++i) {
     const std::string pk = EncodePk(tbl->table_id, i);
     const std::vector<Value> vals = {Value::MakeInt8(i), Value::MakeText("d1"),
-                                     Value::MakeInt8(i * 10), Value::MakeFloat8(1.25)};
+                                     Value::MakeInt8(i * 10),
+                                     Value::MakeFloat8(1.25)};
     // Arbitrary per-row commit_ts must be ignored when `uses_ledger_commit_ts`.
     ASSERT_TRUE(writer.AppendRow(pk, /*commit_ts=*/999999, vals).ok());
   }
@@ -500,7 +499,8 @@ TEST_F(PaxClusteringSorterTest, SegmentAndPreOpenLedgerPruningWithNullSafety) {
   const auto pred_eq_20 = MakePred(103, ScanPredOp::EQ, Value::MakeInt8(20));
   const auto pred_lt_10 = MakePred(103, ScanPredOp::LT, Value::MakeInt8(10));
   const auto pred_is_null = MakePred(103, ScanPredOp::IS_NULL, Value::Null());
-  const auto pred_other_col = MakePred(101, ScanPredOp::GT, Value::MakeInt8(999));
+  const auto pred_other_col =
+      MakePred(101, ScanPredOp::GT, Value::MakeInt8(999));
 
   EXPECT_EQ(reader->CanPruneSegment({&pred_gt_30, 1}, {}, tbl.get()),
             ZoneMapPruneResult::PRUNED_BY_PREDICATE);
@@ -551,8 +551,8 @@ TEST_F(PaxClusteringSorterTest, SegmentAndPreOpenLedgerPruningWithNullSafety) {
   KeyCodec::EncodeValueAsc(Value::MakeInt8(200), &rf_max);
   rf.encoded_min_key = rf_min;
   rf.encoded_max_key = rf_max;
-  EXPECT_EQ(PaxSegmentReader::CanPruneSortedSegmentByLedgerBounds(
-                ledger_entry, {}, {&rf, 1}),
+  EXPECT_EQ(PaxSegmentReader::CanPruneSortedSegmentByLedgerBounds(ledger_entry,
+                                                                  {}, {&rf, 1}),
             ZoneMapPruneResult::PRUNED_BY_RUNTIME_FILTER);
 
   reader->Close();

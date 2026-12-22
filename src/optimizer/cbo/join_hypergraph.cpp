@@ -66,9 +66,9 @@ bool IsSemiOrAnti(JoinType jt) noexcept {
 
   const BoundExpr* arg0 = sf.args[0].get();
   const BoundExpr* arg1 = sf.args[1].get();
-  if (arg0 == nullptr || arg1 == nullptr ||
-      ExprHasVolatileOrSubquery(arg0) || MayRaiseRuntimeError(arg0) ||
-      ExprHasVolatileOrSubquery(arg1) || MayRaiseRuntimeError(arg1)) {
+  if (arg0 == nullptr || arg1 == nullptr || ExprHasVolatileOrSubquery(arg0) ||
+      MayRaiseRuntimeError(arg0) || ExprHasVolatileOrSubquery(arg1) ||
+      MayRaiseRuntimeError(arg1)) {
     return false;
   }
   if (arg0->return_type.id != TypeId::GEOMETRY ||

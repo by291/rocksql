@@ -683,8 +683,7 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
     auto logical = Planner::CreateLogicalPlan(*bound).value();
     OptimizerContext opt_ctx;
     opt_ctx.catalog = db->catalog()->View();
-    auto optimized =
-        Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
+    auto optimized = Planner::OptimizeLogicalPlan(std::move(logical), opt_ctx);
 
     AssertLogicalPlanBindingsInvariant(*optimized);
 
@@ -1323,8 +1322,7 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
   auto q17_logical = Planner::CreateLogicalPlan(*q17_bound).value();
   OptimizerContext opt_ctx;
   opt_ctx.catalog = db->catalog()->View();
-  auto q17_opt =
-      Planner::OptimizeLogicalPlan(std::move(q17_logical), opt_ctx);
+  auto q17_opt = Planner::OptimizeLogicalPlan(std::move(q17_logical), opt_ctx);
   AssertLogicalPlanBindingsInvariant(*q17_opt);
 
   auto q17_phys = Planner::CreatePhysicalPlan(*q17_opt, opt_ctx);

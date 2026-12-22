@@ -659,9 +659,9 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableGeneratedExpr(
   ctx.allow_aggregates = false;
   ctx.catalog = catalog;
   if (Status st = binder_detail::AddRelationBinding(
-          &ctx, binder_detail::TableBinding{table.schema_name, table.table_name,
-                                            "", std::move(cols),
-                                            eff_table_index});
+          &ctx,
+          binder_detail::TableBinding{table.schema_name, table.table_name, "",
+                                      std::move(cols), eff_table_index});
       !st.ok()) {
     return st;
   }
@@ -722,9 +722,8 @@ Result<std::vector<BoundGeneratedCol>> Binder::BindTableGeneratedCols(
     }
 
     std::vector<uint32_t> ref_col_ids;
-    auto bound_res = BindTableGeneratedExpr(table, table_index, col.type,
-                                            *ast_res.value(), catalog,
-                                            &ref_col_ids);
+    auto bound_res = BindTableGeneratedExpr(
+        table, table_index, col.type, *ast_res.value(), catalog, &ref_col_ids);
     if (!bound_res.ok()) {
       return bound_res.status();
     }
@@ -778,9 +777,9 @@ Result<std::unique_ptr<BoundExpr>> Binder::BindTableIndexExpr(
   ctx.allow_aggregates = false;
   ctx.catalog = catalog;
   if (Status st = binder_detail::AddRelationBinding(
-          &ctx, binder_detail::TableBinding{table.schema_name, table.table_name,
-                                            "", std::move(cols),
-                                            eff_table_index});
+          &ctx,
+          binder_detail::TableBinding{table.schema_name, table.table_name, "",
+                                      std::move(cols), eff_table_index});
       !st.ok()) {
     return st;
   }
@@ -872,9 +871,9 @@ Result<BoundInlineIndex> Binder::BindSingleInlineIndex(
   }
 
   if (idx.HasPredicate()) {
-    auto pred_res = BindTableIndexExprSql(table, table_index,
-                                          *idx.predicate_sql, catalog,
-                                          /*require_boolean=*/true);
+    auto pred_res =
+        BindTableIndexExprSql(table, table_index, *idx.predicate_sql, catalog,
+                              /*require_boolean=*/true);
     if (!pred_res.ok()) {
       return pred_res.status();
     }
@@ -1127,10 +1126,10 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
                               key);
       }
       const int64_t val = opt.int_val;
-      if (val != 0 &&
-          (val < static_cast<int64_t>(ToastStorageOptions::kMinToastThreshold) ||
-           val >
-               static_cast<int64_t>(ToastStorageOptions::kMaxToastThreshold))) {
+      if (val != 0 && (val < static_cast<int64_t>(
+                                 ToastStorageOptions::kMinToastThreshold) ||
+                       val > static_cast<int64_t>(
+                                 ToastStorageOptions::kMaxToastThreshold))) {
         return Status::Errorf(
             SqlState::INVALID_PARAMETER_VALUE,
             "value {} for parameter \"{}\" must be 0 or in range [{}, {}]", val,
@@ -1584,10 +1583,9 @@ Binder::ResolveColumnarOrderBySpec(std::string_view raw_spec,
     }
 
     if (col_ids.size() >= kMaxColumnarOrderByColumns) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "columnar_order_by supports at most {} columns",
-          kMaxColumnarOrderByColumns);
+      return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                            "columnar_order_by supports at most {} columns",
+                            kMaxColumnarOrderByColumns);
     }
 
     col_ids.push_back(matched_col->col_id);

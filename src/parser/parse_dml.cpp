@@ -83,8 +83,7 @@ Result<std::vector<std::unique_ptr<ast::Expr>>> ParseDmlTargetSubscripts(
 
   subscripts.reserve(ind_nodes.size());
   for (const PgQuery__Node* step : ind_nodes) {
-    if (step == nullptr ||
-        step->node_case != PG_QUERY__NODE__NODE_A_INDICES ||
+    if (step == nullptr || step->node_case != PG_QUERY__NODE__NODE_A_INDICES ||
         step->a_indices == nullptr) {
       return Unsupported(
           fmt::format("composite field target in {}", context_label));

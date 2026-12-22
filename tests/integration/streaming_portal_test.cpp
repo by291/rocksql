@@ -579,8 +579,7 @@ TEST_F(StreamingPortalTest,
   };
 
   auto expect_parity = [&](const ChunkedQueryResult& chunked,
-                           const QueryResult& row_res,
-                           std::string_view label) {
+                           const QueryResult& row_res, std::string_view label) {
     SCOPED_TRACE(label);
     EXPECT_TRUE(row_res.chunks.empty());
     EXPECT_EQ(chunked.command_tag, row_res.command_tag);
@@ -620,7 +619,8 @@ TEST_F(StreamingPortalTest,
       "INSERT INTO ec_items "
       "SELECT g, "
       "       CASE WHEN g % 5 = 0 THEN NULL ELSE g::BIGINT * 1000000000 END, "
-      "       CASE WHEN g % 7 = 0 THEN NULL ELSE g::DOUBLE PRECISION * 0.25 END, "
+      "       CASE WHEN g % 7 = 0 THEN NULL ELSE g::DOUBLE PRECISION * 0.25 "
+      "END, "
       "       CASE WHEN g % 3 = 0 THEN NULL ELSE 'row_' || g::TEXT END "
       "FROM generate_series(1, 2500) AS g;"
       "SELECT id, big, score, note FROM ec_items ORDER BY id;");
@@ -673,8 +673,8 @@ TEST_F(StreamingPortalTest,
              "SELECT id, big, score, note FROM ec_items WHERE id = 999999"),
       "point_miss");
 
-  auto pt_hit =
-      sess->ExecuteChunks("SELECT id, big, score, note FROM ec_items WHERE id = 42");
+  auto pt_hit = sess->ExecuteChunks(
+      "SELECT id, big, score, note FROM ec_items WHERE id = 42");
   ASSERT_TRUE(pt_hit.ok()) << pt_hit.status().message();
   ASSERT_EQ(pt_hit.value().size(), 1u);
   ASSERT_EQ(pt_hit.value()[0].chunks.size(), 1u);
@@ -773,16 +773,15 @@ TEST_F(StreamingPortalTest,
   EXPECT_EQ(ins_plain.value()[0].rows_affected, 1u);
   EXPECT_EQ(ins_plain.value()[0].command_tag, "INSERT 0 1");
 
-  auto upd_plain =
-      sess->ExecuteChunks("UPDATE ec_items SET note = 'plain2' WHERE id = 3003");
+  auto upd_plain = sess->ExecuteChunks(
+      "UPDATE ec_items SET note = 'plain2' WHERE id = 3003");
   ASSERT_TRUE(upd_plain.ok()) << upd_plain.status().message();
   ASSERT_EQ(upd_plain.value().size(), 1u);
   EXPECT_TRUE(upd_plain.value()[0].chunks.empty());
   EXPECT_EQ(upd_plain.value()[0].rows_affected, 1u);
   EXPECT_EQ(upd_plain.value()[0].command_tag, "UPDATE 1");
 
-  auto del_plain =
-      sess->ExecuteChunks("DELETE FROM ec_items WHERE id = 3003");
+  auto del_plain = sess->ExecuteChunks("DELETE FROM ec_items WHERE id = 3003");
   ASSERT_TRUE(del_plain.ok()) << del_plain.status().message();
   ASSERT_EQ(del_plain.value().size(), 1u);
   EXPECT_TRUE(del_plain.value()[0].chunks.empty());

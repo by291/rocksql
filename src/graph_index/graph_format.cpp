@@ -167,7 +167,8 @@ class SectionReader {
       }
     } else {
       for (size_t i = 0; i < out->size(); ++i) {
-        (*out)[i] = static_cast<int64_t>(binary_codec::DecodeU64Le(data_ + pos_));
+        (*out)[i] =
+            static_cast<int64_t>(binary_codec::DecodeU64Le(data_ + pos_));
         pos_ += 8u;
       }
     }
@@ -751,9 +752,10 @@ Result<GraphIndexManifest> LoadManifest(
 
   const std::span<const uint8_t> payload = view.payload();
   if (payload.size() != kManifestPayloadBytes) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "graph_format: manifest {} has invalid payload size {}",
-                          path.string(), payload.size());
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "graph_format: manifest {} has invalid payload size {}", path.string(),
+        payload.size());
   }
 
   const uint8_t* bytes = payload.data();

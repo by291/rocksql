@@ -95,8 +95,7 @@ class SpatialIndexManager final
       MemoryPoolKind::SPATIAL_INDEX;
   static constexpr std::string_view kManagerName = "SpatialIndexManager";
   static constexpr std::string_view kLogPrefix = "spatial_index";
-  static constexpr uint64_t kSyncFairKey =
-      0x53504153594E4301ULL;  // "SPASYNC1"
+  static constexpr uint64_t kSyncFairKey = 0x53504153594E4301ULL;  // "SPASYNC1"
   static constexpr uint64_t kCompactFairKey =
       0x535041434D504301ULL;  // "SPACMPC1"
   static constexpr uint64_t kReloadFairKey =
@@ -188,9 +187,9 @@ class SpatialIndexManager final
       const std::shared_ptr<SpatialIndex>& idx,
       const std::shared_ptr<const TableCatalogEntry>& table, uint64_t min_ts,
       uint64_t max_ts, bool abort_if_not_reloading,
-      const std::function<Status(std::string_view logical_pk, uint64_t commit_ts,
-                                 bool is_delete, std::string_view value)>&
-          visitor) const;
+      const std::function<Status(std::string_view logical_pk,
+                                 uint64_t commit_ts, bool is_delete,
+                                 std::string_view value)>& visitor) const;
 
   [[nodiscard]] Status ReplayDeltaTailIntoIndex(
       const std::shared_ptr<SpatialIndex>& idx,

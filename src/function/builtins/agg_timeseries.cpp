@@ -193,9 +193,8 @@ Status UpdateFirstLastBatch(const AggregateExecSpec& spec,
   const bool fast_key =
       (key_tid == TypeId::TIMESTAMP || key_tid == TypeId::TIMESTAMPTZ ||
        key_tid == TypeId::INT8);
-  const bool fast_val =
-      (val_tid == TypeId::FLOAT8 || val_tid == TypeId::INT8 ||
-       val_tid == TypeId::INT4);
+  const bool fast_val = (val_tid == TypeId::FLOAT8 || val_tid == TypeId::INT8 ||
+                         val_tid == TypeId::INT4);
 
   if (fast_key && fast_val) {
     auto read_raw_key = [&](size_t idx) noexcept -> int64_t {
@@ -269,8 +268,8 @@ Status UpdateFirstLastBatch(const AggregateExecSpec& spec,
     const uint64_t before = (out_dynamic_bytes_delta != nullptr)
                                 ? DynamicBytesFirstLastState(spec, st_ptr)
                                 : 0;
-    if (Status st = UpdateFirstLastState<IsFirst>(spec, arg_vecs, row_idx,
-                                                  st_ptr);
+    if (Status st =
+            UpdateFirstLastState<IsFirst>(spec, arg_vecs, row_idx, st_ptr);
         !st.ok()) {
       return st;
     }
@@ -541,13 +540,11 @@ Result<Value> FinalizeCounterState(const AggregateExecSpec& spec,
       return Value::Null(LogicalType{TypeId::FLOAT8});
     }
 
-    const bool is_temporal =
-        (spec.arg_types.size() >= 2 &&
-         (spec.arg_types[1].id == TypeId::TIMESTAMP ||
-          spec.arg_types[1].id == TypeId::TIMESTAMPTZ));
-    const double denom = is_temporal
-                             ? (static_cast<double>(span) / 1'000'000.0)
-                             : static_cast<double>(span);
+    const bool is_temporal = (spec.arg_types.size() >= 2 &&
+                              (spec.arg_types[1].id == TypeId::TIMESTAMP ||
+                               spec.arg_types[1].id == TypeId::TIMESTAMPTZ));
+    const double denom = is_temporal ? (static_cast<double>(span) / 1'000'000.0)
+                                     : static_cast<double>(span);
     return Value::MakeFloat8(total / denom);
   }
 }
@@ -616,8 +613,9 @@ Result<FunctionBindResult> ResolveLttbAgg(const AggregateFunction& /*self*/,
   const LogicalType& val_t = input.args[1].type;
   const LogicalType& res_t = input.args[2].type;
 
-  const bool valid_res = (res_t.id == TypeId::INT4 || res_t.id == TypeId::INT8 ||
-                          res_t.id == TypeId::SQL_NULL);
+  const bool valid_res =
+      (res_t.id == TypeId::INT4 || res_t.id == TypeId::INT8 ||
+       res_t.id == TypeId::SQL_NULL);
   if (!IsTimeSeriesTimeArg(ts_t.id) || !IsTimeSeriesNumericArg(val_t.id) ||
       !valid_res) {
     return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
@@ -632,11 +630,10 @@ Result<FunctionBindResult> ResolveLttbAgg(const AggregateFunction& /*self*/,
 
   return FunctionBindResult{
       .return_type = LogicalType{TypeId::JSONB},
-      .arg_actions = {BoundArgAction::CastAndPropagate(resolved_ts),
-                      BoundArgAction::CastAndPropagate(
-                          LogicalType{TypeId::FLOAT8}),
-                      BoundArgAction::CastAndPropagate(
-                          LogicalType{TypeId::INT4})},
+      .arg_actions =
+          {BoundArgAction::CastAndPropagate(resolved_ts),
+           BoundArgAction::CastAndPropagate(LogicalType{TypeId::FLOAT8}),
+           BoundArgAction::CastAndPropagate(LogicalType{TypeId::INT4})},
   };
 }
 
@@ -671,17 +668,15 @@ Status UpdateLttbState(const AggregateExecSpec& /*spec*/,
 
   const double val = arg_vecs[1]->GetFloat8(row_idx);
   if (!std::isfinite(val)) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "lttb does not accept NaN or Infinity values");
+    return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                         "lttb does not accept NaN or Infinity values");
   }
 
   const int32_t res = arg_vecs[2]->GetInt4(row_idx);
   if (res < kMinLttbResolution || res > kMaxLttbResolution) {
-    return Status::Errorf(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "lttb resolution {} must be between {} and {}", res, kMinLttbResolution,
-        kMaxLttbResolution);
+    return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
+                          "lttb resolution {} must be between {} and {}", res,
+                          kMinLttbResolution, kMaxLttbResolution);
   }
 
   auto* st = reinterpret_cast<LttbState*>(state);
@@ -857,8 +852,8 @@ Result<Value> FinalizeLttbState(const AggregateExecSpec& spec,
     json_rows.push_back(jsonb::JsonbNode::MakeArray(std::move(pair)));
   }
 
-  std::string bin =
-      jsonb::EncodeNodeToBinary(jsonb::JsonbNode::MakeArray(std::move(json_rows)));
+  std::string bin = jsonb::EncodeNodeToBinary(
+      jsonb::JsonbNode::MakeArray(std::move(json_rows)));
   return Value::MakeJsonb(std::move(bin));
 }
 

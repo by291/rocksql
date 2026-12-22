@@ -222,8 +222,7 @@ struct GenerateSeriesState final : TableFuncState {
 Result<std::unique_ptr<TableFuncState>> InitGenerateSeries(
     const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
     const TableFuncBindData* /*bind_data*/,
-    const std::vector<LogicalType>& output_types,
-    const FunctionContext* ctx) {
+    const std::vector<LogicalType>& output_types, const FunctionContext* ctx) {
   if (evaluated_args.size() < 2 || evaluated_args.size() > 3 ||
       output_types.size() != 1) {
     return Status::Error(
@@ -269,11 +268,10 @@ Result<std::unique_ptr<TableFuncState>> InitGenerateSeries(
                         : evaluated_args[1].GetTimestamp();
     state->step_iv = evaluated_args[2].GetInterval();
 
-    auto probe_res =
-        is_tz ? datetime_utils::AddIntervalToTimestampTz(
-                    state->origin_start, state->step_iv, state->tz)
-              : datetime_utils::AddIntervalToTimestamp(state->origin_start,
-                                                       state->step_iv);
+    auto probe_res = is_tz ? datetime_utils::AddIntervalToTimestampTz(
+                                 state->origin_start, state->step_iv, state->tz)
+                           : datetime_utils::AddIntervalToTimestamp(
+                                 state->origin_start, state->step_iv);
     if (!probe_res.ok()) {
       return probe_res.status();
     }
@@ -294,10 +292,9 @@ Result<std::unique_ptr<TableFuncState>> InitGenerateSeries(
     // either TIMESTAMP or fixed-offset timezone).
     if (state->step_iv.months == 0 &&
         (!is_tz || state->tz == nullptr || state->tz->is_fixed())) {
-      const Int128 total =
-          static_cast<Int128>(state->step_iv.days) *
-              static_cast<Int128>(rocksql::kUsecsPerDay) +
-          static_cast<Int128>(state->step_iv.usecs);
+      const Int128 total = static_cast<Int128>(state->step_iv.days) *
+                               static_cast<Int128>(rocksql::kUsecsPerDay) +
+                           static_cast<Int128>(state->step_iv.usecs);
       if (total >= std::numeric_limits<int64_t>::min() &&
           total <= std::numeric_limits<int64_t>::max()) {
         state->is_fixed_temporal_step = true;

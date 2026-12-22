@@ -31,13 +31,13 @@
 #include "execution/exec_context.hpp"
 #include "execution/inline_index_eval.hpp"
 #include "execution/operators/epq_helpers.hpp"
+#include "execution/scan/columnar_scan_session.hpp"
 #include "execution/spill_telemetry.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
-#include "execution/scan/columnar_scan_session.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 
@@ -643,10 +643,10 @@ Status StreamRewriteNonPkTable(
               return keys_res.status();
             }
             for (const std::string& gk : keys_res.value()) {
-              if (Status st = txn->BufferPut(
-                      KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
-                                                  pk_vals),
-                      std::string{}, WriteIntent::INSERT);
+              if (Status st =
+                      txn->BufferPut(KeyCodec::EncodeGinIndexKey(
+                                         write_sid, idx.index_id, gk, pk_vals),
+                                     std::string{}, WriteIntent::INSERT);
                   !st.ok()) {
                 return st;
               }
@@ -657,10 +657,9 @@ Status StreamRewriteNonPkTable(
           if (const CompiledInlineIndex* compiled =
                   FindCompiledInlineIndex(new_inline_idxs, idx.index_id);
               compiled != nullptr && !compiled->IsPlainBtree()) {
-            auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
-                                                 new_user_types, new_row,
-                                                 pk_vals, exec_ctx,
-                                                 &reusable_idx_chunk);
+            auto eval_res = EvalBtreeIndexRecord(
+                *compiled, write_sid, new_user_types, new_row, pk_vals,
+                exec_ctx, &reusable_idx_chunk);
             if (!eval_res.ok()) {
               return eval_res.status();
             }
@@ -939,10 +938,10 @@ Status StreamRewritePkChangingTable(
             return keys_res.status();
           }
           for (const std::string& gk : keys_res.value()) {
-            if (Status st = txn->BufferPut(
-                    KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
-                                                pk_vals),
-                    std::string{}, WriteIntent::INSERT);
+            if (Status st =
+                    txn->BufferPut(KeyCodec::EncodeGinIndexKey(
+                                       write_sid, idx.index_id, gk, pk_vals),
+                                   std::string{}, WriteIntent::INSERT);
                 !st.ok()) {
               return st;
             }
@@ -953,9 +952,9 @@ Status StreamRewritePkChangingTable(
         if (const CompiledInlineIndex* compiled =
                 FindCompiledInlineIndex(new_inline_idxs, idx.index_id);
             compiled != nullptr && !compiled->IsPlainBtree()) {
-          auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
-                                               new_user_types, row, pk_vals,
-                                               exec_ctx, &reusable_idx_chunk);
+          auto eval_res =
+              EvalBtreeIndexRecord(*compiled, write_sid, new_user_types, row,
+                                   pk_vals, exec_ctx, &reusable_idx_chunk);
           if (!eval_res.ok()) {
             return eval_res.status();
           }

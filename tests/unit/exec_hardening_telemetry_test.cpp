@@ -137,9 +137,9 @@ TEST(ExecHardeningTelemetryTest, SpillCompressionTelemetryFormatting) {
   const std::vector<OperatorTelemetry> compressed_stats{compressed_tel};
   const std::string compressed_out =
       FormatExplainTree(*plan, &compressed_stats, 2.5);
-  EXPECT_NE(
-      compressed_out.find("(memory=64kB spill=4kB runs=2 raw=32kB ratio=8.00x)"),
-      std::string::npos)
+  EXPECT_NE(compressed_out.find(
+                "(memory=64kB spill=4kB runs=2 raw=32kB ratio=8.00x)"),
+            std::string::npos)
       << compressed_out;
 
   // 2. When `spilled_uncompressed_bytes <= spilled_bytes` (raw fallback or

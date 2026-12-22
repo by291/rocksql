@@ -115,8 +115,8 @@ namespace {
                                                             int32_t tag_val) {
   return std::make_unique<PhysicalBinaryExpr>(
       BinaryOp::EQ, LogicalType{TypeId::BOOLEAN},
-      std::make_unique<PhysicalColumnRefExpr>(tag_col, LogicalType{TypeId::INT4},
-                                              "tag"),
+      std::make_unique<PhysicalColumnRefExpr>(tag_col,
+                                              LogicalType{TypeId::INT4}, "tag"),
       std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(tag_val)));
 }
 
@@ -192,9 +192,9 @@ class SpatialIndexScanTest : public ::testing::Test {
     ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
     catalog_ = std::move(cat_res).value();
 
-    pool_ = std::make_unique<RootMemoryPool>(/*max_query_memory_bytes=*/32ULL
-                                                 << 20,
-                                             /*oltp_shield_bytes=*/4ULL << 20);
+    pool_ =
+        std::make_unique<RootMemoryPool>(/*max_query_memory_bytes=*/32ULL << 20,
+                                         /*oltp_shield_bytes=*/4ULL << 20);
     mgr_ = std::make_unique<SpatialIndexManager>(engine_.get(), txn_mgr_.get(),
                                                  catalog_.get(), pool_.get(),
                                                  /*scheduler=*/nullptr);
@@ -257,8 +257,7 @@ class SpatialIndexScanTest : public ::testing::Test {
     index_ = table_->indexes[0];
 
     const uint64_t snap_ts = txn_mgr_->CurrentTimestamp();
-    ASSERT_TRUE(
-        mgr_->PrebuildIndexSnapshotToDir(table_, index_, snap_ts).ok());
+    ASSERT_TRUE(mgr_->PrebuildIndexSnapshotToDir(table_, index_, snap_ts).ok());
     auto sub = txn_mgr_->change_stream()->Subscribe({table_->table_id});
     ASSERT_TRUE(mgr_->ActivatePrebuiltIndex(table_, index_, std::move(sub),
                                             snap_ts, snap_ts)
@@ -332,11 +331,11 @@ class SpatialIndexScanTest : public ::testing::Test {
     return rows;
   }
 
-  [[nodiscard]] std::unique_ptr<PhysicalSpatialIndexScanNode> MakeFilterPlanNode(
-      std::vector<std::vector<SpatialPredicateAtom>> dnf,
-      std::unique_ptr<PhysicalExpr> residual_filter,
-      std::vector<uint32_t> proj_cols = {0},
-      bool index_path_exact_bbox_only = false) const {
+  [[nodiscard]] std::unique_ptr<PhysicalSpatialIndexScanNode>
+  MakeFilterPlanNode(std::vector<std::vector<SpatialPredicateAtom>> dnf,
+                     std::unique_ptr<PhysicalExpr> residual_filter,
+                     std::vector<uint32_t> proj_cols = {0},
+                     bool index_path_exact_bbox_only = false) const {
     std::vector<ColumnSchema> schema;
     for (uint32_t c : proj_cols) {
       schema.push_back(
@@ -423,9 +422,9 @@ TEST_F(SpatialIndexScanTest, PredicateFilterPredicatesAndDnfAndCountStar) {
     auto sidx = mgr_->GetIndex(index_.index_id);
     ASSERT_NE(sidx, nullptr);
     const uint64_t vis_99 = sidx->visible_ts();
-    ASSERT_TRUE(
-        sidx->CompactAndCheckpoint(vis_99, /*advance_min_visible_snapshot=*/false)
-            .ok());
+    ASSERT_TRUE(sidx->CompactAndCheckpoint(
+                        vis_99, /*advance_min_visible_snapshot=*/false)
+                    .ok());
 
     const Value q99 = MakePointVal(50.0, 50.0);
     detail::PipelineTelemetryTable tel;
@@ -436,8 +435,8 @@ TEST_F(SpatialIndexScanTest, PredicateFilterPredicatesAndDnfAndCountStar) {
         table_, index_, 2u, SpatialScanMode::PREDICATE_FILTER,
         MakeSingleAtomDnf(SpatialPredKind::INTERSECTS, q99), false,
         SpatialKnnMetric::EUCLIDEAN, nullptr, {}, 0, 0, false, false, false,
-        {0}, MakeSpatialPredExpr("st_intersects", 2u, q99), old_txn.get(),
-        &ctx, &tel, node.get());
+        {0}, MakeSpatialPredExpr("st_intersects", 2u, q99), old_txn.get(), &ctx,
+        &tel, node.get());
     auto res = DrainDirectScan(&scan);
     ASSERT_TRUE(res.ok());
     EXPECT_TRUE(res.value().empty());
@@ -459,9 +458,9 @@ TEST_F(SpatialIndexScanTest, PredicateFilterPredicatesAndDnfAndCountStar) {
   {
     const Value q =
         MakeGeomVal("POLYGON((0.5 0.5, 3 0.5, 3 3, 0.5 3, 0.5 0.5))");
-    auto node = MakeFilterPlanNode(
-        MakeSingleAtomDnf(SpatialPredKind::INTERSECTS, q),
-        MakeSpatialPredExpr("st_intersects", 2u, q));
+    auto node =
+        MakeFilterPlanNode(MakeSingleAtomDnf(SpatialPredKind::INTERSECTS, q),
+                           MakeSpatialPredExpr("st_intersects", 2u, q));
 
     auto exec_res = PipelineBuilder::BuildExecutor(
         *node, txn.get(), catalog_.get(), /*collect_telemetry=*/true, &ctx);
@@ -597,18 +596,15 @@ TEST_F(SpatialIndexScanTest, PredicateFilterPredicatesAndDnfAndCountStar) {
     const Value q1 = MakePointVal(1.5, 1.5);
     const Value q2 = MakePointVal(10.0, 10.0);
     const Value q3 = MakePointVal(20.0, 20.0);
-    auto dnf = MakeDnf(
-        MakeBranch(
-            MakeSpatialAtom(SpatialPredKind::DWITHIN, q1,
-                            Value::MakeFloat8(0.1)),
-            MakeSpatialAtom(SpatialPredKind::INTERSECTS, q1)),
-        MakeBranch(
-            MakeSpatialAtom(SpatialPredKind::DWITHIN, q2,
-                            Value::MakeFloat8(0.5))),
-        MakeBranch(
-            MakeSpatialAtom(SpatialPredKind::DWITHIN, q3,
-                            Value::MakeFloat8(0.5))),
-        MakeBranch(MakeSpatialAtom(SpatialPredKind::INTERSECTS, q1)));
+    auto dnf =
+        MakeDnf(MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN, q1,
+                                           Value::MakeFloat8(0.1)),
+                           MakeSpatialAtom(SpatialPredKind::INTERSECTS, q1)),
+                MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN, q2,
+                                           Value::MakeFloat8(0.5))),
+                MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN, q3,
+                                           Value::MakeFloat8(0.5))),
+                MakeBranch(MakeSpatialAtom(SpatialPredKind::INTERSECTS, q1)));
     auto pred = MakeOrExpr(
         MakeOrExpr(
             MakeAndExpr(MakeSpatialPredExpr("st_dwithin", 2u, q1,
@@ -739,15 +735,16 @@ TEST_F(SpatialIndexScanTest, StEqualsEmptyParityWithAndWithoutEmptyRows) {
 
   // 2. Uncommitted RYOW EMPTY row -> falls back cleanly and returns that row.
   {
-    auto txn =
-        txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
+    auto txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ,
+                               AccessMode::READ_WRITE);
     const Value pk[1] = {Value::MakeInt4(2)};
     const std::string key =
         KeyCodec::EncodeTableLogicalKey(table_->effective_storage_id(), pk);
     const std::vector<Value> row = {Value::MakeInt4(2), Value::MakeInt4(1),
                                     MakeGeomVal("POLYGON EMPTY", 4326)};
     ASSERT_TRUE(
-        txn->BufferPut(key, RowCodec::EncodeLiveRow(table_->schema_version, row),
+        txn->BufferPut(key,
+                       RowCodec::EncodeLiveRow(table_->schema_version, row),
                        WriteIntent::INSERT)
             .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
@@ -860,15 +857,15 @@ TEST_F(SpatialIndexScanTest, NoEagerFault22023Parity) {
     ASSERT_FALSE(r_nan.ok());
     EXPECT_EQ(r_nan.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
-    auto r_oob = check_filter(SpatialPredKind::DWITHIN_SPHERE,
-                              "st_dwithinsphere", oob_pt,
-                              Value::MakeFloat8(100.0));
+    auto r_oob =
+        check_filter(SpatialPredKind::DWITHIN_SPHERE, "st_dwithinsphere",
+                     oob_pt, Value::MakeFloat8(100.0));
     ASSERT_FALSE(r_oob.ok());
     EXPECT_EQ(r_oob.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
-    auto r_oob_neg = check_filter(SpatialPredKind::DWITHIN_SPHERE,
-                                  "st_dwithinsphere", oob_pt,
-                                  Value::MakeFloat8(-5.0));
+    auto r_oob_neg =
+        check_filter(SpatialPredKind::DWITHIN_SPHERE, "st_dwithinsphere",
+                     oob_pt, Value::MakeFloat8(-5.0));
     ASSERT_FALSE(r_oob_neg.ok());
     EXPECT_EQ(r_oob_neg.status().sql_state(),
               SqlState::INVALID_PARAMETER_VALUE);
@@ -903,8 +900,8 @@ TEST_F(SpatialIndexScanTest, KnnTopKEuclideanSphericalClipRyowAndNullsLast) {
   // 1. Euclidean KNN with tag=1 residual filter, OFFSET 1 LIMIT 2, emit_dist=true,
   //    plus RYOW uncommitted INSERT(10 @ 0.2), UPDATE(4 -> 1.5), DELETE(1).
   {
-    auto txn =
-        txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ, AccessMode::READ_WRITE);
+    auto txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ,
+                               AccessMode::READ_WRITE);
     auto put_ryow = [&](int32_t id, int32_t tag, Value geom,
                         WriteIntent intent) {
       const Value pk[1] = {Value::MakeInt4(id)};
@@ -1035,7 +1032,8 @@ TEST_F(SpatialIndexScanTest, KnnTopKEuclideanSphericalClipRyowAndNullsLast) {
   }
 }
 
-TEST_F(SpatialIndexScanTest, HistoricalTruncateTimeoutAndMissingManagerFallback) {
+TEST_F(SpatialIndexScanTest,
+       HistoricalTruncateTimeoutAndMissingManagerFallback) {
   UpsertRow(1, Value::MakeInt4(1), MakePointVal(1.0, 1.0, 4326));
   UpsertRow(2, Value::MakeInt4(1), MakePointVal(5.0, 5.0, 4326));
   SyncIndex();
@@ -1125,8 +1123,9 @@ TEST_F(SpatialIndexScanTest, DisjointAndAtomsNonPointAndWithinUnsat) {
   UpsertRow(4, Value::MakeInt4(1), MakePointVal(9.0, 9.0));
   UpsertRow(5, Value::MakeInt4(1),
             MakeGeomVal("POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))"));
-  UpsertRow(6, Value::MakeInt4(1),
-            MakeGeomVal("POLYGON((0.5 0.5, 9.5 0.5, 9.5 9.5, 0.5 9.5, 0.5 0.5))"));
+  UpsertRow(
+      6, Value::MakeInt4(1),
+      MakeGeomVal("POLYGON((0.5 0.5, 9.5 0.5, 9.5 9.5, 0.5 9.5, 0.5 0.5))"));
   SyncIndex();
   ASSERT_TRUE(mgr_->CompactIndex(index_.index_id, 0, /*force=*/true).ok());
 
@@ -1152,9 +1151,9 @@ TEST_F(SpatialIndexScanTest, DisjointAndAtomsNonPointAndWithinUnsat) {
             .ok());
     ASSERT_TRUE(txn->CommitStatement().ok());
 
-    auto dnf = MakeDnf(MakeBranch(
-        MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p1),
-        MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p9)));
+    auto dnf = MakeDnf(
+        MakeBranch(MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p1),
+                   MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p9)));
     auto filt = MakeAndExpr(MakeSpatialPredExpr("st_bbox_overlaps", 2u, p1),
                             MakeSpatialPredExpr("st_bbox_overlaps", 2u, p9));
     detail::PipelineTelemetryTable tel;
@@ -1165,9 +1164,9 @@ TEST_F(SpatialIndexScanTest, DisjointAndAtomsNonPointAndWithinUnsat) {
       auto zero_node =
           MakeFilterPlanNode(std::move(dnf), nullptr, /*proj_cols=*/{},
                              /*index_path_exact_bbox_only=*/true);
-      auto exec_res = PipelineBuilder::BuildExecutor(
-          *zero_node, txn.get(), catalog_.get(), /*collect_telemetry=*/true,
-          &ctx);
+      auto exec_res =
+          PipelineBuilder::BuildExecutor(*zero_node, txn.get(), catalog_.get(),
+                                         /*collect_telemetry=*/true, &ctx);
       ASSERT_TRUE(exec_res.ok()) << exec_res.status().message();
       auto exec = std::move(exec_res).value();
       ASSERT_TRUE(exec->Execute().ok());
@@ -1175,9 +1174,9 @@ TEST_F(SpatialIndexScanTest, DisjointAndAtomsNonPointAndWithinUnsat) {
       EXPECT_FALSE(exec->telemetry()[0].spatial_fallback_exact);
     }
 
-    auto dnf_proj = MakeDnf(MakeBranch(
-        MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p1),
-        MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p9)));
+    auto dnf_proj = MakeDnf(
+        MakeBranch(MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p1),
+                   MakeSpatialAtom(SpatialPredKind::BBOX_OVERLAPS, p9)));
     PhysicalSpatialIndexScan scan(
         table_, index_, 2u, SpatialScanMode::PREDICATE_FILTER,
         std::move(dnf_proj), /*index_path_exact_bbox_only=*/false,
@@ -1200,18 +1199,17 @@ TEST_F(SpatialIndexScanTest, DisjointAndAtomsNonPointAndWithinUnsat) {
     for (const auto& [kind, fn] :
          {std::pair{SpatialPredKind::INTERSECTS, "st_intersects"},
           std::pair{SpatialPredKind::CONTAINS, "st_contains"}}) {
-      auto dnf =
-          MakeDnf(MakeBranch(MakeSpatialAtom(kind, p1), MakeSpatialAtom(kind, p9)));
+      auto dnf = MakeDnf(
+          MakeBranch(MakeSpatialAtom(kind, p1), MakeSpatialAtom(kind, p9)));
       auto filt = MakeAndExpr(MakeSpatialPredExpr(fn, 2u, p1),
                               MakeSpatialPredExpr(fn, 2u, p9));
       detail::PipelineTelemetryTable tel;
       auto node = MakeFilterPlanNode({}, nullptr);
       tel.Register(node.get());
       PhysicalSpatialIndexScan scan(
-          table_, index_, 2u, SpatialScanMode::PREDICATE_FILTER,
-          std::move(dnf), false, SpatialKnnMetric::EUCLIDEAN, nullptr, {}, 0, 0,
-          false, false, false, {0}, std::move(filt), txn.get(), &ctx, &tel,
-          node.get());
+          table_, index_, 2u, SpatialScanMode::PREDICATE_FILTER, std::move(dnf),
+          false, SpatialKnnMetric::EUCLIDEAN, nullptr, {}, 0, 0, false, false,
+          false, {0}, std::move(filt), txn.get(), &ctx, &tel, node.get());
       auto res = DrainDirectScan(&scan);
       ASSERT_TRUE(res.ok()) << fn << ": " << res.status().message();
       EXPECT_FALSE(tel.records[0].spatial_fallback_exact);
@@ -1237,12 +1235,12 @@ TEST_F(SpatialIndexScanTest, DisjointAndAtomsNonPointAndWithinUnsat) {
     auto node = MakeKnnPlanNode(SpatialKnnMetric::EUCLIDEAN, knn_q, 5, 0, true,
                                 true, true, {}, nullptr);
     tel.Register(node.get());
-    PhysicalSpatialIndexScan scan(
-        table_, index_, 2u, SpatialScanMode::KNN_TOPK, {}, false,
-        SpatialKnnMetric::EUCLIDEAN,
-        std::make_unique<PhysicalConstantExpr>(knn_q), std::move(win), 5, 0,
-        true, true, true, {0}, std::move(filt), txn.get(), &ctx, &tel,
-        node.get());
+    PhysicalSpatialIndexScan scan(table_, index_, 2u, SpatialScanMode::KNN_TOPK,
+                                  {}, false, SpatialKnnMetric::EUCLIDEAN,
+                                  std::make_unique<PhysicalConstantExpr>(knn_q),
+                                  std::move(win), 5, 0, true, true, true, {0},
+                                  std::move(filt), txn.get(), &ctx, &tel,
+                                  node.get());
     auto res = DrainDirectScan(&scan);
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_FALSE(tel.records[0].spatial_fallback_exact);
@@ -1261,8 +1259,9 @@ TEST_F(SpatialIndexScanTest, DisjointAndAtomsNonPointAndWithinUnsat) {
     auto txn = txn_mgr_->Begin(IsolationLevel::REPEATABLE_READ);
     const Value w1 = MakeGeomVal("POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))");
     const Value w2 = MakeGeomVal("POLYGON((8 8, 10 8, 10 10, 8 10, 8 8))");
-    auto dnf = MakeDnf(MakeBranch(MakeSpatialAtom(SpatialPredKind::WITHIN, w1),
-                                  MakeSpatialAtom(SpatialPredKind::WITHIN, w2)));
+    auto dnf =
+        MakeDnf(MakeBranch(MakeSpatialAtom(SpatialPredKind::WITHIN, w1),
+                           MakeSpatialAtom(SpatialPredKind::WITHIN, w2)));
     auto filt = MakeAndExpr(MakeSpatialPredExpr("st_within", 2u, w1),
                             MakeSpatialPredExpr("st_within", 2u, w2));
     detail::PipelineTelemetryTable tel;
@@ -1301,10 +1300,10 @@ TEST_F(SpatialIndexScanTest, AntimeridianTwoBoxAndSecondOverlappingAtom) {
   // `LINESTRING(10 2.5, 179.85 0)` satisfies both (matching exact parity)!
   {
     const Value box2 = MakeGeomVal("POLYGON((5 2, 15 2, 15 3, 5 3, 5 2))");
-    auto dnf = MakeDnf(MakeBranch(
-        MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
-                        Value::MakeFloat8(25000.0)),
-        MakeSpatialAtom(SpatialPredKind::INTERSECTS, box2)));
+    auto dnf =
+        MakeDnf(MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE,
+                                           q_anti, Value::MakeFloat8(25000.0)),
+                           MakeSpatialAtom(SpatialPredKind::INTERSECTS, box2)));
     auto filt = MakeAndExpr(MakeSpatialPredExpr("st_dwithinsphere", 2u, q_anti,
                                                 Value::MakeFloat8(25000.0)),
                             MakeSpatialPredExpr("st_intersects", 2u, box2));
@@ -1323,10 +1322,9 @@ TEST_F(SpatialIndexScanTest, AntimeridianTwoBoxAndSecondOverlappingAtom) {
 
     PhysicalSpatialIndexScan exact_scan(
         table_, index_, 2u, SpatialScanMode::PREDICATE_FILTER,
-        MakeDnf(MakeBranch(
-            MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
-                            Value::MakeFloat8(25000.0)),
-            MakeSpatialAtom(SpatialPredKind::INTERSECTS, box2))),
+        MakeDnf(MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE,
+                                           q_anti, Value::MakeFloat8(25000.0)),
+                           MakeSpatialAtom(SpatialPredKind::INTERSECTS, box2))),
         false, SpatialKnnMetric::EUCLIDEAN, nullptr, {}, 0, 0, false, false,
         false, {0},
         MakeAndExpr(MakeSpatialPredExpr("st_dwithinsphere", 2u, q_anti,
@@ -1347,10 +1345,10 @@ TEST_F(SpatialIndexScanTest, AntimeridianTwoBoxAndSecondOverlappingAtom) {
     const Value west_y_box = MakeGeomVal(
         "POLYGON((-179.95 -0.6, -179.88 -0.6, -179.88 -0.4, -179.95 -0.4, "
         "-179.95 -0.6))");
-    auto dnf = MakeDnf(MakeBranch(
-        MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
-                        Value::MakeFloat8(25000.0)),
-        MakeSpatialAtom(SpatialPredKind::INTERSECTS, west_y_box)));
+    auto dnf = MakeDnf(
+        MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
+                                   Value::MakeFloat8(25000.0)),
+                   MakeSpatialAtom(SpatialPredKind::INTERSECTS, west_y_box)));
     auto filt =
         MakeAndExpr(MakeSpatialPredExpr("st_dwithinsphere", 2u, q_anti,
                                         Value::MakeFloat8(25000.0)),
@@ -1364,10 +1362,10 @@ TEST_F(SpatialIndexScanTest, AntimeridianTwoBoxAndSecondOverlappingAtom) {
     ASSERT_EQ(pred_res.value().size(), 1u);
     EXPECT_EQ(pred_res.value()[0][0].GetInt4(), 2);
 
-    std::vector<SpatialPredicateAtom> win = MakeBranch(
-        MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
-                        Value::MakeFloat8(25000.0)),
-        MakeSpatialAtom(SpatialPredKind::INTERSECTS, west_y_box));
+    std::vector<SpatialPredicateAtom> win =
+        MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
+                                   Value::MakeFloat8(25000.0)),
+                   MakeSpatialAtom(SpatialPredKind::INTERSECTS, west_y_box));
     auto knn_filt =
         MakeAndExpr(MakeSpatialPredExpr("st_dwithinsphere", 2u, q_anti,
                                         Value::MakeFloat8(25000.0)),
@@ -1391,14 +1389,13 @@ TEST_F(SpatialIndexScanTest, AntimeridianTwoBoxAndSecondOverlappingAtom) {
     const Value east_box = MakeGeomVal(
         "POLYGON((179.80 -0.1, 179.95 -0.1, 179.95 0.1, 179.80 0.1, "
         "179.80 -0.1))");
-    auto dnf = MakeDnf(MakeBranch(
-        MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
-                        Value::MakeFloat8(25000.0)),
-        MakeSpatialAtom(SpatialPredKind::INTERSECTS, east_box)));
-    auto filt =
-        MakeAndExpr(MakeSpatialPredExpr("st_dwithinsphere", 2u, q_anti,
-                                        Value::MakeFloat8(25000.0)),
-                    MakeSpatialPredExpr("st_intersects", 2u, east_box));
+    auto dnf = MakeDnf(
+        MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
+                                   Value::MakeFloat8(25000.0)),
+                   MakeSpatialAtom(SpatialPredKind::INTERSECTS, east_box)));
+    auto filt = MakeAndExpr(MakeSpatialPredExpr("st_dwithinsphere", 2u, q_anti,
+                                                Value::MakeFloat8(25000.0)),
+                            MakeSpatialPredExpr("st_intersects", 2u, east_box));
     PhysicalSpatialIndexScan pred_scan(
         table_, index_, 2u, SpatialScanMode::PREDICATE_FILTER, std::move(dnf),
         false, SpatialKnnMetric::EUCLIDEAN, nullptr, {}, 0, 0, false, false,
@@ -1412,10 +1409,10 @@ TEST_F(SpatialIndexScanTest, AntimeridianTwoBoxAndSecondOverlappingAtom) {
     std::sort(ids.begin(), ids.end());
     EXPECT_EQ(ids, (std::vector<int32_t>{1, 2}));
 
-    std::vector<SpatialPredicateAtom> win = MakeBranch(
-        MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
-                        Value::MakeFloat8(25000.0)),
-        MakeSpatialAtom(SpatialPredKind::INTERSECTS, east_box));
+    std::vector<SpatialPredicateAtom> win =
+        MakeBranch(MakeSpatialAtom(SpatialPredKind::DWITHIN_SPHERE, q_anti,
+                                   Value::MakeFloat8(25000.0)),
+                   MakeSpatialAtom(SpatialPredKind::INTERSECTS, east_box));
     auto knn_filt =
         MakeAndExpr(MakeSpatialPredExpr("st_dwithinsphere", 2u, q_anti,
                                         Value::MakeFloat8(25000.0)),

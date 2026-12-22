@@ -91,17 +91,17 @@ TEST(TxnIteratorSeekTest, RocksDbAndInMemoryRyowSeekAndDeleteMasking) {
   constexpr uint32_t kSid = 10;
   constexpr uint32_t kIid = 1;
   const std::string term_key = jsonb::EncodeGinKeyOrElemString("rare");
-  const std::string prefix = KeyCodec::EncodeGinTermPrefix(kSid, kIid, term_key);
+  const std::string prefix =
+      KeyCodec::EncodeGinTermPrefix(kSid, kIid, term_key);
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
 
   // Seed committed even PKs: 0, 2, 4, ..., 198 in RocksDB.
   {
     auto t1 = mgr.Begin();
     for (int pk = 0; pk < 200; pk += 2) {
-      ASSERT_TRUE(
-          t1->BufferPut(MakeGinKey(kSid, kIid, "rare", pk), "",
-                        WriteIntent::INSERT)
-              .ok());
+      ASSERT_TRUE(t1->BufferPut(MakeGinKey(kSid, kIid, "rare", pk), "",
+                                WriteIntent::INSERT)
+                      .ok());
     }
     ASSERT_TRUE(t1->CommitStatement().ok());
     ASSERT_TRUE(mgr.Commit(t1.get()).ok());
@@ -109,9 +109,9 @@ TEST(TxnIteratorSeekTest, RocksDbAndInMemoryRyowSeekAndDeleteMasking) {
 
   // Open a read-write txn: add odd PKs 55, 101; delete committed PKs 50, 100.
   auto t2 = mgr.Begin();
-  ASSERT_TRUE(t2->BufferPut(MakeGinKey(kSid, kIid, "rare", 55), "",
-                            WriteIntent::INSERT)
-                  .ok());
+  ASSERT_TRUE(
+      t2->BufferPut(MakeGinKey(kSid, kIid, "rare", 55), "", WriteIntent::INSERT)
+          .ok());
   ASSERT_TRUE(t2->BufferPut(MakeGinKey(kSid, kIid, "rare", 101), "",
                             WriteIntent::INSERT)
                   .ok());
@@ -166,8 +166,8 @@ TEST(TxnIteratorSeekTest, SpilledWriteBufferMultiRunSparseAnchorAndSavepoint) {
   // Batch 1 (committed): 0..299 with 1 KiB payloads (~300 KiB -> multiple
   // spilled runs & > 4 sparse index blocks!).
   for (int i = 0; i < 300; ++i) {
-    ASSERT_TRUE(buf.BufferPut(MakeGinKey(1, 1, "big", i), MakePaddedVal(i, 1024),
-                              WriteIntent::INSERT)
+    ASSERT_TRUE(buf.BufferPut(MakeGinKey(1, 1, "big", i),
+                              MakePaddedVal(i, 1024), WriteIntent::INSERT)
                     .ok());
   }
   ASSERT_TRUE(
@@ -178,8 +178,8 @@ TEST(TxnIteratorSeekTest, SpilledWriteBufferMultiRunSparseAnchorAndSavepoint) {
   // SAVEPOINT so 300..349 become `ERASED` shadowing entries across spill runs!
   buf.Savepoint("sp1");
   for (int i = 300; i < 350; ++i) {
-    ASSERT_TRUE(buf.BufferPut(MakeGinKey(1, 1, "big", i), MakePaddedVal(i, 1024),
-                              WriteIntent::INSERT)
+    ASSERT_TRUE(buf.BufferPut(MakeGinKey(1, 1, "big", i),
+                              MakePaddedVal(i, 1024), WriteIntent::INSERT)
                     .ok());
   }
   ASSERT_TRUE(buf.BufferPut(MakeGinKey(1, 1, "big", 150),

@@ -60,7 +60,8 @@ TEST(SqlJsonCommonTest, ParseUniqueKeysAndUtf8Validation) {
   ASSERT_TRUE(uniq_ok.ok());
 
   // UTF-8 validation for BYTEA inputs.
-  EXPECT_TRUE(jsonb::ValidateUtf8Bytes("{\"ok\": \"\xE4\xB8\xAD\xE6\x96\x87\"}").ok());
+  EXPECT_TRUE(
+      jsonb::ValidateUtf8Bytes("{\"ok\": \"\xE4\xB8\xAD\xE6\x96\x87\"}").ok());
 
   std::string with_nul("{\"a\": \"x", 8);
   with_nul.push_back('\0');
@@ -86,7 +87,8 @@ TEST(SqlJsonCommonTest, ZeroDomBinaryObjectAndArrayBuilders) {
       {"a", v2},
       {"b", v3},
   };
-  auto obj_lw = jsonb::BuildBinaryJsonbObject(entries, /*check_unique_keys=*/false);
+  auto obj_lw =
+      jsonb::BuildBinaryJsonbObject(entries, /*check_unique_keys=*/false);
   ASSERT_TRUE(obj_lw.ok()) << obj_lw.status().message();
   EXPECT_EQ(jsonb::FormatBinaryToText(obj_lw.value()),
             R"({"a": "two", "b": [3, 4]})");
@@ -159,7 +161,8 @@ TEST(SqlJsonCommonTest, ConvertJsonValueResultSemantics) {
 
   // Non-scalar container (object or array) -> ERROR (`2203F`).
   {
-    auto r = run_val(R"({"obj": {"x": 1}})", "$.obj", LogicalType{TypeId::TEXT});
+    auto r =
+        run_val(R"({"obj": {"x": 1}})", "$.obj", LogicalType{TypeId::TEXT});
     ASSERT_EQ(r.outcome, sql_json::SqlJsonStepOutcome::ERROR);
     EXPECT_EQ(r.error.sql_state(), SqlState::SQL_JSON_SCALAR_REQUIRED);
   }
@@ -171,11 +174,12 @@ TEST(SqlJsonCommonTest, ConvertJsonValueResultSemantics) {
   }
 }
 
-TEST(SqlJsonCommonTest, ConvertJsonQueryResultWrappersQuotesAndNullPreservation) {
-  const auto run_query = [&](std::string_view doc_txt,
-                             std::string_view path_txt, LogicalType target,
-                             JsonWrapperKind wrapper,
-                             JsonQuotesKind quotes) -> sql_json::SqlJsonEvalStep {
+TEST(SqlJsonCommonTest,
+     ConvertJsonQueryResultWrappersQuotesAndNullPreservation) {
+  const auto run_query =
+      [&](std::string_view doc_txt, std::string_view path_txt,
+          LogicalType target, JsonWrapperKind wrapper,
+          JsonQuotesKind quotes) -> sql_json::SqlJsonEvalStep {
     const std::string doc = ParseOrDie(doc_txt);
     auto cp = jsonpath::ParseJsonPath(path_txt);
     EXPECT_TRUE(cp.ok());
@@ -212,18 +216,21 @@ TEST(SqlJsonCommonTest, ConvertJsonQueryResultWrappersQuotesAndNullPreservation)
                         JsonWrapperKind::CONDITIONAL, JsonQuotesKind::KEEP);
     EXPECT_EQ(r0.outcome, sql_json::SqlJsonStepOutcome::EMPTY);
 
-    auto r_arr = run_query(R"({"a": [1, 2]})", "$.a", LogicalType{TypeId::JSONB},
-                           JsonWrapperKind::CONDITIONAL, JsonQuotesKind::KEEP);
+    auto r_arr =
+        run_query(R"({"a": [1, 2]})", "$.a", LogicalType{TypeId::JSONB},
+                  JsonWrapperKind::CONDITIONAL, JsonQuotesKind::KEEP);
     ASSERT_EQ(r_arr.outcome, sql_json::SqlJsonStepOutcome::VALUE);
     EXPECT_EQ(r_arr.value.ToPgText(), "[1, 2]");
 
-    auto r_scalar = run_query(R"({"a": 7})", "$.a", LogicalType{TypeId::JSONB},
-                              JsonWrapperKind::CONDITIONAL, JsonQuotesKind::KEEP);
+    auto r_scalar =
+        run_query(R"({"a": 7})", "$.a", LogicalType{TypeId::JSONB},
+                  JsonWrapperKind::CONDITIONAL, JsonQuotesKind::KEEP);
     ASSERT_EQ(r_scalar.outcome, sql_json::SqlJsonStepOutcome::VALUE);
     EXPECT_EQ(r_scalar.value.ToPgText(), "[7]");
 
-    auto r_multi = run_query(R"([1, 2, 3])", "$[*]", LogicalType{TypeId::JSONB},
-                             JsonWrapperKind::CONDITIONAL, JsonQuotesKind::KEEP);
+    auto r_multi =
+        run_query(R"([1, 2, 3])", "$[*]", LogicalType{TypeId::JSONB},
+                  JsonWrapperKind::CONDITIONAL, JsonQuotesKind::KEEP);
     ASSERT_EQ(r_multi.outcome, sql_json::SqlJsonStepOutcome::VALUE);
     EXPECT_EQ(r_multi.value.ToPgText(), "[1, 2, 3]");
   }
@@ -238,21 +245,21 @@ TEST(SqlJsonCommonTest, ConvertJsonQueryResultWrappersQuotesAndNullPreservation)
 
   // `KEEP QUOTES` vs `OMIT QUOTES` on `RETURNING text` and `RETURNING bytea`.
   {
-    auto r_keep = run_query(R"({"s": "hello"})", "$.s",
-                            LogicalType{TypeId::TEXT}, JsonWrapperKind::NONE,
-                            JsonQuotesKind::KEEP);
+    auto r_keep =
+        run_query(R"({"s": "hello"})", "$.s", LogicalType{TypeId::TEXT},
+                  JsonWrapperKind::NONE, JsonQuotesKind::KEEP);
     ASSERT_EQ(r_keep.outcome, sql_json::SqlJsonStepOutcome::VALUE);
     EXPECT_EQ(r_keep.value.GetText(), "\"hello\"");
 
-    auto r_omit = run_query(R"({"s": "hello"})", "$.s",
-                            LogicalType{TypeId::TEXT}, JsonWrapperKind::NONE,
-                            JsonQuotesKind::OMIT);
+    auto r_omit =
+        run_query(R"({"s": "hello"})", "$.s", LogicalType{TypeId::TEXT},
+                  JsonWrapperKind::NONE, JsonQuotesKind::OMIT);
     ASSERT_EQ(r_omit.outcome, sql_json::SqlJsonStepOutcome::VALUE);
     EXPECT_EQ(r_omit.value.GetText(), "hello");
 
-    auto r_omit_bytes = run_query(R"({"s": "hi"})", "$.s",
-                                  LogicalType{TypeId::BYTEA},
-                                  JsonWrapperKind::NONE, JsonQuotesKind::OMIT);
+    auto r_omit_bytes =
+        run_query(R"({"s": "hi"})", "$.s", LogicalType{TypeId::BYTEA},
+                  JsonWrapperKind::NONE, JsonQuotesKind::OMIT);
     ASSERT_EQ(r_omit_bytes.outcome, sql_json::SqlJsonStepOutcome::VALUE);
     EXPECT_EQ(r_omit_bytes.value.GetBytea(), "hi");
   }

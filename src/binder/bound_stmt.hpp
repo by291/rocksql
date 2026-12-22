@@ -523,16 +523,13 @@ struct BoundTableFuncRef : BoundTableRef {
   std::vector<uint32_t> referenced_table_ids;
   bool with_ordinality = false;
 
-  BoundTableFuncRef(const TableFunction* fn,
-                    std::vector<std::unique_ptr<BoundExpr>> fn_args,
-                    std::shared_ptr<const TableFuncBindData> fn_bind_data,
-                    std::string tbl_alias,
-                    std::vector<TableFuncColumn> out_columns,
-                    uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
-                    bool lateral = false,
-                    std::vector<ColumnBinding> lateral_bindings = {},
-                    std::vector<uint32_t> ref_table_ids = {},
-                    bool ordinality = false)
+  BoundTableFuncRef(
+      const TableFunction* fn, std::vector<std::unique_ptr<BoundExpr>> fn_args,
+      std::shared_ptr<const TableFuncBindData> fn_bind_data,
+      std::string tbl_alias, std::vector<TableFuncColumn> out_columns,
+      uint64_t tbl_idx = ColumnBinding::kInvalidTableIndex,
+      bool lateral = false, std::vector<ColumnBinding> lateral_bindings = {},
+      std::vector<uint32_t> ref_table_ids = {}, bool ordinality = false)
       : BoundTableRef(BoundTableRefKind::TABLE_FUNC),
         func(fn),
         args(std::move(fn_args)),

@@ -101,8 +101,8 @@ std::string MakeLineEwkt(double x1, double y1, double x2, double y2,
 // Builds a valid closed star-like polygon ring with `num_segments + 1` vertices
 // whose mantissas resist compression so `RSG1` reliably exceeds TOAST threshold
 // (> 4 KiB at 360+ segments).
-std::string MakeMultiVertexPolygonEwkt(size_t num_segments, double cx, double cy,
-                                       double radius_base,
+std::string MakeMultiVertexPolygonEwkt(size_t num_segments, double cx,
+                                       double cy, double radius_base,
                                        int32_t srid = 4326) {
   std::string out = fmt::format("SRID={};POLYGON((", srid);
   double first_x = 0.0;
@@ -110,9 +110,8 @@ std::string MakeMultiVertexPolygonEwkt(size_t num_segments, double cx, double cy
   for (size_t i = 0; i < num_segments; ++i) {
     const double angle =
         (kTwoPi * static_cast<double>(i)) / static_cast<double>(num_segments);
-    const double r = radius_base *
-                     (1.0 + 0.14 * std::sin(7.0 * angle) +
-                      0.002 * static_cast<double>(i % 13));
+    const double r = radius_base * (1.0 + 0.14 * std::sin(7.0 * angle) +
+                                    0.002 * static_cast<double>(i % 13));
     const double x = cx + r * std::cos(angle);
     const double y = cy + r * std::sin(angle);
     if (i == 0) {
@@ -202,7 +201,8 @@ std::string ExtractInnerSpatialJoinSubtree(std::string_view plan_text) {
 
   size_t line_start = plan_text.rfind('\n', second_pos);
   line_start = (line_start == std::string_view::npos) ? 0 : line_start + 1;
-  const size_t base_indent = plan_text.find_first_not_of(' ', line_start) - line_start;
+  const size_t base_indent =
+      plan_text.find_first_not_of(' ', line_start) - line_start;
 
   size_t line_end = plan_text.find('\n', line_start);
   if (line_end == std::string_view::npos) {
@@ -242,9 +242,9 @@ class SpatialJoinIntegrationTest : public ::testing::Test {
     const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
     const auto nonce =
         std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ = fs::temp_directory_path() /
-                fmt::format("rocksql_spatial_join_integ_{}_{}", info->name(),
-                            nonce);
+    root_dir_ =
+        fs::temp_directory_path() /
+        fmt::format("rocksql_spatial_join_integ_{}_{}", info->name(), nonce);
     db_dir_ = root_dir_ / "db";
     std::error_code ec;
     fs::remove_all(root_dir_, ec);
@@ -479,9 +479,9 @@ TEST_F(SpatialJoinIntegrationTest,
         add_row(id, fmt::format("'{}'", MakePointEwkt(x, y, 4326)));
       } else if (id <= 20) {
         const double y = static_cast<double>(id - 13) * 1.5;
-        add_row(id, fmt::format("'{}'",
-                                MakeLineEwkt(-1.0 + shift, y, 9.0 + shift,
-                                             y + 1.0, 4326)));
+        add_row(id,
+                fmt::format("'{}'", MakeLineEwkt(-1.0 + shift, y, 9.0 + shift,
+                                                 y + 1.0, 4326)));
       } else if (id <= 32) {
         const double x0 = static_cast<double>((id - 21) % 4) * 2.0 + shift;
         const double y0 = static_cast<double>((id - 21) / 4) * 2.0;
@@ -498,9 +498,8 @@ TEST_F(SpatialJoinIntegrationTest,
         ASSERT_GT(encoded.value().size(), 4u * 1024u);
         add_row(id, fmt::format("'{}'", poly));
       } else if (id <= 40) {
-        const char* empty_ewkt =
-            (id % 2 == 0) ? "'SRID=4326;POINT EMPTY'"
-                          : "'SRID=4326;POLYGON EMPTY'";
+        const char* empty_ewkt = (id % 2 == 0) ? "'SRID=4326;POINT EMPTY'"
+                                               : "'SRID=4326;POLYGON EMPTY'";
         add_row(id, empty_ewkt);
       } else {
         add_row(id, "NULL");
@@ -552,16 +551,14 @@ TEST_F(SpatialJoinIntegrationTest,
       const std::string sql = fmt::format(
           "SELECT a.id, b.id FROM sj_left a {} JOIN sj_right b ON {}", jt,
           pred.on_expr);
-      AssertSpatialJoinParity(*sess, sql,
-                              fmt::format("{}_{}", pred.label, jt));
+      AssertSpatialJoinParity(*sess, sql, fmt::format("{}_{}", pred.label, jt));
     }
 
     const std::string semi_sql = fmt::format(
         "SELECT a.id FROM sj_left a WHERE EXISTS ("
         "SELECT 1 FROM sj_right b WHERE {})",
         pred.on_expr);
-    AssertSpatialJoinParity(*sess, semi_sql,
-                            fmt::format("{}_SEMI", pred.label),
+    AssertSpatialJoinParity(*sess, semi_sql, fmt::format("{}_SEMI", pred.label),
                             /*require_nlj_when_off=*/true,
                             /*require_non_empty=*/false, "SpatialJoin [SEMI]");
 
@@ -569,8 +566,7 @@ TEST_F(SpatialJoinIntegrationTest,
         "SELECT a.id FROM sj_left a WHERE NOT EXISTS ("
         "SELECT 1 FROM sj_right b WHERE {})",
         pred.on_expr);
-    AssertSpatialJoinParity(*sess, anti_sql,
-                            fmt::format("{}_ANTI", pred.label),
+    AssertSpatialJoinParity(*sess, anti_sql, fmt::format("{}_ANTI", pred.label),
                             /*require_nlj_when_off=*/true,
                             /*require_non_empty=*/false, "SpatialJoin [ANTI]");
   }
@@ -657,8 +653,7 @@ TEST_F(SpatialJoinIntegrationTest,
   EXPECT_NE(plan_analyze.find("SpatialJoin"), std::string::npos)
       << plan_analyze;
   const auto rtree_nodes = ParseTelemetryUint64(plan_analyze, "rtree_nodes");
-  const auto bbox_cands =
-      ParseTelemetryUint64(plan_analyze, "bbox_candidates");
+  const auto bbox_cands = ParseTelemetryUint64(plan_analyze, "bbox_candidates");
   const auto prep_hits = ParseTelemetryUint64(plan_analyze, "prepared_hits");
   const auto workers = ParseTelemetryUint64(plan_analyze, "workers");
   ASSERT_TRUE(rtree_nodes.has_value()) << plan_analyze;
@@ -758,9 +753,8 @@ TEST_F(SpatialJoinIntegrationTest,
   for (const SpillCase& tc : kCases) {
     ExecOk(*sess, "SET spatial.enable_join = on");
     const std::string plan = ExplainAnalyzeBuffersText(*sess, tc.sql);
-    EXPECT_NE(plan.find("SpatialJoin"), std::string::npos)
-        << tc.label << "\n"
-        << plan;
+    EXPECT_NE(plan.find("SpatialJoin"), std::string::npos) << tc.label << "\n"
+                                                           << plan;
     EXPECT_NE(plan.find("spill="), std::string::npos)
         << tc.label << "\nExpected block spill telemetry:\n"
         << plan;
@@ -835,10 +829,8 @@ TEST_F(SpatialJoinIntegrationTest,
       /*require_nlj_when_off=*/false, /*require_non_empty=*/true);
 
   // Add tenant 3 with conflicting SRIDs across matching tenant rows -> 22023.
-  ExecOk(*sess,
-         "INSERT INTO mt_a VALUES (999, 3, 'SRID=4326;POINT(1.0 1.0)')");
-  ExecOk(*sess,
-         "INSERT INTO mt_b VALUES (999, 3, 'SRID=3857;POINT(1.0 1.0)')");
+  ExecOk(*sess, "INSERT INTO mt_a VALUES (999, 3, 'SRID=4326;POINT(1.0 1.0)')");
+  ExecOk(*sess, "INSERT INTO mt_b VALUES (999, 3, 'SRID=3857;POINT(1.0 1.0)')");
   ExecOk(*sess, "SET enable_hashjoin = off");
   ExecOk(*sess, "SET enable_mergejoin = off");
   AssertSpatialJoinFaultParity(
@@ -891,12 +883,13 @@ TEST_F(SpatialJoinIntegrationTest,
          "       CASE WHEN g % 11 = 0 THEN NULL "
          "            ELSE ST_SetSRID(ST_MakePoint(g * 0.2, 0.0), 4326) END "
          "FROM generate_series(1, 36) AS g");
-  ExecOk(*sess,
-         "INSERT INTO rad_b "
-         "SELECT g, CASE WHEN g % 6 = 0 THEN NULL ELSE 0.6 END, "
-         "       CASE WHEN g % 10 = 0 THEN 'SRID=4326;POINT EMPTY'::geometry "
-         "            ELSE ST_SetSRID(ST_MakePoint(g * 0.2 + 0.1, 0.0), 4326) END "
-         "FROM generate_series(1, 36) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO rad_b "
+      "SELECT g, CASE WHEN g % 6 = 0 THEN NULL ELSE 0.6 END, "
+      "       CASE WHEN g % 10 = 0 THEN 'SRID=4326;POINT EMPTY'::geometry "
+      "            ELSE ST_SetSRID(ST_MakePoint(g * 0.2 + 0.1, 0.0), 4326) END "
+      "FROM generate_series(1, 36) AS g");
   ExecOk(*sess, "ANALYZE rad_a");
   ExecOk(*sess, "ANALYZE rad_b");
 
@@ -906,20 +899,18 @@ TEST_F(SpatialJoinIntegrationTest,
       "ON ST_DWithin(a.geom, b.geom, 'NaN'::float8)",
       SqlState::INVALID_PARAMETER_VALUE, "dwithin_nan_radius_22023");
 
-  EXPECT_TRUE(
-      AssertSpatialJoinParity(
-          *sess,
-          "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
-          "ON ST_DWithin(a.geom, b.geom, -5.0)",
-          "dwithin_negative_radius")
-          .rows.empty());
-  EXPECT_TRUE(
-      AssertSpatialJoinParity(
-          *sess,
-          "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
-          "ON ST_DWithin(a.geom, b.geom, NULL::float8)",
-          "dwithin_null_radius")
-          .rows.empty());
+  EXPECT_TRUE(AssertSpatialJoinParity(
+                  *sess,
+                  "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
+                  "ON ST_DWithin(a.geom, b.geom, -5.0)",
+                  "dwithin_negative_radius")
+                  .rows.empty());
+  EXPECT_TRUE(AssertSpatialJoinParity(
+                  *sess,
+                  "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
+                  "ON ST_DWithin(a.geom, b.geom, NULL::float8)",
+                  "dwithin_null_radius")
+                  .rows.empty());
   // `+Inf` radius naturally produces a full non-NULL/non-EMPTY cross product,
   // so disable `enable_nestloop` on the `SpatialJoin` leg to exercise its
   // `+Inf` fast path directly against `NestedLoopJoin`.
@@ -944,18 +935,18 @@ TEST_F(SpatialJoinIntegrationTest,
     EXPECT_EQ(CanonicalizeRows(on_qr, tz, /*sorted=*/true),
               CanonicalizeRows(off_qr, tz, /*sorted=*/true));
   }
-  AssertSpatialJoinParity(
-      *sess,
-      "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
-      "ON ST_DWithin(a.geom, b.geom, a.r)",
-      "dwithin_left_column_radius", /*require_nlj_when_off=*/true,
-      /*require_non_empty=*/true);
-  AssertSpatialJoinParity(
-      *sess,
-      "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
-      "ON ST_DWithin(a.geom, b.geom, b.r)",
-      "dwithin_right_column_radius", /*require_nlj_when_off=*/true,
-      /*require_non_empty=*/true);
+  AssertSpatialJoinParity(*sess,
+                          "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
+                          "ON ST_DWithin(a.geom, b.geom, a.r)",
+                          "dwithin_left_column_radius",
+                          /*require_nlj_when_off=*/true,
+                          /*require_non_empty=*/true);
+  AssertSpatialJoinParity(*sess,
+                          "SELECT a.id, b.id FROM rad_a a INNER JOIN rad_b b "
+                          "ON ST_DWithin(a.geom, b.geom, b.r)",
+                          "dwithin_right_column_radius",
+                          /*require_nlj_when_off=*/true,
+                          /*require_non_empty=*/true);
 
   // Build-pinned radius on SEMI falls back cleanly to NestedLoopJoin.
   {
@@ -997,8 +988,8 @@ TEST_F(SpatialJoinIntegrationTest,
       "ON ST_DWithinSphere(a.geom, b.geom, 50000.0)",
       "antimeridian_dwithinsphere_no_dups", /*require_nlj_when_off=*/true,
       /*require_non_empty=*/true);
-  const auto am_lines =
-      CanonicalizeRows(am_qr, sess->effective_timezone().get(), /*sorted=*/true);
+  const auto am_lines = CanonicalizeRows(
+      am_qr, sess->effective_timezone().get(), /*sorted=*/true);
   EXPECT_EQ(std::adjacent_find(am_lines.begin(), am_lines.end()),
             am_lines.end())
       << "Duplicate antimeridian ST_DWithinSphere emission detected";
@@ -1089,11 +1080,12 @@ TEST_F(SpatialJoinIntegrationTest,
          "INSERT INTO big_4326 "
          "SELECT g, ST_SetSRID(ST_MakePoint((g % 50) * 1.0, (g / 50) * 1.0), "
          "                    4326) FROM generate_series(1, 2000) AS g");
-  ExecOk(*sess,
-         "INSERT INTO med_4326 "
-         "SELECT g, ST_MakeEnvelope((g % 20) * 1.0, (g / 20) * 1.0, "
-         "                          (g % 20) * 1.0 + 1.5, (g / 20) * 1.0 + 1.5, "
-         "                          4326) FROM generate_series(1, 200) AS g");
+  ExecOk(
+      *sess,
+      "INSERT INTO med_4326 "
+      "SELECT g, ST_MakeEnvelope((g % 20) * 1.0, (g / 20) * 1.0, "
+      "                          (g % 20) * 1.0 + 1.5, (g / 20) * 1.0 + 1.5, "
+      "                          4326) FROM generate_series(1, 200) AS g");
   ExecOk(*sess,
          "INSERT INTO tiny_4326 "
          "SELECT g, ST_MakeEnvelope(g * 1.0, 0.0, g * 1.0 + 2.0, 2.0, 4326) "
@@ -1174,7 +1166,8 @@ TEST_F(SpatialJoinIntegrationTest,
     return eres.ok() ? std::move(eres).value() : PortalExecuteResult{};
   };
   auto explain_ps = [&](std::string_view radius_text) {
-    const PortalExecuteResult qr = run_ps("ps_sj_exp", {std::string(radius_text)});
+    const PortalExecuteResult qr =
+        run_ps("ps_sj_exp", {std::string(radius_text)});
     std::string out;
     for (const auto& row : qr.rows) {
       if (!row.empty() && !row[0].IsNull()) {

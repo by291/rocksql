@@ -77,7 +77,7 @@ struct CaggBucketSpec {
 // Runtime refresh, fusion, backing-partition, and lifecycle policy attached to
 // a Continuous Aggregate (`WITH (...)` reloptions).
 struct ContinuousAggPolicy {
-  static constexpr int64_t kDefaultRefreshIntervalMs = 300'000;   // 5 minutes
+  static constexpr int64_t kDefaultRefreshIntervalMs = 300'000;     // 5 minutes
   static constexpr int64_t kDefaultTemporalLagMicros = 60'000'000;  // 1 minute
 
   bool continuous = true;

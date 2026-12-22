@@ -136,9 +136,9 @@ Status RecordRowIndexConflictTs(
     if (const CompiledInlineIndex* compiled =
             FindCompiledInlineIndex(inline_indexes, idx.index_id);
         compiled != nullptr && !compiled->IsPlainBtree()) {
-      auto rec_res = EvalBtreeIndexRecord(*compiled, sid, user_schema_types,
-                                          row, pk_vals, exec_ctx,
-                                          &reusable_chunk);
+      auto rec_res =
+          EvalBtreeIndexRecord(*compiled, sid, user_schema_types, row, pk_vals,
+                               exec_ctx, &reusable_chunk);
       if (!rec_res.ok()) {
         return rec_res.status();
       }
@@ -265,9 +265,8 @@ Result<PostLockCheckResult> CheckPostLockRow(
   // Resolve external TOAST pointers at `max(latest.commit_ts, txn->read_ts())`.
   const uint64_t toast_read_ts = std::max(latest.commit_ts, txn->read_ts());
   SnapshotToastResolver toast_resolver(txn->storage_access(), toast_read_ts);
-  auto decoded_res =
-      DecodeTableRow(table, latest.value, full_schema_types, all_col_indices,
-                     &toast_resolver);
+  auto decoded_res = DecodeTableRow(table, latest.value, full_schema_types,
+                                    all_col_indices, &toast_resolver);
   if (!decoded_res.ok()) {
     return decoded_res.status();
   }
@@ -349,8 +348,9 @@ Status AnalyzeOldRowToastCells(
 
   const size_t total_cols = table.columns.size();
   if (modified_mask.size() != total_cols) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "AnalyzeOldRowToastCells: modified_mask size mismatch");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "AnalyzeOldRowToastCells: modified_mask size mismatch");
   }
 
   std::vector<uint32_t> toast_cols;
@@ -605,8 +605,7 @@ Status EvaluatePartitionBoundConstraint(const TableCatalogEntry& table,
     }
 
     Value canonical = val;
-    if (canonical.Type().id == TypeId::FLOAT8 &&
-        canonical.GetFloat8() == 0.0) {
+    if (canonical.Type().id == TypeId::FLOAT8 && canonical.GetFloat8() == 0.0) {
       canonical = Value::MakeFloat8(0.0);
     }
     std::string enc;
@@ -644,11 +643,11 @@ Status EvaluatePartitionBoundConstraint(const TableCatalogEntry& table,
   return Status::Ok();
 }
 
-Status EvaluateGeneratedColumns(
-    const TableCatalogEntry& table,
-    std::span<const CompiledGeneratedCol> gen_cols,
-    std::span<const LogicalType> user_schema_types,
-    std::vector<Value>* row_vals, const ExecContext* exec_ctx) {
+Status EvaluateGeneratedColumns(const TableCatalogEntry& table,
+                                std::span<const CompiledGeneratedCol> gen_cols,
+                                std::span<const LogicalType> user_schema_types,
+                                std::vector<Value>* row_vals,
+                                const ExecContext* exec_ctx) {
   if (gen_cols.empty()) {
     return Status::Ok();
   }

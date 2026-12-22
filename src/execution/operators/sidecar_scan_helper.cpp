@@ -237,10 +237,10 @@ Status VerifyAndFetchBaseRows(
     }
   }
   const std::span<const uint32_t> decode_cols =
-      decode_full ? all_col_indices
-                  : (has_virtual_part_id
-                         ? std::span<const uint32_t>(storage_proj_cols)
-                         : projected_col_indices);
+      decode_full
+          ? all_col_indices
+          : (has_virtual_part_id ? std::span<const uint32_t>(storage_proj_cols)
+                                 : projected_col_indices);
   out->rows_are_full_schema = decode_full;
 
   std::vector<size_t> live_indices;

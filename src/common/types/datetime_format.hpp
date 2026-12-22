@@ -30,9 +30,9 @@ namespace datetime_fmt {
 // `.datetime()` preserves exact PG comparison & TZ-immutability rules even
 // though RockSQL's SQL type system omits standalone `TIME`/`TIMETZ` columns.
 enum class JsonPathDatetimeKind : uint8_t {
-  DATE = 0,         // `pg_days` (days since 2000-01-01)
-  TIME = 1,         // `usecs` in `[0, 86400 * 1e6]`
-  TIMETZ = 2,       // `usecs` in `[0, 86400 * 1e6]` + `tz_offset_sec` (east of UTC)
+  DATE = 0,    // `pg_days` (days since 2000-01-01)
+  TIME = 1,    // `usecs` in `[0, 86400 * 1e6]`
+  TIMETZ = 2,  // `usecs` in `[0, 86400 * 1e6]` + `tz_offset_sec` (east of UTC)
   TIMESTAMP = 3,    // `usecs` since 2000-01-01 00:00:00 (no timezone)
   TIMESTAMPTZ = 4,  // `usecs` since 2000-01-01 00:00:00 UTC
 };

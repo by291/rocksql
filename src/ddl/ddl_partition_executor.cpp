@@ -100,8 +100,7 @@ namespace {
 // Encodes one row's partition key columns via `KeyCodec::EncodeValueAsc`
 // (canonicalizing `-0.0` -> `+0.0`).
 void EncodeRowPartitionKeys(
-    std::span<const Value> row_vals,
-    std::span<const uint32_t> key_col_indices,
+    std::span<const Value> row_vals, std::span<const uint32_t> key_col_indices,
     std::vector<std::string>* storage_buf,
     std::vector<std::optional<std::string_view>>* out_views) {
   storage_buf->clear();
@@ -116,8 +115,7 @@ void EncodeRowPartitionKeys(
       continue;
     }
     Value canonical = v;
-    if (canonical.Type().id == TypeId::FLOAT8 &&
-        canonical.GetFloat8() == 0.0) {
+    if (canonical.Type().id == TypeId::FLOAT8 && canonical.GetFloat8() == 0.0) {
       canonical = Value::MakeFloat8(0.0);
     }
     std::string enc;
@@ -197,7 +195,8 @@ void EncodeRowPartitionKeys(
     return final_st;
   }
 
-  const uint32_t read_sid = tbl.effective_storage_id_for_read_ts(txn->read_ts());
+  const uint32_t read_sid =
+      tbl.effective_storage_id_for_read_ts(txn->read_ts());
   txn->RecordStorageTableMapping(read_sid, tbl.table_id);
   const std::string prefix = KeyCodec::EncodeTablePrefix(read_sid);
 
@@ -217,9 +216,8 @@ void EncodeRowPartitionKeys(
       }
     }
 
-    auto dec_res =
-        DecodeTableRow(tbl, iter->Value(), full_schema, all_cols,
-                       &toast_resolver);
+    auto dec_res = DecodeTableRow(tbl, iter->Value(), full_schema, all_cols,
+                                  &toast_resolver);
     if (!dec_res.ok()) {
       return dec_res.status();
     }
@@ -239,16 +237,16 @@ void EncodeRowPartitionKeys(
     return Status::Ok();
   }
 
-  auto key_indices_res = ResolvePartitionKeyIndicesByName(parent, default_child);
+  auto key_indices_res =
+      ResolvePartitionKeyIndicesByName(parent, default_child);
   if (!key_indices_res.ok()) {
     return key_indices_res.status();
   }
   const std::vector<uint32_t>& key_indices = key_indices_res.value();
   const PartitionStrategy strategy = parent.partition_spec->strategy;
 
-  ExecContext exec_ctx =
-      BuildDdlExecContext(ctx, /*allow_parallel=*/false,
-                          ctx.txn->start_pg_usecs());
+  ExecContext exec_ctx = BuildDdlExecContext(ctx, /*allow_parallel=*/false,
+                                             ctx.txn->start_pg_usecs());
   exec_ctx.config.txn = ctx.txn;
 
   std::vector<std::string> enc_buf;
@@ -447,8 +445,7 @@ void EncodeRowPartitionKeys(
     req.sidecar_artifact_id = artifact_id;
 
     if (child_is_guaranteed_empty) {
-      auto idx_res =
-          catalog->CreateIndexInTxn(req, txn, ctx.services.activity);
+      auto idx_res = catalog->CreateIndexInTxn(req, txn, ctx.services.activity);
       if (!idx_res.ok()) {
         return idx_res.status();
       }
@@ -474,9 +471,9 @@ void EncodeRowPartitionKeys(
     std::optional<PrebuiltSidecarBackfill> prebuilt;
     if (engine != nullptr && ctx.txn_mgr != nullptr) {
       ChangeStream* cs = ctx.txn_mgr->change_stream();
-      ChangeStream::Subscription pre_sub =
-          (cs != nullptr) ? cs->Subscribe({child.table_id})
-                          : ChangeStream::Subscription{};
+      ChangeStream::Subscription pre_sub = (cs != nullptr)
+                                               ? cs->Subscribe({child.table_id})
+                                               : ChangeStream::Subscription{};
 
       auto backfill_txn = ctx.txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                              AccessMode::READ_ONLY);
@@ -497,10 +494,10 @@ void EncodeRowPartitionKeys(
 
       const uint64_t backfill_read_ts = guard.t->read_ts();
       IndexCatalogEntry pre_entry{
-          /*index_id=*/0,    child.table_id,    child.schema_name,
-          req.index_name,    req.is_unique,     req.key_columns,
-          /*created_ts=*/0,  false,             req.access_method,
-          artifact_id,       req.am_spec,
+          /*index_id=*/0,   child.table_id, child.schema_name,
+          req.index_name,   req.is_unique,  req.key_columns,
+          /*created_ts=*/0, false,          req.access_method,
+          artifact_id,      req.am_spec,
       };
       auto child_ptr = std::make_shared<TableCatalogEntry>(child);
       auto cancel_check = [&]() -> Status {
@@ -684,7 +681,8 @@ void EncodeRowPartitionKeys(
     }
   }
 
-  const uint32_t ref_sid = ref_tbl.effective_storage_id_for_read_ts(txn->read_ts());
+  const uint32_t ref_sid =
+      ref_tbl.effective_storage_id_for_read_ts(txn->read_ts());
   txn->RecordStorageTableMapping(ref_sid, ref_tbl.table_id);
 
   // Fast path 1: referenced columns match `ref_tbl`'s PRIMARY KEY (possibly
@@ -757,9 +755,9 @@ void EncodeRowPartitionKeys(
     }
     if (idx_match) {
       bool has_null = false;
-      const std::string probe = KeyCodec::EncodeUniqueIndexKey(
-          ref_sid, idx.index_id, idx_ordered, is_desc, /*pk_vals=*/{},
-          &has_null);
+      const std::string probe =
+          KeyCodec::EncodeUniqueIndexKey(ref_sid, idx.index_id, idx_ordered,
+                                         is_desc, /*pk_vals=*/{}, &has_null);
       auto get_res = txn->Get(probe);
       if (!get_res.ok()) {
         return get_res.status();
@@ -894,7 +892,8 @@ Result<DdlResult> ExecuteCreatePartitionChildInTxn(
 
 Status ExecuteAttachPartitionInTxn(
     const TableCatalogEntry& parent, const ast::AlterTableAction& act,
-    const DdlContext& ctx, std::vector<PrebuiltSidecarBackfill>* out_prebuilts) {
+    const DdlContext& ctx,
+    std::vector<PrebuiltSidecarBackfill>* out_prebuilts) {
   Catalog* catalog = ctx.services.catalog;
   Transaction* txn = ctx.txn;
   const CatalogView cat_view = ctx.catalog_view();
@@ -956,8 +955,8 @@ Status ExecuteAttachPartitionInTxn(
     if (!def_res.ok()) {
       return def_res.status();
     }
-    if (Status st = VerifyDefaultPartitionHasNoMatchingRows(
-            *def_res.value(), parent, bound, ctx);
+    if (Status st = VerifyDefaultPartitionHasNoMatchingRows(*def_res.value(),
+                                                            parent, bound, ctx);
         !st.ok()) {
       return st;
     }
@@ -1037,10 +1036,9 @@ Status ExecuteAttachPartitionInTxn(
       }
       auto cidx = child->FindColumnIndex(parent.columns[*pidx].name);
       if (!cidx.has_value()) {
-        return Status::Errorf(
-            SqlState::UNDEFINED_COLUMN,
-            "partition child \"{}\" missing FK column \"{}\"",
-            child->table_name, parent.columns[*pidx].name);
+        return Status::Errorf(SqlState::UNDEFINED_COLUMN,
+                              "partition child \"{}\" missing FK column \"{}\"",
+                              child->table_name, parent.columns[*pidx].name);
       }
       child_col_indices.push_back(*cidx);
       child_col_ids.push_back(child->columns[*cidx].col_id);
@@ -1169,8 +1167,8 @@ Status ExecuteAttachPartitionInTxn(
     }
 
     if (matched_cidx_id != 0) {
-      linked_index_pairs.push_back(LinkedChildIndex{
-          matched_cidx_id, pidx.index_id, pidx.is_constraint});
+      linked_index_pairs.push_back(
+          LinkedChildIndex{matched_cidx_id, pidx.index_id, pidx.is_constraint});
       continue;
     }
 
@@ -1240,7 +1238,8 @@ Status ExecuteAttachPartitionInTxn(
     for (uint32_t pcid : pfk.col_ids) {
       auto pidx = parent.FindColumnIndexById(pcid);
       if (pidx.has_value()) {
-        if (auto cidx = updated_child.FindColumnIndex(parent.columns[*pidx].name);
+        if (auto cidx =
+                updated_child.FindColumnIndex(parent.columns[*pidx].name);
             cidx.has_value()) {
           child_col_ids.push_back(updated_child.columns[*cidx].col_id);
         }
@@ -1332,9 +1331,9 @@ Status ExecuteAttachPartitionInTxn(
     remap_parent_order_by(&parent_tmpl);
     if (!parent_hot_replica) {
       if (updated_child.HasReadyColumnarReplica()) {
-        attach_flags.retired_sidecars.push_back(RetiredSidecarArtifact{
-            SidecarKind::COLUMNAR_REPLICA,
-            updated_child.columnar_replica->replica_id});
+        attach_flags.retired_sidecars.push_back(
+            RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA,
+                                   updated_child.columnar_replica->replica_id});
       }
       parent_tmpl.hot_replica = false;
       updated_child.columnar_options = std::move(parent_tmpl);
@@ -1516,8 +1515,7 @@ Result<DdlResult> ExecuteCreateIndexOnPartitionedParentInTxn(
   }
 
   // Short-circuit `IF NOT EXISTS` before allocating parent index ID.
-  if (auto existing =
-          cat_view.GetIndex(req.schema_name, req.index_name);
+  if (auto existing = cat_view.GetIndex(req.schema_name, req.index_name);
       existing.ok()) {
     if (req.if_not_exists) {
       return DdlResult{.command_tag = "CREATE INDEX"};

@@ -122,12 +122,12 @@ TEST_F(JsonbLanguageTest, MutatingFunctionsAndDeleteTextArrayOperator) {
                        "SELECT jsonb_insert('{\"a\":[0,1,2]}'::jsonb, "
                        "'{a, 1}', '\"new\"', true)"),
             R"({"a": [0, 1, "new", 2]})");
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT jsonb_insert('{\"a\":1}'::jsonb, '{a}', '9')"),
-            R"({"a": 1})");
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT jsonb_insert('{\"a\":1}'::jsonb, '{b}', '9')"),
-            R"({"a": 1, "b": 9})");
+  EXPECT_EQ(
+      ScalarText(sess, "SELECT jsonb_insert('{\"a\":1}'::jsonb, '{a}', '9')"),
+      R"({"a": 1})");
+  EXPECT_EQ(
+      ScalarText(sess, "SELECT jsonb_insert('{\"a\":1}'::jsonb, '{b}', '9')"),
+      R"({"a": 1, "b": 9})");
 
   // `jsonb - text[]`, `jsonb_delete`, `jsonb_delete_path`, `jsonb_concat`.
   EXPECT_EQ(ScalarText(sess,
@@ -138,9 +138,9 @@ TEST_F(JsonbLanguageTest, MutatingFunctionsAndDeleteTextArrayOperator) {
                        "SELECT '[\"x\",\"y\",\"z\",\"x\"]'::jsonb - "
                        "ARRAY['x', 'z']"),
             R"(["y"])");
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT jsonb_delete('{\"a\":1,\"b\":2}'::jsonb, 'a')"),
-            R"({"b": 2})");
+  EXPECT_EQ(
+      ScalarText(sess, "SELECT jsonb_delete('{\"a\":1,\"b\":2}'::jsonb, 'a')"),
+      R"({"b": 2})");
   EXPECT_EQ(ScalarText(sess,
                        "SELECT jsonb_delete_path('{\"a\":{\"b\":1,\"c\":2}}'"
                        "::jsonb, ARRAY['a','b'])"),
@@ -151,8 +151,7 @@ TEST_F(JsonbLanguageTest, MutatingFunctionsAndDeleteTextArrayOperator) {
             R"({"a": 1, "b": 2})");
 
   // `jsonb_object` 1-arg and 2-arg forms.
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT jsonb_object(ARRAY['k1','v1','k2','v2'])"),
+  EXPECT_EQ(ScalarText(sess, "SELECT jsonb_object(ARRAY['k1','v1','k2','v2'])"),
             R"({"k1": "v1", "k2": "v2"})");
   EXPECT_EQ(ScalarText(sess,
                        "SELECT jsonb_object(ARRAY['k1','k2'], "
@@ -170,9 +169,9 @@ TEST_F(JsonbLanguageTest, GenericWithOrdinalityAndJsonbExpansionTvfs) {
 
   // 1. Generic `WITH ORDINALITY` works on existing `generate_series` & `unnest`.
   {
-    QueryResult qr = ExecOk(
-        sess,
-        "SELECT x, ord FROM generate_series(10, 12) WITH ORDINALITY AS t(x, ord)");
+    QueryResult qr = ExecOk(sess,
+                            "SELECT x, ord FROM generate_series(10, 12) WITH "
+                            "ORDINALITY AS t(x, ord)");
     ASSERT_EQ(qr.rows.size(), 3u);
     EXPECT_EQ(qr.rows[0][0].GetInt4(), 10);
     EXPECT_EQ(qr.rows[0][1].GetInt8(), 1);
@@ -183,8 +182,7 @@ TEST_F(JsonbLanguageTest, GenericWithOrdinalityAndJsonbExpansionTvfs) {
   // `EXPLAIN` renders `WITH ORDINALITY`.
   {
     QueryResult qr = ExecOk(
-        sess,
-        "EXPLAIN SELECT * FROM unnest(ARRAY['a','b']) WITH ORDINALITY");
+        sess, "EXPLAIN SELECT * FROM unnest(ARRAY['a','b']) WITH ORDINALITY");
     bool saw_ord = false;
     for (const auto& row : qr.rows) {
       if (row[0].GetText().find("WITH ORDINALITY") != std::string::npos) {
@@ -195,10 +193,9 @@ TEST_F(JsonbLanguageTest, GenericWithOrdinalityAndJsonbExpansionTvfs) {
   }
 
   // Non-record TVF rejects `coldeflist` with `42601`.
-  EXPECT_EQ(ExecErr(sess,
-                    "SELECT * FROM unnest(ARRAY[1,2]) AS t(a INT)")
-                .sql_state(),
-            SqlState::SYNTAX_ERROR);
+  EXPECT_EQ(
+      ExecErr(sess, "SELECT * FROM unnest(ARRAY[1,2]) AS t(a INT)").sql_state(),
+      SqlState::SYNTAX_ERROR);
 
   // 2. `jsonb_array_elements(_text)` + `LATERAL` + `LEFT JOIN` + `WITH ORDINALITY`
   //    + column pruning (selecting only `ordinality`).
@@ -305,9 +302,9 @@ TEST_F(JsonbLanguageTest, GenericWithOrdinalityAndJsonbExpansionTvfs) {
       ExecErr(sess, "SELECT * FROM jsonb_array_elements('{\"a\":1}'::jsonb)")
           .sql_state(),
       SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(ExecErr(sess, "SELECT * FROM jsonb_each('[1,2]'::jsonb)")
-                .sql_state(),
-            SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(
+      ExecErr(sess, "SELECT * FROM jsonb_each('[1,2]'::jsonb)").sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
 }
 
 TEST_F(JsonbLanguageTest, JsonbToRecordAndPopulateRecordBothScalarAndTvf) {
@@ -406,20 +403,18 @@ TEST_F(JsonbLanguageTest, SubscriptReadAndBatchedDmlPathAssignment) {
 
   // 1. Chained subscript reads (`doc['a'][0]['b']`, negative index, stringified
   //    int key on object, text-int key on array, slice rejection).
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT ('{"a": [{"b": 42}, {"b": 99}]}'::jsonb)['a'][1]['b'])"),
-            "99");
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT ('{"a": [10, 20, 30]}'::jsonb)['a'][-1])"),
-            "30");
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT ('{"0": "zero"}'::jsonb)[0])"),
+  EXPECT_EQ(
+      ScalarText(
+          sess,
+          R"(SELECT ('{"a": [{"b": 42}, {"b": 99}]}'::jsonb)['a'][1]['b'])"),
+      "99");
+  EXPECT_EQ(
+      ScalarText(sess, R"(SELECT ('{"a": [10, 20, 30]}'::jsonb)['a'][-1])"),
+      "30");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT ('{"0": "zero"}'::jsonb)[0])"),
             "\"zero\"");
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT ('[10, 20]'::jsonb)['0'])"),
-            "10");
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT ('{"a": 1}'::jsonb)['missing'])"),
+  EXPECT_EQ(ScalarText(sess, R"(SELECT ('[10, 20]'::jsonb)['0'])"), "10");
+  EXPECT_EQ(ScalarText(sess, R"(SELECT ('{"a": 1}'::jsonb)['missing'])"),
             "<NULL>");
   EXPECT_EQ(ExecErr(sess, R"(SELECT ('[1,2,3]'::jsonb)[1:2])").sql_state(),
             SqlState::FEATURE_NOT_SUPPORTED);
@@ -483,20 +478,21 @@ TEST_F(JsonbLanguageTest, SubscriptReadAndBatchedDmlPathAssignment) {
 
   // `CHECK` constraint enforced on post-update JSONB value.
   ExecOk(sess, "INSERT INTO profiles VALUES (3, NULL, ARRAY['z'])");
-  EXPECT_EQ(
-      ExecErr(sess, "UPDATE profiles SET doc[0] = '1' WHERE id = 3").sql_state(),
-      SqlState::CHECK_VIOLATION);
+  EXPECT_EQ(ExecErr(sess, "UPDATE profiles SET doc[0] = '1' WHERE id = 3")
+                .sql_state(),
+            SqlState::CHECK_VIOLATION);
 
   // Mixing plain + subscript on the same column rejected with `42601`.
   EXPECT_EQ(
-      ExecErr(sess, "UPDATE profiles SET doc = '{}', doc['a'] = '1' WHERE id = 1")
+      ExecErr(sess,
+              "UPDATE profiles SET doc = '{}', doc['a'] = '1' WHERE id = 1")
           .sql_state(),
       SqlState::SYNTAX_ERROR);
 
   // Subscript target on non-JSONB (`TEXT[]`) column rejected with `0A000`.
-  EXPECT_EQ(
-      ExecErr(sess, "UPDATE profiles SET tags[1] = 'z' WHERE id = 1").sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+  EXPECT_EQ(ExecErr(sess, "UPDATE profiles SET tags[1] = 'z' WHERE id = 1")
+                .sql_state(),
+            SqlState::FEATURE_NOT_SUPPORTED);
 
   // Verify PK `UPDATE` with JSONB subscript assignment lowers cleanly to
   // `jsonb_subscript_assign` over a PRIMARY point scan (zero intrusion into
@@ -528,9 +524,9 @@ TEST_F(JsonbLanguageTest, SubscriptReadAndBatchedDmlPathAssignment) {
     SET doc['last_incoming'] = EXCLUDED.doc['incoming'],
         doc['upsert_count'] = '1'
   )");
-  EXPECT_EQ(
-      ScalarText(sess, "SELECT doc['last_incoming'] FROM profiles WHERE id = 1"),
-      "77");
+  EXPECT_EQ(ScalarText(
+                sess, "SELECT doc['last_incoming'] FROM profiles WHERE id = 1"),
+            "77");
   EXPECT_EQ(
       ScalarText(sess, "SELECT doc['upsert_count'] FROM profiles WHERE id = 1"),
       "1");
@@ -564,24 +560,27 @@ TEST_F(JsonbLanguageTest, IsJsonPredicateMatrixAndUniqueKeys) {
 
   // 3. `WITH UNIQUE KEYS` detects top-level & deeply nested duplicate keys on
   //    `TEXT`, while `JSONB` (already deduplicated on ingest) returns `true`.
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT '{"a":1,"a":2}' IS JSON WITHOUT UNIQUE KEYS)"),
-            "t");
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT '{"a":1,"a":2}' IS JSON WITH UNIQUE KEYS)"),
-            "f");
-  EXPECT_EQ(ScalarText(
-                sess,
-                R"(SELECT '{"outer":[{"x":1,"x":2}]}' IS JSON WITH UNIQUE KEYS)"),
-            "f");
-  EXPECT_EQ(ScalarText(
-                sess,
-                R"(SELECT '{"outer":[{"x":1,"y":2}]}' IS JSON WITH UNIQUE KEYS)"),
-            "t");
-  EXPECT_EQ(ScalarText(
-                sess,
-                R"(SELECT '{"a":1,"a":2}'::jsonb IS JSON OBJECT WITH UNIQUE KEYS)"),
-            "t");
+  EXPECT_EQ(
+      ScalarText(sess, R"(SELECT '{"a":1,"a":2}' IS JSON WITHOUT UNIQUE KEYS)"),
+      "t");
+  EXPECT_EQ(
+      ScalarText(sess, R"(SELECT '{"a":1,"a":2}' IS JSON WITH UNIQUE KEYS)"),
+      "f");
+  EXPECT_EQ(
+      ScalarText(
+          sess,
+          R"(SELECT '{"outer":[{"x":1,"x":2}]}' IS JSON WITH UNIQUE KEYS)"),
+      "f");
+  EXPECT_EQ(
+      ScalarText(
+          sess,
+          R"(SELECT '{"outer":[{"x":1,"y":2}]}' IS JSON WITH UNIQUE KEYS)"),
+      "t");
+  EXPECT_EQ(
+      ScalarText(
+          sess,
+          R"(SELECT '{"a":1,"a":2}'::jsonb IS JSON OBJECT WITH UNIQUE KEYS)"),
+      "t");
   EXPECT_EQ(ScalarText(sess, R"(SELECT '[1,2]'::jsonb IS JSON OBJECT)"), "f");
   EXPECT_EQ(ScalarText(sess, R"(SELECT '[1,2]'::jsonb IS JSON ARRAY)"), "t");
   EXPECT_EQ(ScalarText(sess, R"(SELECT '42'::jsonb IS JSON SCALAR)"), "t");
@@ -629,25 +628,33 @@ TEST_F(JsonbLanguageTest, SpillableJsonbAggregatesAndEdgeCases) {
   // `jsonb_object_agg` handles NULL values as JSON `null`, rejects NULL keys
   // unless filtered out by `FILTER`, and resolves duplicate keys last-wins.
   EXPECT_EQ(
-      ExecErr(sess, "SELECT jsonb_object_agg(k, v) FROM kv_events WHERE grp = 20")
+      ExecErr(sess,
+              "SELECT jsonb_object_agg(k, v) FROM kv_events WHERE grp = 20")
           .sql_state(),
       SqlState::NULL_VALUE_NOT_ALLOWED);
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT jsonb_object_agg(k, v) FILTER (WHERE k IS NOT NULL) "
-                       "FROM kv_events WHERE grp = 20"),
-            R"({"x": 10})");
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT jsonb_object_agg(k, v) -> 'b' FROM kv_events WHERE grp = 10"),
-            "null");
+  EXPECT_EQ(
+      ScalarText(sess,
+                 "SELECT jsonb_object_agg(k, v) FILTER (WHERE k IS NOT NULL) "
+                 "FROM kv_events WHERE grp = 20"),
+      R"({"x": 10})");
+  EXPECT_EQ(
+      ScalarText(
+          sess,
+          "SELECT jsonb_object_agg(k, v) -> 'b' FROM kv_events WHERE grp = 10"),
+      "null");
 
   // Integer keys convert to text per PG `jsonb_object_agg("any", "any")`.
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT jsonb_object_agg(id, k) FROM kv_events WHERE id IN (1, 4)"),
-            R"({"1": "a", "4": "x"})");
+  EXPECT_EQ(
+      ScalarText(
+          sess,
+          "SELECT jsonb_object_agg(id, k) FROM kv_events WHERE id IN (1, 4)"),
+      R"({"1": "a", "4": "x"})");
 
   // 3. Spill stress under tight `work_mem`: 400 rows across 50 groups with
   //    medium payloads + duplicate keys verifies Serialize/Deserialize/Combine.
-  ExecOk(sess, "CREATE TABLE spill_docs (id INT PRIMARY KEY, grp INT, k TEXT, payload TEXT)");
+  ExecOk(sess,
+         "CREATE TABLE spill_docs (id INT PRIMARY KEY, grp INT, k TEXT, "
+         "payload TEXT)");
   ExecOk(sess, R"(
     INSERT INTO spill_docs
     SELECT g,
@@ -713,12 +720,12 @@ TEST_F(JsonbLanguageTest, ReviewEdgeCasesAndMultiChunkStreaming) {
 
   // 3. Top-level `'null'::jsonb` rejected with `22023` by `jsonb_to_record`
   //    and `jsonb_populate_record` (SQL `NULL::jsonb` still returns 1 row).
-  EXPECT_EQ(ExecErr(sess,
-                    "SELECT * FROM jsonb_to_record('null'::jsonb) AS t(a INT)")
-                .sql_state(),
-            SqlState::INVALID_PARAMETER_VALUE);
-  EXPECT_EQ(ScalarText(sess,
-                       "SELECT a FROM jsonb_to_record(NULL::jsonb) AS t(a INT)"),
+  EXPECT_EQ(
+      ExecErr(sess, "SELECT * FROM jsonb_to_record('null'::jsonb) AS t(a INT)")
+          .sql_state(),
+      SqlState::INVALID_PARAMETER_VALUE);
+  EXPECT_EQ(ScalarText(
+                sess, "SELECT a FROM jsonb_to_record(NULL::jsonb) AS t(a INT)"),
             "<NULL>");
 
   ExecOk(sess, "CREATE TYPE edge_rec AS (a INT, b TEXT)");
@@ -743,20 +750,26 @@ TEST_F(JsonbLanguageTest, ReviewEdgeCasesAndMultiChunkStreaming) {
   // 5. Simultaneous swap + left-to-right error validation on scalar ancestor
   //    even when superseded by a later parent assignment.
   ExecOk(sess, "CREATE TABLE swap_t (id INT PRIMARY KEY, doc JSONB)");
-  ExecOk(sess, R"(INSERT INTO swap_t VALUES (1, '{"a": 1, "b": 2}'), (2, '{"a": 42}'))");
-  ExecOk(sess, "UPDATE swap_t SET doc['a'] = doc['b'], doc['b'] = doc['a'] WHERE id = 1");
+  ExecOk(
+      sess,
+      R"(INSERT INTO swap_t VALUES (1, '{"a": 1, "b": 2}'), (2, '{"a": 42}'))");
+  ExecOk(sess,
+         "UPDATE swap_t SET doc['a'] = doc['b'], doc['b'] = doc['a'] WHERE id "
+         "= 1");
   EXPECT_EQ(ScalarText(sess, "SELECT doc FROM swap_t WHERE id = 1"),
             R"({"a": 2, "b": 1})");
   EXPECT_EQ(
-      ExecErr(sess,
-              "UPDATE swap_t SET doc['a']['x'] = '1', doc['a'] = '99' WHERE id = 2")
+      ExecErr(
+          sess,
+          "UPDATE swap_t SET doc['a']['x'] = '1', doc['a'] = '99' WHERE id = 2")
           .sql_state(),
       SqlState::INVALID_PARAMETER_VALUE);
 
   // 6. `IS JSON` unicode-escaped duplicate key detection + `jsonb_agg(NULL)`.
-  EXPECT_EQ(ScalarText(sess,
-                       R"(SELECT '{"\u0061": 1, "a": 2}' IS JSON WITH UNIQUE KEYS)"),
-            "f");
+  EXPECT_EQ(
+      ScalarText(sess,
+                 R"(SELECT '{"\u0061": 1, "a": 2}' IS JSON WITH UNIQUE KEYS)"),
+      "f");
   EXPECT_EQ(ScalarText(sess, "SELECT jsonb_agg(NULL)"), "[null]");
 }
 

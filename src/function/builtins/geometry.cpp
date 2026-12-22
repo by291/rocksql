@@ -126,8 +126,8 @@ Result<FunctionBindResult> ResolveSourceAndOptSrid(
   actions.push_back(std::move(first_act.value()));
 
   if (input.args.size() == 2u) {
-    auto srid_act = CheckIntArg(input.func_name, input.args[1],
-                                LogicalType{TypeId::INT4});
+    auto srid_act =
+        CheckIntArg(input.func_name, input.args[1], LogicalType{TypeId::INT4});
     if (!srid_act.ok()) {
       return srid_act.status();
     }
@@ -224,9 +224,8 @@ Result<FunctionBindResult> ResolveUnaryGeometry(
     return act.status();
   }
 
-  LogicalType ret_t = (RetTypeId == TypeId::GEOMETRY)
-                          ? LogicalType::Geometry()
-                          : LogicalType{RetTypeId};
+  LogicalType ret_t = (RetTypeId == TypeId::GEOMETRY) ? LogicalType::Geometry()
+                                                      : LogicalType{RetTypeId};
   return FunctionBindResult{
       .return_type = std::move(ret_t),
       .arg_actions = {std::move(act.value())},
@@ -319,9 +318,10 @@ Status EvalGeomFromGeoJsonRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  auto res = (arg_vecs[0].type().id == TypeId::JSONB)
-                 ? geometry_codec::ParseGeoJsonBinary(arg_vecs[0].GetJsonb(in_idx))
-                 : geometry_codec::ParseGeoJsonText(arg_vecs[0].GetText(in_idx));
+  auto res =
+      (arg_vecs[0].type().id == TypeId::JSONB)
+          ? geometry_codec::ParseGeoJsonBinary(arg_vecs[0].GetJsonb(in_idx))
+          : geometry_codec::ParseGeoJsonText(arg_vecs[0].GetText(in_idx));
   if (!res.ok()) {
     return res.status();
   }
@@ -523,7 +523,12 @@ Status EvalPointCoordRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
-enum class BBoxCoordKind : uint8_t { MIN_X = 0, MIN_Y = 1, MAX_X = 2, MAX_Y = 3 };
+enum class BBoxCoordKind : uint8_t {
+  MIN_X = 0,
+  MIN_Y = 1,
+  MAX_X = 2,
+  MAX_Y = 3
+};
 
 template <BBoxCoordKind Kind>
 Status EvalBBoxCoordRow(const LogicalType& /*return_type*/,
@@ -616,10 +621,10 @@ void RegisterGeometryBuiltins(FunctionRegistry& registry) {
       &ResolveSourceAndOptSrid<TypeId::TEXT, 1, 2>,
       &RunScalarRowLoop<&EvalGeomFromTextRow>));
 
-  registry.RegisterScalar(MakeImmutableStrictScalar(
-      "st_geomfromewkt", 1, 1, &HintAllText,
-      &ResolveSourceAndOptSrid<TypeId::TEXT, 1, 1>,
-      &RunScalarRowLoop<&EvalGeomFromTextRow>));
+  registry.RegisterScalar(
+      MakeImmutableStrictScalar("st_geomfromewkt", 1, 1, &HintAllText,
+                                &ResolveSourceAndOptSrid<TypeId::TEXT, 1, 1>,
+                                &RunScalarRowLoop<&EvalGeomFromTextRow>));
 
   registry.RegisterScalar(MakeImmutableStrictScalar(
       "st_geomfromwkb", 1, 2, &HintPrefixAndOptInt4<TypeId::BYTEA, 1>,
@@ -633,8 +638,8 @@ void RegisterGeometryBuiltins(FunctionRegistry& registry) {
   registry.RegisterScalar(MakeImmutableStrictScalar(
       "st_astext", 1, 1, &HintPrefixAndOptInt4<TypeId::GEOMETRY, 2>,
       &ResolveUnaryGeometry<TypeId::TEXT>,
-      &RunScalarRowLoop<
-          &EvalUnaryGeometryCodecRow<&geometry_codec::FormatWkt, TypeId::TEXT>>));
+      &RunScalarRowLoop<&EvalUnaryGeometryCodecRow<&geometry_codec::FormatWkt,
+                                                   TypeId::TEXT>>));
 
   registry.RegisterScalar(MakeImmutableStrictScalar(
       "st_asewkt", 1, 1, &HintPrefixAndOptInt4<TypeId::GEOMETRY, 2>,
@@ -651,9 +656,8 @@ void RegisterGeometryBuiltins(FunctionRegistry& registry) {
   registry.RegisterScalar(MakeImmutableStrictScalar(
       "st_asgeojson", 1, 1, &HintPrefixAndOptInt4<TypeId::GEOMETRY, 2>,
       &ResolveUnaryGeometry<TypeId::TEXT>,
-      &RunScalarRowLoop<
-          &EvalUnaryGeometryCodecRow<&geometry_codec::FormatGeoJson,
-                                     TypeId::TEXT>>));
+      &RunScalarRowLoop<&EvalUnaryGeometryCodecRow<
+          &geometry_codec::FormatGeoJson, TypeId::TEXT>>));
 
   registry.RegisterScalar(MakeImmutableStrictScalar(
       "st_point", 2, 3, &HintPrefixAndOptInt4<TypeId::FLOAT8, 2>,
@@ -726,9 +730,8 @@ void RegisterGeometryBuiltins(FunctionRegistry& registry) {
   registry.RegisterScalar(MakeImmutableStrictScalar(
       "st_envelope", 1, 1, &HintPrefixAndOptInt4<TypeId::GEOMETRY, 2>,
       &ResolveUnaryGeometry<TypeId::GEOMETRY>,
-      &RunScalarRowLoop<
-          &EvalUnaryGeometryCodecRow<&geometry_codec::ComputeEnvelopeGeometry,
-                                     TypeId::GEOMETRY>>));
+      &RunScalarRowLoop<&EvalUnaryGeometryCodecRow<
+          &geometry_codec::ComputeEnvelopeGeometry, TypeId::GEOMETRY>>));
 
   registry.RegisterScalar(MakeImmutableStrictScalar(
       "st_npoints", 1, 1, &HintPrefixAndOptInt4<TypeId::GEOMETRY, 2>,

@@ -237,9 +237,8 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
         const uint64_t cur_tidx = ref.binding.IsValid()
                                       ? ref.binding.table_index
                                       : ColumnBinding::kInvalidTableIndex;
-        const uint32_t cur_slot = ref.binding.IsValid()
-                                      ? ref.binding.column_index
-                                      : ref.col_idx;
+        const uint32_t cur_slot =
+            ref.binding.IsValid() ? ref.binding.column_index : ref.col_idx;
         if (!saw_col) {
           saw_col = true;
           table_id = src->table_id;
@@ -397,7 +396,8 @@ std::optional<double> TryEstimateExprIndexComparisonSelectivityT(
 
       const double pop_rows =
           idx.HasPredicate()
-              ? std::max<double>(1.0, static_cast<double>(is->indexed_row_count))
+              ? std::max<double>(1.0,
+                                 static_cast<double>(is->indexed_row_count))
               : table_rows;
       MatchedExprStat m{expr_cs, kc.expr_type, pop_rows, partial_scale};
       if (idx.HasPredicate()) {
@@ -486,8 +486,7 @@ double EstimateSingleComparisonSelectivityT(
                : (1.0 - CostModel::kDefaultEqSelectivity);
   }
 
-  if (auto jsonb_sel =
-          TryEstimateJsonbOpSelectivity(bin, col_sources, sel_cfg);
+  if (auto jsonb_sel = TryEstimateJsonbOpSelectivity(bin, col_sources, sel_cfg);
       jsonb_sel.has_value()) {
     return *jsonb_sel;
   }
@@ -1841,35 +1840,35 @@ double EstimateSingleRangeSelectivityT(
           : nullptr;
   const double expr_pop_rows =
       (index != nullptr && index->HasPredicate() && idx_stats != nullptr)
-          ? static_cast<double>(std::max<uint64_t>(1, idx_stats->indexed_row_count))
+          ? static_cast<double>(
+                std::max<uint64_t>(1, idx_stats->indexed_row_count))
           : base_rows;
 
-  auto resolve_key_stats =
-      [&](size_t pos, const ColumnStats** out_cs, LogicalType* out_type,
-          double* out_pop_rows, bool* out_is_plain_col) {
-        const uint32_t col_idx = key_cols[pos];
-        if (col_idx < table.columns.size()) {
-          *out_is_plain_col = true;
-          *out_cs =
-              FindColumnStats(*filtered_stats, table.columns[col_idx].col_id);
-          *out_type = table.columns[col_idx].type;
-          *out_pop_rows = base_rows;
-          return;
-        }
-        *out_is_plain_col = false;
-        if (index != nullptr && pos < index->key_columns.size() &&
-            index->key_columns[pos].is_expression) {
-          *out_cs = (idx_stats != nullptr)
-                        ? idx_stats->FindExprKeyStats(static_cast<uint32_t>(pos))
-                        : nullptr;
-          *out_type = index->key_columns[pos].expr_type;
-          *out_pop_rows = expr_pop_rows;
-          return;
-        }
-        *out_cs = nullptr;
-        *out_type = LogicalType{TypeId::SQL_NULL};
-        *out_pop_rows = base_rows;
-      };
+  auto resolve_key_stats = [&](size_t pos, const ColumnStats** out_cs,
+                               LogicalType* out_type, double* out_pop_rows,
+                               bool* out_is_plain_col) {
+    const uint32_t col_idx = key_cols[pos];
+    if (col_idx < table.columns.size()) {
+      *out_is_plain_col = true;
+      *out_cs = FindColumnStats(*filtered_stats, table.columns[col_idx].col_id);
+      *out_type = table.columns[col_idx].type;
+      *out_pop_rows = base_rows;
+      return;
+    }
+    *out_is_plain_col = false;
+    if (index != nullptr && pos < index->key_columns.size() &&
+        index->key_columns[pos].is_expression) {
+      *out_cs = (idx_stats != nullptr)
+                    ? idx_stats->FindExprKeyStats(static_cast<uint32_t>(pos))
+                    : nullptr;
+      *out_type = index->key_columns[pos].expr_type;
+      *out_pop_rows = expr_pop_rows;
+      return;
+    }
+    *out_cs = nullptr;
+    *out_type = LogicalType{TypeId::SQL_NULL};
+    *out_pop_rows = base_rows;
+  };
 
   std::vector<TableClauseItem> items;
   items.reserve(rng.eq_prefix_exprs.size() + 1);

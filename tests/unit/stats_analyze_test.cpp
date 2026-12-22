@@ -1843,13 +1843,12 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryBuildsSpatialGridAndSkips1DStats) {
             .ok());
 
     // 180 clustered points in `[10.0, 20.0] x [30.0, 40.0]`, SRID=4326.
-    ASSERT_TRUE(
-        s->Execute("INSERT INTO places "
-                   "SELECT g, ST_SetSRID(ST_MakePoint("
-                   "  10.0 + (g % 18) * (10.0 / 17.0), "
-                   "  30.0 + (g / 18) * (10.0 / 9.0)), 4326) "
-                   "FROM generate_series(0, 179) AS g")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO places "
+                           "SELECT g, ST_SetSRID(ST_MakePoint("
+                           "  10.0 + (g % 18) * (10.0 / 17.0), "
+                           "  30.0 + (g / 18) * (10.0 / 9.0)), 4326) "
+                           "FROM generate_series(0, 179) AS g")
+                    .ok());
 
     // 20 polygons inside `[10.0, 20.0] x [30.0, 40.0]`, SRID=4326.
     for (int i = 0; i < 20; ++i) {
@@ -1867,16 +1866,15 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryBuildsSpatialGridAndSkips1DStats) {
     }
 
     // 1 stray outlier at `(0, 0)`, 5 EMPTY geometries, 4 NULLs.
-    ASSERT_TRUE(
-        s->Execute("INSERT INTO places VALUES "
-                   "(200, ST_GeomFromText('SRID=4326;POINT(0 0)')),"
-                   "(201, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
-                   "(202, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
-                   "(203, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
-                   "(204, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
-                   "(205, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
-                   "(206, NULL), (207, NULL), (208, NULL), (209, NULL)")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO places VALUES "
+                           "(200, ST_GeomFromText('SRID=4326;POINT(0 0)')),"
+                           "(201, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                           "(202, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                           "(203, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                           "(204, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                           "(205, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                           "(206, NULL), (207, NULL), (208, NULL), (209, NULL)")
+                    .ok());
 
     auto an = s->Execute("ANALYZE places");
     ASSERT_TRUE(an.ok()) << an.status().message();
@@ -1913,11 +1911,10 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
     ASSERT_TRUE(
         s->Execute("CREATE TABLE one_pt (id INT PRIMARY KEY, geom GEOMETRY)")
             .ok());
-    ASSERT_TRUE(
-        s->Execute("INSERT INTO one_pt SELECT g, "
-                   "ST_GeomFromText('SRID=4326;POINT(7 9)') "
-                   "FROM generate_series(1, 5) AS g")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO one_pt SELECT g, "
+                           "ST_GeomFromText('SRID=4326;POINT(7 9)') "
+                           "FROM generate_series(1, 5) AS g")
+                    .ok());
     ASSERT_TRUE(s->Execute("ANALYZE one_pt").ok());
     const uint32_t pt_tid =
         db->catalog()->GetTable("public", "one_pt").value()->table_id;
@@ -1937,12 +1934,11 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
     ASSERT_TRUE(
         s->Execute("CREATE TABLE all_emp (id INT PRIMARY KEY, geom GEOMETRY)")
             .ok());
-    ASSERT_TRUE(
-        s->Execute("INSERT INTO all_emp VALUES "
-                   "(1, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
-                   "(2, ST_GeomFromText('SRID=4326;POLYGON EMPTY')),"
-                   "(3, ST_GeomFromText('SRID=4326;LINESTRING EMPTY'))")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO all_emp VALUES "
+                           "(1, ST_GeomFromText('SRID=4326;POINT EMPTY')),"
+                           "(2, ST_GeomFromText('SRID=4326;POLYGON EMPTY')),"
+                           "(3, ST_GeomFromText('SRID=4326;LINESTRING EMPTY'))")
+                    .ok());
     ASSERT_TRUE(s->Execute("ANALYZE all_emp").ok());
     const uint32_t emp_tid =
         db->catalog()->GetTable("public", "all_emp").value()->table_id;
@@ -1961,11 +1957,10 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
     ASSERT_TRUE(
         s->Execute("CREATE TABLE mix_srid (id INT PRIMARY KEY, geom GEOMETRY)")
             .ok());
-    ASSERT_TRUE(
-        s->Execute("INSERT INTO mix_srid VALUES "
-                   "(1, ST_GeomFromText('SRID=4326;POINT(1 1)')),"
-                   "(2, ST_GeomFromText('SRID=3857;POINT(2 2)'))")
-            .ok());
+    ASSERT_TRUE(s->Execute("INSERT INTO mix_srid VALUES "
+                           "(1, ST_GeomFromText('SRID=4326;POINT(1 1)')),"
+                           "(2, ST_GeomFromText('SRID=3857;POINT(2 2)'))")
+                    .ok());
     ASSERT_TRUE(s->Execute("ANALYZE mix_srid").ok());
     const uint32_t mix_tid =
         db->catalog()->GetTable("public", "mix_srid").value()->table_id;
@@ -1985,8 +1980,8 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
     SpatialStatsAccumulator acc1(7, 2);
     SpatialStatsAccumulator acc2(7, 2);
     for (int i = 0; i < 10000; ++i) {
-      auto pt = geometry_codec::EncodePoint(
-          static_cast<double>(i % 100), static_cast<double>(i / 100), 4326);
+      auto pt = geometry_codec::EncodePoint(static_cast<double>(i % 100),
+                                            static_cast<double>(i / 100), 4326);
       ASSERT_TRUE(pt.ok());
       acc1.Observe(pt.value(), &res);
     }
@@ -2003,8 +1998,8 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
     EXPECT_NEAR(sum1, 10000.0, 1.0);
 
     for (int i = 0; i < 10000; ++i) {
-      auto pt = geometry_codec::EncodePoint(
-          static_cast<double>(i % 100), static_cast<double>(i / 100), 4326);
+      auto pt = geometry_codec::EncodePoint(static_cast<double>(i % 100),
+                                            static_cast<double>(i / 100), 4326);
       ASSERT_TRUE(pt.ok());
       acc2.Observe(pt.value(), &res);
     }
@@ -2024,8 +2019,8 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
 
     SpatialStatsAccumulator acc(9, 1);
     for (int i = 0; i < 200; ++i) {
-      auto pt = geometry_codec::EncodePoint(
-          static_cast<double>(i), static_cast<double>(i * 2), 4326);
+      auto pt = geometry_codec::EncodePoint(static_cast<double>(i),
+                                            static_cast<double>(i * 2), 4326);
       ASSERT_TRUE(pt.ok());
       acc.Observe(pt.value(), &res);
     }
@@ -2036,8 +2031,8 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
     EXPECT_EQ(ss.uniform_srid, 4326);
     EXPECT_GE(ss.grid_nx, 1u);
     EXPECT_GE(ss.grid_ny, 1u);
-    EXPECT_EQ(ss.cell_counts.size(),
-              static_cast<size_t>(ss.grid_nx) * static_cast<size_t>(ss.grid_ny));
+    EXPECT_EQ(ss.cell_counts.size(), static_cast<size_t>(ss.grid_nx) *
+                                         static_cast<size_t>(ss.grid_ny));
     double mass = 0.0;
     for (float c : ss.cell_counts) {
       mass += static_cast<double>(c);

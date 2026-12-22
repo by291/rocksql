@@ -34,8 +34,8 @@
 #include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "common/obs/logging.hpp"
-#include "common/types/jsonpath.hpp"
 #include "common/types/jsonb_utils.hpp"
+#include "common/types/jsonpath.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "plan/const_eval.hpp"
@@ -1030,9 +1030,9 @@ std::unique_ptr<BoundExpr> FoldConstantExprInternal(
       if (all_const && sf.func != nullptr &&
           IsConstantFoldable(sf.func->volatility)) {
         const std::string_view fn_name = sf.func->name;
-        const bool is_sql_json_ctor = (fn_name == "__sql_json_object" ||
-                                       fn_name == "__sql_json_array" ||
-                                       fn_name == "__sql_json_scalar");
+        const bool is_sql_json_ctor =
+            (fn_name == "__sql_json_object" || fn_name == "__sql_json_array" ||
+             fn_name == "__sql_json_scalar");
         bool tz_sensitive = false;
         if (is_sql_json_ctor) {
           for (const auto& arg : sf.args) {
@@ -1207,18 +1207,18 @@ std::unique_ptr<LogicalPlanNode> FoldConstantsAndSimplifyPlan(
     if (left_empty || right_empty) {
       auto uni = std::unique_ptr<LogicalUnion>(
           static_cast<LogicalUnion*>(node.release()));
-      std::unique_ptr<LogicalPlanNode> live =
-          left_empty ? std::move(uni->children[1])
-                     : std::move(uni->children[0]);
+      std::unique_ptr<LogicalPlanNode> live = left_empty
+                                                  ? std::move(uni->children[1])
+                                                  : std::move(uni->children[0]);
       if (live != nullptr && live->bindings.size() == uni->bindings.size() &&
           live->schema.size() == uni->schema.size()) {
         std::vector<std::unique_ptr<BoundExpr>> remap;
         remap.reserve(uni->schema.size());
         for (size_t i = 0; i < uni->schema.size(); ++i) {
           std::unique_ptr<BoundExpr> col_ref =
-              std::make_unique<BoundColumnRefExpr>(
-                  live->bindings[i], live->schema[i].type,
-                  live->schema[i].name);
+              std::make_unique<BoundColumnRefExpr>(live->bindings[i],
+                                                   live->schema[i].type,
+                                                   live->schema[i].name);
           if (live->schema[i].type != uni->schema[i].type) {
             col_ref = std::make_unique<BoundCastExpr>(std::move(col_ref),
                                                       uni->schema[i].type);

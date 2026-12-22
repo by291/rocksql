@@ -83,7 +83,8 @@ namespace {
 namespace fs = std::filesystem;
 
 constexpr int kPoiRowCount = 10000;
-constexpr int kPaxRowCount = 24576;  // 3 RowGroups (8,192) = 6 Mini-Blocks (4,096)
+constexpr int kPaxRowCount =
+    24576;  // 3 RowGroups (8,192) = 6 Mini-Blocks (4,096)
 constexpr int kJoinPointCount = 4000;
 constexpr int kJoinDistrictCount = 64;
 constexpr int kSphereProbeCount = 1000;
@@ -113,9 +114,8 @@ void EnsureErrorLoggingOnce() {
 
   const double two_pi = 2.0 * std::numbers::pi;
   for (int i = 0; i <= num_segments; ++i) {
-    const double angle =
-        two_pi * static_cast<double>(i % num_segments) /
-        static_cast<double>(num_segments);
+    const double angle = two_pi * static_cast<double>(i % num_segments) /
+                         static_cast<double>(num_segments);
     const double x = cx + radius * std::cos(angle);
     const double y = cy + radius * std::sin(angle);
     if (i > 0) {
@@ -137,9 +137,8 @@ void EnsureErrorLoggingOnce() {
 
   const double two_pi = 2.0 * std::numbers::pi;
   for (int i = 0; i <= num_segments; ++i) {
-    const double angle =
-        two_pi * static_cast<double>(i % num_segments) /
-        static_cast<double>(num_segments);
+    const double angle = two_pi * static_cast<double>(i % num_segments) /
+                         static_cast<double>(num_segments);
     const double x = cx + radius * std::cos(angle);
     const double y = cy + radius * std::sin(angle);
     if (i > 0) {
@@ -339,7 +338,8 @@ struct SpatialBenchEnv {
       MustExec(sess.get(), "INSERT INTO pois VALUES " + values_sql);
     }
 
-    MustExec(sess.get(), "CREATE INDEX idx_pois_geom ON pois USING gist (geom)");
+    MustExec(sess.get(),
+             "CREATE INDEX idx_pois_geom ON pois USING gist (geom)");
     MustExec(sess.get(), "ANALYZE pois");
 
     // -------------------------------------------------------------------------
@@ -370,9 +370,8 @@ struct SpatialBenchEnv {
           values_sql += ',';
         }
         const int tile = idx / 4096;  // 0..5 -> disjoint 1 deg x 1 deg tiles
-        const double lon =
-            100.0 + static_cast<double>(tile) * 5.0 +
-            UnitDouble(static_cast<uint64_t>(idx) * 5u + 1u);
+        const double lon = 100.0 + static_cast<double>(tile) * 5.0 +
+                           UnitDouble(static_cast<uint64_t>(idx) * 5u + 1u);
         const double lat =
             20.0 + UnitDouble(static_cast<uint64_t>(idx) * 5u + 2u);
         values_sql += fmt::format(
@@ -388,7 +387,7 @@ struct SpatialBenchEnv {
       std::fprintf(
           stderr,
           "[bench_spatial_htap] FlushSidecar(COLUMNAR_REPLICA) failed: %s\n",
-                   st.message().c_str());
+          st.message().c_str());
       std::abort();
     }
     MustExec(sess.get(), "ANALYZE telemetry_pax");
@@ -421,8 +420,9 @@ struct SpatialBenchEnv {
         const double cx = 116.0625 + static_cast<double>(gx) * 0.125;
         const double cy = 39.5625 + static_cast<double>(gy) * 0.125;
         const std::string wkt = MakeRegularPolygonWkt(cx, cy, 0.055, 48);
-        dist_sql += fmt::format("({},'district_{:02d}',ST_GeomFromText('{}',4326))",
-                                d + 1, d + 1, wkt);
+        dist_sql +=
+            fmt::format("({},'district_{:02d}',ST_GeomFromText('{}',4326))",
+                        d + 1, d + 1, wkt);
       }
       MustExec(sess.get(), "INSERT INTO join_districts VALUES " + dist_sql);
     }
@@ -439,9 +439,9 @@ struct SpatialBenchEnv {
             116.0 + UnitDouble(static_cast<uint64_t>(id) * 7u + 3u);
         const double lat =
             39.5 + UnitDouble(static_cast<uint64_t>(id) * 7u + 9u);
-        pts_sql += fmt::format(
-            "({},{},ST_SetSRID(ST_MakePoint({:.6f},{:.6f}),4326))", id,
-            (id % 50) + 1, lon, lat);
+        pts_sql +=
+            fmt::format("({},{},ST_SetSRID(ST_MakePoint({:.6f},{:.6f}),4326))",
+                        id, (id % 50) + 1, lon, lat);
       }
       MustExec(sess.get(), "INSERT INTO join_points VALUES " + pts_sql);
     }
@@ -505,10 +505,10 @@ struct SpatialBenchEnv {
         "EXPLAIN SELECT COUNT(*) FROM pois WHERE ST_Intersects(geom, "
         "ST_MakeEnvelope(116.42, 39.88, 116.49, 39.95, 4326))",
         "SpatialIndexScan");
-    expected_rtree_intersects_cnt = QueryScalarInt8(
-        sess.get(),
-        "SELECT COUNT(*) FROM pois WHERE ST_Intersects(geom, "
-        "ST_MakeEnvelope(116.42, 39.88, 116.49, 39.95, 4326))");
+    expected_rtree_intersects_cnt =
+        QueryScalarInt8(sess.get(),
+                        "SELECT COUNT(*) FROM pois WHERE ST_Intersects(geom, "
+                        "ST_MakeEnvelope(116.42, 39.88, 116.49, 39.95, 4326))");
 
     AssertPlanContains(
         sess.get(),
@@ -538,15 +538,14 @@ struct SpatialBenchEnv {
         "SELECT COUNT(*) FROM telemetry_pax WHERE ST_Intersects(geom, "
         "ST_MakeEnvelope(120.2, 20.2, 120.6, 20.6, 4326))");
 
-    AssertPlanContains(
-        sess.get(),
-        "EXPLAIN SELECT COUNT(*) FROM join_points p "
-        "JOIN join_districts d ON ST_Within(p.geom, d.geom)",
-        "SpatialJoin");
-    expected_pip_join_cnt = QueryScalarInt8(
-        sess.get(),
-        "SELECT COUNT(*) FROM join_points p "
-        "JOIN join_districts d ON ST_Within(p.geom, d.geom)");
+    AssertPlanContains(sess.get(),
+                       "EXPLAIN SELECT COUNT(*) FROM join_points p "
+                       "JOIN join_districts d ON ST_Within(p.geom, d.geom)",
+                       "SpatialJoin");
+    expected_pip_join_cnt =
+        QueryScalarInt8(sess.get(),
+                        "SELECT COUNT(*) FROM join_points p "
+                        "JOIN join_districts d ON ST_Within(p.geom, d.geom)");
 
     AssertPlanContains(
         sess.get(),
@@ -776,9 +775,8 @@ void BM_SqlSpatialFilteredKnnTop10_RTree(benchmark::State& state) {
       "LIMIT 10";
   for (auto _ : state) {
     auto res = sess->Execute(kSql);
-    if (!res.ok() ||
-        static_cast<int64_t>(res.value().back().rows.size()) !=
-            Env().expected_knn_rows) {
+    if (!res.ok() || static_cast<int64_t>(res.value().back().rows.size()) !=
+                         Env().expected_knn_rows) {
       std::abort();
     }
     benchmark::DoNotOptimize(res);
@@ -796,9 +794,8 @@ void BM_SqlSpatialFilteredKnnTop10_SeqScan(benchmark::State& state) {
       "LIMIT 10";
   for (auto _ : state) {
     auto res = sess->Execute(kSql);
-    if (!res.ok() ||
-        static_cast<int64_t>(res.value().back().rows.size()) !=
-            Env().expected_knn_rows) {
+    if (!res.ok() || static_cast<int64_t>(res.value().back().rows.size()) !=
+                         Env().expected_knn_rows) {
       std::abort();
     }
     benchmark::DoNotOptimize(res);

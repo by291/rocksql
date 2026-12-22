@@ -119,8 +119,7 @@ TEST_F(JsonPathSqlTest, JsonPathTypeDdlAnalyzeCastsAndNonOrderableGuards) {
 
   {
     auto r = ExecOk(
-        s,
-        "SELECT id, p, array_length(pa, 1), (pr).p FROM jp_tbl ORDER BY id");
+        s, "SELECT id, p, array_length(pa, 1), (pr).p FROM jp_tbl ORDER BY id");
     ASSERT_EQ(r.rows.size(), 2u);
     EXPECT_EQ(r.rows[0][1].GetJsonpath(), "$.a");
     EXPECT_EQ(r.rows[0][2].GetInt4(), 2);
@@ -155,8 +154,7 @@ TEST_F(JsonPathSqlTest, JsonPathTypeDdlAnalyzeCastsAndNonOrderableGuards) {
               SqlState::UNDEFINED_FUNCTION);
   ExpectError(s, "SELECT p FROM jp_tbl GROUP BY p",
               SqlState::UNDEFINED_FUNCTION);
-  ExpectError(s, "SELECT DISTINCT p FROM jp_tbl",
-              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s, "SELECT DISTINCT p FROM jp_tbl", SqlState::UNDEFINED_FUNCTION);
   ExpectError(s, "SELECT p FROM jp_tbl UNION SELECT p FROM jp_tbl",
               SqlState::UNDEFINED_FUNCTION);
   ExpectError(s, "SELECT p FROM jp_tbl INTERSECT SELECT p FROM jp_tbl",
@@ -206,7 +204,8 @@ TEST_F(JsonPathSqlTest, JsonPathTypeDdlAnalyzeCastsAndNonOrderableGuards) {
   {
     auto tbl = db_->catalog()->GetTable("public", "jp_col");
     ASSERT_TRUE(tbl.ok());
-    ASSERT_TRUE(db_->columnar_manager()->SyncTableNow(tbl.value()->table_id).ok());
+    ASSERT_TRUE(
+        db_->columnar_manager()->SyncTableNow(tbl.value()->table_id).ok());
 
     auto r = ExecOk(s, "SELECT id, p FROM jp_col ORDER BY id");
     ASSERT_EQ(r.rows.size(), 2u);
@@ -245,15 +244,14 @@ TEST_F(JsonPathSqlTest, OperatorsAtQuestionAndAtAtAndPreparedParams) {
 
   // Critical PG `@?` vs `@@` distinction on predicate roots & 3VL NULL!
   {
-    auto r = ExecOk(
-        s,
-        "SELECT "
-        "  '{\"a\":1}'::jsonb @? '$.a == 2', "
-        "  '{\"a\":1}'::jsonb @@ '$.a == 2', "
-        "  '{\"a\":1}'::jsonb @@ '$.a == 1', "
-        "  '{\"a\":null}'::jsonb @@ '$.a < 1', "
-        "  '{}'::jsonb @? 'strict $.missing', "
-        "  '{}'::jsonb @@ 'strict $.missing == 1'");
+    auto r = ExecOk(s,
+                    "SELECT "
+                    "  '{\"a\":1}'::jsonb @? '$.a == 2', "
+                    "  '{\"a\":1}'::jsonb @@ '$.a == 2', "
+                    "  '{\"a\":1}'::jsonb @@ '$.a == 1', "
+                    "  '{\"a\":null}'::jsonb @@ '$.a < 1', "
+                    "  '{}'::jsonb @? 'strict $.missing', "
+                    "  '{}'::jsonb @@ 'strict $.missing == 1'");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_TRUE(r.rows[0][0].GetBool());   // @? returns true (emits `false`)
     EXPECT_FALSE(r.rows[0][1].GetBool());  // @@ returns false
@@ -264,19 +262,19 @@ TEST_F(JsonPathSqlTest, OperatorsAtQuestionAndAtAtAndPreparedParams) {
   }
 
   // Extended Query prepared statement with `$1` inferred as `JSONPATH` (4072).
-  ASSERT_TRUE(s.Parse("p_exists",
-                      "SELECT id FROM docs WHERE doc @? $1 ORDER BY id", {})
-                  .ok());
+  ASSERT_TRUE(
+      s.Parse("p_exists", "SELECT id FROM docs WHERE doc @? $1 ORDER BY id", {})
+          .ok());
   {
     auto desc = s.DescribeStatement("p_exists");
     ASSERT_TRUE(desc.ok()) << desc.status().message();
     ASSERT_EQ(desc.value().param_types.size(), 1u);
     EXPECT_EQ(desc.value().param_types[0].PgOid(), 4072u);
 
-    ASSERT_TRUE(s.BindText("port_1", "p_exists",
-                           {std::optional<std::string>(
-                               "$.tags[*] ? (@ == \"cpp\")")})
-                    .ok());
+    ASSERT_TRUE(
+        s.BindText("port_1", "p_exists",
+                   {std::optional<std::string>("$.tags[*] ? (@ == \"cpp\")")})
+            .ok());
     auto ex = s.ExecutePortal("port_1", 0);
     ASSERT_TRUE(ex.ok()) << ex.status().message();
     ASSERT_EQ(ex.value().rows.size(), 1u);
@@ -311,14 +309,14 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
   }
 
   // `strict` mode raises `2203A` when `silent = false`, suppressed when `true`.
-  ExpectError(
-      s,
-      "SELECT jsonb_path_exists('{}'::jsonb, 'strict $.missing', '{}'::jsonb, false)",
-      SqlState::SQL_JSON_MEMBER_NOT_FOUND);
+  ExpectError(s,
+              "SELECT jsonb_path_exists('{}'::jsonb, 'strict $.missing', "
+              "'{}'::jsonb, false)",
+              SqlState::SQL_JSON_MEMBER_NOT_FOUND);
   {
-    auto r = ExecOk(
-        s,
-        "SELECT jsonb_path_exists('{}'::jsonb, 'strict $.missing', '{}'::jsonb, true)");
+    auto r = ExecOk(s,
+                    "SELECT jsonb_path_exists('{}'::jsonb, 'strict $.missing', "
+                    "'{}'::jsonb, true)");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_FALSE(r.rows[0][0].GetBool());
   }
@@ -336,12 +334,12 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
     EXPECT_EQ(r.rows[0][1].ToPgText(), "25");
 
     // Empty match -> `[]` for query_array, SQL NULL for query_first.
-    auto empty_r = ExecOk(
-        s,
-        "SELECT "
-        "  jsonb_path_query_array(payload, '$.items[*].sku'), "
-        "  jsonb_path_query_first(payload, '$.items[*].sku') "
-        "FROM orders WHERE id = 3");
+    auto empty_r =
+        ExecOk(s,
+               "SELECT "
+               "  jsonb_path_query_array(payload, '$.items[*].sku'), "
+               "  jsonb_path_query_first(payload, '$.items[*].sku') "
+               "FROM orders WHERE id = 3");
     ASSERT_EQ(empty_r.rows.size(), 1u);
     EXPECT_EQ(empty_r.rows[0][0].ToPgText(), "[]");
     EXPECT_TRUE(empty_r.rows[0][1].IsNull());
@@ -368,13 +366,13 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
 
   // 4. `jsonb_path_query` with `LATERAL` + `WITH ORDINALITY` + arithmetic.
   {
-    auto r = ExecOk(
-        s,
-        "SELECT o.id, q.ord, q.val "
-        "FROM orders o, "
-        "     LATERAL jsonb_path_query(o.payload, '$.items[*] ? (@.price * @.qty >= 20).sku') "
-        "       WITH ORDINALITY AS q(val, ord) "
-        "ORDER BY o.id, q.ord");
+    auto r = ExecOk(s,
+                    "SELECT o.id, q.ord, q.val "
+                    "FROM orders o, "
+                    "     LATERAL jsonb_path_query(o.payload, '$.items[*] ? "
+                    "(@.price * @.qty >= 20).sku') "
+                    "       WITH ORDINALITY AS q(val, ord) "
+                    "ORDER BY o.id, q.ord");
     ASSERT_EQ(r.rows.size(), 3u);
     EXPECT_EQ(r.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(r.rows[0][1].GetInt8(), 1);
@@ -393,8 +391,10 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
     auto r = ExecOk(
         s,
         "SELECT "
-        "  jsonb_path_exists('\"Hello World\"'::jsonb, '$ ? (@ like_regex \"hello\" flag \"i\")'), "
-        "  jsonb_path_exists('\"foobar\"'::jsonb, '$ ? (@ starts with \"foo\")'), "
+        "  jsonb_path_exists('\"Hello World\"'::jsonb, '$ ? (@ like_regex "
+        "\"hello\" flag \"i\")'), "
+        "  jsonb_path_exists('\"foobar\"'::jsonb, '$ ? (@ starts with "
+        "\"foo\")'), "
         "  jsonb_path_query_array('{\"a\":{\"b\":42}}'::jsonb, '$.**{2}'), "
         "  jsonb_path_query_first('\"12.345\"'::jsonb, '$.decimal(5, 2)'), "
         "  jsonb_path_query_first('123'::jsonb, '$.string()')");
@@ -407,12 +407,11 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
   }
 
   // 6. Non-`_tz` vs `_tz` timezone behavior & index immutability (`42P17`).
-  ExpectError(
-      s,
-      "SELECT jsonb_path_exists("
-      "  '\"2026-01-15T00:00:00Z\"'::jsonb, "
-      "  '$ ? (@.datetime() == \"2026-01-15\".datetime())')",
-      SqlState::INVALID_PARAMETER_VALUE);
+  ExpectError(s,
+              "SELECT jsonb_path_exists("
+              "  '\"2026-01-15T00:00:00Z\"'::jsonb, "
+              "  '$ ? (@.datetime() == \"2026-01-15\".datetime())')",
+              SqlState::INVALID_PARAMETER_VALUE);
 
   ExecOk(s, "SET TimeZone = 'Asia/Shanghai';");
   {
@@ -438,11 +437,11 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
     EXPECT_EQ(r.rows[0][2].ToPgText(), "[\"2026-01-15T00:00:00Z\"]");
     EXPECT_EQ(r.rows[0][3].ToPgText(), "\"2026-01-15T00:00:00Z\"");
 
-    auto q_tz = ExecOk(
-        s,
-        "SELECT * FROM jsonb_path_query_tz("
-        "  '\"2026-01-15T00:00:00Z\"'::jsonb, "
-        "  '$ ? (@.datetime() == \"2026-01-15T08:00:00\".datetime())')");
+    auto q_tz =
+        ExecOk(s,
+               "SELECT * FROM jsonb_path_query_tz("
+               "  '\"2026-01-15T00:00:00Z\"'::jsonb, "
+               "  '$ ? (@.datetime() == \"2026-01-15T08:00:00\".datetime())')");
     ASSERT_EQ(q_tz.rows.size(), 1u);
     EXPECT_EQ(q_tz.rows[0][0].ToPgText(), "\"2026-01-15T00:00:00Z\"");
   }
@@ -459,10 +458,10 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
 
   // 7. `_tz` `.string()` formatting in session timezone (`Asia/Shanghai`).
   {
-    auto r = ExecOk(
-        s,
-        "SELECT jsonb_path_query_first_tz("
-        "  '\"2026-01-15T00:00:00Z\"'::jsonb, '$.datetime().string()')");
+    auto r =
+        ExecOk(s,
+               "SELECT jsonb_path_query_first_tz("
+               "  '\"2026-01-15T00:00:00Z\"'::jsonb, '$.datetime().string()')");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_EQ(r.rows[0][0].ToPgText(), "\"2026-01-15T08:00:00+08:00\"");
   }
@@ -478,19 +477,18 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
               SqlState::UNDEFINED_FUNCTION);
   ExpectError(s, "SELECT ARRAY['$.a'::jsonpath] && ARRAY['$.b'::jsonpath]",
               SqlState::UNDEFINED_FUNCTION);
-  ExpectError(
-      s, "SELECT array_position(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
-      SqlState::UNDEFINED_FUNCTION);
-  ExpectError(
-      s, "SELECT array_positions(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
-      SqlState::UNDEFINED_FUNCTION);
-  ExpectError(
-      s, "SELECT array_remove(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
-      SqlState::UNDEFINED_FUNCTION);
-  ExpectError(
-      s,
-      "SELECT array_replace(ARRAY['$.a'::jsonpath], '$.b'::jsonpath, '$.c'::jsonpath)",
-      SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s,
+              "SELECT array_position(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s,
+              "SELECT array_positions(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s, "SELECT array_remove(ARRAY['$.a'::jsonpath], '$.b'::jsonpath)",
+              SqlState::UNDEFINED_FUNCTION);
+  ExpectError(s,
+              "SELECT array_replace(ARRAY['$.a'::jsonpath], '$.b'::jsonpath, "
+              "'$.c'::jsonpath)",
+              SqlState::UNDEFINED_FUNCTION);
 
   // 9. End-to-end SQL regression for stop-early (`$[*].b`) and `.keyvalue()` UAF fix.
   {
@@ -498,7 +496,8 @@ TEST_F(JsonPathSqlTest, AllTenJsonbPathFunctionsLateralOrdinalityAndTzGuards) {
         s,
         "SELECT "
         "  '[{\"k\":1},{\"k\":2,\"b\":99}]'::jsonb @? '$[*].b', "
-        "  jsonb_path_query_first('[{\"k\":1},{\"k\":2,\"b\":99}]'::jsonb, '$[*].b'), "
+        "  jsonb_path_query_first('[{\"k\":1},{\"k\":2,\"b\":99}]'::jsonb, "
+        "'$[*].b'), "
         "  jsonb_path_query_first('{\"a\":[{\"b\":{\"c\":1}}]}'::jsonb, "
         "                         'lax $.keyvalue().value.b')");
     ASSERT_EQ(r.rows.size(), 1u);

@@ -186,10 +186,9 @@ namespace {
     }
   }
 
-  entry.next_col_id =
-      req.preserve_column_ids
-          ? std::max(req.initial_next_col_id, max_col_id_plus_1)
-          : static_cast<uint32_t>(entry.columns.size());
+  entry.next_col_id = req.preserve_column_ids
+                          ? std::max(req.initial_next_col_id, max_col_id_plus_1)
+                          : static_cast<uint32_t>(entry.columns.size());
   entry.next_fk_id = 1;
 
   if (!req.check_constraints.empty()) {
@@ -1067,12 +1066,10 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
             }
             return std::nullopt;
           };
-          const auto lo =
-              extract_i64(*old_table->partition_bound->range_lower[0]
-                               .typed_value);
-          const auto hi =
-              extract_i64(*old_table->partition_bound->range_upper[0]
-                               .typed_value);
+          const auto lo = extract_i64(
+              *old_table->partition_bound->range_lower[0].typed_value);
+          const auto hi = extract_i64(
+              *old_table->partition_bound->range_upper[0].typed_value);
           if (lo.has_value() && hi.has_value() && *lo < *hi) {
             txn->cagg_dirty_tracker().RecordCommittedRange(mvid, *lo, *hi - 1);
             bounded = true;

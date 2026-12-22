@@ -247,7 +247,8 @@ struct PartitionColumnarBenchEnv {
              "  latency DOUBLE PRECISION NOT NULL,"
              "  code    INT    NOT NULL,"
              "  tag     TEXT   NOT NULL"
-             ") WITH (columnar_mode = 'replica', columnar_order_by = 'ts, host_id')");
+             ") WITH (columnar_mode = 'replica', columnar_order_by = 'ts, "
+             "host_id')");
 
     // Insert 65,536 rows in scrambled timestamp order (`(g * 19997) % 65536`)
     // so unclustered segments span the full `[0, 65535]` range in every block
@@ -308,19 +309,19 @@ struct PartitionColumnarBenchEnv {
 
     // Inject 500 live OLTP mutations (`250 UPDATE + 250 DELETE`) into
     // `tiered_cold_patched`'s `S_patch` overlay.
-    MustExec(sess.get(),
-             fmt::format("UPDATE tiered_cold_patched SET metric = metric + 10.0 "
-                         "WHERE id <= {}",
-                         kTieredPatchCount / 2));
-    MustExec(sess.get(),
-             fmt::format("DELETE FROM tiered_cold_patched "
-                         "WHERE id > {} AND id <= {}",
-                         kTieredPatchCount / 2, kTieredPatchCount));
+    MustExec(
+        sess.get(),
+        fmt::format("UPDATE tiered_cold_patched SET metric = metric + 10.0 "
+                    "WHERE id <= {}",
+                    kTieredPatchCount / 2));
+    MustExec(sess.get(), fmt::format("DELETE FROM tiered_cold_patched "
+                                     "WHERE id > {} AND id <= {}",
+                                     kTieredPatchCount / 2, kTieredPatchCount));
 
     // Warm lazy `PaxPkBloomFilter` once outside timed PK-lookup iterations.
-    (void)QueryScalarInt8(
-        sess.get(),
-        "SELECT COUNT(*) FROM tiered_cold_clean WHERE id = 12345 AND bucket = 5");
+    (void)QueryScalarInt8(sess.get(),
+                          "SELECT COUNT(*) FROM tiered_cold_clean WHERE id = "
+                          "12345 AND bucket = 5");
 
     // -------------------------------------------------------------------------
     // 4. Stage 2C: `APPEND_ONLY` (`USING pax`) Scan & Dual-Path Ingest Tables
@@ -398,16 +399,14 @@ struct PartitionColumnarBenchEnv {
     // -------------------------------------------------------------------------
     // Verify Physical Plans & Expected Row Counts Once at Startup
     // -------------------------------------------------------------------------
-    AssertPlanContains(
-        sess.get(),
-        "EXPLAIN SELECT COUNT(*), SUM(amount) FROM orders_12m "
-        "WHERE day_idx >= 120 AND day_idx < 150",
-        "orders_12m_p04");
-    AssertPlanContains(
-        sess.get(),
-        "EXPLAIN SELECT COUNT(*), SUM(amount) FROM orders_12m "
-        "WHERE region = 3",
-        "PartitionAppend");
+    AssertPlanContains(sess.get(),
+                       "EXPLAIN SELECT COUNT(*), SUM(amount) FROM orders_12m "
+                       "WHERE day_idx >= 120 AND day_idx < 150",
+                       "orders_12m_p04");
+    AssertPlanContains(sess.get(),
+                       "EXPLAIN SELECT COUNT(*), SUM(amount) FROM orders_12m "
+                       "WHERE region = 3",
+                       "PartitionAppend");
     AssertPlanContains(
         sess.get(),
         "EXPLAIN SELECT COUNT(*), AVG(latency) FROM events_sorted "
@@ -427,9 +426,10 @@ struct PartitionColumnarBenchEnv {
         "GROUP BY status",
         "ColumnarScan");
 
-    expected_part_single_month_cnt = QueryScalarInt8(
-        sess.get(),
-        "SELECT COUNT(*) FROM orders_12m WHERE day_idx >= 120 AND day_idx < 150");
+    expected_part_single_month_cnt =
+        QueryScalarInt8(sess.get(),
+                        "SELECT COUNT(*) FROM orders_12m WHERE day_idx >= 120 "
+                        "AND day_idx < 150");
     expected_part_all_months_cnt = QueryScalarInt8(
         sess.get(), "SELECT COUNT(*) FROM orders_12m WHERE region = 3");
     expected_orderby_window_cnt = QueryScalarInt8(
@@ -655,10 +655,9 @@ void BM_TieredCold_PointLookup_PkBloom(benchmark::State& state) {
         static_cast<int64_t>((seq * 997ULL) % kTieredRowCount) + 1;
     ++seq;
     int64_t cnt = QueryScalarInt8(
-        sess.get(),
-        fmt::format("SELECT COUNT(*) FROM tiered_cold_clean "
-                    "WHERE id = {} AND bucket = 5",
-                    target_id));
+        sess.get(), fmt::format("SELECT COUNT(*) FROM tiered_cold_clean "
+                                "WHERE id = {} AND bucket = 5",
+                                target_id));
     if (cnt != 1) {
       state.SkipWithError("unexpected PK lookup count");
       break;

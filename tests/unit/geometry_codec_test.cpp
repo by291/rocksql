@@ -39,13 +39,14 @@ namespace {
 
 std::string MustParseText(std::string_view text, int32_t override_srid = -1) {
   auto res = geometry_codec::ParseText(text, override_srid);
-  EXPECT_TRUE(res.ok()) << "Failed ParseText(\"" << text << "\"): "
-                        << res.status().message();
+  EXPECT_TRUE(res.ok()) << "Failed ParseText(\"" << text
+                        << "\"): " << res.status().message();
   return res.ok() ? std::move(res).value() : std::string{};
 }
 
 // Builds a big-endian (XDR) 2D EWKB Point with optional SRID flag (`0x20000000`).
-std::string MakeXdrPointEwkb(double x, double y, int32_t srid, bool include_srid) {
+std::string MakeXdrPointEwkb(double x, double y, int32_t srid,
+                             bool include_srid) {
   std::string out;
   out.push_back(0x00);  // XDR big-endian
   uint32_t type_word = 1u;
@@ -77,8 +78,8 @@ TEST(GeometryCodecTest, TypmodRoundTripAndSubtypeNames) {
   EXPECT_EQ(dec_sub, GeometrySubtype::POINT);
   EXPECT_EQ(dec_srid, 4326);
 
-  const int32_t max_mod =
-      EncodeGeometryTypmod(GeometrySubtype::GEOMETRYCOLLECTION, kMaxGeometrySrid);
+  const int32_t max_mod = EncodeGeometryTypmod(
+      GeometrySubtype::GEOMETRYCOLLECTION, kMaxGeometrySrid);
   EXPECT_GE(max_mod, 0);
   auto [max_sub, max_srid] = DecodeGeometryTypmod(max_mod);
   EXPECT_EQ(max_sub, GeometrySubtype::GEOMETRYCOLLECTION);
@@ -110,9 +111,11 @@ TEST(GeometryCodecTest, TypmodRoundTripAndSubtypeNames) {
 
   EXPECT_EQ(ParseGeometrySubtypeName("geometry"), GeometrySubtype::ANY);
   EXPECT_EQ(ParseGeometrySubtypeName("POINT"), GeometrySubtype::POINT);
-  EXPECT_EQ(ParseGeometrySubtypeName("LineString"), GeometrySubtype::LINESTRING);
+  EXPECT_EQ(ParseGeometrySubtypeName("LineString"),
+            GeometrySubtype::LINESTRING);
   EXPECT_EQ(ParseGeometrySubtypeName("polygon"), GeometrySubtype::POLYGON);
-  EXPECT_EQ(ParseGeometrySubtypeName("MultiPoint"), GeometrySubtype::MULTIPOINT);
+  EXPECT_EQ(ParseGeometrySubtypeName("MultiPoint"),
+            GeometrySubtype::MULTIPOINT);
   EXPECT_EQ(ParseGeometrySubtypeName("multilinestring"),
             GeometrySubtype::MULTILINESTRING);
   EXPECT_EQ(ParseGeometrySubtypeName("MULTIPOLYGON"),
@@ -396,8 +399,7 @@ TEST(GeometryCodecTest, EmptyGeometriesPreserveSubtypeSridAndRoundTrip) {
     EXPECT_EQ(hdr.value().subtype, c.subtype) << c.wkt;
     EXPECT_EQ(hdr.value().srid, 4326) << c.wkt;
 
-    EXPECT_TRUE(
-        geometry_codec::ValidateTypmod(g, c.subtype, 4326).ok())
+    EXPECT_TRUE(geometry_codec::ValidateTypmod(g, c.subtype, 4326).ok())
         << c.wkt;
     EXPECT_TRUE(
         geometry_codec::ValidateTypmod(g, GeometrySubtype::ANY, 0).ok());
@@ -448,8 +450,7 @@ TEST(GeometryCodecTest, ValidityBowtieComputeEnvelopeAndThreadSafety) {
   ASSERT_TRUE(valid_bowtie.ok());
   EXPECT_FALSE(valid_bowtie.value());
 
-  const std::string line =
-      MustParseText("SRID=4326;LINESTRING(1 2, 5 6)");
+  const std::string line = MustParseText("SRID=4326;LINESTRING(1 2, 5 6)");
   auto line_env = geometry_codec::ComputeEnvelopeGeometry(line);
   ASSERT_TRUE(line_env.ok());
   auto line_env_hdr = geometry_codec::ReadHeader(line_env.value());

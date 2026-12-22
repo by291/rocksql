@@ -107,9 +107,10 @@ TEST_F(GeneratedColumnsTest, CreateInsertUpdateAndReturning) {
   }
 
   // Positional VALUES with DEFAULT keyword for generated columns succeeds.
-  ExecOk(*sess,
-         "INSERT INTO users VALUES "
-         "(2, '{\"email\":\"bob@x.com\",\"age\":22}'::jsonb, DEFAULT, DEFAULT)");
+  ExecOk(
+      *sess,
+      "INSERT INTO users VALUES "
+      "(2, '{\"email\":\"bob@x.com\",\"age\":22}'::jsonb, DEFAULT, DEFAULT)");
 
   // INSERT ... SELECT omitting generated columns succeeds.
   ExecOk(*sess,
@@ -121,10 +122,11 @@ TEST_F(GeneratedColumnsTest, CreateInsertUpdateAndReturning) {
               "INSERT INTO users (id, doc, email) VALUES "
               "(4, '{\"email\":\"d@x.com\"}'::jsonb, 'override@x.com')",
               SqlState::GENERATED_ALWAYS);
-  ExpectError(*sess,
-              "INSERT INTO users VALUES "
-              "(4, '{\"email\":\"d@x.com\"}'::jsonb, 'override@x.com', DEFAULT)",
-              SqlState::GENERATED_ALWAYS);
+  ExpectError(
+      *sess,
+      "INSERT INTO users VALUES "
+      "(4, '{\"email\":\"d@x.com\"}'::jsonb, 'override@x.com', DEFAULT)",
+      SqlState::GENERATED_ALWAYS);
   ExpectError(*sess, "UPDATE users SET email = 'hack@x.com' WHERE id = 1",
               SqlState::GENERATED_ALWAYS);
 
@@ -210,8 +212,9 @@ TEST_F(GeneratedColumnsTest, BaseColToGeneratedColToPkAndUniqueIndexCascade) {
          "  doc JSONB NOT NULL,"
          "  k TEXT GENERATED ALWAYS AS (doc ->> 'k') STORED PRIMARY KEY"
          ")");
-  ExecOk(*sess,
-         "INSERT INTO kv_gen_pk (doc) VALUES ('{\"k\":\"k1\",\"v\":1}'::jsonb)");
+  ExecOk(
+      *sess,
+      "INSERT INTO kv_gen_pk (doc) VALUES ('{\"k\":\"k1\",\"v\":1}'::jsonb)");
   ExecOk(*sess,
          "UPDATE kv_gen_pk SET doc['k'] = '\"k2\"'::jsonb WHERE k = 'k1'");
   auto r2 = ExecOk(*sess, "SELECT k, doc ->> 'v' FROM kv_gen_pk");
@@ -230,8 +233,9 @@ TEST_F(GeneratedColumnsTest, OnConflictCopyFkCascadeAndPaxSync) {
          "  doc JSONB NOT NULL,"
          "  tag TEXT GENERATED ALWAYS AS (doc ->> 'tag') STORED UNIQUE"
          ")");
-  ExecOk(*sess,
-         "INSERT INTO upsert_t (id, doc) VALUES (1, '{\"tag\":\"v1\"}'::jsonb)");
+  ExecOk(
+      *sess,
+      "INSERT INTO upsert_t (id, doc) VALUES (1, '{\"tag\":\"v1\"}'::jsonb)");
   ExecOk(*sess,
          "INSERT INTO upsert_t (id, doc) VALUES (1, '{\"tag\":\"v2\"}'::jsonb) "
          "ON CONFLICT (id) DO UPDATE SET doc = EXCLUDED.doc");
@@ -279,8 +283,8 @@ TEST_F(GeneratedColumnsTest, OnConflictCopyFkCascadeAndPaxSync) {
   ExecOk(*sess, "INSERT INTO parent_t VALUES (10)");
   ExecOk(*sess, "INSERT INTO child_t (cid, pid) VALUES (1, 10)");
   ExecOk(*sess, "UPDATE parent_t SET pid = 20 WHERE pid = 10");
-  auto r_fk =
-      ExecOk(*sess, "SELECT cid, pid, pid_tag FROM child_t WHERE pid_tag = 'p_20'");
+  auto r_fk = ExecOk(
+      *sess, "SELECT cid, pid, pid_tag FROM child_t WHERE pid_tag = 'p_20'");
   ASSERT_EQ(r_fk.rows.size(), 1u);
   EXPECT_EQ(r_fk.rows[0][0].GetInt4(), 1);
   EXPECT_EQ(r_fk.rows[0][1].GetInt4(), 20);
@@ -297,14 +301,17 @@ TEST_F(GeneratedColumnsTest, AlterTableLifecycleAndPgCatalog) {
 
   // VIRTUAL / omitted storage rejected with 0A000; non-immutable / chaining
   // rejected with 42P17.
+  ExpectError(
+      *sess,
+      "CREATE TABLE bad_v (id INT, x INT GENERATED ALWAYS AS (id + 1) VIRTUAL)",
+      SqlState::FEATURE_NOT_SUPPORTED);
+  ExpectError(
+      *sess,
+      "CREATE TABLE bad_default_v (id INT, x INT GENERATED ALWAYS AS (id + 1))",
+      SqlState::FEATURE_NOT_SUPPORTED);
   ExpectError(*sess,
-              "CREATE TABLE bad_v (id INT, x INT GENERATED ALWAYS AS (id + 1) VIRTUAL)",
-              SqlState::FEATURE_NOT_SUPPORTED);
-  ExpectError(*sess,
-              "CREATE TABLE bad_default_v (id INT, x INT GENERATED ALWAYS AS (id + 1))",
-              SqlState::FEATURE_NOT_SUPPORTED);
-  ExpectError(*sess,
-              "CREATE TABLE bad_vol (id INT, x DOUBLE PRECISION GENERATED ALWAYS AS (random()) STORED)",
+              "CREATE TABLE bad_vol (id INT, x DOUBLE PRECISION GENERATED "
+              "ALWAYS AS (random()) STORED)",
               SqlState::INVALID_OBJECT_DEFINITION);
   ExpectError(*sess,
               "CREATE TABLE bad_chain ("
@@ -335,7 +342,8 @@ TEST_F(GeneratedColumnsTest, AlterTableLifecycleAndPgCatalog) {
                     "SELECT a.attname, a.atthasdef, a.attgenerated, d.adbin "
                     "FROM pg_attribute a "
                     "JOIN pg_class c ON c.oid = a.attrelid "
-                    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum "
+                    "LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND "
+                    "d.adnum = a.attnum "
                     "WHERE c.relname = 'items' AND a.attname = 'sku'");
     ASSERT_EQ(r.rows.size(), 1u);
     EXPECT_TRUE(r.rows[0][1].GetBool());
@@ -351,8 +359,9 @@ TEST_F(GeneratedColumnsTest, AlterTableLifecycleAndPgCatalog) {
 
   // RENAME COLUMN referenced by generated column rewrites generated_expr_sql.
   ExecOk(*sess, "ALTER TABLE items RENAME COLUMN doc TO payload");
-  ExecOk(*sess,
-         "INSERT INTO items (id, payload) VALUES (3, '{\"sku\":\"s3\"}'::jsonb)");
+  ExecOk(
+      *sess,
+      "INSERT INTO items (id, payload) VALUES (3, '{\"sku\":\"s3\"}'::jsonb)");
   {
     auto r = ExecOk(*sess, "SELECT sku FROM items WHERE id = 3");
     ASSERT_EQ(r.rows.size(), 1u);

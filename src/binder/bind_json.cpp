@@ -74,14 +74,14 @@ Result<std::unique_ptr<BoundExpr>> FinalizeInternalScalar(
     return resolved.status();
   }
 
-  if (Status st = ApplyBoundArgActions(&bound_args,
-                                       resolved.value().arg_actions, ctx.params);
+  if (Status st = ApplyBoundArgActions(
+          &bound_args, resolved.value().arg_actions, ctx.params);
       !st.ok()) {
     return st;
   }
 
-  return std::make_unique<BoundScalarFuncExpr>(
-      fn, resolved.value().return_type, std::move(bound_args));
+  return std::make_unique<BoundScalarFuncExpr>(fn, resolved.value().return_type,
+                                               std::move(bound_args));
 }
 
 BoundArgInfo MakeConstArgInfo(const Value& val) {
@@ -415,9 +415,9 @@ Result<std::vector<BoundJsonPassingArg>> BindJsonPassingArgs(
             bound_p->return_type.Name(), fn_label);
       }
     } else if (ptid == TypeId::JSONPATH) {
-      return Status::Errorf(
-          SqlState::DATATYPE_MISMATCH,
-          "cannot pass type jsonpath in {} PASSING", fn_label);
+      return Status::Errorf(SqlState::DATATYPE_MISMATCH,
+                            "cannot pass type jsonpath in {} PASSING",
+                            fn_label);
     }
 
     bound_passing.push_back(BoundJsonPassingArg{
@@ -432,9 +432,9 @@ Result<std::vector<BoundJsonPassingArg>> BindJsonPassingArgs(
 
 Status ValidateJsonQueryEmptyBehavior(JsonBehaviorKind beh,
                                       const LogicalType& target_type) {
-  if (beh == JsonBehaviorKind::EMPTY_ARRAY &&
-      target_type.id != TypeId::JSONB && target_type.id != TypeId::TEXT &&
-      target_type.id != TypeId::BYTEA && target_type.id != TypeId::ARRAY) {
+  if (beh == JsonBehaviorKind::EMPTY_ARRAY && target_type.id != TypeId::JSONB &&
+      target_type.id != TypeId::TEXT && target_type.id != TypeId::BYTEA &&
+      target_type.id != TypeId::ARRAY) {
     return Status::Errorf(SqlState::DATATYPE_MISMATCH,
                           "cannot return EMPTY ARRAY for RETURNING {}",
                           target_type.Name());
@@ -479,8 +479,8 @@ Result<std::unique_ptr<BoundExpr>> BindJsonQueryExpr(
           : ((expr.op == JsonQueryOp::VALUE) ? "JSON_VALUE" : "JSON_QUERY");
 
   // 1. Bind `context_expr`.
-  auto ctx_res =
-      BindJsonContextExpr(*expr.context_expr, expr.context_format, fn_label, ctx);
+  auto ctx_res = BindJsonContextExpr(*expr.context_expr, expr.context_format,
+                                     fn_label, ctx);
   if (!ctx_res.ok()) {
     return ctx_res.status();
   }
@@ -691,9 +691,8 @@ Result<std::unique_ptr<BoundExpr>> BindJsonArrayAggExpr(
   const AggregateFunction* agg_fn =
       FunctionRegistry::Instance().LookupAggregate("__sql_json_arrayagg");
   if (agg_fn == nullptr) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Binder: built-in __sql_json_arrayagg not registered");
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "Binder: built-in __sql_json_arrayagg not registered");
   }
 
   BindContext inner_ctx = ctx;
@@ -709,8 +708,8 @@ Result<std::unique_ptr<BoundExpr>> BindJsonArrayAggExpr(
   }
   std::unique_ptr<BoundExpr> bound_val = std::move(val_res).value();
   if (expr.arg_format == JsonFormatKind::JSON) {
-    if (Status st = ValidateJsonAggFormatArg(bound_val->return_type,
-                                             "JSON_ARRAYAGG");
+    if (Status st =
+            ValidateJsonAggFormatArg(bound_val->return_type, "JSON_ARRAYAGG");
         !st.ok()) {
       return st;
     }
@@ -800,8 +799,8 @@ Result<std::unique_ptr<BoundExpr>> BindJsonObjectAggExpr(
   }
   std::unique_ptr<BoundExpr> bound_val = std::move(val_res).value();
   if (expr.val_format == JsonFormatKind::JSON) {
-    if (Status st = ValidateJsonAggFormatArg(bound_val->return_type,
-                                             "JSON_OBJECTAGG");
+    if (Status st =
+            ValidateJsonAggFormatArg(bound_val->return_type, "JSON_OBJECTAGG");
         !st.ok()) {
       return st;
     }

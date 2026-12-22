@@ -160,11 +160,10 @@ Result<FunctionBindResult> ResolveJsonPathScalar(
     return actions.status();
   }
 
-  const LogicalType ret_type =
-      (kKind == JsonPathScalarKind::kExists ||
-       kKind == JsonPathScalarKind::kMatch)
-          ? LogicalType{TypeId::BOOLEAN}
-          : LogicalType{TypeId::JSONB};
+  const LogicalType ret_type = (kKind == JsonPathScalarKind::kExists ||
+                                kKind == JsonPathScalarKind::kMatch)
+                                   ? LogicalType{TypeId::BOOLEAN}
+                                   : LogicalType{TypeId::JSONB};
 
   return FunctionBindResult{
       .return_type = ret_type,
@@ -286,9 +285,9 @@ Status EvalJsonPathScalar(const LogicalType& return_type,
       opts.silent = arg_vecs[3].GetBool(0);
     }
 
-    return EvalJsonPathScalarRow<kKind, kUseTz>(
-        arg_vecs[0].GetJsonb(0), *compiled.value(), opts, out, 0,
-        /*set_constant=*/true);
+    return EvalJsonPathScalarRow<kKind, kUseTz>(arg_vecs[0].GetJsonb(0),
+                                                *compiled.value(), opts, out, 0,
+                                                /*set_constant=*/true);
   }
 
   // Vectorized chunk evaluation with unified formats and constant-path caching.
@@ -416,9 +415,8 @@ Result<std::unique_ptr<TableFuncState>> InitJsonbPathQuery(
     opts.silent = args[3].GetBool();
   }
 
-  jsonpath::JsonPathQueryResult qr =
-      jsonpath::EvalJsonPathQueryCore(args[0].GetJsonb(), *compiled.value(),
-                                      opts);
+  jsonpath::JsonPathQueryResult qr = jsonpath::EvalJsonPathQueryCore(
+      args[0].GetJsonb(), *compiled.value(), opts);
   if (qr.outcome == jsonpath::JsonPathOutcome::ERROR) {
     return qr.error_status;
   }

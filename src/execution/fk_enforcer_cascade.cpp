@@ -284,8 +284,8 @@ Status FkEnforcer::ApplyChildWaveDelete(
     }
 
     (void)detail::EncodePkFromRowValues(*child_table, eff_row, &pk_vals);
-    if (Status st =
-            detail::BufferDeleteRowExternalBlobs(*child_table, old_raw_row, txn_);
+    if (Status st = detail::BufferDeleteRowExternalBlobs(*child_table,
+                                                         old_raw_row, txn_);
         !st.ok()) {
       deleted_tokens_res_.Release(tok_bytes);
       if (next_wave_res != nullptr) {
@@ -331,8 +331,8 @@ Status FkEnforcer::ApplyChildWaveDelete(
           return keys_res.status();
         }
         for (const std::string& gk : keys_res.value()) {
-          if (Status st = txn_->BufferDelete(KeyCodec::EncodeGinIndexKey(
-                  csid, idx.index_id, gk, pk_vals));
+          if (Status st = txn_->BufferDelete(
+                  KeyCodec::EncodeGinIndexKey(csid, idx.index_id, gk, pk_vals));
               !st.ok()) {
             deleted_tokens_res_.Release(tok_bytes);
             if (next_wave_res != nullptr) {
@@ -347,9 +347,9 @@ Status FkEnforcer::ApplyChildWaveDelete(
       if (const CompiledInlineIndex* compiled =
               FindCompiledInlineIndex(child_inline_idxs, idx.index_id);
           compiled != nullptr && !compiled->IsPlainBtree()) {
-        auto eval_res = EvalBtreeIndexRecord(*compiled, csid, child_user_types,
-                                             eff_row, pk_vals, exec_ctx_,
-                                             &reusable_idx_chunk);
+        auto eval_res =
+            EvalBtreeIndexRecord(*compiled, csid, child_user_types, eff_row,
+                                 pk_vals, exec_ctx_, &reusable_idx_chunk);
         if (!eval_res.ok()) {
           deleted_tokens_res_.Release(tok_bytes);
           if (next_wave_res != nullptr) {
@@ -359,8 +359,7 @@ Status FkEnforcer::ApplyChildWaveDelete(
         }
         rec_opt = std::move(eval_res).value();
       } else {
-        rec_opt =
-            detail::EncodeIndexRecordFromRow(csid, idx, eff_row, pk_vals);
+        rec_opt = detail::EncodeIndexRecordFromRow(csid, idx, eff_row, pk_vals);
       }
       if (!rec_opt.has_value()) {
         continue;
@@ -662,7 +661,8 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     // referenced base columns were mutated by this FK cascade action.
     if (fk_cascade_exprs_ != nullptr) {
       const auto it = fk_cascade_exprs_->find(child_table->table_id);
-      if (it != fk_cascade_exprs_->end() && !it->second.generated_cols.empty()) {
+      if (it != fk_cascade_exprs_->end() &&
+          !it->second.generated_cols.empty()) {
         const size_t user_c = UserColCount(*child_table);
         std::vector<LogicalType> child_user_types;
         child_user_types.reserve(user_c);
@@ -704,12 +704,13 @@ Status FkEnforcer::ApplyChildWaveUpdate(
     pm.old_raw_row = std::move(old_raw_row);
     pm.old_row = std::move(old_row);
     pm.new_row = std::move(new_row);
-    const uint64_t pm_bytes =
-        sizeof(PlannedChildMutation) + pm.old_pk_key.capacity() +
-        pm.new_pk_key.capacity() + fk_detail::EstimateValueVecBytes(pm.old_row) +
-        fk_detail::EstimateValueVecBytes(pm.new_row) +
-        fk_detail::EstimateValueVecBytes(pm.old_pk_vals) +
-        fk_detail::EstimateValueVecBytes(pm.new_pk_vals);
+    const uint64_t pm_bytes = sizeof(PlannedChildMutation) +
+                              pm.old_pk_key.capacity() +
+                              pm.new_pk_key.capacity() +
+                              fk_detail::EstimateValueVecBytes(pm.old_row) +
+                              fk_detail::EstimateValueVecBytes(pm.new_row) +
+                              fk_detail::EstimateValueVecBytes(pm.old_pk_vals) +
+                              fk_detail::EstimateValueVecBytes(pm.new_pk_vals);
     if (Status st = plan_res.TryAdd(pm_bytes); !st.ok()) {
       return st;
     }
@@ -722,9 +723,9 @@ Status FkEnforcer::ApplyChildWaveUpdate(
   const uint32_t csid = child_table->effective_storage_id();
   txn_->RecordStorageTableMapping(csid, child_table->table_id);
   DataChunk reusable_idx_chunk;
-  auto eval_child_idx =
-      [&](const IndexCatalogEntry& idx, std::span<const Value> row,
-          std::span<const Value> pk_vals)
+  auto eval_child_idx = [&](const IndexCatalogEntry& idx,
+                            std::span<const Value> row,
+                            std::span<const Value> pk_vals)
       -> Result<std::optional<detail::EncodedIndexRecord>> {
     if (const CompiledInlineIndex* compiled =
             FindCompiledInlineIndex(child_inline_idxs, idx.index_id);

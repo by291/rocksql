@@ -3083,11 +3083,10 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
     for (int32_t i = 1; i <= kInitialPointRows; ++i) {
       const double x = static_cast<double>(i % 15) * 2.0;
       const double y = static_cast<double>(i / 15) * 2.0;
-      ChildMustExec(init_sess.get(), "INSERT INTO spatial_crash VALUES (" +
-                                         std::to_string(i) +
-                                         ", 'base', 'SRID=4326;POINT(" +
-                                         std::to_string(x) + " " +
-                                         std::to_string(y) + ")')");
+      ChildMustExec(init_sess.get(),
+                    "INSERT INTO spatial_crash VALUES (" + std::to_string(i) +
+                        ", 'base', 'SRID=4326;POINT(" + std::to_string(x) +
+                        " " + std::to_string(y) + ")')");
     }
     ChildMustExec(init_sess.get(),
                   "INSERT INTO spatial_crash VALUES "
@@ -3174,10 +3173,10 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
            !pipe_broken.load(std::memory_order_acquire) && id < 9000; ++id) {
         const double x = static_cast<double>((id * 37) % 300) / 10.0;
         const double y = static_cast<double>((id * 53) % 240) / 10.0;
-        auto r = sess->Execute(
-            "INSERT INTO spatial_crash VALUES (" + std::to_string(id) +
-            ", 'stream', 'SRID=4326;POINT(" + std::to_string(x) + " " +
-            std::to_string(y) + ")')");
+        auto r =
+            sess->Execute("INSERT INTO spatial_crash VALUES (" +
+                          std::to_string(id) + ", 'stream', 'SRID=4326;POINT(" +
+                          std::to_string(x) + " " + std::to_string(y) + ")')");
         if (r.ok()) {
           emit(CommittedSpatialOp{1, id});
         }
@@ -3498,8 +3497,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
 
 namespace {
 
-std::string MakeDeterministicIncompressibleToastPayload(int32_t id,
-                                                        int32_t ver,
+std::string MakeDeterministicIncompressibleToastPayload(int32_t id, int32_t ver,
                                                         size_t len = 6144) {
   static constexpr char kAlphabet[] =
       "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_-";
@@ -3507,10 +3505,11 @@ std::string MakeDeterministicIncompressibleToastPayload(int32_t id,
   out.reserve(len);
   out += "id=" + std::to_string(id) + ";v=" + std::to_string(ver) + ";";
 
-  uint64_t s =
-      (static_cast<uint64_t>(static_cast<uint32_t>(id)) * 0x9E3779B97F4A7C15ULL) ^
-      (static_cast<uint64_t>(static_cast<uint32_t>(ver)) * 0xBF58476D1CE4E5B9ULL) ^
-      0x94D049BB133111EBULL;
+  uint64_t s = (static_cast<uint64_t>(static_cast<uint32_t>(id)) *
+                0x9E3779B97F4A7C15ULL) ^
+               (static_cast<uint64_t>(static_cast<uint32_t>(ver)) *
+                0xBF58476D1CE4E5B9ULL) ^
+               0x94D049BB133111EBULL;
   if (s == 0) {
     s = 0xCAFEBABEDEADBEEFULL;
   }
@@ -3525,7 +3524,8 @@ std::string MakeDeterministicIncompressibleToastPayload(int32_t id,
 }
 
 struct CommittedToastOp {
-  int32_t kind;  // 0 = seed ready, 1 = insert, 2 = payload update, 3 = meta update, 4 = delete
+  int32_t
+      kind;  // 0 = seed ready, 1 = insert, 2 = payload update, 3 = meta update, 4 = delete
   int32_t id;
   int32_t ver;
 };
@@ -3559,19 +3559,21 @@ TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
 
     {
       auto init_sess = db->CreateSession();
-      ChildMustExec(init_sess.get(),
-                    "CREATE TABLE toast_crash ("
-                    "id INT PRIMARY KEY, "
-                    "ver INT NOT NULL, "
-                    "hits INT NOT NULL, "
-                    "payload TEXT NOT NULL"
-                    ") WITH (toast_threshold = 2048, toast_compression = 'lz4')");
+      ChildMustExec(
+          init_sess.get(),
+          "CREATE TABLE toast_crash ("
+          "id INT PRIMARY KEY, "
+          "ver INT NOT NULL, "
+          "hits INT NOT NULL, "
+          "payload TEXT NOT NULL"
+          ") WITH (toast_threshold = 2048, toast_compression = 'lz4')");
 
       for (int32_t id = 1; id <= kSeedRows; ++id) {
-        const std::string p = MakeDeterministicIncompressibleToastPayload(id, 0);
-        ChildMustExec(init_sess.get(),
-                      "INSERT INTO toast_crash VALUES (" + std::to_string(id) +
-                          ", 0, 0, '" + p + "')");
+        const std::string p =
+            MakeDeterministicIncompressibleToastPayload(id, 0);
+        ChildMustExec(init_sess.get(), "INSERT INTO toast_crash VALUES (" +
+                                           std::to_string(id) + ", 0, 0, '" +
+                                           p + "')");
       }
 
       const CommittedToastOp ready{0, kSeedRows, 0};
@@ -3594,7 +3596,8 @@ TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
       auto sess = db->CreateSession();
       for (int32_t id = 100;
            !pipe_broken.load(std::memory_order_acquire) && id < 2000; ++id) {
-        const std::string p = MakeDeterministicIncompressibleToastPayload(id, 1);
+        const std::string p =
+            MakeDeterministicIncompressibleToastPayload(id, 1);
         auto r = sess->Execute("INSERT INTO toast_crash VALUES (" +
                                std::to_string(id) + ", 1, 0, '" + p + "')");
         if (r.ok()) {
@@ -3610,7 +3613,8 @@ TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
       auto sess = db->CreateSession();
       std::vector<int32_t> versions(9, 0);
       for (int32_t iter = 0;
-           !pipe_broken.load(std::memory_order_acquire) && iter < 1000; ++iter) {
+           !pipe_broken.load(std::memory_order_acquire) && iter < 1000;
+           ++iter) {
         if ((iter & 1) == 0) {
           const int32_t id = 1 + (iter / 2) % 8;
           const int32_t next_ver = versions[static_cast<size_t>(id)] + 1;
@@ -3733,8 +3737,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
   // 1. Scan EVERY live row and verify bit-for-bit detoasting and exact
   //    deterministic payload parity (catches any dangling or torn blob writes).
   QueryResult all_rows = MustExecOne(
-      sess.get(),
-      "SELECT id, ver, hits, payload FROM toast_crash ORDER BY id");
+      sess.get(), "SELECT id, ver, hits, payload FROM toast_crash ORDER BY id");
   ASSERT_FALSE(all_rows.rows.empty());
 
   std::map<int32_t, int32_t> recovered_ver;
@@ -3866,10 +3869,8 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggDirtyMarkersSurviveBeforeRefresh) {
     ChildMustExec(sess.get(),
                   "INSERT INTO cagg_src VALUES "
                   "(3, '2025-01-01 00:30:00', 1, 100)");
-    ChildMustExec(sess.get(),
-                  "UPDATE cagg_src SET v = 50 WHERE id = 2");
-    ChildMustExec(sess.get(),
-                  "DELETE FROM cagg_src WHERE id = 1");
+    ChildMustExec(sess.get(), "UPDATE cagg_src SET v = 50 WHERE id = 2");
+    ChildMustExec(sess.get(), "DELETE FROM cagg_src WHERE id = 1");
 
     const uint8_t ready = 1;
     (void)WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready));
@@ -3899,19 +3900,17 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggDirtyMarkersSurviveBeforeRefresh) {
   auto sess = db->CreateSession();
 
   // Dirty markers MUST have survived `SIGKILL`!
-  EXPECT_GE(QueryInt8Scalar(
-                sess.get(),
-                "SELECT pending_dirty_ranges "
-                "FROM pg_catalog.rocksql_continuous_aggregates "
-                "WHERE view_name = 'mv_cagg_a'"),
+  EXPECT_GE(QueryInt8Scalar(sess.get(),
+                            "SELECT pending_dirty_ranges "
+                            "FROM pg_catalog.rocksql_continuous_aggregates "
+                            "WHERE view_name = 'mv_cagg_a'"),
             1);
 
   MustExecOne(sess.get(), "REFRESH MATERIALIZED VIEW mv_cagg_a");
-  EXPECT_EQ(QueryInt8Scalar(
-                sess.get(),
-                "SELECT pending_dirty_ranges "
-                "FROM pg_catalog.rocksql_continuous_aggregates "
-                "WHERE view_name = 'mv_cagg_a'"),
+  EXPECT_EQ(QueryInt8Scalar(sess.get(),
+                            "SELECT pending_dirty_ranges "
+                            "FROM pg_catalog.rocksql_continuous_aggregates "
+                            "WHERE view_name = 'mv_cagg_a'"),
             0);
   EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(s) FROM mv_cagg_a"), 150);
   EXPECT_EQ(QueryInt8Scalar(sess.get(), "SELECT SUM(cnt) FROM mv_cagg_a"), 2);
@@ -3949,11 +3948,12 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggMidMultiChunkRefreshRecoversCleanly) {
                   "  v INT NOT NULL"
                   ")");
     // Seed 144 hourly buckets (6 chunks of 24 buckets, 6 days).
-    ChildMustExec(sess.get(),
-                  "INSERT INTO cagg_chunk_src "
-                  "SELECT '2025-01-01 00:15:00'::timestamp + "
-                  "  (g::text || ' hours')::interval, (g % 3) + 1, (g + 1) * 10 "
-                  "FROM generate_series(0, 143) AS g");
+    ChildMustExec(
+        sess.get(),
+        "INSERT INTO cagg_chunk_src "
+        "SELECT '2025-01-01 00:15:00'::timestamp + "
+        "  (g::text || ' hours')::interval, (g % 3) + 1, (g + 1) * 10 "
+        "FROM generate_series(0, 143) AS g");
     ChildMustExec(sess.get(),
                   "CREATE MATERIALIZED VIEW mv_cagg_b WITH ("
                   "  continuous = on, realtime = on, refresh_lag = '0 seconds',"
@@ -4133,9 +4133,11 @@ TEST(SigkillCrashRecoveryTest, SigkillKvSyncWalDurabilityAndTtlSurviveCrash) {
     auto sess = db->CreateSession();
 
     // Commit durable KV mutations across namespaces + TTLs + DeletePrefix.
-    ChildMustExec(sess.get(), "SELECT rocksql_kv_put('dur', 'k_keep', 'alive')");
     ChildMustExec(sess.get(),
-                  "SELECT rocksql_kv_put('dur', 'k_ttl_long', 'long', 3600000)");
+                  "SELECT rocksql_kv_put('dur', 'k_keep', 'alive')");
+    ChildMustExec(
+        sess.get(),
+        "SELECT rocksql_kv_put('dur', 'k_ttl_long', 'long', 3600000)");
     ChildMustExec(sess.get(),
                   "SELECT rocksql_kv_put('dur', 'k_ttl_short', 'gone', 1)");
     ChildMustExec(sess.get(), "SELECT rocksql_kv_incr('dur', 'counter', 100)");
@@ -4174,11 +4176,10 @@ TEST(SigkillCrashRecoveryTest, SigkillKvSyncWalDurabilityAndTtlSurviveCrash) {
   auto db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  EXPECT_EQ(
-      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'k_keep')")
-          .rows[0][0]
-          .GetText(),
-      "alive");
+  EXPECT_EQ(MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'k_keep')")
+                .rows[0][0]
+                .GetText(),
+            "alive");
   EXPECT_EQ(
       MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'k_ttl_long')")
           .rows[0][0]
@@ -4193,18 +4194,15 @@ TEST(SigkillCrashRecoveryTest, SigkillKvSyncWalDurabilityAndTtlSurviveCrash) {
       MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'k_ttl_short')")
           .rows[0][0]
           .IsNull());
-  EXPECT_EQ(
-      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'counter')")
-          .rows[0][0]
-          .GetText(),
-      "100");
-  EXPECT_EQ(
-      MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'lock')")
-          .rows[0][0]
-          .GetText(),
-      "owner1");
-  EXPECT_TRUE(
-      MustExecOne(sess.get(), "SELECT rocksql_kv_get('wipe', 'tmp:1')")
-          .rows[0][0]
-          .IsNull());
+  EXPECT_EQ(MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'counter')")
+                .rows[0][0]
+                .GetText(),
+            "100");
+  EXPECT_EQ(MustExecOne(sess.get(), "SELECT rocksql_kv_get('dur', 'lock')")
+                .rows[0][0]
+                .GetText(),
+            "owner1");
+  EXPECT_TRUE(MustExecOne(sess.get(), "SELECT rocksql_kv_get('wipe', 'tmp:1')")
+                  .rows[0][0]
+                  .IsNull());
 }

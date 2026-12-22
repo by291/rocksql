@@ -103,7 +103,8 @@ int CompareNonNullPgValues(const Value& a, const Value& b) noexcept {
     case TypeId::JSONPATH:
       // `JSONPATH` has no ordering operator class in PostgreSQL and is guarded
       // in Binder/DDL/Aggregates before reaching runtime value comparisons.
-      assert(false && "CompareNonNullPgValues called on non-orderable JSONPATH");
+      assert(false &&
+             "CompareNonNullPgValues called on non-orderable JSONPATH");
       return 0;
 
     case TypeId::ARRAY: {

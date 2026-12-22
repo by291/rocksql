@@ -427,9 +427,9 @@ Result<PartitionBoundSpec> Binder::BindPartitionBound(
               return Status::Error(SqlState::SYNTAX_ERROR,
                                    "RANGE partition bound missing expression");
             }
-            auto d_res = BindBoundValueDatum(*src[i].value_expr, key_types[i],
-                                             catalog, /*allow_null=*/false,
-                                             nullptr);
+            auto d_res =
+                BindBoundValueDatum(*src[i].value_expr, key_types[i], catalog,
+                                    /*allow_null=*/false, nullptr);
             if (!d_res.ok()) {
               return d_res.status();
             }
@@ -438,11 +438,13 @@ Result<PartitionBoundSpec> Binder::BindPartitionBound(
           return Status::Ok();
         };
 
-        if (Status st = convert_tuple(ast_bound.range_lower, &bound.range_lower);
+        if (Status st =
+                convert_tuple(ast_bound.range_lower, &bound.range_lower);
             !st.ok()) {
           return st;
         }
-        if (Status st = convert_tuple(ast_bound.range_upper, &bound.range_upper);
+        if (Status st =
+                convert_tuple(ast_bound.range_upper, &bound.range_upper);
             !st.ok()) {
           return st;
         }
@@ -470,9 +472,9 @@ Result<PartitionBoundSpec> Binder::BindPartitionBound(
                                  "LIST partition bound missing expression");
           }
           bool is_null = false;
-          auto d_res = BindBoundValueDatum(*item.value_expr, key_types[0],
-                                           catalog, /*allow_null=*/true,
-                                           &is_null);
+          auto d_res =
+              BindBoundValueDatum(*item.value_expr, key_types[0], catalog,
+                                  /*allow_null=*/true, &is_null);
           if (!d_res.ok()) {
             return d_res.status();
           }
@@ -493,11 +495,11 @@ Result<PartitionBoundSpec> Binder::BindPartitionBound(
           bound.list_values.push_back(std::move(d_res).value());
         }
 
-        std::sort(bound.list_values.begin(), bound.list_values.end(),
-                  [](const PartitionBoundDatum& a,
-                     const PartitionBoundDatum& b) {
-                    return a.encoded_asc_key < b.encoded_asc_key;
-                  });
+        std::sort(
+            bound.list_values.begin(), bound.list_values.end(),
+            [](const PartitionBoundDatum& a, const PartitionBoundDatum& b) {
+              return a.encoded_asc_key < b.encoded_asc_key;
+            });
         break;
       }
 
@@ -560,10 +562,9 @@ Result<PartitionBoundSpec> Binder::ValidateAttachPartition(
                           parent.table_name);
   }
   if (child.table_id == parent.table_id) {
-    return Status::Errorf(
-        SqlState::INVALID_OBJECT_DEFINITION,
-        "cannot attach table \"{}\" as a partition of itself",
-        child.table_name);
+    return Status::Errorf(SqlState::INVALID_OBJECT_DEFINITION,
+                          "cannot attach table \"{}\" as a partition of itself",
+                          child.table_name);
   }
   if (child.IsPartitionedParent()) {
     return Status::Error(
@@ -849,7 +850,8 @@ Status Binder::ValidateAlterPartitionedTableAction(
         if (table.partition_spec.has_value()) {
           for (uint32_t key_col_id : table.partition_spec->key_col_ids) {
             const auto idx = table.FindColumnIndexById(key_col_id);
-            if (idx.has_value() && table.columns[*idx].name == action.col_name) {
+            if (idx.has_value() &&
+                table.columns[*idx].name == action.col_name) {
               return Status::Errorf(
                   SqlState::FEATURE_NOT_SUPPORTED,
                   "cannot drop or alter type of column \"{}\" used in "
@@ -1050,8 +1052,8 @@ Status Binder::ApplyPartitionPolicyOptions(
     if (is_reset) {
       next.retention = PartitionIntervalValue{};
     } else {
-      auto ret_res = ParseTemporalPolicyIntervalOption(
-          *opts.retention, *key_type, "retention");
+      auto ret_res = ParseTemporalPolicyIntervalOption(*opts.retention,
+                                                       *key_type, "retention");
       if (!ret_res.ok()) {
         return ret_res.status();
       }
@@ -1083,9 +1085,9 @@ Status Binder::ApplyPartitionPolicyOptions(
     if (is_reset) {
       next.auto_create_lookahead = 2u;
     } else {
-      const bool is_temporal = (key_type->id == TypeId::DATE ||
-                                key_type->id == TypeId::TIMESTAMP ||
-                                key_type->id == TypeId::TIMESTAMPTZ);
+      const bool is_temporal =
+          (key_type->id == TypeId::DATE || key_type->id == TypeId::TIMESTAMP ||
+           key_type->id == TypeId::TIMESTAMPTZ);
       if (!is_temporal) {
         return Status::Error(
             SqlState::INVALID_PARAMETER_VALUE,
@@ -1093,9 +1095,8 @@ Status Binder::ApplyPartitionPolicyOptions(
             "TIMESTAMP, TIMESTAMPTZ) RANGE partition keys");
       }
       if (*opts.partition_precreate > 32u) {
-        return Status::Error(
-            SqlState::INVALID_PARAMETER_VALUE,
-            "partition_precreate must be between 0 and 32");
+        return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                             "partition_precreate must be between 0 and 32");
       }
       next.auto_create_lookahead = *opts.partition_precreate;
     }
@@ -1261,8 +1262,9 @@ Status ValidateCreateTableAccessMethodAndOptions(
 
   if (target_mode == ColumnarStorageMode::NONE) {
     if (opts.columnar_order_by.has_value()) {
-      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
-                           "columnar_order_by requires columnar_mode != 'none'");
+      return Status::Error(
+          SqlState::INVALID_PARAMETER_VALUE,
+          "columnar_order_by requires columnar_mode != 'none'");
     }
     if (opts.columnar_compression.has_value() ||
         opts.columnar_row_group_rows.has_value()) {
@@ -1543,9 +1545,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreatePartitionChildTable(
     for (uint32_t cid : pfk.col_ids) {
       auto cidx = parent.FindColumnIndexById(cid);
       if (!cidx.has_value()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "parent foreign key references missing column id");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "parent foreign key references missing column id");
       }
       fk_spec.col_names.push_back(parent.columns[*cidx].name);
     }
@@ -1694,8 +1695,8 @@ Result<std::unique_ptr<BoundStatement>> BindCreatePartitionChildTable(
     }
 
     if (spec.default_expr != nullptr) {
-      auto bound_def = Binder::BindColumnDefaultExpr(
-          *spec.default_expr, target_col.type, catalog);
+      auto bound_def = Binder::BindColumnDefaultExpr(*spec.default_expr,
+                                                     target_col.type, catalog);
       if (!bound_def.ok()) {
         return bound_def.status();
       }
@@ -1740,8 +1741,9 @@ Result<std::unique_ptr<BoundStatement>> BindCreatePartitionChildTable(
 
   for (const ast::UniqueConstraintSpec& uq : stmt.unique_constraints) {
     if (uq.columns.empty()) {
-      return Status::Error(SqlState::SYNTAX_ERROR,
-                           "UNIQUE constraint must specify at least one column");
+      return Status::Error(
+          SqlState::SYNTAX_ERROR,
+          "UNIQUE constraint must specify at least one column");
     }
     if (!uq.name.empty() && !used_constraint_names.insert(uq.name).second) {
       return Status::Errorf(SqlState::DUPLICATE_OBJECT,

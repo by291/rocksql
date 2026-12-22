@@ -49,8 +49,8 @@
 #include <ankerl/unordered_dense.h>
 
 #include "catalog/catalog_types.hpp"
-#include "common/base/hash_utils.hpp"
 #include "catalog/partition_directory.hpp"
+#include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
 #include "txn/txn_commit_participant.hpp"
 
@@ -185,8 +185,8 @@ struct CatalogSnapshot {
                                std::shared_ptr<const CompositeTypeEntry>>
       types_by_id;
   ankerl::unordered_dense::map<uint32_t, SequenceCatalogEntry> sequences_by_id;
-  ankerl::unordered_dense::map<uint32_t,
-                               std::shared_ptr<const MaterializedViewCatalogEntry>>
+  ankerl::unordered_dense::map<
+      uint32_t, std::shared_ptr<const MaterializedViewCatalogEntry>>
       matviews_by_id;
 
   // Derived O(1) lookup maps rebuilt atomically on snapshot construction.
@@ -612,7 +612,7 @@ class CatalogStore {
       ReadGuard(ReadGuard&&) = delete;
       ReadGuard& operator=(ReadGuard&&) = delete;
 
- private:
+     private:
       std::mutex& mu_;
     };
 
@@ -636,11 +636,11 @@ class CatalogStore {
       WriteGuard(WriteGuard&&) = delete;
       WriteGuard& operator=(WriteGuard&&) = delete;
 
- private:
+     private:
       const StripedSnapshotLock& lock_;
     };
 
- private:
+   private:
     struct alignas(128) Stripe {
       mutable std::mutex mu;
     };

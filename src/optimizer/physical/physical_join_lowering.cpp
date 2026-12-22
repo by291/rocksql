@@ -568,11 +568,11 @@ std::optional<ExtractedSpatialSpec> TryExtractSpatialJoinSpec(
         radius_expr,
         est_sel,
     };
-    const bool better =
-        !best.has_value() || cand.est_sel + 1e-12 < best->est_sel ||
-        (std::abs(cand.est_sel - best->est_sel) <= 1e-12 &&
-         best->fwd_kind == SpatialPredKind::BBOX_OVERLAPS &&
-         cand.fwd_kind != SpatialPredKind::BBOX_OVERLAPS);
+    const bool better = !best.has_value() ||
+                        cand.est_sel + 1e-12 < best->est_sel ||
+                        (std::abs(cand.est_sel - best->est_sel) <= 1e-12 &&
+                         best->fwd_kind == SpatialPredKind::BBOX_OVERLAPS &&
+                         cand.fwd_kind != SpatialPredKind::BBOX_OVERLAPS);
     if (better) {
       best = cand;
     }
@@ -633,10 +633,9 @@ SpatialCandidateEval EvaluateSpatialJoinOrientations(
     const CostEstimate& p_est = cand_build_left ? r_base_est : l_base_est;
     const double b_w = cand_build_left ? left_row_width : right_row_width;
     const double p_w = cand_build_left ? right_row_width : left_row_width;
-    const bool build_outer =
-        (join_type == JoinType::FULL) ||
-        (join_type == JoinType::LEFT && cand_build_left) ||
-        (join_type == JoinType::RIGHT && !cand_build_left);
+    const bool build_outer = (join_type == JoinType::FULL) ||
+                             (join_type == JoinType::LEFT && cand_build_left) ||
+                             (join_type == JoinType::RIGHT && !cand_build_left);
     const bool probe_par_cand =
         cand_build_left ? right_par_eligible : left_par_eligible;
     const SpatialPredKind cand_kind =
@@ -649,8 +648,7 @@ SpatialCandidateEval EvaluateSpatialJoinOrientations(
         build_outer, cand_kind, b_est, p_est, out_rows, cost_params, b_w, p_w,
         opt_cfg.work_mem_bytes, opt_cfg.max_parallel_workers, probe_par_cand,
         &cand_spilled);
-    const bool cand_probe_par =
-        !build_outer && !cand_spilled && probe_par_cand;
+    const bool cand_probe_par = !build_outer && !cand_spilled && probe_par_cand;
     const double cand_eff =
         effective_join_cost(cand_est, /*satisfies=*/false, cand_probe_par) +
         base_seqscan_penalty;
@@ -678,17 +676,17 @@ Result<std::unique_ptr<PhysicalSpatialJoinNode>> BuildPhysicalSpatialJoinNode(
   const SlotMap& build_slots = build_is_left ? left_slots : right_slots;
   const SlotMap& probe_slots = build_is_left ? right_slots : left_slots;
 
-  auto build_geom_res = LowerBoundExprToPhysical(
-      build_is_left ? eval.spec.left_geom_expr.get()
-                    : eval.spec.right_geom_expr.get(),
-      build_slots, lctx);
+  auto build_geom_res =
+      LowerBoundExprToPhysical(build_is_left ? eval.spec.left_geom_expr.get()
+                                             : eval.spec.right_geom_expr.get(),
+                               build_slots, lctx);
   if (!build_geom_res.ok()) {
     return build_geom_res.status();
   }
-  auto probe_geom_res = LowerBoundExprToPhysical(
-      build_is_left ? eval.spec.right_geom_expr.get()
-                    : eval.spec.left_geom_expr.get(),
-      probe_slots, lctx);
+  auto probe_geom_res =
+      LowerBoundExprToPhysical(build_is_left ? eval.spec.right_geom_expr.get()
+                                             : eval.spec.left_geom_expr.get(),
+                               probe_slots, lctx);
   if (!probe_geom_res.ok()) {
     return probe_geom_res.status();
   }
@@ -703,8 +701,8 @@ Result<std::unique_ptr<PhysicalSpatialJoinNode>> BuildPhysicalSpatialJoinNode(
     probe_radius_phys = std::move(radius_res).value();
   }
 
-  auto residual_res = LowerBoundExprListToPhysical(
-      eval.spec.remaining_residual, combined_slots, lctx);
+  auto residual_res = LowerBoundExprListToPhysical(eval.spec.remaining_residual,
+                                                   combined_slots, lctx);
   if (!residual_res.ok()) {
     return residual_res.status();
   }
@@ -1980,9 +1978,9 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       // `PhysicalSpatialJoinNode::residual_condition`.
       std::vector<const BoundExpr*> all_conjuncts;
       CollectAndConjuncts(join.condition.get(), &all_conjuncts);
-      if (auto sp_spec = TryExtractSpatialJoinSpec(
-              join.join_type, left_slots, right_slots, all_conjuncts,
-              combined_stat_map, sel_cfg);
+      if (auto sp_spec = TryExtractSpatialJoinSpec(join.join_type, left_slots,
+                                                   right_slots, all_conjuncts,
+                                                   combined_stat_map, sel_cfg);
           sp_spec.has_value()) {
         const double equi_sel = compute_equi_sel();
         const double avg_bucket_chain = std::max(1.0, hj_build_rows * equi_sel);
@@ -1995,10 +1993,10 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
         if (avg_bucket_chain > 4.0) {
           // Charge HashJoin/MergeJoin for evaluating the expensive spatial
           // predicate across colliding equi-bucket chains.
-          const double spatial_refine_cost = std::max(
-              cost_params.nlj_pair_cost,
-              SpatialJoinRefineMult(equi_spatial_eval->pred_kind) * 0.10 *
-                  cost_params.seq_page_cost);
+          const double spatial_refine_cost =
+              std::max(cost_params.nlj_pair_cost,
+                       SpatialJoinRefineMult(equi_spatial_eval->pred_kind) *
+                           0.10 * cost_params.seq_page_cost);
           hash_spatial_collision_extra =
               hj_probe_rows * avg_bucket_chain * spatial_refine_cost;
         }

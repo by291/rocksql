@@ -115,9 +115,8 @@ Status ValidateRec(const BoundExpr& expr, const TableCatalogEntry& table,
               ? col_ref.col_idx
               : col_ref.binding.column_index;
       if (col_idx >= table.columns.size()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "expression references out-of-range column index");
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "expression references out-of-range column index");
       }
 
       const ColumnDef& col = table.columns[col_idx];
@@ -130,10 +129,9 @@ Status ValidateRec(const BoundExpr& expr, const TableCatalogEntry& table,
       }
 
       if (ctx == ExprConstraintContext::GENERATED_STORED && col.IsGenerated()) {
-        return Status::Error(
-            SqlState::INVALID_OBJECT_DEFINITION,
-            "cannot use generated column \"" + col.name +
-                "\" in column generation expression");
+        return Status::Error(SqlState::INVALID_OBJECT_DEFINITION,
+                             "cannot use generated column \"" + col.name +
+                                 "\" in column generation expression");
       }
 
       out_ref_col_ids->push_back(col.col_id);

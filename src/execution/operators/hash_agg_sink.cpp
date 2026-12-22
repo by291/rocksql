@@ -473,8 +473,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           if (!slot.order_exec_valid ||
               slot.unfiltered_order_indices.size() != agg.order_by.size()) {
             state_->Cleanup();
-            return Status::Error(SqlState::INTERNAL_ERROR,
-                                 "HashAggSink: aggregate missing ORDER BY expr");
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "HashAggSink: aggregate missing ORDER BY expr");
           }
           agg_order_ptrs[j].reserve(agg.order_by.size());
           for (size_t k = 0; k < agg.order_by.size(); ++k) {
@@ -570,8 +571,9 @@ Result<SinkResult> HashAggSink::Consume(const DataChunk& chunk) {
           if (!slot.order_exec_valid ||
               slot.order_exec.expression_count() != agg.order_by.size()) {
             state_->Cleanup();
-            return Status::Error(SqlState::INTERNAL_ERROR,
-                                 "HashAggSink: aggregate missing ORDER BY expr");
+            return Status::Error(
+                SqlState::INTERNAL_ERROR,
+                "HashAggSink: aggregate missing ORDER BY expr");
           }
 
           agg_order_ptrs[j].reserve(agg.order_by.size());

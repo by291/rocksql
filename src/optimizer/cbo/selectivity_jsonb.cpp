@@ -151,7 +151,8 @@ double EvalJsonPathCboProbeRec(const jsonpath::JsonPathCboProbeNode& node,
       }
       double prod_miss = 1.0;
       for (const auto& c : node.children) {
-        prod_miss *= (1.0 - std::clamp(EvalJsonPathCboProbeRec(c, js), 0.0, 1.0));
+        prod_miss *=
+            (1.0 - std::clamp(EvalJsonPathCboProbeRec(c, js), 0.0, 1.0));
       }
       return std::clamp(1.0 - prod_miss, 1e-6, 1.0);
     }
@@ -163,8 +164,7 @@ double EvalJsonPathCboProbeRec(const jsonpath::JsonPathCboProbeNode& node,
 
 double EstimateJsonPathPredicateSelectivity(
     const JsonbColumnStats* js, double non_null, bool is_match,
-    const std::optional<Value>& path_val,
-    const std::optional<Value>& vars_val,
+    const std::optional<Value>& path_val, const std::optional<Value>& vars_val,
     const std::optional<Value>& silent_val) {
   if (!path_val.has_value()) {
     return non_null * 0.05;
@@ -209,14 +209,12 @@ double EstimateJsonPathPredicateSelectivity(
 template <typename Traits>
 std::optional<double> TryEstimateJsonbOpSelectivityT(
     const typename Traits::Expr::Binary& bin,
-    const typename Traits::Map& col_sources,
-    const SelectivityConfig& sel_cfg) {
+    const typename Traits::Map& col_sources, const SelectivityConfig& sel_cfg) {
   using ET = typename Traits::Expr;
   const bool is_jsonb_op =
       (bin.op == BinaryOp::JSON_CONTAINS ||
        bin.op == BinaryOp::JSON_CONTAINED_BY ||
-       bin.op == BinaryOp::JSON_EXISTS ||
-       bin.op == BinaryOp::JSON_EXISTS_ANY ||
+       bin.op == BinaryOp::JSON_EXISTS || bin.op == BinaryOp::JSON_EXISTS_ANY ||
        bin.op == BinaryOp::JSON_EXISTS_ALL ||
        bin.op == BinaryOp::JSON_PATH_EXISTS ||
        bin.op == BinaryOp::JSON_PATH_MATCH);
@@ -263,11 +261,10 @@ std::optional<double> TryEstimateJsonbOpSelectivityT(
   }
   const double non_null =
       (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
-  const JsonbColumnStats* js =
-      (cs != nullptr && cs->jsonb_stats.has_value() &&
-       cs->jsonb_stats->sampled_docs > 0u)
-          ? &(*cs->jsonb_stats)
-          : nullptr;
+  const JsonbColumnStats* js = (cs != nullptr && cs->jsonb_stats.has_value() &&
+                                cs->jsonb_stats->sampled_docs > 0u)
+                                   ? &(*cs->jsonb_stats)
+                                   : nullptr;
 
   if (norm_op == BinaryOp::JSON_PATH_EXISTS ||
       norm_op == BinaryOp::JSON_PATH_MATCH) {
@@ -307,8 +304,7 @@ std::optional<double> TryEstimateJsonbOpSelectivityT(
     std::vector<std::string> elems;
     bool has_null = false;
     if (!jsonb::ExtractTextArrayStringsFromValue(rhs_val, &elems, &has_null)) {
-      return non_null *
-             ((norm_op == BinaryOp::JSON_EXISTS_ANY) ? 0.20 : 0.10);
+      return non_null * ((norm_op == BinaryOp::JSON_EXISTS_ANY) ? 0.20 : 0.10);
     }
 
     if (norm_op == BinaryOp::JSON_EXISTS_ANY) {
@@ -317,8 +313,7 @@ std::optional<double> TryEstimateJsonbOpSelectivityT(
       }
       double prod_miss = 1.0;
       for (const std::string& e : elems) {
-        const double f =
-            (js != nullptr) ? LookupJsonbTopKeyFreq(*js, e) : 0.10;
+        const double f = (js != nullptr) ? LookupJsonbTopKeyFreq(*js, e) : 0.10;
         prod_miss *= (1.0 - std::clamp(f, 0.0, 1.0));
       }
       return std::clamp(non_null * (1.0 - prod_miss), 0.0, 1.0);
@@ -391,8 +386,7 @@ const typename ExprTraits<ExprT>::ColumnRef* ExtractJsonbPathChainT(
   while (cur != nullptr) {
     if (cur->kind == ET::Kind::BINARY) {
       const auto& bin = static_cast<const typename ET::Binary&>(*cur);
-      if ((bin.op == BinaryOp::JSON_GET ||
-           bin.op == BinaryOp::JSON_GET_TEXT) &&
+      if ((bin.op == BinaryOp::JSON_GET || bin.op == BinaryOp::JSON_GET_TEXT) &&
           bin.left != nullptr && bin.right != nullptr &&
           bin.right->kind == ET::Kind::CONSTANT) {
         const auto& key_c =
@@ -451,8 +445,7 @@ const typename ExprTraits<ExprT>::ColumnRef* ExtractJsonbPathChainT(
 template <typename Traits>
 std::optional<double> TryEstimateJsonbPathEqSelectivityT(
     const typename Traits::Expr::Binary& bin,
-    const typename Traits::Map& col_sources,
-    const SelectivityConfig& sel_cfg) {
+    const typename Traits::Map& col_sources, const SelectivityConfig& sel_cfg) {
   using ET = typename Traits::Expr;
   if (bin.op != BinaryOp::EQ || bin.left == nullptr || bin.right == nullptr) {
     return std::nullopt;
@@ -547,9 +540,8 @@ std::optional<double> TryEstimateJsonbPathEqSelectivityT(
                (text[0] == '-' || (text[0] >= '0' && text[0] <= '9'))) {
       if (auto num_bin = jsonb::ParseTextToBinary(text);
           num_bin.ok() && !num_bin.value().empty() &&
-          static_cast<jsonb::BinaryTag>(
-              static_cast<uint8_t>(num_bin.value()[0])) ==
-              jsonb::BinaryTag::kNumber) {
+          static_cast<jsonb::BinaryTag>(static_cast<uint8_t>(
+              num_bin.value()[0])) == jsonb::BinaryTag::kNumber) {
         if (auto h_num =
                 jsonb::ComputeJsonbPathScalarHash(path_views, num_bin.value());
             h_num.has_value()) {
@@ -572,8 +564,7 @@ std::optional<double> TryEstimateJsonbPathEqSelectivityT(
 template <typename Traits>
 std::optional<double> TryEstimateJsonbFuncSelectivityT(
     const typename Traits::Expr::ScalarFunc& sf,
-    const typename Traits::Map& col_sources,
-    const SelectivityConfig& sel_cfg) {
+    const typename Traits::Map& col_sources, const SelectivityConfig& sel_cfg) {
   using ET = typename Traits::Expr;
   if (sf.func == nullptr || sf.args.size() < 2u || sf.args.size() > 4u ||
       sf.args[0] == nullptr || sf.args[1] == nullptr ||
@@ -597,7 +588,8 @@ std::optional<double> TryEstimateJsonbFuncSelectivityT(
     return std::nullopt;
   }
 
-  const auto* col_ref = UnwrapCastColumnRefT<typename ET::Expr>(sf.args[0].get());
+  const auto* col_ref =
+      UnwrapCastColumnRefT<typename ET::Expr>(sf.args[0].get());
   const ColumnStats* cs = nullptr;
   if (col_ref != nullptr) {
     typename Traits::Key key{};
@@ -611,13 +603,13 @@ std::optional<double> TryEstimateJsonbFuncSelectivityT(
 
   const double non_null =
       (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
-  const JsonbColumnStats* js =
-      (cs != nullptr && cs->jsonb_stats.has_value() &&
-       cs->jsonb_stats->sampled_docs > 0u)
-          ? &(*cs->jsonb_stats)
-          : nullptr;
+  const JsonbColumnStats* js = (cs != nullptr && cs->jsonb_stats.has_value() &&
+                                cs->jsonb_stats->sampled_docs > 0u)
+                                   ? &(*cs->jsonb_stats)
+                                   : nullptr;
 
-  auto path_val = ResolveJsonbRhsValueT(sf.args[1].get(), sel_cfg.sample_params);
+  auto path_val =
+      ResolveJsonbRhsValueT(sf.args[1].get(), sel_cfg.sample_params);
   std::optional<Value> vars_val;
   if (sf.args.size() >= 3u && sf.args[2] != nullptr &&
       !HasLocalColumnRef(sf.args[2].get())) {
@@ -661,11 +653,10 @@ std::optional<double> TryEstimateJsonExprSelectivityT(
 
   const double non_null =
       (cs != nullptr) ? std::clamp(1.0 - cs->null_frac, 0.0, 1.0) : 1.0;
-  const JsonbColumnStats* js =
-      (cs != nullptr && cs->jsonb_stats.has_value() &&
-       cs->jsonb_stats->sampled_docs > 0u)
-          ? &(*cs->jsonb_stats)
-          : nullptr;
+  const JsonbColumnStats* js = (cs != nullptr && cs->jsonb_stats.has_value() &&
+                                cs->jsonb_stats->sampled_docs > 0u)
+                                   ? &(*cs->jsonb_stats)
+                                   : nullptr;
 
   auto path_val =
       ResolveJsonbRhsValueT(je.path_expr.get(), sel_cfg.sample_params);
@@ -680,7 +671,8 @@ std::optional<double> TryEstimateJsonExprSelectivityT(
     const TimeZoneSpec* utc = UtcTimeZone().get();
     bool all_resolved = true;
     for (const auto& p : je.passing) {
-      auto pv = ResolveConstantOrSampleParam(p.expr.get(), sel_cfg.sample_params);
+      auto pv =
+          ResolveConstantOrSampleParam(p.expr.get(), sel_cfg.sample_params);
       if (!pv.has_value()) {
         all_resolved = false;
         break;
@@ -693,8 +685,8 @@ std::optional<double> TryEstimateJsonExprSelectivityT(
         }
         owned.emplace_back(p.name, std::move(nb).value());
       } else {
-        auto vb = sql_json::CoerceJsonInputToBinary(*pv, p.format, false, false,
-                                                    utc);
+        auto vb =
+            sql_json::CoerceJsonInputToBinary(*pv, p.format, false, false, utc);
         if (!vb.ok()) {
           all_resolved = false;
           break;
@@ -715,8 +707,8 @@ std::optional<double> TryEstimateJsonExprSelectivityT(
     }
   }
 
-  return EstimateJsonPathPredicateSelectivity(
-      js, non_null, /*is_match=*/false, path_val, vars_val, std::nullopt);
+  return EstimateJsonPathPredicateSelectivity(js, non_null, /*is_match=*/false,
+                                              path_val, vars_val, std::nullopt);
 }
 
 }  // namespace

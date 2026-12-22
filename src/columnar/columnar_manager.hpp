@@ -83,9 +83,10 @@ enum class ColdPkLookupStatus : uint8_t {
 // Result returned by `ColumnarManager::LookupColdRowByPk()`.
 struct ColdPkLookupResult {
   ColdPkLookupStatus status = ColdPkLookupStatus::NOT_FOUND;
-  std::string raw_row_value;          // Populated when FOUND_IN_PATCH
-  std::vector<Value> decoded_needed;  // Populated when needed_col_indices non-empty
-  uint64_t commit_ts = 0;             // Row commit_ts (for SSI / diagnostics)
+  std::string raw_row_value;  // Populated when FOUND_IN_PATCH
+  std::vector<Value>
+      decoded_needed;      // Populated when needed_col_indices non-empty
+  uint64_t commit_ts = 0;  // Row commit_ts (for SSI / diagnostics)
 };
 
 // Tuning and cancellation options for building authoritative cold `.pax`
@@ -537,17 +538,18 @@ class ColumnarManager final : public SidecarEngine {
     using is_avalanching = void;
 
     [[nodiscard]] size_t operator()(const LedgerReaderKey& k) const noexcept {
-      const uint64_t h1 = ankerl::unordered_dense::hash<uint64_t>{}(k.artifact_id);
-      const uint64_t h2 = ankerl::unordered_dense::hash<uint64_t>{}(k.segment_id);
-      return static_cast<size_t>(h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) +
-                                       (h1 >> 2)));
+      const uint64_t h1 =
+          ankerl::unordered_dense::hash<uint64_t>{}(k.artifact_id);
+      const uint64_t h2 =
+          ankerl::unordered_dense::hash<uint64_t>{}(k.segment_id);
+      return static_cast<size_t>(
+          h1 ^ (h2 + 0x9e3779b97f4a7c15ULL + (h1 << 6) + (h1 >> 2)));
     }
   };
 
   mutable std::shared_mutex ledger_readers_mu_;
-  ankerl::unordered_dense::map<LedgerReaderKey,
-                               std::shared_ptr<PaxSegmentReader>,
-                               LedgerReaderKeyHash>
+  ankerl::unordered_dense::map<
+      LedgerReaderKey, std::shared_ptr<PaxSegmentReader>, LedgerReaderKeyHash>
       ledger_readers_;
 
   // Declared last so background sync/compaction workers always drain before

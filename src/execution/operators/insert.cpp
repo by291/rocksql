@@ -441,9 +441,9 @@ PhysicalInsert::PhysicalInsert(
       inline_indexes_(std::move(inline_indexes)),
       fk_cascade_exprs_(std::move(fk_cascade_exprs)),
       exec_ctx_(exec_ctx) {
-  if (table_ != nullptr && (!check_constraints_.empty() ||
-                            !generated_cols_.empty() ||
-                            !inline_indexes_.empty())) {
+  if (table_ != nullptr &&
+      (!check_constraints_.empty() || !generated_cols_.empty() ||
+       !inline_indexes_.empty())) {
     const size_t total = table_->columns.size();
     const size_t user_cols =
         (table_->has_hidden_rowid && total > 0) ? (total - 1) : total;
@@ -614,9 +614,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             });
 
   DataChunk reusable_idx_chunk;
-  auto eval_inline_idx =
-      [&](const IndexCatalogEntry& idx, std::span<const Value> row,
-          std::span<const Value> pk_vals)
+  auto eval_inline_idx = [&](const IndexCatalogEntry& idx,
+                             std::span<const Value> row,
+                             std::span<const Value> pk_vals)
       -> Result<std::optional<detail::EncodedIndexRecord>> {
     if (const CompiledInlineIndex* compiled =
             FindCompiledInlineIndex(inline_indexes_, idx.index_id);
@@ -790,8 +790,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
           conflict_val = std::move(*get_res.value());
           break;
         }
-        auto cold_hit = detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_,
-                                                       cand.key);
+        auto cold_hit =
+            detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_, cand.key);
         if (!cold_hit.ok()) {
           return cold_hit.status();
         }
@@ -885,20 +885,20 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
             SnapshotToastResolver snap_resolver(
                 txn_->storage_access(),
                 std::max(live_commit_ts, txn_->read_ts()));
-            dec_row = DecodeTableRow(*table_, *live_row_bytes,
-                                     full_schema_types_, all_col_indices_,
-                                     &snap_resolver);
+            dec_row =
+                DecodeTableRow(*table_, *live_row_bytes, full_schema_types_,
+                               all_col_indices_, &snap_resolver);
           } else {
             TxnToastResolver txn_resolver(txn_, /*include_statement=*/false);
-            dec_row = DecodeTableRow(*table_, *live_row_bytes,
-                                     full_schema_types_, all_col_indices_,
-                                     &txn_resolver);
+            dec_row =
+                DecodeTableRow(*table_, *live_row_bytes, full_schema_types_,
+                               all_col_indices_, &txn_resolver);
           }
           if (!dec_row.ok()) {
             return dec_row.status();
           }
-          auto verify_res = eval_inline_idx(idx, dec_row.value(),
-                                            dec_idx.value().pk_vals);
+          auto verify_res =
+              eval_inline_idx(idx, dec_row.value(), dec_idx.value().pk_vals);
           if (!verify_res.ok()) {
             return verify_res.status();
           }
@@ -1010,9 +1010,9 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
         }
         existing_raw_row = std::move(*cur_row_res.value());
         TxnToastResolver txn_resolver(txn_, /*include_statement=*/false);
-        auto dec_row = DecodeTableRow(*table_, existing_raw_row,
-                                      full_schema_types_, all_col_indices_,
-                                      &txn_resolver);
+        auto dec_row =
+            DecodeTableRow(*table_, existing_raw_row, full_schema_types_,
+                           all_col_indices_, &txn_resolver);
         if (!dec_row.ok()) {
           return dec_row.status();
         }
@@ -1029,8 +1029,8 @@ Status PhysicalInsert::ConsumeRowWithOnConflict(
       // row STILL matches `hit_arbiter->key` (a concurrent UPDATE might have
       // moved its unique column to another value before we locked its PK).
       if (!hit_arbiter->is_pk) {
-        auto verify_res = eval_inline_idx(*hit_arbiter->idx, existing_full_row,
-                                          old_pk_vals);
+        auto verify_res =
+            eval_inline_idx(*hit_arbiter->idx, existing_full_row, old_pk_vals);
         if (!verify_res.ok()) {
           return verify_res.status();
         }
@@ -1954,8 +1954,8 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
         // with sealed cold `.pax` segments; explicit-PK cold tables probe
         // RYOW + `S_patch` + cold `.pax` segments via `LookupColdRowByPk()`.
         if (!table_->has_hidden_rowid) {
-          auto cold_exists = detail::ColdPkExistsAtSnapshot(*table_, txn_,
-                                                            exec_ctx_, pk_key);
+          auto cold_exists =
+              detail::ColdPkExistsAtSnapshot(*table_, txn_, exec_ctx_, pk_key);
           if (!cold_exists.ok()) {
             return cold_exists.status();
           }
@@ -2009,10 +2009,10 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
           return keys_res.status();
         }
         for (const std::string& gk : keys_res.value()) {
-          staged_index_puts.push_back(StagedIndexPut{
-              KeyCodec::EncodeGinIndexKey(write_sid, idx.index_id, gk,
-                                          pk_values),
-              std::string{}});
+          staged_index_puts.push_back(
+              StagedIndexPut{KeyCodec::EncodeGinIndexKey(
+                                 write_sid, idx.index_id, gk, pk_values),
+                             std::string{}});
         }
         continue;
       }
@@ -2020,10 +2020,9 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
       if (const CompiledInlineIndex* compiled =
               FindCompiledInlineIndex(inline_indexes_, idx.index_id);
           compiled != nullptr && !compiled->IsPlainBtree()) {
-        auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
-                                             user_schema_types_,
-                                             full_row_values, pk_values,
-                                             exec_ctx_, &reusable_idx_chunk);
+        auto eval_res = EvalBtreeIndexRecord(
+            *compiled, write_sid, user_schema_types_, full_row_values,
+            pk_values, exec_ctx_, &reusable_idx_chunk);
         if (!eval_res.ok()) {
           return eval_res.status();
         }
@@ -2044,15 +2043,13 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
               write_sid, idx.index_id, idx_values, idx_is_desc, pk_values,
               &has_null);
           plain_rec.is_unique_non_null = !has_null;
-          plain_rec.val =
-              KeyCodec::EncodeIndexValue(!has_null, pk_values);
+          plain_rec.val = KeyCodec::EncodeIndexValue(!has_null, pk_values);
         } else {
           plain_rec.key = KeyCodec::EncodeNonUniqueIndexKey(
               write_sid, idx.index_id, idx_values, idx_is_desc, pk_values);
           plain_rec.is_unique_non_null = false;
-          plain_rec.val =
-              KeyCodec::EncodeIndexValue(/*is_unique_non_null=*/false,
-                                         pk_values);
+          plain_rec.val = KeyCodec::EncodeIndexValue(
+              /*is_unique_non_null=*/false, pk_values);
         }
         rec_opt = std::move(plain_rec);
       }
@@ -2087,8 +2084,8 @@ Result<SinkResult> PhysicalInsert::Consume(const DataChunk& chunk) {
         }
       }
 
-      staged_index_puts.push_back(StagedIndexPut{std::move(rec_opt->key),
-                                                 std::move(rec_opt->val)});
+      staged_index_puts.push_back(
+          StagedIndexPut{std::move(rec_opt->key), std::move(rec_opt->val)});
     }
 
     // 5. Encode the live row payload (with per-column TOAST externalization
@@ -2216,18 +2213,17 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
   // Checks whether `key` currently holds a live entry after acquiring its
   // destination `EXCLUSIVE` row lock, honoring current-statement tombstones
   // (`PendingWriteKind::DELETE`) and `READ COMMITTED` post-snapshot writes.
-  auto check_dest_key_collision = [&](const std::string& key,
-                                      const std::string& constraint_name)
-      -> Status {
+  auto check_dest_key_collision =
+      [&](const std::string& key,
+          const std::string& constraint_name) -> Status {
     auto pending = txn_->GetPendingStatementWriteState(key);
     if (!pending.ok()) {
       return pending.status();
     }
     if (pending.value() == PendingWriteKind::PUT) {
-      return Status::Error(
-          SqlState::UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint \"" +
-              constraint_name + "\"");
+      return Status::Error(SqlState::UNIQUE_VIOLATION,
+                           "duplicate key value violates unique constraint \"" +
+                               constraint_name + "\"");
     }
     if (pending.value() == PendingWriteKind::DELETE) {
       return Status::Ok();
@@ -2280,10 +2276,9 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       live_exists = existing.value().has_value();
     }
     if (live_exists) {
-      return Status::Error(
-          SqlState::UNIQUE_VIOLATION,
-          "duplicate key value violates unique constraint \"" +
-              constraint_name + "\"");
+      return Status::Error(SqlState::UNIQUE_VIOLATION,
+                           "duplicate key value violates unique constraint \"" +
+                               constraint_name + "\"");
     }
     return Status::Ok();
   };
@@ -2314,9 +2309,9 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
             "PhysicalInsert::InsertMovedRowNoConflict: missing "
             "CompiledInlineIndex for GIN index");
       }
-      auto keys_res = EvalGinIndexKeys(*compiled, user_schema_types_,
-                                       full_row_values, exec_ctx_,
-                                       &reusable_idx_chunk);
+      auto keys_res =
+          EvalGinIndexKeys(*compiled, user_schema_types_, full_row_values,
+                           exec_ctx_, &reusable_idx_chunk);
       if (!keys_res.ok()) {
         return keys_res.status();
       }
@@ -2337,10 +2332,9 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
     if (const CompiledInlineIndex* compiled =
             FindCompiledInlineIndex(inline_indexes_, idx.index_id);
         compiled != nullptr && !compiled->IsPlainBtree()) {
-      auto eval_res = EvalBtreeIndexRecord(*compiled, write_sid,
-                                           user_schema_types_, full_row_values,
-                                           pk_values, exec_ctx_,
-                                           &reusable_idx_chunk);
+      auto eval_res = EvalBtreeIndexRecord(
+          *compiled, write_sid, user_schema_types_, full_row_values, pk_values,
+          exec_ctx_, &reusable_idx_chunk);
       if (!eval_res.ok()) {
         return eval_res.status();
       }
@@ -2355,9 +2349,9 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
       detail::EncodedIndexRecord plain_rec;
       if (idx.is_unique) {
         bool has_null = false;
-        plain_rec.key = KeyCodec::EncodeUniqueIndexKey(
-            write_sid, idx.index_id, idx_values, idx_is_desc, pk_values,
-            &has_null);
+        plain_rec.key =
+            KeyCodec::EncodeUniqueIndexKey(write_sid, idx.index_id, idx_values,
+                                           idx_is_desc, pk_values, &has_null);
         plain_rec.is_unique_non_null = !has_null;
         plain_rec.val = KeyCodec::EncodeIndexValue(!has_null, pk_values);
       } else {
@@ -2401,9 +2395,9 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
 
   for (size_t i : unique_put_indices) {
     const StagedIndexPut& uq = staged_index_puts[i];
-    auto idx_lock = txn_->AcquireRowLock(
-        uq.key, table_->table_id, RowLockMode::EXCLUSIVE,
-        LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
+    auto idx_lock =
+        txn_->AcquireRowLock(uq.key, table_->table_id, RowLockMode::EXCLUSIVE,
+                             LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
     if (!idx_lock.ok()) {
       return idx_lock.status();
     }
@@ -2412,13 +2406,14 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
     }
   }
 
-  auto pk_lock = txn_->AcquireRowLock(
-      pk_key, table_->table_id, RowLockMode::EXCLUSIVE, LockWaitPolicy::BLOCK,
-      activity, lock_timeout_ms);
+  auto pk_lock =
+      txn_->AcquireRowLock(pk_key, table_->table_id, RowLockMode::EXCLUSIVE,
+                           LockWaitPolicy::BLOCK, activity, lock_timeout_ms);
   if (!pk_lock.ok()) {
     return pk_lock.status();
   }
-  if (Status st = check_dest_key_collision(pk_key, table_->table_name + "_pkey");
+  if (Status st =
+          check_dest_key_collision(pk_key, table_->table_name + "_pkey");
       !st.ok()) {
     return st;
   }
@@ -2444,9 +2439,9 @@ Status PhysicalInsert::InsertMovedRowNoConflict(
   detail::RecordCaggDirtyTableRow(txn_, catalog_, *table_, full_row_values);
   for (StagedIndexPut& idx_put : staged_index_puts) {
     stmt_vacated_keys_.erase(idx_put.key);
-    if (Status st = txn_->BufferPut(std::move(idx_put.key),
-                                    std::move(idx_put.value),
-                                    WriteIntent::INSERT);
+    if (Status st =
+            txn_->BufferPut(std::move(idx_put.key), std::move(idx_put.value),
+                            WriteIntent::INSERT);
         !st.ok()) {
       return st;
     }

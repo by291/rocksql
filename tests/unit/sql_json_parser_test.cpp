@@ -32,20 +32,27 @@ TEST(SqlJsonParserTest, ParsesAndDeparsesAllSqlJsonExpressionsLosslessly) {
       "JSON_EXISTS(doc, '$.a' UNKNOWN ON ERROR)",
       "JSON_EXISTS(doc, '$.a' ERROR ON ERROR)",
       "JSON_VALUE(doc, '$.email')",
-      "JSON_VALUE(doc, '$.price' RETURNING numeric(10, 2) DEFAULT 0 ON EMPTY ERROR ON ERROR)",
-      "JSON_VALUE(doc FORMAT JSON, '$.x' PASSING 'a' AS k, 1 AS n RETURNING int4 NULL ON EMPTY DEFAULT -1 ON ERROR)",
+      "JSON_VALUE(doc, '$.price' RETURNING numeric(10, 2) DEFAULT 0 ON EMPTY "
+      "ERROR ON ERROR)",
+      "JSON_VALUE(doc FORMAT JSON, '$.x' PASSING 'a' AS k, 1 AS n RETURNING "
+      "int4 NULL ON EMPTY DEFAULT -1 ON ERROR)",
       "JSON_QUERY(doc, '$.items')",
-      "JSON_QUERY(doc, '$.items[*]' RETURNING jsonb WITH UNCONDITIONAL WRAPPER EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
-      "JSON_QUERY(doc, '$.items[*]' RETURNING text WITH CONDITIONAL WRAPPER DEFAULT '[]' ON EMPTY NULL ON ERROR)",
+      "JSON_QUERY(doc, '$.items[*]' RETURNING jsonb WITH UNCONDITIONAL WRAPPER "
+      "EMPTY ARRAY ON EMPTY EMPTY OBJECT ON ERROR)",
+      "JSON_QUERY(doc, '$.items[*]' RETURNING text WITH CONDITIONAL WRAPPER "
+      "DEFAULT '[]' ON EMPTY NULL ON ERROR)",
       "JSON_QUERY(doc, '$.name' RETURNING text WITHOUT WRAPPER OMIT QUOTES)",
       "JSON_QUERY(doc, '$.name' RETURNING bytea KEEP QUOTES)",
 
       // Constructors
       "JSON_OBJECT()",
-      "JSON_OBJECT('a': 1, 'b': 'x' ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)",
-      "JSON_OBJECT('a' VALUE '{\"k\":1}' FORMAT JSON NULL ON NULL WITHOUT UNIQUE KEYS RETURNING text)",
+      "JSON_OBJECT('a': 1, 'b': 'x' ABSENT ON NULL WITH UNIQUE KEYS RETURNING "
+      "jsonb)",
+      "JSON_OBJECT('a' VALUE '{\"k\":1}' FORMAT JSON NULL ON NULL WITHOUT "
+      "UNIQUE KEYS RETURNING text)",
       "JSON_ARRAY()",
-      "JSON_ARRAY(1, NULL, '{\"x\":2}' FORMAT JSON NULL ON NULL RETURNING jsonb)",
+      "JSON_ARRAY(1, NULL, '{\"x\":2}' FORMAT JSON NULL ON NULL RETURNING "
+      "jsonb)",
       "JSON_ARRAY(1, 2 ABSENT ON NULL RETURNING bytea)",
       "JSON('{\"a\": 1}' WITH UNIQUE KEYS)",
       "JSON(raw_col FORMAT JSON WITHOUT UNIQUE KEYS)",
@@ -61,18 +68,19 @@ TEST(SqlJsonParserTest, ParsesAndDeparsesAllSqlJsonExpressionsLosslessly) {
       "doc IS JSON SCALAR",
 
       // SQL/JSON aggregates & general aggregate `ORDER BY`
-      "JSON_ARRAYAGG(v ORDER BY k DESC NULLS FIRST ABSENT ON NULL RETURNING jsonb)",
+      "JSON_ARRAYAGG(v ORDER BY k DESC NULLS FIRST ABSENT ON NULL RETURNING "
+      "jsonb)",
       "JSON_ARRAYAGG(v FORMAT JSON NULL ON NULL RETURNING text)",
       "JSON_OBJECTAGG(k: v ABSENT ON NULL WITH UNIQUE KEYS RETURNING jsonb)",
-      "JSON_OBJECTAGG(k VALUE v FORMAT JSON NULL ON NULL WITHOUT UNIQUE KEYS) FILTER (WHERE v IS NOT NULL)",
+      "JSON_OBJECTAGG(k VALUE v FORMAT JSON NULL ON NULL WITHOUT UNIQUE KEYS) "
+      "FILTER (WHERE v IS NOT NULL)",
       "array_agg(v ORDER BY k DESC NULLS LAST, id ASC)",
   };
 
   for (std::string_view expr_sql : roundtrip_exprs) {
     auto parsed = Parser::ParseExpr(expr_sql);
-    ASSERT_TRUE(parsed.ok())
-        << "Failed to parse: " << expr_sql
-        << " -> " << parsed.status().message();
+    ASSERT_TRUE(parsed.ok()) << "Failed to parse: " << expr_sql << " -> "
+                             << parsed.status().message();
 
     const std::string formatted = ast::FormatExpr(*parsed.value());
     ASSERT_FALSE(formatted.empty()) << "Empty FormatExpr for: " << expr_sql;
@@ -130,7 +138,8 @@ TEST(SqlJsonParserTest, ParsesJsonArraySubqueryAndRejectsInvalidClauses) {
 
   // Reject non-UTF8 encoding (`0A000`).
   {
-    auto res = Parser::ParseExpr("JSON_OBJECT('a': 'x' FORMAT JSON ENCODING UTF16)");
+    auto res =
+        Parser::ParseExpr("JSON_OBJECT('a': 'x' FORMAT JSON ENCODING UTF16)");
     ASSERT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::FEATURE_NOT_SUPPORTED);
   }
@@ -145,8 +154,8 @@ TEST(SqlJsonParserTest, ParsesJsonArraySubqueryAndRejectsInvalidClauses) {
 
   // Reject duplicate `PASSING` variable name (`42601`).
   {
-    auto res = Parser::ParseExpr(
-        "JSON_VALUE(doc, '$.a' PASSING 1 AS v, 2 AS v)");
+    auto res =
+        Parser::ParseExpr("JSON_VALUE(doc, '$.a' PASSING 1 AS v, 2 AS v)");
     ASSERT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::SYNTAX_ERROR);
   }
