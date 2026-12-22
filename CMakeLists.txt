@@ -902,6 +902,8 @@ if(BUILD_TESTING)
     tests/unit/extended_wire_test.cpp
     tests/unit/kv_wire_test.cpp
     tests/unit/asio_server_test.cpp
+    tests/unit/asio_server_wire_protocol_test.cpp
+    tests/unit/asio_server_reactor_uds_test.cpp
     tests/unit/types_codec_test.cpp
     tests/unit/window_paged_spill_test.cpp
     tests/unit/htap_isolation_test.cpp
