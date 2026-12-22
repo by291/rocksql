@@ -16,14 +16,8 @@
 
 from __future__ import annotations
 
-import psycopg
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_stream_agg_sorted_distinct_and_index_minmax_wire(
@@ -59,7 +53,7 @@ def test_stream_agg_sorted_distinct_and_index_minmax_wire(
             "SELECT acct, COUNT(*), SUM(region) FROM p44a_wire "
             "GROUP BY acct ORDER BY acct DESC"
         )
-        sa_plan = _explain(cur, sa_sql)
+        sa_plan = explain_text(cur, sa_sql)
         assert "StreamAgg" in sa_plan, sa_plan
         assert "backward" in sa_plan, sa_plan
         assert "Sort (" not in sa_plan, sa_plan
@@ -73,7 +67,7 @@ def test_stream_agg_sorted_distinct_and_index_minmax_wire(
 
         # 2. `SortedDistinct` with `ORDER BY ... LIMIT 5`, zero `TopN`/`Sort`.
         sd_sql = "SELECT DISTINCT acct FROM p44a_wire ORDER BY acct LIMIT 5"
-        sd_plan = _explain(cur, sd_sql)
+        sd_plan = explain_text(cur, sd_sql)
         assert "SortedDistinct" in sd_plan, sd_plan
         assert "TopN" not in sd_plan, sd_plan
         assert "Sort (" not in sd_plan, sd_plan
@@ -91,7 +85,7 @@ def test_stream_agg_sorted_distinct_and_index_minmax_wire(
             ("SELECT MAX(v_desc) FROM p44a_wire", 5000),
             ("SELECT MAX(score) FROM p44a_wire WHERE acct = 7", 4934),
         ]:
-            ea = _explain(cur, sql, analyze=True)
+            ea = explain_text(cur, sql, analyze=True)
             assert "Limit (limit=1)" in ea, ea
             idx_pos = ea.find("IndexScan on p44a_wire")
             assert idx_pos != -1, ea
@@ -113,7 +107,7 @@ def test_stream_agg_sorted_distinct_and_index_minmax_wire(
 
         # 5. `enable_indexscan = off` cleanly disables `Index-Only MIN/MAX`.
         cur.execute("SET enable_indexscan = off")
-        off_plan = _explain(cur, "SELECT MIN(v_asc) FROM p44a_wire")
+        off_plan = explain_text(cur, "SELECT MIN(v_asc) FROM p44a_wire")
         assert "Limit (limit=1)" not in off_plan, off_plan
         cur.execute("SELECT MIN(v_asc) FROM p44a_wire")
         assert cur.fetchone() == (1,)

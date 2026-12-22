@@ -19,11 +19,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain_analyze(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN ANALYZE " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_exec_hardening_live_wire(server: RockSqlServer) -> None:
@@ -69,11 +65,11 @@ def test_exec_hardening_live_wire(server: RockSqlServer) -> None:
 
         sort_sql = "SELECT id, body FROM p51a_spill ORDER BY k, body"
         cur.execute("SET spill_compression = 'lz4'")
-        comp_plan = _explain_analyze(cur, sort_sql)
+        comp_plan = explain_text(cur, sort_sql, analyze=True)
         assert "spill=" in comp_plan and "raw=" in comp_plan, comp_plan
 
         cur.execute("SET spill_compression = 'none'")
-        raw_plan = _explain_analyze(cur, sort_sql)
+        raw_plan = explain_text(cur, sort_sql, analyze=True)
         assert "spill=" in raw_plan and "raw=" not in raw_plan, raw_plan
 
         cur.execute("RESET spill_compression")

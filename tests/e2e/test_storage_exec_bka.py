@@ -17,13 +17,8 @@
 
 from __future__ import annotations
 
-import psycopg
 from conftest import RockSqlServer
-
-
-def _explain_analyze(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN ANALYZE " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_storage_exec_bka_live_wire(server: RockSqlServer) -> None:
@@ -99,7 +94,7 @@ def test_storage_exec_bka_live_wire(server: RockSqlServer) -> None:
         cur.execute("SET enable_hashjoin = off")
         cur.execute("SET enable_mergejoin = off")
         cur.execute("SET enable_inlj = on")
-        bka_plan = _explain_analyze(cur, bka_left_sql)
+        bka_plan = explain_text(cur, bka_left_sql, analyze=True)
         assert "IndexNestedLoopJoin" in bka_plan, bka_plan
         assert "loops=6" in bka_plan, bka_plan
         cur.execute(bka_left_sql)
@@ -141,7 +136,7 @@ def test_storage_exec_bka_live_wire(server: RockSqlServer) -> None:
 
         where_sql = "SELECT pk0, pk1, big_text, meta FROM p51b_wide WHERE bucket = 11"
         cur.execute("SET max_parallel_workers_per_gather = 4")
-        where_plan = _explain_analyze(cur, where_sql)
+        where_plan = explain_text(cur, where_sql, analyze=True)
         assert "Filter" in where_plan and "SeqScan" in where_plan, where_plan
         assert "workers=" in where_plan, where_plan
         assert "actual rows=4800" in where_plan, where_plan

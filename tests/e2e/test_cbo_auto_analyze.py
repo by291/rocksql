@@ -8,14 +8,9 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from typing import Any
 
 from conftest import RockSqlServer
-
-
-def _explain_text(cur: Any, sql: str) -> str:
-    cur.execute(f"EXPLAIN {sql}")
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_auto_analyze_skewed_mcv_outer_join_and_ec(
@@ -71,13 +66,13 @@ def test_auto_analyze_skewed_mcv_outer_join_and_ec(
             )
 
             # 2. Verify MCV-driven plan flip: 'hot' -> SeqScan, 'cold_240' -> IndexScan!
-            hot_plan = _explain_text(
+            hot_plan = explain_text(
                 cur, "SELECT id, val FROM skew_items WHERE status = 'hot'"
             )
             assert "SeqScan" in hot_plan, hot_plan
             assert "idx_skew_status" not in hot_plan, hot_plan
 
-            cold_plan = _explain_text(
+            cold_plan = explain_text(
                 cur, "SELECT id, val FROM skew_items WHERE status = 'cold_240'"
             )
             assert "IndexScan" in cold_plan, cold_plan
@@ -107,7 +102,7 @@ def test_auto_analyze_skewed_mcv_outer_join_and_ec(
                 "FROM ec_a LEFT JOIN ec_b ON ec_a.k = ec_b.k "
                 "WHERE ec_b.k = 77"
             )
-            ec_oj_plan = _explain_text(cur, ec_oj_sql)
+            ec_oj_plan = explain_text(cur, ec_oj_sql)
             assert "[INNER]" in ec_oj_plan, ec_oj_plan
             assert "[LEFT]" not in ec_oj_plan, ec_oj_plan
             assert "idx_eca_k" in ec_oj_plan, ec_oj_plan

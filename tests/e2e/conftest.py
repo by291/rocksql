@@ -644,10 +644,6 @@ class PgRawClient:
             raise ValueError(f"Close target must be 'S' or 'P', got {target!r}")
         self.send_packet("C", target.encode("ascii") + name.encode("utf-8") + b"\x00")
 
-    def send_flush(self) -> None:
-        """Send an Extended Query Flush ('H') packet."""
-        self.send_packet("H")
-
     def send_sync(self) -> None:
         """Send an Extended Query Sync ('S') packet."""
         self.send_packet("S")

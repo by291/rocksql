@@ -18,14 +18,8 @@
 
 from __future__ import annotations
 
-import psycopg
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_dphyp_outer_reordering_pareto_and_rf_wire(
@@ -55,7 +49,7 @@ def test_dphyp_outer_reordering_pareto_and_rf_wire(
             "INNER JOIN p44b_c ON p44b_a.k = p44b_c.k "
             "WHERE p44b_c.v = 7 ORDER BY p44b_a.k"
         )
-        outer_plan = _explain(cur, outer_sql)
+        outer_plan = explain_text(cur, outer_sql)
         assert "[LEFT]" in outer_plan and "[INNER]" in outer_plan, outer_plan
         assert outer_plan.find("[LEFT]") < outer_plan.find("[INNER]"), (
             f"Expected (a INNER c) LEFT b:\n{outer_plan}"
@@ -95,7 +89,7 @@ def test_dphyp_outer_reordering_pareto_and_rf_wire(
             "GROUP BY p44b_p.k1, p44b_p.k2 "
             "ORDER BY p44b_p.k1, p44b_p.k2"
         )
-        pareto_plan = _explain(cur, pareto_sql)
+        pareto_plan = explain_text(cur, pareto_sql)
         assert "MergeJoin" in pareto_plan, pareto_plan
         assert "StreamAgg" in pareto_plan, pareto_plan
         assert "Sort (" not in pareto_plan, pareto_plan
@@ -129,11 +123,11 @@ def test_dphyp_outer_reordering_pareto_and_rf_wire(
             "WHERE p44b_dim.tag = 1"
         )
         cur.execute("SET enable_runtime_filter = off")
-        off_plan = _explain(cur, rf_sql)
+        off_plan = explain_text(cur, rf_sql)
         assert "IndexNestedLoopJoin" in off_plan, off_plan
 
         cur.execute("SET enable_runtime_filter = on")
-        on_plan = _explain(cur, rf_sql, analyze=True)
+        on_plan = explain_text(cur, rf_sql, analyze=True)
         assert "HashJoin" in on_plan, on_plan
         assert "rf_build=[" in on_plan, on_plan
         assert "rf_filtered=1680" in on_plan, on_plan

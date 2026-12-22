@@ -19,11 +19,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain_text(conn: psycopg.Connection, sql: str) -> str:
-    rows = conn.execute(f"EXPLAIN {sql}").fetchall()
-    return "\n".join(str(r[0]) for r in rows)
+from helpers import explain_text
 
 
 def test_json_table_columns_nested_union_and_ordinality_e2e(
@@ -207,7 +203,7 @@ def test_json_table_lateral_params_dml_views_and_explain_e2e(
             "SELECT id, rn, v FROM jt_order_items ORDER BY id, rn"
         ).fetchall() == [(1, 1, 10), (1, 2, 20), (4, 1, 66)]
 
-        plan = _explain_text(
+        plan = explain_text(
             conn,
             "SELECT o.id, jt.v FROM jt_orders o, "
             "JSON_TABLE(o.doc, '$.items[*]' COLUMNS (v INT PATH '$.v')) AS jt",

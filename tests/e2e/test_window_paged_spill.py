@@ -20,13 +20,8 @@ from __future__ import annotations
 import concurrent.futures
 from collections.abc import Callable
 
-import psycopg
 from conftest import PgRawClient, RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN ANALYZE " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_zero_copy_wire_mem_arb_and_disk_window(
@@ -194,5 +189,5 @@ def test_zero_copy_wire_mem_arb_and_disk_window(
         cur.execute(win_sql)
         assert cur.fetchall() == expected_win
 
-        plan = _explain(cur, win_sql)
+        plan = explain_text(cur, win_sql, analyze=True)
         assert "spill=" in plan, f"Expected spill= in EXPLAIN ANALYZE:\n{plan}"

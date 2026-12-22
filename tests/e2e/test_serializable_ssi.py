@@ -20,88 +20,13 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
 from typing import Any
 
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import wait_for_lock, wait_for_session_state
 from psycopg.pq import TransactionStatus
-
-
-def _wait_until(
-    predicate: Callable[[], Any],
-    *,
-    timeout: float = 5.0,
-    interval: float = 0.01,
-    description: str = "condition",
-) -> Any:
-    """Poll `predicate()` until truthy or raise `TimeoutError` after `timeout`."""
-    deadline = time.monotonic() + timeout
-    while True:
-        val = predicate()
-        if val:
-            return val
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Timed out after {timeout:.1f}s waiting for {description}"
-            )
-        time.sleep(interval)
-
-
-def _wait_for_session_state(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    expected_state: str,
-    *,
-    timeout: float = 5.0,
-) -> None:
-    """Wait until `pg_stat_activity` shows `target_pid` in `expected_state`."""
-
-    def _matches() -> bool:
-        row = observer.execute(
-            "SELECT state FROM pg_catalog.pg_stat_activity WHERE pid = %t",
-            (target_pid,),
-        ).fetchone()
-        return row is not None and row[0] == expected_state
-
-    _wait_until(
-        _matches,
-        timeout=timeout,
-        description=f"pid={target_pid} state={expected_state!r}",
-    )
-
-
-def _wait_for_siread_lock(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    *,
-    locktype: str | None = None,
-    timeout: float = 5.0,
-) -> None:
-    """Wait until `pg_locks` exposes a granted `SIReadLock` for `target_pid`."""
-
-    def _present() -> bool:
-        if locktype is None:
-            row = observer.execute(
-                "SELECT COUNT(*) FROM pg_catalog.pg_locks "
-                "WHERE pid = %t AND mode = 'SIReadLock' AND granted = true",
-                (target_pid,),
-            ).fetchone()
-        else:
-            row = observer.execute(
-                "SELECT COUNT(*) FROM pg_catalog.pg_locks "
-                "WHERE pid = %t AND mode = 'SIReadLock' "
-                "AND locktype = %t AND granted = true",
-                (target_pid, locktype),
-            ).fetchone()
-        return row is not None and row[0] > 0
-
-    _wait_until(
-        _present,
-        timeout=timeout,
-        description=f"pid={target_pid} SIReadLock",
-    )
 
 
 def test_write_skew_and_disjoint_index_range_concurrent_commits(
@@ -254,7 +179,9 @@ def test_deferrable_safe_snapshot_blocking_and_wire_cancel(
         rw.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
         assert rw.execute("SELECT bal FROM balances WHERE id = 1").fetchone() == (100,)
         rw.execute("UPDATE balances SET bal = 175 WHERE id = 1")
-        _wait_for_siread_lock(obs, rw.info.backend_pid, locktype="tuple")
+        wait_for_lock(
+            obs, rw.info.backend_pid, granted=True, mode="SIReadLock", locktype="tuple"
+        )
 
         reader.execute("BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE")
         assert reader.execute("SHOW transaction_deferrable").fetchone() == ("on",)
@@ -272,7 +199,7 @@ def test_deferrable_safe_snapshot_blocking_and_wire_cancel(
 
         worker = threading.Thread(target=run_deferrable_select, daemon=True)
         worker.start()
-        _wait_for_session_state(obs, reader.info.backend_pid, "active")
+        wait_for_session_state(obs, reader.info.backend_pid, "active")
         # Allow the server worker thread to advance from `ScopedStatementActivity`
         # into `SsiManager::AcquireSafeSnapshot` before committing `rw`.
         time.sleep(0.05)
@@ -295,7 +222,9 @@ def test_deferrable_safe_snapshot_blocking_and_wire_cancel(
         #    `SERIALIZABLE READ ONLY DEFERRABLE` reader with `57014`.
         rw.execute("BEGIN ISOLATION LEVEL SERIALIZABLE")
         assert rw.execute("SELECT bal FROM balances WHERE id = 1").fetchone() == (175,)
-        _wait_for_siread_lock(obs, rw.info.backend_pid, locktype="tuple")
+        wait_for_lock(
+            obs, rw.info.backend_pid, granted=True, mode="SIReadLock", locktype="tuple"
+        )
 
         reader.execute("BEGIN ISOLATION LEVEL SERIALIZABLE, READ ONLY, DEFERRABLE")
         cancel_err: list[BaseException] = []
@@ -309,7 +238,7 @@ def test_deferrable_safe_snapshot_blocking_and_wire_cancel(
         t_cancel = time.monotonic()
         cancel_worker = threading.Thread(target=run_blocked_deferrable, daemon=True)
         cancel_worker.start()
-        _wait_for_session_state(obs, reader.info.backend_pid, "active")
+        wait_for_session_state(obs, reader.info.backend_pid, "active")
         time.sleep(0.05)
 
         reader.cancel()

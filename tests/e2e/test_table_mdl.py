@@ -27,59 +27,14 @@ from __future__ import annotations
 import contextlib
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from typing import Any
 
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import wait_for_lock
 from psycopg.pq import TransactionStatus
-
-
-def _wait_until(
-    predicate: Callable[[], Any],
-    *,
-    timeout: float = 5.0,
-    interval: float = 0.01,
-    description: str = "condition",
-) -> Any:
-    """Poll `predicate()` until truthy or raise `TimeoutError` after `timeout`."""
-    deadline = time.monotonic() + timeout
-    while True:
-        val = predicate()
-        if val:
-            return val
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Timed out after {timeout:.1f}s waiting for {description}"
-            )
-        time.sleep(interval)
-
-
-def _wait_for_relation_lock(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    *,
-    granted: bool,
-    mode: str,
-    timeout: float = 5.0,
-) -> None:
-    """Poll `pg_catalog.pg_locks` until `target_pid` holds/waits on `relation` MDL."""
-
-    def _present() -> bool:
-        row = observer.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_locks "
-            "WHERE pid = %t AND locktype = 'relation' "
-            "AND granted = %t AND mode = %t",
-            (target_pid, granted, mode),
-        ).fetchone()
-        return row is not None and row[0] > 0
-
-    _wait_until(
-        _present,
-        timeout=timeout,
-        description=f"pid={target_pid} relation lock {mode} granted={granted}",
-    )
 
 
 def _cleanup_blocked_workers(
@@ -237,12 +192,13 @@ def test_table_mdl_zero_head_of_line_blocking_and_pg_locks(
         t_drop = threading.Thread(target=run_blocked_drop, daemon=True)
         try:
             t_drop.start()
-            _wait_for_relation_lock(
+            wait_for_lock(
                 obs,
                 c2.info.backend_pid,
                 granted=False,
                 mode="AccessExclusiveLock",
                 timeout=5.0,
+                locktype="relation",
             )
 
             joined = obs.execute(
@@ -313,12 +269,13 @@ def test_table_mdl_abba_and_cross_layer_deadlocks_over_wire(
         t_abba = threading.Thread(target=run_c1_drop_t2, daemon=True)
         try:
             t_abba.start()
-            _wait_for_relation_lock(
+            wait_for_lock(
                 obs,
                 c1.info.backend_pid,
                 granted=False,
                 mode="AccessExclusiveLock",
                 timeout=5.0,
+                locktype="relation",
             )
 
             t0 = time.monotonic()
@@ -372,12 +329,13 @@ def test_table_mdl_abba_and_cross_layer_deadlocks_over_wire(
         t_cross = threading.Thread(target=run_c1_mdl_wait, daemon=True)
         try:
             t_cross.start()
-            _wait_for_relation_lock(
+            wait_for_lock(
                 obs,
                 c1.info.backend_pid,
                 granted=False,
                 mode="AccessExclusiveLock",
                 timeout=5.0,
+                locktype="relation",
             )
 
             t0 = time.monotonic()

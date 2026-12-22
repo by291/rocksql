@@ -20,8 +20,8 @@
 
 from __future__ import annotations
 
-import psycopg
 from conftest import RockSqlServer
+from helpers import explain_text
 
 _EXPECTED_COLUMNAR_TABLE_COLUMNS = [
     "table_id",
@@ -38,12 +38,6 @@ _EXPECTED_COLUMNAR_TABLE_COLUMNS = [
     "tier_after",
     "retention",
 ]
-
-
-def _explain_text(cur: psycopg.Cursor[object], sql: str) -> str:
-    """Execute an EXPLAIN statement and join all plan lines into one string."""
-    cur.execute(sql)
-    return "\n".join(str(row[0]) for row in cur.fetchall())
 
 
 def test_declarative_partitioning_pruning_and_psql_describe(
@@ -111,9 +105,9 @@ def test_declarative_partitioning_pruning_and_psql_describe(
         cur.execute("ANALYZE orders_part")
 
         # Single-partition static pruning touches only Q2.
-        single_plan = _explain_text(
+        single_plan = explain_text(
             cur,
-            "EXPLAIN SELECT COUNT(*) FROM orders_part "
+            "SELECT COUNT(*) FROM orders_part "
             "WHERE order_day >= DATE '2026-04-10' "
             "AND order_day < DATE '2026-05-01'",
         )
@@ -123,9 +117,9 @@ def test_declarative_partitioning_pruning_and_psql_describe(
         assert "orders_default" not in single_plan, single_plan
 
         # Multi-partition query emits PartitionAppend with static pruning count.
-        multi_plan = _explain_text(
+        multi_plan = explain_text(
             cur,
-            "EXPLAIN SELECT region, COUNT(*) FROM orders_part "
+            "SELECT region, COUNT(*) FROM orders_part "
             "WHERE order_day >= DATE '2026-01-01' "
             "AND order_day < DATE '2026-06-01' "
             "GROUP BY region",

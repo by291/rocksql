@@ -25,17 +25,13 @@ import string
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import explain_text
 
 
 def _incompressible_str(length: int, seed: int) -> str:
     rng = random.Random(seed)
     alphabet = string.ascii_letters + string.digits
     return "".join(rng.choices(alphabet, k=length))
-
-
-def _explain_text(conn: psycopg.Connection, sql: str) -> str:
-    rows = conn.execute(f"EXPLAIN (ANALYZE, BUFFERS) {sql}").fetchall()
-    return "\n".join(str(r[0]) for r in rows)
 
 
 def test_toast_reloptions_large_wire_roundtrip_and_sql_json_e2e(
@@ -151,19 +147,25 @@ def test_toast_explain_telemetry_zero_amp_update_and_ddl_reclaim_e2e(
             )
 
         # Metadata-only SELECT -> 0 toast_fetches.
-        meta_plan = _explain_text(conn, "SELECT id, status FROM toast_perf")
+        meta_plan = explain_text(
+            conn, "SELECT id, status FROM toast_perf", options="ANALYZE, BUFFERS"
+        )
         assert "toast_fetches=" not in meta_plan
 
         # Selective late materialization -> strictly 2 toast_fetches for `doc`.
-        late_plan = _explain_text(
-            conn, "SELECT id, doc FROM toast_perf WHERE status = 'hot'"
+        late_plan = explain_text(
+            conn,
+            "SELECT id, doc FROM toast_perf WHERE status = 'hot'",
+            options="ANALYZE, BUFFERS",
         )
         assert "toast_fetches=2" in late_plan
         assert "toast_bytes=" in late_plan
 
         # Zero-amplification metadata UPDATE -> 0 toast_fetches & intact docs.
-        upd_plan = _explain_text(
-            conn, "UPDATE toast_perf SET status = 'done' WHERE id = 1"
+        upd_plan = explain_text(
+            conn,
+            "UPDATE toast_perf SET status = 'done' WHERE id = 1",
+            options="ANALYZE, BUFFERS",
         )
         assert "toast_fetches=" not in upd_plan
         assert conn.execute(

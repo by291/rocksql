@@ -20,12 +20,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_cte_dag_materialization_and_spill_wire(
@@ -35,7 +30,7 @@ def test_cte_dag_materialization_and_spill_wire(
         cur.execute("CREATE SEQUENCE wire_cte_seq START 1")
 
         # Multi-ref DEFAULT CTE evaluates `nextval` once via CTEAnchor.
-        plan = _explain(
+        plan = explain_text(
             cur,
             "WITH c AS (SELECT nextval('wire_cte_seq') AS v) "
             "SELECT a.v, b.v FROM c a JOIN c b ON true",
@@ -66,7 +61,7 @@ def test_cte_dag_materialization_and_spill_wire(
             "SELECT COUNT(*), MIN(a.id), MAX(b.id) "
             "FROM wide a JOIN wide b ON a.id = b.id"
         )
-        analyze = _explain(cur, spill_sql, analyze=True)
+        analyze = explain_text(cur, spill_sql, analyze=True)
         assert "CTEAnchor (wide)" in analyze
         assert "spill=" in analyze
 

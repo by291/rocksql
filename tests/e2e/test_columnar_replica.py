@@ -23,6 +23,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import explain_text
 
 _EXPECTED_TELEMETRY_COLUMNS = [
     "table_id",
@@ -49,13 +50,6 @@ _EXPECTED_TELEMETRY_COLUMNS = [
 ]
 
 
-def _explain_text(cur: psycopg.Cursor[object], sql: str) -> str:
-    """Execute an EXPLAIN query and join all plan lines into one string."""
-    cur.execute(sql)
-    rows = cur.fetchall()
-    return "\n".join(str(r[0]) for r in rows)
-
-
 def _assert_col_vs_row_parity(
     cur: psycopg.Cursor[object],
     sql: str,
@@ -65,7 +59,7 @@ def _assert_col_vs_row_parity(
     """Run `sql` with `enable_columnar_scan = on` and `off`, asserting exact parity."""
     cur.execute("SET enable_columnar_scan = on")
     if require_columnar_plan:
-        plan = _explain_text(cur, f"EXPLAIN {sql}")
+        plan = explain_text(cur, sql)
         assert "ColumnarScan" in plan, (
             f"Expected ColumnarScan plan for SQL:\n  {sql}\nPlan:\n{plan}"
         )
@@ -123,11 +117,10 @@ def test_columnar_replica_ddl_explain_and_telemetry_wire(
         # live PAX execution counters without RowStore fallback (and brings
         # `visible_ts` up to the post-`VACUUM` idle watermark).
         ex_sql = (
-            "EXPLAIN (ANALYZE, BUFFERS) "
             "SELECT grp, COUNT(*), SUM(val) FROM wire_wide "
             "WHERE grp = 1 GROUP BY grp ORDER BY grp"
         )
-        plan = _explain_text(cur, ex_sql)
+        plan = explain_text(cur, ex_sql, options="ANALYZE, BUFFERS")
         assert "ColumnarScan on wire_wide [columnar_replica]" in plan, plan
         assert "row_groups=" in plan, plan
         assert "pax_bytes=" in plan, plan
@@ -185,9 +178,9 @@ def test_columnar_replica_ddl_explain_and_telemetry_wire(
             "WHERE table_name = 'wire_wide'"
         )
         assert cur.fetchall() == []
-        plan_off = _explain_text(
+        plan_off = explain_text(
             cur,
-            "EXPLAIN SELECT grp, COUNT(*) FROM wire_wide GROUP BY grp",
+            "SELECT grp, COUNT(*) FROM wire_wide GROUP BY grp",
         )
         assert "ColumnarScan" not in plan_off, plan_off
         assert "SeqScan on wire_wide" in plan_off, plan_off
@@ -390,11 +383,11 @@ def test_columnar_replica_dml_ddl_parity_and_restart_durability_wire(
         )
         assert post_restart_agg == pre_restart_agg
 
-        plan_after = _explain_text(
+        plan_after = explain_text(
             cur,
-            "EXPLAIN (ANALYZE, BUFFERS) "
             "SELECT grp, COUNT(*), SUM(val), SUM(bonus) "
             "FROM wire_parity WHERE grp = 5 GROUP BY grp ORDER BY grp",
+            options="ANALYZE, BUFFERS",
         )
         assert "ColumnarScan on wire_parity [columnar_replica]" in plan_after
         assert "row_groups=" in plan_after

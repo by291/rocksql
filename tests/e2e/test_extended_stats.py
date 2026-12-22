@@ -22,11 +22,7 @@ import re
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def _extract_rows(explain: str, op_name: str) -> float:
@@ -110,18 +106,18 @@ def test_extended_stats_lifecycle_explain_and_gucs_wire(
         )
         dist_sql = "SELECT DISTINCT city, province FROM locations"
 
-        assert 380.0 <= _extract_rows(_explain(cur, filter_sql), "Filter") <= 420.0
-        assert 19.0 <= _extract_rows(_explain(cur, gb_sql), "HashAgg") <= 23.0
-        assert 19.0 <= _extract_rows(_explain(cur, dist_sql), "Distinct") <= 23.0
+        assert 380.0 <= _extract_rows(explain_text(cur, filter_sql), "Filter") <= 420.0
+        assert 19.0 <= _extract_rows(explain_text(cur, gb_sql), "HashAgg") <= 23.0
+        assert 19.0 <= _extract_rows(explain_text(cur, dist_sql), "Distinct") <= 23.0
 
         # Toggle GUCs off: filter reverts to independent 160, GROUP BY to
         # 441, and DISTINCT to 700.
         cur.execute("SET enable_extended_stats = off")
         cur.execute("SET enable_exponential_backoff = off")
 
-        assert 145.0 <= _extract_rows(_explain(cur, filter_sql), "Filter") <= 175.0
-        assert 420.0 <= _extract_rows(_explain(cur, gb_sql), "HashAgg") <= 460.0
-        assert 690.0 <= _extract_rows(_explain(cur, dist_sql), "Distinct") <= 710.0
+        assert 145.0 <= _extract_rows(explain_text(cur, filter_sql), "Filter") <= 175.0
+        assert 420.0 <= _extract_rows(explain_text(cur, gb_sql), "HashAgg") <= 460.0
+        assert 690.0 <= _extract_rows(explain_text(cur, dist_sql), "Distinct") <= 710.0
 
         cur.execute("RESET ALL")
         cur.execute("SHOW enable_extended_stats")

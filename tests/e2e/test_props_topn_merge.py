@@ -16,12 +16,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_backward_index_scan_and_sort_elimination(
@@ -48,7 +43,7 @@ def test_backward_index_scan_and_sort_elimination(
         cur.execute("ANALYZE products")
 
         # 1. PK ORDER BY id DESC LIMIT 5 -> Backward PK IndexScan, no Sort.
-        plan_pk = _explain(
+        plan_pk = explain_text(
             cur, "SELECT id, name FROM products ORDER BY id DESC LIMIT 5"
         )
         assert "IndexScan" in plan_pk
@@ -60,7 +55,7 @@ def test_backward_index_scan_and_sort_elimination(
         assert [r[0] for r in cur.fetchall()] == [100, 99, 98, 97, 96]
 
         # 2. Covering backward secondary index scan with NULLS FIRST.
-        plan_cov = _explain(
+        plan_cov = explain_text(
             cur,
             "SELECT score, id FROM products ORDER BY score DESC NULLS FIRST LIMIT 6",
         )
@@ -84,7 +79,7 @@ def test_backward_index_scan_and_sort_elimination(
             ("ORDER BY code DESC NULLS LAST", False),
         ]:
             sql = f"SELECT code FROM products {clause} LIMIT 5"
-            plan_u = _explain(cur, sql)
+            plan_u = explain_text(cur, sql)
             assert "Sort" not in plan_u, plan_u
             assert "TopN" not in plan_u, plan_u
             cur.execute(sql)
@@ -116,7 +111,7 @@ def test_topn_telemetry_hidden_sort_and_dynamic_params(
 
         # Hidden sort column (`prio` omitted from SELECT) -> Projection -> TopN
         sql_hidden = "SELECT msg FROM logs ORDER BY prio DESC, id ASC LIMIT 5 OFFSET 2"
-        plan_an = _explain(cur, sql_hidden, analyze=True)
+        plan_an = explain_text(cur, sql_hidden, analyze=True)
         assert "TopN" in plan_an, plan_an
         assert "memory=" in plan_an, plan_an
 
@@ -159,7 +154,7 @@ def test_streaming_merge_join_and_sort_elimination(
             "FROM mj_a a INNER JOIN mj_b b ON a.id = b.id "
             "ORDER BY a.id DESC LIMIT 5"
         )
-        plan_desc = _explain(cur, sql_desc, analyze=True)
+        plan_desc = explain_text(cur, sql_desc, analyze=True)
         assert "MergeJoin [INNER]" in plan_desc, plan_desc
         assert "backward" in plan_desc, plan_desc
         assert "Sort" not in plan_desc, plan_desc
@@ -178,7 +173,7 @@ def test_streaming_merge_join_and_sort_elimination(
         cur.execute("SELECT COUNT(*) FROM mj_a a LEFT JOIN mj_b b ON a.id = b.id")
         assert cur.fetchone() == (60,)
 
-        plan_full = _explain(
+        plan_full = explain_text(
             cur,
             "SELECT a.id, b.id FROM mj_a a FULL JOIN mj_b b ON a.id = b.id",
         )

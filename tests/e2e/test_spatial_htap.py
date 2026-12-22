@@ -18,8 +18,8 @@
 
 from __future__ import annotations
 
-import psycopg
 from conftest import RockSqlServer
+from helpers import explain_text
 
 _EXPECTED_SPATIAL_INDEX_COLUMNS = [
     "table_id",
@@ -42,12 +42,6 @@ _EXPECTED_SPATIAL_INDEX_COLUMNS = [
     "compaction_count",
     "reload_count",
 ]
-
-
-def _explain_text(cur: psycopg.Cursor[object], sql: str) -> str:
-    """Execute an EXPLAIN statement and join all plan lines into one string."""
-    cur.execute(sql)
-    return "\n".join(str(row[0]) for row in cur.fetchall())
 
 
 def test_spatial_ewkb_gist_explain_psql_and_restart(server: RockSqlServer) -> None:
@@ -172,7 +166,7 @@ def test_spatial_ewkb_gist_explain_psql_and_restart(server: RockSqlServer) -> No
             "  geom, ST_SetSRID(ST_MakePoint(116.40, 39.90), 4326), 0.04"
             ") ORDER BY poi_id"
         )
-        dwithin_plan = _explain_text(cur, f"EXPLAIN {dwithin_sql}")
+        dwithin_plan = explain_text(cur, dwithin_sql)
         assert "SpatialIndexScan on pois using idx_pois_geom" in dwithin_plan, (
             dwithin_plan
         )
@@ -186,7 +180,7 @@ def test_spatial_ewkb_gist_explain_psql_and_restart(server: RockSqlServer) -> No
             "WHERE geom && ST_MakeEnvelope(116.35, 39.85, 116.45, 39.95, 4326) "
             "ORDER BY poi_id"
         )
-        bbox_plan = _explain_text(cur, f"EXPLAIN {bbox_sql}")
+        bbox_plan = explain_text(cur, bbox_sql)
         assert "SpatialIndexScan on pois using idx_pois_geom" in bbox_plan, bbox_plan
         assert "mode=filter" in bbox_plan, bbox_plan
         cur.execute(bbox_sql)
@@ -199,7 +193,7 @@ def test_spatial_ewkb_gist_explain_psql_and_restart(server: RockSqlServer) -> No
             "ORDER BY geom <-> ST_SetSRID(ST_MakePoint(116.40, 39.90), 4326) "
             "LIMIT 5"
         )
-        knn_plan = _explain_text(cur, f"EXPLAIN {knn_sql}")
+        knn_plan = explain_text(cur, knn_sql)
         assert "SpatialIndexScan on pois using idx_pois_geom" in knn_plan, knn_plan
         assert "mode=knn" in knn_plan, knn_plan
         cur.execute(knn_sql)
@@ -214,14 +208,14 @@ def test_spatial_ewkb_gist_explain_psql_and_restart(server: RockSqlServer) -> No
             "GROUP BY d.district_name "
             "ORDER BY d.district_name"
         )
-        join_plan = _explain_text(cur, f"EXPLAIN (ANALYZE, BUFFERS) {join_sql}")
+        join_plan = explain_text(cur, join_sql, options="ANALYZE, BUFFERS")
         assert "SpatialJoin [INNER]" in join_plan, join_plan
         cur.execute(join_sql)
         join_rows = cur.fetchall()
         assert len(join_rows) > 0
 
         cur.execute("SET spatial.enable_join = off")
-        nlj_plan = _explain_text(cur, f"EXPLAIN {join_sql}")
+        nlj_plan = explain_text(cur, join_sql)
         assert "SpatialJoin" not in nlj_plan, nlj_plan
         cur.execute(join_sql)
         nlj_rows = cur.fetchall()
@@ -272,18 +266,18 @@ def test_spatial_ewkb_gist_explain_psql_and_restart(server: RockSqlServer) -> No
         cur.execute("SELECT geom FROM pois WHERE poi_id = 9001")
         assert cur.fetchone() == pre_flagship_ewkb
 
-        assert "SpatialIndexScan" in _explain_text(cur, f"EXPLAIN {dwithin_sql}")
+        assert "SpatialIndexScan" in explain_text(cur, dwithin_sql)
         cur.execute(dwithin_sql)
         assert cur.fetchall() == pre_dwithin
 
-        assert "SpatialIndexScan" in _explain_text(cur, f"EXPLAIN {bbox_sql}")
+        assert "SpatialIndexScan" in explain_text(cur, bbox_sql)
         cur.execute(bbox_sql)
         assert cur.fetchall() == pre_bbox
 
-        assert "SpatialIndexScan" in _explain_text(cur, f"EXPLAIN {knn_sql}")
+        assert "SpatialIndexScan" in explain_text(cur, knn_sql)
         cur.execute(knn_sql)
         assert cur.fetchall() == pre_knn
 
-        assert "SpatialJoin [INNER]" in _explain_text(cur, f"EXPLAIN {join_sql}")
+        assert "SpatialJoin [INNER]" in explain_text(cur, join_sql)
         cur.execute(join_sql)
         assert cur.fetchall() == pre_join

@@ -21,95 +21,13 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
 from typing import Any
 
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import wait_for_lock, wait_for_session_state, wait_until
 from psycopg.pq import TransactionStatus
-
-
-def _wait_until(
-    predicate: Callable[[], Any],
-    *,
-    timeout: float = 5.0,
-    interval: float = 0.01,
-    description: str = "condition",
-) -> Any:
-    """Poll `predicate()` until truthy or raise `TimeoutError` after `timeout`."""
-    deadline = time.monotonic() + timeout
-    while True:
-        val = predicate()
-        if val:
-            return val
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Timed out after {timeout:.1f}s waiting for {description}"
-            )
-        time.sleep(interval)
-
-
-def _wait_for_session_state(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    expected_state: str,
-    *,
-    query_substring: str | None = None,
-    timeout: float = 5.0,
-) -> tuple[Any, ...]:
-    """Wait until `pg_stat_activity` shows `target_pid` in `expected_state`."""
-
-    def _matches() -> tuple[Any, ...] | None:
-        row = observer.execute(
-            "SELECT pid, state, query FROM pg_catalog.pg_stat_activity WHERE pid = %t",
-            (target_pid,),
-        ).fetchone()
-        if row is None or row[1] != expected_state:
-            return None
-        if query_substring is not None and query_substring not in (row[2] or ""):
-            return None
-        return row
-
-    res = _wait_until(
-        _matches,
-        timeout=timeout,
-        description=f"pid={target_pid} state={expected_state!r}",
-    )
-    assert res is not None
-    return res
-
-
-def _wait_for_lock(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    *,
-    granted: bool,
-    mode: str | None = None,
-    timeout: float = 5.0,
-) -> None:
-    """Wait until `pg_catalog.pg_locks` shows a matching lock for `target_pid`."""
-
-    def _present() -> bool:
-        if mode is None:
-            row = observer.execute(
-                "SELECT COUNT(*) FROM pg_catalog.pg_locks "
-                "WHERE pid = %t AND granted = %t",
-                (target_pid, granted),
-            ).fetchone()
-        else:
-            row = observer.execute(
-                "SELECT COUNT(*) FROM pg_catalog.pg_locks "
-                "WHERE pid = %t AND granted = %t AND mode = %t",
-                (target_pid, granted, mode),
-            ).fetchone()
-        return row is not None and row[0] > 0
-
-    _wait_until(
-        _present,
-        timeout=timeout,
-        description=f"pid={target_pid} lock granted={granted}",
-    )
 
 
 def test_transactional_ddl_commit_rollback_and_restart_durability(
@@ -292,10 +210,10 @@ def test_transactional_ddl_upgrade_and_cross_lock_deadlocks(
                 return 2
             return None
 
-        loser_idx = _wait_until(
+        loser_idx = wait_until(
             _one_finished,
             timeout=5.0,
-            description="first upgrade deadlock victim",
+            message="first upgrade deadlock victim",
         )
         loser_conn = c1 if loser_idx == 1 else c2
         winner_conn = c2 if loser_idx == 1 else c1
@@ -342,7 +260,7 @@ def test_transactional_ddl_upgrade_and_cross_lock_deadlocks(
 
         upd_worker = threading.Thread(target=run_blocked_update, daemon=True)
         upd_worker.start()
-        _wait_for_lock(obs, c2.info.backend_pid, granted=False, mode="ExclusiveLock")
+        wait_for_lock(obs, c2.info.backend_pid, granted=False, mode="ExclusiveLock")
 
         t0 = time.monotonic()
         with pytest.raises(psycopg.errors.DeadlockDetected) as cross_exc:
@@ -396,14 +314,14 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
         upg_worker = threading.Thread(target=run_blocked_upgrade, daemon=True)
         upg_worker.start()
 
-        row = _wait_for_session_state(
+        row = wait_for_session_state(
             obs,
             upg.info.backend_pid,
             "active",
             query_substring="idx_canceled_upg",
         )
         assert row[1] == "active"
-        _wait_for_lock(
+        wait_for_lock(
             obs,
             upg.info.backend_pid,
             granted=False,
@@ -449,7 +367,7 @@ def test_wire_cancel_blocked_ddl_upgrade_and_deferrable_concurrent_ddl(
 
         def_worker = threading.Thread(target=run_deferrable, daemon=True)
         def_worker.start()
-        _wait_for_session_state(obs, reader.info.backend_pid, "active")
+        wait_for_session_state(obs, reader.info.backend_pid, "active")
         # Allow the server worker thread to transition from
         # `ScopedStatementActivity` into `SsiManager::AcquireSafeSnapshot`.
         time.sleep(0.05)

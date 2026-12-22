@@ -48,27 +48,8 @@ from typing import Any
 
 import psycopg
 from conftest import RockSqlServer
+from helpers import wait_for_session_absent, wait_until
 from psycopg.pq import TransactionStatus
-
-
-def _wait_until(
-    predicate: Callable[[], Any],
-    *,
-    timeout: float = 5.0,
-    interval: float = 0.01,
-    description: str = "condition",
-) -> Any:
-    """Poll `predicate()` until truthy or raise `TimeoutError` after `timeout`."""
-    deadline = time.monotonic() + timeout
-    while True:
-        val = predicate()
-        if val:
-            return val
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Timed out after {timeout:.1f}s waiting for {description}"
-            )
-        time.sleep(interval)
 
 
 def _wait_for_ungranted_lock_count(
@@ -93,10 +74,10 @@ def _wait_for_ungranted_lock_count(
             ).fetchone()
         return row == (expected_count,)
 
-    _wait_until(
+    wait_until(
         _matches,
         timeout=timeout,
-        description=f"pg_locks ungranted count == {expected_count}",
+        message=f"pg_locks ungranted count == {expected_count}",
     )
 
 
@@ -119,32 +100,10 @@ def _wait_for_active_queries(
                 return False
         return True
 
-    _wait_until(
+    wait_until(
         _all_active,
         timeout=timeout,
-        description=f"active queries {expected_substrings}",
-    )
-
-
-def _wait_for_session_absent(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    *,
-    timeout: float = 5.0,
-) -> None:
-    """Wait until `target_pid` is no longer listed in `pg_stat_activity`."""
-
-    def _is_gone() -> bool:
-        row = observer.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_stat_activity WHERE pid = %t",
-            (target_pid,),
-        ).fetchone()
-        return row == (0,)
-
-    _wait_until(
-        _is_gone,
-        timeout=timeout,
-        description=f"pid {target_pid} removal from pg_stat_activity",
+        message=f"active queries {expected_substrings}",
     )
 
 
@@ -573,8 +532,8 @@ def test_pg_sleep_and_schema_lock_and_deferrable_starvation_protection(
             assert isinstance(exc, psycopg.errors.AdminShutdown), exc
             assert exc.sqlstate == "57P01"
 
-        _wait_for_session_absent(admin, pid1, timeout=5.0)
-        _wait_for_session_absent(admin, pid2, timeout=5.0)
+        wait_for_session_absent(admin, pid1, timeout=5.0)
+        wait_for_session_absent(admin, pid2, timeout=5.0)
 
     # -------------------------------------------------------------------------
     # Sub-case B (Table-Level MDL DDL starvation): 2 same-table `CREATE INDEX`

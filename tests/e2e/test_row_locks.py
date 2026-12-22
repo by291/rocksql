@@ -22,68 +22,13 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
 from typing import Any
 
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import wait_for_lock
 from psycopg.pq import TransactionStatus
-
-
-def _wait_until(
-    predicate: Callable[[], Any],
-    *,
-    timeout: float = 5.0,
-    interval: float = 0.01,
-    description: str = "condition",
-) -> Any:
-    """Poll `predicate()` until truthy or raise `TimeoutError` after `timeout`."""
-    deadline = time.monotonic() + timeout
-    while True:
-        val = predicate()
-        if val:
-            return val
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Timed out after {timeout:.1f}s waiting for {description}"
-            )
-        time.sleep(interval)
-
-
-def _wait_for_lock(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    *,
-    granted: bool,
-    mode: str | None = None,
-    timeout: float = 5.0,
-) -> None:
-    """Wait until `pg_catalog.pg_locks` shows a matching lock for `target_pid`."""
-
-    def _present() -> bool:
-        if mode is None:
-            row = observer.execute(
-                "SELECT COUNT(*) FROM pg_catalog.pg_locks "
-                "WHERE pid = %t AND granted = %t",
-                (target_pid, granted),
-            ).fetchone()
-        else:
-            row = observer.execute(
-                "SELECT COUNT(*) FROM pg_catalog.pg_locks "
-                "WHERE pid = %t AND granted = %t AND mode = %t",
-                (target_pid, granted, mode),
-            ).fetchone()
-        return row is not None and row[0] > 0
-
-    _wait_until(
-        _present,
-        timeout=timeout,
-        description=(
-            f"pid={target_pid} lock granted={granted}"
-            + (f" mode={mode}" if mode else "")
-        ),
-    )
 
 
 def test_for_update_blocking_and_read_committed_lost_update_prevention(
@@ -122,7 +67,7 @@ def test_for_update_blocking_and_read_committed_lost_update_prevention(
 
         worker = threading.Thread(target=run_wait_for_update, daemon=True)
         worker.start()
-        _wait_for_lock(obs, pid2, granted=False, mode="ExclusiveLock")
+        wait_for_lock(obs, pid2, granted=False, mode="ExclusiveLock")
 
         conn1.execute("UPDATE acct SET bal = 105 WHERE id = 1")
         conn1.execute("COMMIT")
@@ -152,7 +97,7 @@ def test_for_update_blocking_and_read_committed_lost_update_prevention(
 
         upd_worker = threading.Thread(target=run_wait_update, daemon=True)
         upd_worker.start()
-        _wait_for_lock(obs, pid2, granted=False, mode="ExclusiveLock")
+        wait_for_lock(obs, pid2, granted=False, mode="ExclusiveLock")
 
         conn1.execute("COMMIT")
         upd_worker.join(timeout=5.0)
@@ -281,7 +226,7 @@ def test_live_tcp_ab_ba_deadlock(server: RockSqlServer) -> None:
 
         t1 = threading.Thread(target=wait_on_row2, daemon=True)
         t1.start()
-        _wait_for_lock(obs, c1.info.backend_pid, granted=False, mode="ExclusiveLock")
+        wait_for_lock(obs, c1.info.backend_pid, granted=False, mode="ExclusiveLock")
 
         # `c2` closes the AB-BA cycle by requesting row 1 held by `c1` -> `40P01`.
         t0 = time.monotonic()
@@ -354,9 +299,7 @@ def test_lock_timeout_and_wire_cancel_interrupt_blocked_waiter(
         t_cancel = time.monotonic()
         worker = threading.Thread(target=run_blocked_for_update, daemon=True)
         worker.start()
-        _wait_for_lock(
-            obs, waiter.info.backend_pid, granted=False, mode="ExclusiveLock"
-        )
+        wait_for_lock(obs, waiter.info.backend_pid, granted=False, mode="ExclusiveLock")
 
         waiter.cancel()
         worker.join(timeout=5.0)
@@ -410,7 +353,7 @@ def test_pg_locks_join_pg_stat_activity_holder_and_waiter(
 
         worker = threading.Thread(target=run_waiter, daemon=True)
         worker.start()
-        _wait_for_lock(obs, waiter_pid, granted=False, mode="ExclusiveLock")
+        wait_for_lock(obs, waiter_pid, granted=False, mode="ExclusiveLock")
 
         rows = obs.execute(
             "SELECT l.locktype, c.relname, l.mode, l.granted, "

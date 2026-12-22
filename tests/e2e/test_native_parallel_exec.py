@@ -22,11 +22,7 @@ from __future__ import annotations
 
 import psycopg
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN ANALYZE " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def _assert_par_eq_seq(
@@ -75,7 +71,9 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
         cur.execute("ANALYZE p54a_main")
 
         # 2. Guardrail G1: single PK point lookup stays strictly sequential.
-        ex_pt = _explain(cur, "SELECT id, val FROM p54a_main WHERE id = 42")
+        ex_pt = explain_text(
+            cur, "SELECT id, val FROM p54a_main WHERE id = 42", analyze=True
+        )
         assert "workers=" not in ex_pt, ex_pt
 
         # 3. Parallel `PhysicalIndexScan`: large `IN` (>= 256 keys) and
@@ -83,7 +81,7 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
         cur.execute("SET enable_seqscan = off")
         in_keys = ", ".join(str(i * 25) for i in range(1, 301))
         in_sql = f"SELECT COUNT(*), SUM(val) FROM p54a_main WHERE id IN ({in_keys})"
-        ex_in = _explain(cur, in_sql)
+        ex_in = explain_text(cur, in_sql, analyze=True)
         assert "IndexScan" in ex_in, ex_in
         assert "workers=" in ex_in, ex_in
         _assert_par_eq_seq(cur, in_sql)
@@ -94,7 +92,7 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
             "   OR (grp BETWEEN 40 AND 55) "
             "   OR (grp BETWEEN 90 AND 105)"
         )
-        ex_or = _explain(cur, or_sql)
+        ex_or = explain_text(cur, or_sql, analyze=True)
         assert "IndexScan" in ex_or, ex_or
         assert "workers=" in ex_or, ex_or
         _assert_par_eq_seq(cur, or_sql)
@@ -109,7 +107,7 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
             "  FROM p54a_main GROUP BY id + 0"
             ") sub"
         )
-        ex_agg = _explain(cur, agg_sql)
+        ex_agg = explain_text(cur, agg_sql, analyze=True)
         assert "HashAgg" in ex_agg, ex_agg
         assert "workers=" in ex_agg, ex_agg
         _assert_par_eq_seq(cur, agg_sql)
@@ -122,7 +120,7 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
         _assert_par_eq_seq(cur, dist_sql)
 
         sort_sql = "SELECT grp, id, val FROM p54a_main ORDER BY grp ASC, id DESC"
-        ex_sort = _explain(cur, sort_sql)
+        ex_sort = explain_text(cur, sort_sql, analyze=True)
         assert "workers=" in ex_sort, ex_sort
         sorted_rows = _assert_par_eq_seq(cur, sort_sql, ordered=True)
         assert len(sorted_rows) == 8192
@@ -134,7 +132,7 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
             "FROM p54a_main "
             "ORDER BY id"
         )
-        ex_win = _explain(cur, win_sql)
+        ex_win = explain_text(cur, win_sql, analyze=True)
         assert "Window" in ex_win, ex_win
         assert "workers=" in ex_win, ex_win
         win_rows = _assert_par_eq_seq(cur, win_sql, ordered=True)
@@ -191,7 +189,7 @@ def test_native_parallel_exec_live_wire(server: RockSqlServer) -> None:
             ),
         ]:
             cur.execute("SET max_parallel_workers_per_gather = 4")
-            ex_j = _explain(cur, join_sql)
+            ex_j = explain_text(cur, join_sql, analyze=True)
             assert "HashJoin" in ex_j, ex_j
             assert "spill=" in ex_j, ex_j
             assert "workers=" in ex_j, ex_j

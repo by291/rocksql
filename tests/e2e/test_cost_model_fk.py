@@ -19,11 +19,7 @@ import re
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def _extract_rows(explain: str, op_name: str) -> float:
@@ -104,7 +100,7 @@ def test_fk_cost_model_gucs_and_table_func_wire(
             "JOIN fk_parent p ON c.k1 = p.k1 AND c.k2 = p.k2 "
             "WHERE p.grp = 1"
         )
-        fk_exp = _explain(cur, fk_sql)
+        fk_exp = explain_text(cur, fk_sql)
         assert 250.0 <= _extract_rows(fk_exp, "HashJoin") <= 350.0, fk_exp
         cur.execute(f"SELECT COUNT(*) FROM ({fk_sql}) sub")
         assert cur.fetchone() == (300,)
@@ -130,7 +126,7 @@ def test_fk_cost_model_gucs_and_table_func_wire(
         cur.execute("ANALYZE e2e_wide")
         cur.execute("ANALYZE e2e_narrow")
 
-        cov_exp = _explain(cur, "SELECT id, k FROM e2e_wide WHERE k <= 60")
+        cov_exp = explain_text(cur, "SELECT id, k FROM e2e_wide WHERE k <= 60")
         assert "IndexScan" in cov_exp and "covering=true" in cov_exp, cov_exp
 
         cur.execute("SET enable_inlj = off")
@@ -139,9 +135,9 @@ def test_fk_cost_model_gucs_and_table_func_wire(
             "JOIN e2e_narrow n ON w.k = n.k"
         )
         cur.execute("SET work_mem = '4MB'")
-        assert _first_scan_after_hash_join(_explain(cur, join_sql)) == "e2e_wide"
+        assert _first_scan_after_hash_join(explain_text(cur, join_sql)) == "e2e_wide"
         cur.execute("SET work_mem = '64kB'")
-        assert _first_scan_after_hash_join(_explain(cur, join_sql)) == "e2e_narrow"
+        assert _first_scan_after_hash_join(explain_text(cur, join_sql)) == "e2e_narrow"
         cur.execute(f"SELECT COUNT(*) FROM ({join_sql}) sub")
         assert cur.fetchone() == (120,)
 
@@ -152,7 +148,7 @@ def test_fk_cost_model_gucs_and_table_func_wire(
             "SELECT n.id FROM generate_series(1, 10000) AS g "
             "JOIN e2e_narrow n ON g = n.id"
         )
-        gs_exp = _explain(cur, gs_sql)
+        gs_exp = explain_text(cur, gs_sql)
         assert _first_scan_after_hash_join(gs_exp) == "e2e_narrow", gs_exp
         cur.execute(f"SELECT COUNT(*) FROM ({gs_sql}) sub")
         assert cur.fetchone() == (180,)

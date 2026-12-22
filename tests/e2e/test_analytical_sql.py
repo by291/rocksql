@@ -17,12 +17,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_agg_filter_distinct_grouping_and_set_ops(
@@ -121,7 +116,7 @@ def test_windows_frames_sort_elim_and_errors(
         )
 
         # 1. PK (acct, ts) satisfies PARTITION BY acct ORDER BY ts -> 0 Sorts!
-        plan_pk = _explain(
+        plan_pk = explain_text(
             cur,
             "SELECT acct, ts, ROW_NUMBER() OVER (PARTITION BY acct ORDER BY ts), "
             "       SUM(amt) OVER (PARTITION BY acct ORDER BY ts) "

@@ -19,12 +19,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_tpch_correlated_agg_not_in_any_all_wire(
@@ -54,7 +49,7 @@ def test_tpch_correlated_agg_not_in_any_all_wire(
             "                 WHERE l2.l_partkey = p.p_partkey) "
             "GROUP BY p.p_partkey ORDER BY p.p_partkey"
         )
-        plan = _explain(cur, q17)
+        plan = explain_text(cur, q17)
         assert "SubPlan" not in plan
         cur.execute(q17)
         # part 1 avg=(2+20+28)/3=16.67 -> l_id=10 (price=100)
@@ -76,7 +71,7 @@ def test_tpch_correlated_agg_not_in_any_all_wire(
             "SELECT p.p_partkey FROM part p "
             "WHERE p.p_partkey NOT IN (SELECT l.l_partkey FROM lineitem l)"
         )
-        assert "HashJoin [MARK]" in _explain(cur, not_in_sql)
+        assert "HashJoin [MARK]" in explain_text(cur, not_in_sql)
         cur.execute(not_in_sql)
         assert cur.fetchall() == [(3,)]
 
@@ -127,7 +122,7 @@ def test_lateral_topn_tvf_prepared_and_spill_wire(
             ") top_p ON TRUE "
             "ORDER BY t.id, top_p.name NULLS LAST"
         )
-        plan = _explain(cur, topn_sql)
+        plan = explain_text(cur, topn_sql)
         assert "DependentJoin" not in plan
         assert "PartitionedTopN" in plan or "Window" in plan, plan
         cur.execute(topn_sql)
@@ -177,7 +172,7 @@ def test_lateral_topn_tvf_prepared_and_spill_wire(
         spill_sql = (
             "SELECT COUNT(*) FROM sp_a a WHERE a.k NOT IN (SELECT b.k FROM sp_b b)"
         )
-        analyze = _explain(cur, spill_sql, analyze=True)
+        analyze = explain_text(cur, spill_sql, analyze=True)
         assert "HashJoin [MARK]" in analyze
         assert "spill=" in analyze
         cur.execute(spill_sql)

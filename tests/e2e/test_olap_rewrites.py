@@ -19,14 +19,8 @@
 
 from __future__ import annotations
 
-import psycopg
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
@@ -75,7 +69,7 @@ def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
             "FROM p45a_sales s JOIN p45a_stores d ON s.store_id = d.id "
             "GROUP BY d.region ORDER BY d.region"
         )
-        eager_plan = _explain(cur, eager_sql)
+        eager_plan = explain_text(cur, eager_sql)
         assert eager_plan.count("HashAgg") + eager_plan.count("StreamAgg") >= 2, (
             eager_plan
         )
@@ -107,7 +101,7 @@ def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
             ") s WHERE rk <= 2 ORDER BY dept, rk, id"
         )
         cur.execute("SET work_mem = '64kB'")
-        topn_plan = _explain(cur, topn_sql, analyze=True)
+        topn_plan = explain_text(cur, topn_sql, analyze=True)
         assert "PartitionedTopN [RANK, k=2" in topn_plan, topn_plan
         assert "spill=" in topn_plan, topn_plan
         cur.execute(topn_sql)
@@ -137,7 +131,7 @@ def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
             "FROM base a JOIN base b ON a.k = b.k "
             "WHERE a.id = 10 AND b.id = 20"
         )
-        cte_inline_plan = _explain(cur, cte_inline_sql)
+        cte_inline_plan = explain_text(cur, cte_inline_sql)
         assert "CTEScan" not in cte_inline_plan, cte_inline_plan
         assert "IndexScan" in cte_inline_plan, cte_inline_plan
         cur.execute(cte_inline_sql)
@@ -148,7 +142,7 @@ def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
             "SELECT a.k, a.s + b.s FROM agg a JOIN agg b ON a.k = b.k "
             "ORDER BY a.k"
         )
-        cte_mat_plan = _explain(cur, cte_mat_sql)
+        cte_mat_plan = explain_text(cur, cte_mat_sql)
         assert "CTEScan" in cte_mat_plan, cte_mat_plan
 
         # 5. Multi-Index Access Paths (`BitmapOr` & `BitmapAnd`).
@@ -168,7 +162,7 @@ def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
         cur.execute("ANALYZE p45a_events")
 
         or_sql = "SELECT id, a, b FROM p45a_events WHERE a = 1 OR b = 2 ORDER BY id"
-        or_plan = _explain(cur, or_sql)
+        or_plan = explain_text(cur, or_sql)
         assert "MultiIndexScan [BitmapOr]" in or_plan, or_plan
         assert "Sort (" not in or_plan, or_plan
         cur.execute(or_sql)
@@ -180,7 +174,7 @@ def test_olap_rewrites_four_pillars_live_wire(server: RockSqlServer) -> None:
         assert or_on == or_off
 
         and_sql = "SELECT id, a, b FROM p45a_events WHERE a = 3 AND b = 4 ORDER BY id"
-        and_plan = _explain(cur, and_sql)
+        and_plan = explain_text(cur, and_sql)
         assert "MultiIndexScan [BitmapAnd]" in and_plan, and_plan
         cur.execute(and_sql)
         and_on = cur.fetchall()

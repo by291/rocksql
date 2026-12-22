@@ -22,94 +22,12 @@ from __future__ import annotations
 
 import threading
 import time
-from collections.abc import Callable
-from typing import Any
 
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import wait_for_session_absent, wait_for_session_state
 from psycopg.pq import TransactionStatus
-
-
-def _wait_until(
-    predicate: Callable[[], Any],
-    *,
-    timeout: float = 5.0,
-    interval: float = 0.01,
-    description: str = "condition",
-) -> Any:
-    """Poll `predicate()` until it returns a truthy value or `timeout` expires."""
-    deadline = time.monotonic() + timeout
-    while True:
-        val = predicate()
-        if val:
-            return val
-        if time.monotonic() >= deadline:
-            raise TimeoutError(
-                f"Timed out after {timeout:.1f}s waiting for {description}"
-            )
-        time.sleep(interval)
-
-
-def _wait_for_session_absent(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    *,
-    timeout: float = 3.0,
-) -> None:
-    """Wait until `target_pid` is no longer present in `pg_stat_activity`."""
-
-    def _is_gone() -> bool:
-        row = observer.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_stat_activity WHERE pid = %t",
-            (target_pid,),
-        ).fetchone()
-        return row == (0,)
-
-    _wait_until(
-        _is_gone,
-        timeout=timeout,
-        description=f"pid {target_pid} removal from pg_stat_activity",
-    )
-
-
-def _wait_for_session_state(
-    observer: psycopg.Connection[Any],
-    target_pid: int,
-    expected_state: str,
-    *,
-    query_substring: str | None = None,
-    expected_wait_event: str | None = None,
-    timeout: float = 3.0,
-) -> tuple[Any, ...]:
-    """Wait until `pg_stat_activity` shows `target_pid` in `expected_state`."""
-
-    def _matches() -> tuple[Any, ...] | None:
-        row = observer.execute(
-            "SELECT pid, state, query, xact_start, backend_xid, "
-            "       wait_event_type, wait_event, workload_tier, backend_xmin "
-            "FROM pg_catalog.pg_stat_activity WHERE pid = %t",
-            (target_pid,),
-        ).fetchone()
-        if row is None or row[1] != expected_state:
-            return None
-        if query_substring is not None and query_substring not in (row[2] or ""):
-            return None
-        if expected_wait_event is not None and row[6] != expected_wait_event:
-            return None
-        return row
-
-    res = _wait_until(
-        _matches,
-        timeout=timeout,
-        description=(
-            f"pid {target_pid} state={expected_state!r}"
-            + (f" query~={query_substring!r}" if query_substring else "")
-            + (f" wait_event={expected_wait_event!r}" if expected_wait_event else "")
-        ),
-    )
-    assert res is not None
-    return res
 
 
 def test_wire_cancel_request_interrupts_pg_sleep_and_keeps_connection_healthy(
@@ -137,7 +55,7 @@ def test_wire_cancel_request_interrupts_pg_sleep_and_keeps_connection_healthy(
         worker = threading.Thread(target=run_sleep, daemon=True)
         worker.start()
 
-        _wait_for_session_state(
+        wait_for_session_state(
             obs,
             target_pid,
             "active",
@@ -185,7 +103,7 @@ def test_wire_idle_in_transaction_timeout_terminates_and_unlocks_ddl(
             # server's Asio `steady_timer` must fire at ~150ms, abort the active
             # txn, release table MDL, emit `FATAL 25P03`, and close `conn1`.
             time.sleep(0.35)
-            _wait_for_session_absent(conn2, pid1, timeout=2.0)
+            wait_for_session_absent(conn2, pid1, timeout=2.0)
 
             # `conn2` same-table DDL succeeds immediately and uncommitted writes
             # are rolled back.
@@ -238,7 +156,7 @@ def test_pg_cancel_backend_interrupts_active_sleep_and_blocked_ddl(
 
         sleep_thread = threading.Thread(target=run_sleep, daemon=True)
         sleep_thread.start()
-        _wait_for_session_state(
+        wait_for_session_state(
             conn_admin,
             sleep_pid,
             "active",
@@ -275,7 +193,7 @@ def test_pg_cancel_backend_interrupts_active_sleep_and_blocked_ddl(
 
         # `conn_admin` uses schema-qualified `pg_catalog.pg_stat_activity`
         # (`IsLockFreeAdminSelect`) so it never blocks on user-table MDL.
-        _wait_for_session_state(
+        wait_for_session_state(
             conn_admin,
             ddl_pid,
             "active",
@@ -325,7 +243,7 @@ def test_pg_terminate_backend_terminates_active_and_idle_tcp_connections(
 
             worker = threading.Thread(target=run_active_sleep, daemon=True)
             worker.start()
-            _wait_for_session_state(
+            wait_for_session_state(
                 conn_admin,
                 active_pid,
                 "active",
@@ -346,7 +264,7 @@ def test_pg_terminate_backend_terminates_active_and_idle_tcp_connections(
             if isinstance(active_err[0], psycopg.errors.AdminShutdown):
                 assert active_err[0].sqlstate == "57P01"
 
-            _wait_for_session_absent(conn_admin, active_pid, timeout=3.0)
+            wait_for_session_absent(conn_admin, active_pid, timeout=3.0)
             conn_admin.execute("CREATE INDEX idx_after_active_term ON term_probe (id)")
             conn_admin.execute("DROP INDEX idx_after_active_term")
             assert conn_admin.execute("SELECT COUNT(*) FROM term_probe").fetchone() == (
@@ -363,7 +281,7 @@ def test_pg_terminate_backend_terminates_active_and_idle_tcp_connections(
 
             conn_idle.execute("BEGIN")
             conn_idle.execute("INSERT INTO term_probe VALUES (2)")
-            _wait_for_session_state(conn_admin, idle_pid, "idle in transaction")
+            wait_for_session_state(conn_admin, idle_pid, "idle in transaction")
 
             assert conn_admin.execute(
                 "SELECT pg_terminate_backend(%t)", (idle_pid,)
@@ -371,7 +289,7 @@ def test_pg_terminate_backend_terminates_active_and_idle_tcp_connections(
 
             # Asio `wake_timer` wakes the idle TCP coroutine without waiting for
             # any packet from `conn_idle`, closing it and freeing table MDL.
-            _wait_for_session_absent(conn_admin, idle_pid, timeout=3.0)
+            wait_for_session_absent(conn_admin, idle_pid, timeout=3.0)
             conn_admin.execute("CREATE INDEX idx_after_idle_term ON term_probe (id)")
             conn_admin.execute("DROP INDEX idx_after_idle_term")
             assert conn_admin.execute("SELECT COUNT(*) FROM term_probe").fetchone() == (
@@ -463,7 +381,7 @@ def test_pg_stat_activity_shows_live_wire_metadata(
         worker = threading.Thread(target=run_sleep, daemon=True)
         worker.start()
 
-        active_row = _wait_for_session_state(
+        active_row = wait_for_session_state(
             conn_obs,
             probe_pid,
             "active",
@@ -485,7 +403,7 @@ def test_pg_stat_activity_shows_live_wire_metadata(
         # 3. Peer-observed `'idle in transaction'` after `BEGIN` + `SELECT 1`.
         conn_probe.execute("BEGIN")
         conn_probe.execute("SELECT 1")
-        in_txn_row = _wait_for_session_state(
+        in_txn_row = wait_for_session_state(
             conn_obs,
             probe_pid,
             "idle in transaction",
@@ -496,7 +414,7 @@ def test_pg_stat_activity_shows_live_wire_metadata(
 
         # 4. Peer-observed `'idle'` after `COMMIT`.
         conn_probe.execute("COMMIT")
-        idle_row = _wait_for_session_state(
+        idle_row = wait_for_session_state(
             conn_obs,
             probe_pid,
             "idle",

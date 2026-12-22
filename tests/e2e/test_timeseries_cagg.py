@@ -24,6 +24,7 @@ import math
 import psycopg
 import pytest
 from conftest import RockSqlServer
+from helpers import explain_text
 
 _EXPECTED_CAGG_COLUMNS = [
     "schema_name",
@@ -55,12 +56,6 @@ _EXPECTED_PAX_ENCODING_COLUMNS = [
     "compressed_bytes",
     "compression_ratio",
 ]
-
-
-def _explain_text(cur: psycopg.Cursor[object], sql: str) -> str:
-    """Execute an EXPLAIN statement and join all plan lines into one string."""
-    cur.execute(sql)
-    return "\n".join(str(row[0]) for row in cur.fetchall())
 
 
 def test_timeseries_functions_cagg_telemetry_gucs_and_restart(
@@ -196,16 +191,16 @@ def test_timeseries_functions_cagg_telemetry_gucs_and_restart(
         assert refreshed is not None and refreshed[0] > 0
 
         # Verify EXPLAIN dead-branch folding on historical vs tail slices.
-        hist_plan = _explain_text(
+        hist_plan = explain_text(
             cur,
-            "EXPLAIN SELECT bucket, device_id, avg_temp "
+            "SELECT bucket, device_id, avg_temp "
             "FROM mv_sensor_hourly WHERE bucket < '2025-06-02 00:00:00'",
         )
         assert "sensor_readings" not in hist_plan, hist_plan
 
-        tail_plan = _explain_text(
+        tail_plan = explain_text(
             cur,
-            "EXPLAIN SELECT bucket, device_id, avg_temp "
+            "SELECT bucket, device_id, avg_temp "
             "FROM mv_sensor_hourly WHERE bucket >= '2025-06-02 00:00:00'",
         )
         assert "__cagg_" not in tail_plan, tail_plan

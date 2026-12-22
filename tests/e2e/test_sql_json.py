@@ -31,11 +31,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain_text(conn: psycopg.Connection, sql: str) -> str:
-    rows = conn.execute(f"EXPLAIN {sql}").fetchall()
-    return "\n".join(str(r[0]) for r in rows)
+from helpers import explain_text
 
 
 def test_sql_json_query_functions_and_extended_params_e2e(
@@ -254,7 +250,7 @@ def test_sql_json_ddl_views_and_gin_cbo_e2e(
             "SELECT id FROM events_je "
             "WHERE JSON_EXISTS(doc, '$.status ? (@ == \"rare\")')"
         )
-        plan_rare = _explain_text(conn, q_rare)
+        plan_rare = explain_text(conn, q_rare)
         assert "GinIndexScan" in plan_rare, plan_rare
         assert conn.execute(q_rare).fetchall() == [(399,)]
 
@@ -262,7 +258,7 @@ def test_sql_json_ddl_views_and_gin_cbo_e2e(
             "SELECT id FROM events_je "
             "WHERE JSON_EXISTS(doc, '$.status ? (@ == \"common\")')"
         )
-        plan_common = _explain_text(conn, q_common)
+        plan_common = explain_text(conn, q_common)
         assert "SeqScan" in plan_common and "GinIndexScan" not in plan_common, (
             plan_common
         )

@@ -26,11 +26,7 @@ import time
 
 import psycopg
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN ANALYZE " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def _assert_par_eq_seq(
@@ -122,7 +118,7 @@ def test_radix_dag_gather_and_fair_live_wire(
         _assert_par_eq_seq(cur, agg_sql)
 
         cur.execute("SET work_mem = '64KB'")
-        ex_agg_spill = _explain(cur, agg_sql)
+        ex_agg_spill = explain_text(cur, agg_sql, analyze=True)
         assert "workers=" in ex_agg_spill, ex_agg_spill
         assert "spill=" in ex_agg_spill, ex_agg_spill
         _assert_par_eq_seq(cur, agg_sql)
@@ -153,7 +149,7 @@ def test_radix_dag_gather_and_fair_live_wire(
             "SELECT COUNT(*), SUM(COALESCE(f.val, 0) + COALESCE(b.v, 0)) "
             "FROM p54b_fact f FULL JOIN p54b_big_b b ON f.grp = b.k"
         )
-        ex_hj_spill = _explain(cur, spilled_hj)
+        ex_hj_spill = explain_text(cur, spilled_hj, analyze=True)
         assert "spill=" in ex_hj_spill, ex_hj_spill
         _assert_par_eq_seq(cur, spilled_hj)
         cur.execute("RESET work_mem")
@@ -188,7 +184,7 @@ def test_radix_dag_gather_and_fair_live_wire(
             "ON e.id = g.k1"
         )
         _assert_par_eq_seq(cur, aqe_sql)
-        ex_aqe = _explain(cur, aqe_sql)
+        ex_aqe = explain_text(cur, aqe_sql, analyze=True)
         assert "empty-build-skip" in ex_aqe, ex_aqe
 
         union_sql = (

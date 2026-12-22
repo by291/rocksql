@@ -25,19 +25,7 @@ from collections.abc import Callable
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(
-    cur: psycopg.Cursor, sql: str, *, analyze: bool = True, buffers: bool = False
-) -> str:
-    if analyze and buffers:
-        prefix = "EXPLAIN (ANALYZE, BUFFERS) "
-    elif analyze:
-        prefix = "EXPLAIN ANALYZE "
-    else:
-        prefix = "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_range_asof_rf_and_buffers_profiling(
@@ -76,7 +64,7 @@ def test_range_asof_rf_and_buffers_profiling(
             "FROM e2e_ev e JOIN e2e_win w "
             "  ON e.grp = w.grp AND e.ts BETWEEN w.lo AND w.hi"
         )
-        rj_plan = _explain(cur, rj_sql)
+        rj_plan = explain_text(cur, rj_sql, analyze=True)
         assert "RangeJoin" in rj_plan, rj_plan
 
         cur.execute(rj_sql)
@@ -120,7 +108,7 @@ def test_range_asof_rf_and_buffers_profiling(
             ") q ON true "
             "ORDER BY t.sym, t.ts, t.tid LIMIT 10"
         )
-        asof_plan = _explain(cur, asof_sql)
+        asof_plan = explain_text(cur, asof_sql, analyze=True)
         assert "AsOfJoin" in asof_plan, asof_plan
         assert "Sort (" not in asof_plan.split("AsOfJoin", 1)[1], asof_plan
 
@@ -152,7 +140,7 @@ def test_range_asof_rf_and_buffers_profiling(
             "SELECT f.id, d.tag FROM e2e_fact f JOIN e2e_dim d "
             "ON f.id = d.id WHERE f.id >= 1 AND f.id <= 600 ORDER BY f.id"
         )
-        rf_idx_plan = _explain(cur, rf_idx_sql, analyze=True, buffers=True)
+        rf_idx_plan = explain_text(cur, rf_idx_sql, options="ANALYZE, BUFFERS")
         assert "IndexScan" in rf_idx_plan, rf_idx_plan
         assert "actual rows=5 " in rf_idx_plan, rf_idx_plan
         assert "multiget=1/5" in rf_idx_plan, rf_idx_plan
@@ -163,7 +151,7 @@ def test_range_asof_rf_and_buffers_profiling(
             "  (SELECT id, SUM(v) AS sv FROM e2e_fact GROUP BY id) g "
             "JOIN e2e_dim d ON g.id = d.id ORDER BY g.id"
         )
-        rf_trans_plan = _explain(cur, rf_trans_sql)
+        rf_trans_plan = explain_text(cur, rf_trans_sql, analyze=True)
         assert "rf_filtered=" in rf_trans_plan or "actual rows=5 " in rf_trans_plan, (
             rf_trans_plan
         )
@@ -176,11 +164,10 @@ def test_range_asof_rf_and_buffers_profiling(
         with pytest.raises(psycopg.errors.FeatureNotSupported):
             cur.execute("EXPLAIN (BUFFERS) SELECT 1")
 
-        buf_plan = _explain(
+        buf_plan = explain_text(
             cur,
             "SELECT id, v FROM e2e_fact WHERE id IN (10, 50, 100, 200, 500)",
-            analyze=True,
-            buffers=True,
+            options="ANALYZE, BUFFERS",
         )
         assert "(cpu=" in buf_plan, buf_plan
         assert "io=" in buf_plan, buf_plan
@@ -190,11 +177,10 @@ def test_range_asof_rf_and_buffers_profiling(
 
         cur.execute("SET work_mem = '64KB'")
         cur.execute("SET spill_compression = 'lz4'")
-        spill_plan = _explain(
+        spill_plan = explain_text(
             cur,
             "SELECT id, pad FROM e2e_ev ORDER BY pad DESC, id",
-            analyze=True,
-            buffers=True,
+            options="ANALYZE, BUFFERS",
         )
         assert "spill=" in spill_plan, spill_plan
         assert "raw=" in spill_plan, spill_plan
@@ -211,11 +197,10 @@ def test_range_asof_rf_and_buffers_profiling(
         def _run_waiter() -> None:
             with server.connect(autocommit=True) as wconn, wconn.cursor() as wcur:
                 waiter_out.append(
-                    _explain(
+                    explain_text(
                         wcur,
                         "SELECT id FROM e2e_fact WHERE id = 10 FOR UPDATE",
-                        analyze=True,
-                        buffers=True,
+                        options="ANALYZE, BUFFERS",
                     )
                 )
 

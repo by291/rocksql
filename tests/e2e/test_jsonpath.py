@@ -25,11 +25,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain_text(conn: psycopg.Connection, sql: str) -> str:
-    rows = conn.execute(f"EXPLAIN {sql}").fetchall()
-    return "\n".join(str(r[0]) for r in rows)
+from helpers import explain_text
 
 
 def test_jsonpath_type_wire_oid_and_non_orderable_guards_e2e(
@@ -253,7 +249,7 @@ def test_jsonpath_gin_pushdown_and_cbo_crossover_e2e(
             # Rare -> GinIndexScan, matching BOTH scalar (397) and lax-unwrapped
             # array (398).
             q_rare = "SELECT id FROM jp_events WHERE doc @@ '$.status == \"rare\"'"
-            plan_rare = _explain_text(conn, q_rare)
+            plan_rare = explain_text(conn, q_rare)
             assert "GinIndexScan" in plan_rare, f"{opclass}: {plan_rare}"
             assert [r[0] for r in conn.execute(q_rare + " ORDER BY id").fetchall()] == [
                 397,
@@ -262,7 +258,7 @@ def test_jsonpath_gin_pushdown_and_cbo_crossover_e2e(
 
             # Common (99%) -> SeqScan via CBO structural stats.
             q_common = "SELECT id FROM jp_events WHERE doc @@ '$.status == \"common\"'"
-            plan_common = _explain_text(conn, q_common)
+            plan_common = explain_text(conn, q_common)
             assert "SeqScan" in plan_common and "GinIndexScan" not in plan_common, (
                 f"{opclass}: {plan_common}"
             )

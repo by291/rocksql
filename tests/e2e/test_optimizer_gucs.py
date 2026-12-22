@@ -18,11 +18,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str) -> str:
-    cur.execute("EXPLAIN " + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_optimizer_gucs_explain_switching_and_parity_wire(
@@ -69,39 +65,39 @@ def test_optimizer_gucs_explain_switching_and_parity_wire(
 
         # 3. Scan toggle & cost parameter switching over wire.
         scan_sql = "SELECT id, pad FROM b WHERE k = 5"
-        plan_idx = _explain(cur, scan_sql)
+        plan_idx = explain_text(cur, scan_sql)
         assert "IndexScan" in plan_idx, plan_idx
         cur.execute(scan_sql)
         expected_scan = sorted(cur.fetchall())
 
         cur.execute("SET enable_indexscan = off")
-        plan_seq = _explain(cur, scan_sql)
+        plan_seq = explain_text(cur, scan_sql)
         assert "SeqScan" in plan_seq and "IndexScan" not in plan_seq, plan_seq
         cur.execute(scan_sql)
         assert sorted(cur.fetchall()) == expected_scan
 
         cur.execute("RESET enable_indexscan")
         cur.execute("SET random_page_cost = 100")
-        plan_cost_seq = _explain(cur, scan_sql)
+        plan_cost_seq = explain_text(cur, scan_sql)
         assert "SeqScan" in plan_cost_seq, plan_cost_seq
         cur.execute("RESET random_page_cost")
 
         # 4. Join toggle switching: HashJoin -> MergeJoin -> NestedLoopJoin.
         join_sql = "SELECT a.id, b.id FROM a INNER JOIN b ON a.k = b.k"
-        plan_hj = _explain(cur, join_sql)
+        plan_hj = explain_text(cur, join_sql)
         assert "HashJoin" in plan_hj, plan_hj
         cur.execute(join_sql)
         expected_join = sorted(cur.fetchall())
 
         cur.execute("SET enable_hashjoin = off")
         cur.execute("SET enable_inlj = off")
-        plan_mj = _explain(cur, join_sql)
+        plan_mj = explain_text(cur, join_sql)
         assert "MergeJoin" in plan_mj, plan_mj
         cur.execute(join_sql)
         assert sorted(cur.fetchall()) == expected_join
 
         cur.execute("SET enable_mergejoin = off")
-        plan_nlj = _explain(cur, join_sql)
+        plan_nlj = explain_text(cur, join_sql)
         assert "NestedLoopJoin" in plan_nlj, plan_nlj
         cur.execute(join_sql)
         assert sorted(cur.fetchall()) == expected_join

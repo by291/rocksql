@@ -26,11 +26,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import RockSqlServer
-
-
-def _explain_text(conn: psycopg.Connection, sql: str) -> str:
-    rows = conn.execute(f"EXPLAIN {sql}").fetchall()
-    return "\n".join(str(r[0]) for r in rows)
+from helpers import explain_text
 
 
 def test_generated_stored_columns_e2e(server: RockSqlServer) -> None:
@@ -219,7 +215,7 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
         assert up_row == (2, "true")
 
         # 2. Expression IndexScan on rare value (`rare_001`) vs SeqScan on skewed MCV (`common`).
-        plan_rare = _explain_text(
+        plan_rare = explain_text(
             conn, "SELECT id FROM events WHERE doc->>'city' = 'rare_001'"
         )
         assert "IndexScan" in plan_rare and "idx_ev_city" in plan_rare, plan_rare
@@ -227,13 +223,13 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
             "SELECT id FROM events WHERE doc->>'city' = 'rare_001'"
         ).fetchall() == [(1,)]
 
-        plan_common = _explain_text(
+        plan_common = explain_text(
             conn, "SELECT id FROM events WHERE doc->>'city' = 'common'"
         )
         assert "SeqScan" in plan_common and "IndexScan" not in plan_common, plan_common
 
         # 3. Canonical JSONB subscript (`doc['profile']['email']`) matches `doc->'profile'->'email'`.
-        plan_sub = _explain_text(
+        plan_sub = explain_text(
             conn,
             "SELECT id FROM events "
             "WHERE doc['profile']['email'] = '\"user42@example.com\"'::jsonb",
@@ -245,7 +241,7 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
         ).fetchall() == [(42,)]
 
         # 4. Compact partial index beats full index when `active = true` is implied.
-        plan_partial = _explain_text(
+        plan_partial = explain_text(
             conn,
             "SELECT id FROM events WHERE active = true AND doc->>'city' = 'rare_001'",
         )
@@ -254,7 +250,7 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
         )
 
         # 5. Localized expression ORDER BY sort elision (zero Sort / TopN).
-        plan_ord = _explain_text(
+        plan_ord = explain_text(
             conn,
             "SELECT id, doc->>'created_at' FROM events "
             "ORDER BY doc->>'created_at' DESC LIMIT 5",
@@ -337,7 +333,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
 
         # 1. `@>` prefers `jsonb_path_ops` over `jsonb_ops`, and partial
         #    `idx_g_active_path` when `active = true` is implied.
-        plan_contains = _explain_text(
+        plan_contains = explain_text(
             conn,
             'SELECT id FROM gin_events WHERE doc @> \'{"tier": "vip"}\'::jsonb',
         )
@@ -349,7 +345,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
             "ORDER BY id"
         ).fetchall() == [(i,) for i in range(1, 9)]
 
-        plan_partial = _explain_text(
+        plan_partial = explain_text(
             conn,
             "SELECT id FROM gin_events "
             'WHERE active = true AND doc @> \'{"tier": "vip"}\'::jsonb',
@@ -360,7 +356,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
 
         # 2. `?`, `?|`, `?&` use `jsonb_ops` for selective keys, while 95%
         #    `common_key` falls back to `SeqScan` driven by JSONB CBO stats.
-        plan_rare_exists = _explain_text(
+        plan_rare_exists = explain_text(
             conn, "SELECT id FROM gin_events WHERE doc ? 'rare_key'"
         )
         assert "GinIndexScan" in plan_rare_exists and "idx_g_ops" in plan_rare_exists, (
@@ -370,7 +366,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
             "SELECT id FROM gin_events WHERE doc ? 'rare_key' ORDER BY id"
         ).fetchall() == [(i,) for i in range(1, 7)]
 
-        plan_common_exists = _explain_text(
+        plan_common_exists = explain_text(
             conn, "SELECT id FROM gin_events WHERE doc ? 'common_key'"
         )
         assert (
@@ -383,7 +379,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
         ).fetchall() == [(i,) for i in range(1, 7)]
 
         # 3. Expression GIN accelerates `(doc->'tags') @> '["gin"]'`.
-        plan_expr_gin = _explain_text(
+        plan_expr_gin = explain_text(
             conn,
             "SELECT id FROM gin_events WHERE (doc->'tags') @> '[\"gin\"]'::jsonb",
         )

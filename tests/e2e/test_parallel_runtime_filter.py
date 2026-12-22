@@ -19,12 +19,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 from conftest import PgRawClient, RockSqlServer
-
-
-def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
-    prefix = "EXPLAIN ANALYZE " if analyze else "EXPLAIN "
-    cur.execute(prefix + sql)
-    return "\n".join(row[0] for row in cur.fetchall())
+from helpers import explain_text
 
 
 def test_star_join_rf_parallel_explain_and_gucs_wire(
@@ -65,7 +60,7 @@ def test_star_join_rf_parallel_explain_and_gucs_wire(
         cur.execute("SET max_parallel_workers_per_gather = 4")
         cur.execute("SET enable_runtime_filter = on")
 
-        plan = _explain(cur, sql, analyze=True)
+        plan = explain_text(cur, sql, analyze=True)
         assert "rf_build=" in plan, plan
         assert "rf=" in plan, plan
         assert "rf_filtered=" in plan, plan
@@ -77,7 +72,7 @@ def test_star_join_rf_parallel_explain_and_gucs_wire(
 
         cur.execute("SET enable_runtime_filter = off")
         cur.execute("SET max_parallel_workers_per_gather = 0")
-        seq_plan = _explain(cur, sql, analyze=True)
+        seq_plan = explain_text(cur, sql, analyze=True)
         assert "workers=" not in seq_plan, seq_plan
         assert "rf_filtered=" not in seq_plan, seq_plan
 
