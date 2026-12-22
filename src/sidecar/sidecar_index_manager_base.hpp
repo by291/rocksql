@@ -124,8 +124,6 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
-#include "catalog/deferred_drop_queue.hpp"
-#include "common/base/atomic_file.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
@@ -137,11 +135,34 @@
 #include "sidecar/artifact_io_gate.hpp"
 #include "sidecar/sidecar_engine.hpp"
 #include "storage/storage_access.hpp"
-#include "storage/toast_codec.hpp"
 #include "txn/change_stream.hpp"
-#include "txn/txn_manager.hpp"
 
 namespace rocksql {
+
+class TxnManager;
+
+// Non-template compile-firewall bridges defined in
+// `sidecar_index_manager_base.cpp` so this public CRTP header avoids pulling
+// `txn/txn_manager.hpp` (and transitively `txn/txn.hpp`),
+// `catalog/deferred_drop_queue.hpp`, `storage/toast_codec.hpp`, and
+// `common/base/atomic_file.hpp` into every translation unit that includes a
+// secondary index manager header.
+namespace sidecar_detail {
+
+[[nodiscard]] ChangeStream* GetChangeStream(TxnManager* txn_mgr) noexcept;
+[[nodiscard]] uint64_t GetCurrentTimestamp(TxnManager* txn_mgr) noexcept;
+[[nodiscard]] bool HasTableWritesAfter(TxnManager* txn_mgr, uint32_t table_id,
+                                       uint64_t ts);
+[[nodiscard]] std::vector<uint64_t> CollectPendingSidecarArtifacts(
+    Catalog* catalog, SidecarKind kind);
+[[nodiscard]] bool IsMissingBlobError(const Status& st) noexcept;
+[[nodiscard]] size_t SweepOrphanPrefixDirs(
+    const std::filesystem::path& root_dir, std::string_view prefix,
+    const std::function<bool(uint64_t)>& is_live_id) noexcept;
+[[nodiscard]] size_t SweepTempFiles(
+    const std::filesystem::path& dir_path) noexcept;
+
+}  // namespace sidecar_detail
 
 template <typename Derived, typename IndexT>
 class SidecarIndexManagerBase : public SidecarEngine {
@@ -205,7 +226,8 @@ class SidecarIndexManagerBase : public SidecarEngine {
     if (!root_dir.empty()) {
       std::error_code ec;
       std::filesystem::create_directories(root_dir, ec);
-      if (ec && !std::filesystem::exists(root_dir)) {
+      std::error_code exists_ec;
+      if (ec && (!std::filesystem::exists(root_dir, exists_ec) || exists_ec)) {
         return Status::Errorf(
             SqlState::INTERNAL_ERROR,
             "{}::RecoverOnOpen create_directories failed: {}",
@@ -243,20 +265,17 @@ class SidecarIndexManagerBase : public SidecarEngine {
 
     // Retain pending `DeferredDropQueue` artifacts so startup orphan cleanup
     // never deletes directories awaiting MVCC-safe physical reclamation.
-    if (DeferredDropQueue* drop_q = catalog_->deferred_drop_queue();
-        drop_q != nullptr) {
-      for (uint64_t aid :
-           drop_q->CollectPendingSidecarArtifacts(Derived::kSidecarKind)) {
-        owned_artifact_ids.insert(aid);
-      }
+    for (uint64_t aid : sidecar_detail::CollectPendingSidecarArtifacts(
+             catalog_, Derived::kSidecarKind)) {
+      owned_artifact_ids.insert(aid);
     }
 
     // Sweep orphaned `<prefix><id>` directories and stray `.tmp*` entries.
-    (void)atomic_file::SweepOrphanPrefixDirs(
+    (void)sidecar_detail::SweepOrphanPrefixDirs(
         root_dir, Derived::kArtifactDirPrefix,
         [&](uint64_t id) { return owned_artifact_ids.contains(id); });
     for (const PendingRecover& item : to_recover) {
-      (void)atomic_file::SweepTempFiles(
+      (void)sidecar_detail::SweepTempFiles(
           ArtifactDirPath(item.index_entry.sidecar_artifact_id));
     }
 
@@ -398,7 +417,7 @@ class SidecarIndexManagerBase : public SidecarEngine {
     for (const IndexCatalogEntry& idx : table->indexes) {
       if (idx.index_id == pb.index_id && derived().MatchesIndexEntry(idx) &&
           idx.sidecar_artifact_id == pb.new_replica_id) {
-        const uint64_t commit_ts = txn_mgr->CurrentTimestamp();
+        const uint64_t commit_ts = sidecar_detail::GetCurrentTimestamp(txn_mgr);
         Status act_st =
             ActivatePrebuiltIndex(table, idx, std::move(pb.pre_backfill_sub),
                                   pb.backfill_read_ts, commit_ts);
@@ -497,7 +516,8 @@ class SidecarIndexManagerBase : public SidecarEngine {
         const Status sync_st = SyncOneIndex(existing);
         if (sync_st.ok() && commit_ts > 0u && txn_mgr_ != nullptr &&
             existing->state() == SidecarResidencyState::READY &&
-            !txn_mgr_->HasTableWritesAfter(table->table_id, commit_ts)) {
+            !sidecar_detail::HasTableWritesAfter(txn_mgr_, table->table_id,
+                                                 commit_ts)) {
           existing->AdvanceVisibleTs(commit_ts);
         }
         continue;
@@ -840,8 +860,7 @@ class SidecarIndexManagerBase : public SidecarEngine {
   // replay and live streaming.
   [[nodiscard]] uint64_t SubscribeWithDekkerTs(
       uint32_t table_id, ChangeStream::Subscription* sub_out) const {
-    ChangeStream* cs =
-        (txn_mgr_ != nullptr) ? txn_mgr_->change_stream() : nullptr;
+    ChangeStream* cs = sidecar_detail::GetChangeStream(txn_mgr_);
     if (cs != nullptr && sub_out != nullptr) {
       *sub_out = cs->Subscribe({table_id});
       return sub_out->attached_visible_ts();
@@ -849,7 +868,7 @@ class SidecarIndexManagerBase : public SidecarEngine {
     if (sub_out != nullptr) {
       sub_out->Close();
     }
-    return (txn_mgr_ != nullptr) ? txn_mgr_->CurrentTimestamp() : 0u;
+    return sidecar_detail::GetCurrentTimestamp(txn_mgr_);
   }
 
   void RetireAndDropIndex(const std::shared_ptr<IndexT>& idx) noexcept {
@@ -1045,7 +1064,7 @@ class SidecarIndexManagerBase : public SidecarEngine {
       const std::shared_ptr<IndexT>& idx, const ChangeEvent& ev) {
     Status st = derived().DoApplyEvent(idx, ev);
     if (st.ok() || ev.op != ChangeOp::PUT || catalog_ == nullptr ||
-        idx->is_dropping() || ToastCodec::IsMissingBlobError(st)) {
+        idx->is_dropping() || sidecar_detail::IsMissingBlobError(st)) {
       return st;
     }
 
@@ -1154,12 +1173,12 @@ class SidecarIndexManagerBase : public SidecarEngine {
       return Status::Ok();
     }
 
-    ChangeStream* cs = txn_mgr_->change_stream();
+    ChangeStream* cs = sidecar_detail::GetChangeStream(txn_mgr_);
     if (cs == nullptr) {
       return Status::Ok();
     }
 
-    const uint64_t pre_poll_ts = txn_mgr_->CurrentTimestamp();
+    const uint64_t pre_poll_ts = sidecar_detail::GetCurrentTimestamp(txn_mgr_);
     {
       std::lock_guard<std::mutex> slk(idx->sync_mutex());
       if (idx->is_dropping() || idx->state() != SidecarResidencyState::READY ||
@@ -1183,7 +1202,8 @@ class SidecarIndexManagerBase : public SidecarEngine {
 
     const uint64_t cur_vis = idx->visible_ts();
     if (pre_poll_ts > cur_vis &&
-        !txn_mgr_->HasTableWritesAfter(idx->table_id(), cur_vis)) {
+        !sidecar_detail::HasTableWritesAfter(txn_mgr_, idx->table_id(),
+                                             cur_vis)) {
       idx->AdvanceVisibleTs(pre_poll_ts);
     }
 
@@ -1258,8 +1278,7 @@ class SidecarIndexManagerBase : public SidecarEngine {
   // Builds deterministic `index_id`-sorted telemetry rows for `pg_catalog`.
   template <typename RowT, typename BuildFn>
   [[nodiscard]] std::vector<RowT> CollectTelemetryRows(BuildFn&& fn) const {
-    const uint64_t cur_ts =
-        (txn_mgr_ != nullptr) ? txn_mgr_->CurrentTimestamp() : 0u;
+    const uint64_t cur_ts = sidecar_detail::GetCurrentTimestamp(txn_mgr_);
     std::vector<std::shared_ptr<IndexT>> all = SnapshotAllIndexes();
     std::sort(all.begin(), all.end(),
               [](const std::shared_ptr<IndexT>& a,
