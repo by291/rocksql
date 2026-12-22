@@ -820,6 +820,8 @@ if(BUILD_TESTING)
     tests/unit/jieba_tokenizer_test.cpp
     tests/unit/trigram_query_test.cpp
     tests/unit/columnar_pax_test.cpp
+    tests/unit/columnar_pax_codec_integrity_test.cpp
+    tests/unit/columnar_pax_scan_zonemap_test.cpp
     tests/unit/pax_ts_codecs_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
