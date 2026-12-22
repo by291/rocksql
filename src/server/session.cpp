@@ -907,14 +907,43 @@ void Session::AbortCopyOut(bool fail_in_txn) noexcept {
 }
 
 Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
+  return ExecuteSqlBatch(sql, /*materialize_rows=*/true);
+}
+
+Result<std::vector<ChunkedQueryResult>> Session::ExecuteChunks(
+    std::string_view sql) {
+  auto raw_res = ExecuteSqlBatch(sql, /*materialize_rows=*/false);
+  if (!raw_res.ok()) {
+    return raw_res.status();
+  }
+
+  std::vector<QueryResult> raw_results = std::move(raw_res).value();
+  std::vector<ChunkedQueryResult> out;
+  out.reserve(raw_results.size());
+  for (QueryResult& res : raw_results) {
+    out.push_back(ChunkedQueryResult{
+        .command_tag = std::move(res.command_tag),
+        .columns = std::move(res.columns),
+        .chunks = std::move(res.chunks),
+        .rows_affected = res.rows_affected,
+    });
+  }
+  return out;
+}
+
+Result<std::vector<QueryResult>> Session::ExecuteSqlBatch(
+    std::string_view sql, bool materialize_rows) {
   active_query_id_ = NextQueryId();
   ScopedLogContext log_ctx_guard(MakeLogContext(
       active_query_id_, WorkloadTierName(WorkloadTier::L0_OLTP)));
 
   if (db_ == nullptr || db_->catalog() == nullptr ||
       db_->txn_manager() == nullptr) {
-    return Status::Error(SqlState::INTERNAL_ERROR,
-                         "Session::Execute called on uninitialized Database");
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        materialize_rows
+            ? "Session::Execute called on uninitialized Database"
+            : "Session::ExecuteChunks called on uninitialized Database");
   }
 
   const auto started_at = std::chrono::steady_clock::now();
@@ -968,14 +997,19 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
     ScopedStatementActivity stmt_guard(this, sql);
 
     if (stmt == nullptr) {
-      Status err = FailInTxn(
-          Status::Error(SqlState::INTERNAL_ERROR,
-                        "Session::Execute encountered null parsed statement"));
+      Status err = FailInTxn(Status::Error(
+          SqlState::INTERNAL_ERROR,
+          materialize_rows
+              ? "Session::Execute encountered null parsed statement"
+              : "Session::ExecuteChunks encountered null parsed statement"));
       LogQueryError("simple", sql, last_txn_id_, err, elapsed_ms());
       return err;
     }
 
-    auto stmt_res = ExecuteStatement(*stmt);
+    auto stmt_res =
+        ExecuteStatement(*stmt, /*param_type_hints=*/nullptr,
+                         /*exec_ctx=*/nullptr, /*plan_cache=*/nullptr,
+                         materialize_rows);
     if (!stmt_res.ok()) {
       LogQueryError("simple", sql, last_txn_id_, stmt_res.status(),
                     elapsed_ms());

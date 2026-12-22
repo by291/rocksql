@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "common/base/status.hpp"
+#include "common/vector/chunk_utils.hpp"
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -548,6 +549,248 @@ TEST_F(StreamingPortalTest,
   EXPECT_TRUE(exp_re.value().rows.empty());
   EXPECT_EQ(exp_re.value().command_tag, "EXPLAIN");
   ASSERT_TRUE(sess->ClosePortal("p_exp").ok());
+}
+
+// =============================================================================
+// 5. Embedded Zero-Boxing `Session::ExecuteChunks()` Parity Across All Classes
+// =============================================================================
+
+TEST_F(StreamingPortalTest,
+       SessionExecuteChunksCoversAllStatementClassesAndMatchesExecute) {
+  auto sess = MakeSession();
+
+  auto flatten_chunks =
+      [](const ChunkedQueryResult& res) -> std::vector<std::vector<Value>> {
+    std::vector<LogicalType> types;
+    types.reserve(res.columns.size());
+    for (const ColumnSchema& col : res.columns) {
+      types.push_back(col.type);
+    }
+
+    std::vector<std::vector<Value>> rows;
+    rows.reserve(static_cast<size_t>(res.TotalRowCount()));
+    for (const DataChunk& chunk : res.chunks) {
+      for (size_t r = 0; r < chunk.size(); ++r) {
+        rows.push_back(ExtractChunkRow(chunk, r, types));
+      }
+    }
+    return rows;
+  };
+
+  auto expect_parity = [&](const ChunkedQueryResult& chunked,
+                           const QueryResult& row_res,
+                           std::string_view label) {
+    SCOPED_TRACE(label);
+    EXPECT_TRUE(row_res.chunks.empty());
+    EXPECT_EQ(chunked.command_tag, row_res.command_tag);
+    EXPECT_EQ(chunked.rows_affected, row_res.rows_affected);
+    ASSERT_EQ(chunked.columns.size(), row_res.columns.size());
+    for (size_t c = 0; c < chunked.columns.size(); ++c) {
+      EXPECT_EQ(chunked.columns[c].name, row_res.columns[c].name);
+      EXPECT_EQ(chunked.columns[c].type, row_res.columns[c].type);
+    }
+
+    const auto actual_rows = flatten_chunks(chunked);
+    EXPECT_EQ(chunked.TotalRowCount(), row_res.TotalRowCount());
+    ASSERT_EQ(actual_rows.size(), row_res.rows.size());
+    for (size_t r = 0; r < actual_rows.size(); ++r) {
+      ASSERT_EQ(actual_rows[r].size(), row_res.rows[r].size());
+      for (size_t c = 0; c < actual_rows[r].size(); ++c) {
+        const Value& a = actual_rows[r][c];
+        const Value& b = row_res.rows[r][c];
+        EXPECT_EQ(a.IsNull(), b.IsNull()) << "row=" << r << " col=" << c;
+        EXPECT_EQ(a.Type(), b.Type()) << "row=" << r << " col=" << c;
+        if (!a.IsNull() && !b.IsNull()) {
+          EXPECT_EQ(a.ToPgText(), b.ToPgText()) << "row=" << r << " col=" << c;
+        }
+      }
+    }
+  };
+
+  // 1. Multi-statement SQL returning 3 ChunkedQueryResults with exact
+  //    command tags and rows_affected.
+  auto multi_res = sess->ExecuteChunks(
+      "CREATE TABLE ec_items ("
+      "  id INT PRIMARY KEY,"
+      "  big BIGINT,"
+      "  score DOUBLE PRECISION,"
+      "  note TEXT"
+      ");"
+      "INSERT INTO ec_items "
+      "SELECT g, "
+      "       CASE WHEN g % 5 = 0 THEN NULL ELSE g::BIGINT * 1000000000 END, "
+      "       CASE WHEN g % 7 = 0 THEN NULL ELSE g::DOUBLE PRECISION * 0.25 END, "
+      "       CASE WHEN g % 3 = 0 THEN NULL ELSE 'row_' || g::TEXT END "
+      "FROM generate_series(1, 2500) AS g;"
+      "SELECT id, big, score, note FROM ec_items ORDER BY id;");
+  ASSERT_TRUE(multi_res.ok()) << multi_res.status().message();
+  ASSERT_EQ(multi_res.value().size(), 3u);
+
+  EXPECT_EQ(multi_res.value()[0].command_tag, "CREATE TABLE");
+  EXPECT_TRUE(multi_res.value()[0].chunks.empty());
+  EXPECT_EQ(multi_res.value()[0].TotalRowCount(), 0u);
+
+  EXPECT_EQ(multi_res.value()[1].command_tag, "INSERT 0 2500");
+  EXPECT_EQ(multi_res.value()[1].rows_affected, 2500u);
+  EXPECT_TRUE(multi_res.value()[1].chunks.empty());
+  EXPECT_EQ(multi_res.value()[1].TotalRowCount(), 0u);
+
+  // 2. Large SELECT (> 2500 rows -> 2500 rows spanning >= 3 DataChunks)
+  //    compared cell-by-cell against Session::Execute() including NULLs,
+  //    INT4, INT8, FLOAT8, and TEXT.
+  const ChunkedQueryResult& large_chunked = multi_res.value()[2];
+  EXPECT_EQ(large_chunked.TotalRowCount(), 2500u);
+  EXPECT_GE(large_chunked.chunks.size(), 3u);
+  const QueryResult large_exec =
+      ExecOk(*sess, "SELECT id, big, score, note FROM ec_items ORDER BY id");
+  expect_parity(large_chunked, large_exec, "large_select_2500");
+
+  // 3. Empty SELECT (WHERE 1 = 0): columns non-empty, chunks empty, 0 rows.
+  auto empty_res = sess->ExecuteChunks(
+      "SELECT id, big, score, note FROM ec_items WHERE 1 = 0");
+  ASSERT_TRUE(empty_res.ok()) << empty_res.status().message();
+  ASSERT_EQ(empty_res.value().size(), 1u);
+  EXPECT_FALSE(empty_res.value()[0].columns.empty());
+  EXPECT_TRUE(empty_res.value()[0].chunks.empty());
+  EXPECT_EQ(empty_res.value()[0].TotalRowCount(), 0u);
+  EXPECT_EQ(empty_res.value()[0].command_tag, "SELECT 0");
+  expect_parity(
+      empty_res.value()[0],
+      ExecOk(*sess, "SELECT id, big, score, note FROM ec_items WHERE 1 = 0"),
+      "empty_select");
+
+  // 4. PointPlan (0-row and 1-row PK lookup).
+  auto pt_miss = sess->ExecuteChunks(
+      "SELECT id, big, score, note FROM ec_items WHERE id = 999999");
+  ASSERT_TRUE(pt_miss.ok()) << pt_miss.status().message();
+  ASSERT_EQ(pt_miss.value().size(), 1u);
+  EXPECT_TRUE(pt_miss.value()[0].chunks.empty());
+  EXPECT_EQ(pt_miss.value()[0].TotalRowCount(), 0u);
+  expect_parity(
+      pt_miss.value()[0],
+      ExecOk(*sess,
+             "SELECT id, big, score, note FROM ec_items WHERE id = 999999"),
+      "point_miss");
+
+  auto pt_hit =
+      sess->ExecuteChunks("SELECT id, big, score, note FROM ec_items WHERE id = 42");
+  ASSERT_TRUE(pt_hit.ok()) << pt_hit.status().message();
+  ASSERT_EQ(pt_hit.value().size(), 1u);
+  ASSERT_EQ(pt_hit.value()[0].chunks.size(), 1u);
+  EXPECT_EQ(pt_hit.value()[0].TotalRowCount(), 1u);
+  expect_parity(
+      pt_hit.value()[0],
+      ExecOk(*sess, "SELECT id, big, score, note FROM ec_items WHERE id = 42"),
+      "point_hit");
+
+  // 5. KvDirectPlan (IDLE and IN_TXN).
+  auto kv_put =
+      sess->ExecuteChunks("SELECT rocksql_kv_put('ec_ns', 'k1', 'v1')");
+  ASSERT_TRUE(kv_put.ok()) << kv_put.status().message();
+  ASSERT_EQ(kv_put.value().size(), 1u);
+  ASSERT_EQ(kv_put.value()[0].chunks.size(), 1u);
+  EXPECT_EQ(kv_put.value()[0].TotalRowCount(), 1u);
+  EXPECT_EQ(kv_put.value()[0].command_tag, "SELECT 1");
+
+  auto kv_get = sess->ExecuteChunks("SELECT rocksql_kv_get('ec_ns', 'k1')");
+  ASSERT_TRUE(kv_get.ok()) << kv_get.status().message();
+  ASSERT_EQ(kv_get.value().size(), 1u);
+  expect_parity(kv_get.value()[0],
+                ExecOk(*sess, "SELECT rocksql_kv_get('ec_ns', 'k1')"),
+                "kv_get_idle");
+
+  // 6. INSERT/UPDATE/DELETE ... RETURNING (both chunks and rows_affected)
+  //    and non-RETURNING DML (rows_affected, empty chunks).
+  auto ins_ret = sess->ExecuteChunks(
+      "INSERT INTO ec_items VALUES (3001, 11, 2.5, 'new1'), "
+      "(3002, NULL, 3.5, 'new2') RETURNING id, big, note");
+  ASSERT_TRUE(ins_ret.ok()) << ins_ret.status().message();
+  ASSERT_EQ(ins_ret.value().size(), 1u);
+  EXPECT_EQ(ins_ret.value()[0].rows_affected, 2u);
+  EXPECT_EQ(ins_ret.value()[0].TotalRowCount(), 2u);
+  EXPECT_EQ(ins_ret.value()[0].command_tag, "INSERT 0 2");
+
+  auto upd_ret = sess->ExecuteChunks(
+      "UPDATE ec_items SET note = 'updated' WHERE id IN (3001, 3002) "
+      "RETURNING id, note");
+  ASSERT_TRUE(upd_ret.ok()) << upd_ret.status().message();
+  ASSERT_EQ(upd_ret.value().size(), 1u);
+  EXPECT_EQ(upd_ret.value()[0].rows_affected, 2u);
+  EXPECT_EQ(upd_ret.value()[0].TotalRowCount(), 2u);
+  EXPECT_EQ(upd_ret.value()[0].command_tag, "UPDATE 2");
+
+  auto del_ret = sess->ExecuteChunks(
+      "DELETE FROM ec_items WHERE id IN (3001, 3002) RETURNING id");
+  ASSERT_TRUE(del_ret.ok()) << del_ret.status().message();
+  ASSERT_EQ(del_ret.value().size(), 1u);
+  EXPECT_EQ(del_ret.value()[0].rows_affected, 2u);
+  EXPECT_EQ(del_ret.value()[0].TotalRowCount(), 2u);
+  EXPECT_EQ(del_ret.value()[0].command_tag, "DELETE 2");
+
+  auto ins_plain = sess->ExecuteChunks(
+      "INSERT INTO ec_items VALUES (3003, 99, 1.0, 'plain')");
+  ASSERT_TRUE(ins_plain.ok()) << ins_plain.status().message();
+  ASSERT_EQ(ins_plain.value().size(), 1u);
+  EXPECT_TRUE(ins_plain.value()[0].chunks.empty());
+  EXPECT_EQ(ins_plain.value()[0].rows_affected, 1u);
+  EXPECT_EQ(ins_plain.value()[0].command_tag, "INSERT 0 1");
+
+  auto upd_plain =
+      sess->ExecuteChunks("UPDATE ec_items SET note = 'plain2' WHERE id = 3003");
+  ASSERT_TRUE(upd_plain.ok()) << upd_plain.status().message();
+  ASSERT_EQ(upd_plain.value().size(), 1u);
+  EXPECT_TRUE(upd_plain.value()[0].chunks.empty());
+  EXPECT_EQ(upd_plain.value()[0].rows_affected, 1u);
+  EXPECT_EQ(upd_plain.value()[0].command_tag, "UPDATE 1");
+
+  auto del_plain =
+      sess->ExecuteChunks("DELETE FROM ec_items WHERE id = 3003");
+  ASSERT_TRUE(del_plain.ok()) << del_plain.status().message();
+  ASSERT_EQ(del_plain.value().size(), 1u);
+  EXPECT_TRUE(del_plain.value()[0].chunks.empty());
+  EXPECT_EQ(del_plain.value()[0].rows_affected, 1u);
+  EXPECT_EQ(del_plain.value()[0].command_tag, "DELETE 1");
+
+  // 7. SET, SHOW work_mem, EXPLAIN SELECT ..., BEGIN, IN_TXN KV/SHOW, COMMIT.
+  auto set_res = sess->ExecuteChunks("SET work_mem = '8MB'");
+  ASSERT_TRUE(set_res.ok()) << set_res.status().message();
+  ASSERT_EQ(set_res.value().size(), 1u);
+  EXPECT_EQ(set_res.value()[0].command_tag, "SET");
+  EXPECT_TRUE(set_res.value()[0].chunks.empty());
+
+  auto show_res = sess->ExecuteChunks("SHOW work_mem");
+  ASSERT_TRUE(show_res.ok()) << show_res.status().message();
+  ASSERT_EQ(show_res.value().size(), 1u);
+  expect_parity(show_res.value()[0], ExecOk(*sess, "SHOW work_mem"),
+                "show_work_mem_idle");
+
+  auto exp_res = sess->ExecuteChunks(
+      "EXPLAIN SELECT id, note FROM ec_items WHERE id > 10 ORDER BY id");
+  ASSERT_TRUE(exp_res.ok()) << exp_res.status().message();
+  ASSERT_EQ(exp_res.value().size(), 1u);
+  EXPECT_GE(exp_res.value()[0].TotalRowCount(), 1u);
+  expect_parity(
+      exp_res.value()[0],
+      ExecOk(*sess,
+             "EXPLAIN SELECT id, note FROM ec_items WHERE id > 10 ORDER BY id"),
+      "explain_select");
+
+  auto txn_res = sess->ExecuteChunks(
+      "BEGIN;"
+      "SELECT rocksql_kv_get('ec_ns', 'k1');"
+      "SHOW work_mem;"
+      "COMMIT;");
+  ASSERT_TRUE(txn_res.ok()) << txn_res.status().message();
+  ASSERT_EQ(txn_res.value().size(), 4u);
+  EXPECT_EQ(txn_res.value()[0].command_tag, "BEGIN");
+  EXPECT_EQ(txn_res.value()[1].command_tag, "SELECT 1");
+  ASSERT_EQ(txn_res.value()[1].chunks.size(), 1u);
+  expect_parity(txn_res.value()[1],
+                ExecOk(*sess, "SELECT rocksql_kv_get('ec_ns', 'k1')"),
+                "kv_get_in_txn");
+  expect_parity(txn_res.value()[2], ExecOk(*sess, "SHOW work_mem"),
+                "show_work_mem_in_txn");
+  EXPECT_EQ(txn_res.value()[3].command_tag, "COMMIT");
 }
 
 }  // namespace

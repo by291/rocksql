@@ -149,6 +149,25 @@ struct QueryResult {
   }
 };
 
+// Zero-boxing columnar result returned by `Session::ExecuteChunks()`.
+// Exposes owned `DataChunk`s (holding `std::shared_ptr<VectorBuffer>`, zero
+// `RootMemoryPool*` references) directly without boxing row-major `Value`s.
+struct ChunkedQueryResult {
+  std::string command_tag;
+  std::vector<ColumnSchema> columns;
+  std::vector<DataChunk> chunks;
+  uint64_t rows_affected = 0;
+
+  // Returns the total logical row count summed across `chunks`.
+  [[nodiscard]] uint64_t TotalRowCount() const noexcept {
+    uint64_t total = 0;
+    for (const DataChunk& chunk : chunks) {
+      total += static_cast<uint64_t>(chunk.size());
+    }
+    return total;
+  }
+};
+
 // Metadata returned by `Session::DescribeStatement` and `DescribePortal`.
 struct StatementDescription {
   std::vector<LogicalType> param_types;
@@ -318,6 +337,14 @@ class Session {
   // transaction state. On any parse or execution error, stops immediately and
   // returns that error Status (transitioning `IN_TXN` -> `FAILED_TXN`).
   [[nodiscard]] Result<std::vector<QueryResult>> Execute(std::string_view sql);
+
+  // Parses and executes zero or more semicolon-separated SQL statements,
+  // returning owned `DataChunk`s directly with zero `Value` boxing across
+  // `SELECT`, `DML ... RETURNING`, `PointPlan`, `KvDirectPlan`, `SHOW`, and
+  // `EXPLAIN`. Shares identical transaction, timeout, logging, and error
+  // semantics with `Execute()`.
+  [[nodiscard]] Result<std::vector<ChunkedQueryResult>> ExecuteChunks(
+      std::string_view sql);
 
   // Streaming Simple Query API (protocol-agnostic; streams zero-copy
   // `DataChunk` slices into a caller-supplied `ResultBatchSink` for O(chunk)
@@ -583,6 +610,8 @@ class Session {
   void SyncActivityTxnState() noexcept;
   [[nodiscard]] std::string_view IdleStateName() const noexcept;
 
+  [[nodiscard]] Result<std::vector<QueryResult>> ExecuteSqlBatch(
+      std::string_view sql, bool materialize_rows);
   [[nodiscard]] Result<QueryResult> ExecuteStatement(
       const ast::Statement& stmt,
       const std::vector<LogicalType>* param_type_hints = nullptr,
