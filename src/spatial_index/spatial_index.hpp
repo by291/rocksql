@@ -134,6 +134,11 @@ class SpatialIndex {
   [[nodiscard]] uint64_t applied_ts() const noexcept {
     return applied_ts_.load(std::memory_order_acquire);
   }
+  // Uniform CRTP accessor matching `SidecarIndexManagerBase` (`durable ==
+  // applied` for multi-version spatial indexes).
+  [[nodiscard]] uint64_t durable_applied_ts() const noexcept {
+    return applied_ts();
+  }
   [[nodiscard]] uint64_t active_gen() const noexcept {
     return active_gen_.load(std::memory_order_acquire);
   }
@@ -228,10 +233,19 @@ class SpatialIndex {
   // releasing tracked `SPATIAL_INDEX` bytes cleanly.
   [[nodiscard]] bool EvictIfClean() noexcept;
   [[nodiscard]] bool TryEvictIfClean(uint64_t expected_epoch) noexcept;
+  // Uniform CRTP adapter delegating to `TryEvictIfClean(expected_epoch)`.
+  [[nodiscard]] bool TryEvictFromMemory(uint64_t expected_epoch) noexcept {
+    return TryEvictIfClean(expected_epoch);
+  }
 
   // Single-flight reload ownership (`EVICTED -> RELOADING`).
   [[nodiscard]] bool BeginReload(
       uint64_t* reload_epoch_out = nullptr) noexcept;
+  // Uniform CRTP adapter delegating to `BeginReload(reload_epoch_out)`.
+  [[nodiscard]] bool TryBeginReload(
+      uint64_t* reload_epoch_out = nullptr) noexcept {
+    return BeginReload(reload_epoch_out);
+  }
 
   void AbortReloadToEvicted(uint64_t reload_epoch, uint64_t backoff_ns,
                             std::string err = {}) noexcept;
@@ -279,6 +293,8 @@ class SpatialIndex {
   // Permanently marks this index `DROPPING`, closes its subscription, wakes
   // waiters, and releases all tracked `SPATIAL_INDEX` memory.
   void MarkDropping() noexcept;
+  // Uniform CRTP adapter delegating to `MarkDropping()`.
+  void MarkDroppingAndClose() noexcept { MarkDropping(); }
 
   // Updates the monotonic LRU last-access timestamp.
   void TouchAccess() const noexcept;
