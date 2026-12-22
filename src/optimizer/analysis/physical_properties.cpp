@@ -18,6 +18,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "optimizer/optimizer.hpp"
 #include "optimizer/rewrites/outer_join_simplify.hpp"
 
@@ -1016,7 +1017,7 @@ PhysicalProperties PropagateFilterProperties(
   }
 
   std::vector<const BoundExpr*> conjuncts;
-  CollectAndConjunctViews(predicate, &conjuncts);
+  CollectAndConjuncts(predicate, &conjuncts);
 
   for (const BoundExpr* c : conjuncts) {
     if (c == nullptr) {

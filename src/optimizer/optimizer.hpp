@@ -45,10 +45,6 @@ void CollectReferencedBindings(
 void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
                          std::vector<std::unique_ptr<BoundExpr>>* out);
 
-// Flattens const `BoundExpr*` `BoolOp::AND` trees without cloning or moving.
-void CollectAndConjunctViews(const BoundExpr* expr,
-                             std::vector<const BoundExpr*>* out);
-
 // Combines non-empty conjuncts into `conjuncts[0]` or `BoolOp::AND(...)`.
 // Returns `nullptr` when `conjuncts` is empty.
 [[nodiscard]] std::unique_ptr<BoundExpr> CombineAndConjuncts(

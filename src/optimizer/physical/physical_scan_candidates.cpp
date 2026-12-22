@@ -22,6 +22,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/binder.hpp"
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/expr_canonicalizer.hpp"
 #include "binder/predicate_implication.hpp"
@@ -184,22 +185,6 @@ void PropagatePartitionAppendLimitHint(PhysicalPlanNode* node,
   return std::nullopt;
 }
 
-void CollectOrDisjunctsFlat(const BoundExpr* expr,
-                            std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL &&
-      static_cast<const BoundBoolExpr&>(*expr).op == BoolOp::OR) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    for (const auto& arg : b.args) {
-      CollectOrDisjunctsFlat(arg.get(), out);
-    }
-    return;
-  }
-  out->push_back(expr);
-}
-
 // Lowers extracted `$1..$n` dynamic pruning bound predicates from
 // `LogicalPartitionPruningInfo` into compact binder-free `DynamicPruneClause`s.
 Result<std::vector<DynamicPruneClause>> LowerDynamicPruneClauses(
@@ -249,7 +234,7 @@ Result<std::vector<DynamicPruneClause>> LowerDynamicPruneClauses(
     if (pred->kind == BoundExprKind::BOOL &&
         static_cast<const BoundBoolExpr&>(*pred).op == BoolOp::OR) {
       std::vector<const BoundExpr*> disjuncts;
-      CollectOrDisjunctsFlat(pred.get(), &disjuncts);
+      CollectOrDisjuncts(pred.get(), &disjuncts);
       if (disjuncts.size() < 2) {
         continue;
       }

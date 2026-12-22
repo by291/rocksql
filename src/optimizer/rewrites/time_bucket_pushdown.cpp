@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "common/types/time_bucket_math.hpp"
 #include "common/types/timezone.hpp"
@@ -80,24 +81,6 @@ constexpr int64_t kDstSafetyPadUsecs = 26LL * 3600LL * rocksql::kUsecsPerSec;
     }
   }
   return std::nullopt;
-}
-
-// Flattens nested `BoolOp::AND` expressions into a non-owning conjunct view.
-void CollectAndConjuncts(const BoundExpr* expr,
-                         std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        CollectAndConjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
 }
 
 // Returns true iff `expr` represents a simple bound `target_binding <op> const`

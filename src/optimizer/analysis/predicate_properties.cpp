@@ -22,6 +22,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/correl_analysis.hpp"
@@ -392,7 +393,7 @@ void ExtractNonNullsFromPredicate(
     return;
   }
   std::vector<const BoundExpr*> conjuncts;
-  CollectAndConjunctViews(pred, &conjuncts);
+  CollectAndConjuncts(pred, &conjuncts);
 
   for (const BoundExpr* conj : conjuncts) {
     if (conj == nullptr || ContainsSubqueryExpr(conj) ||
@@ -419,7 +420,7 @@ void ExtractFdsFromPredicate(const BoundExpr* pred,
     return;
   }
   std::vector<const BoundExpr*> conjuncts;
-  CollectAndConjunctViews(pred, &conjuncts);
+  CollectAndConjuncts(pred, &conjuncts);
 
   for (const BoundExpr* conj : conjuncts) {
     if (conj == nullptr || !IsPureLocalFdExpr(conj)) {
@@ -531,7 +532,7 @@ bool MatchesAtMostOneRow(
   }
 
   std::vector<const BoundExpr*> conjuncts;
-  CollectAndConjunctViews(join_cond, &conjuncts);
+  CollectAndConjuncts(join_cond, &conjuncts);
 
   ankerl::unordered_dense::set<ColumnBinding> matched_by_eq;
   ankerl::unordered_dense::set<ColumnBinding> matched_by_ndf;

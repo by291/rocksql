@@ -41,6 +41,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/binder.hpp"
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/expr_canonicalizer.hpp"
 #include "binder/predicate_implication.hpp"
@@ -118,7 +119,6 @@ bool ComputeIsCovering(const TableCatalogEntry& table,
 namespace {
 
 using index_selection_detail::ExtractedPredicate;
-using index_selection_detail::TryExtractColPredicate;
 using index_selection_detail::TryExtractKeyPredicate;
 using optimizer_detail::FlipComparisonOp;
 using optimizer_detail::IsHiddenRowIdColumn;
@@ -371,8 +371,39 @@ constexpr size_t kMaxIndexCrossProductBranches = 64;
 
 namespace index_selection_detail {
 
-std::optional<ExtractedPredicate> TryExtractColPredicate(
-    const BoundExpr& expr, const LogicalGet& get) {
+namespace {
+
+// Validates that `lhs` is a plain base-table column reference belonging to
+// `get` (non-hidden, valid index, exact column-type match).
+std::optional<uint32_t> TryMatchPlainKeyColumn(const BoundExpr& lhs,
+                                               const LogicalGet& get) {
+  if (lhs.kind != BoundExprKind::COLUMN_REF || get.table == nullptr) {
+    return std::nullopt;
+  }
+
+  const auto& col_ref = static_cast<const BoundColumnRefExpr&>(lhs);
+  if (!col_ref.binding.IsValid() ||
+      col_ref.binding.table_index != get.table_index) {
+    return std::nullopt;
+  }
+
+  const uint32_t table_col_idx = col_ref.binding.column_index;
+  if (table_col_idx >= get.table->columns.size() ||
+      IsHiddenRowIdColumn(*get.table, table_col_idx)) {
+    return std::nullopt;
+  }
+
+  if (get.table->columns[table_col_idx].type != col_ref.return_type) {
+    return std::nullopt;
+  }
+
+  return table_col_idx;
+}
+
+}  // namespace
+
+std::optional<ExtractedPredicate> TryExtractKeyPredicate(
+    const BoundExpr& expr, const LogicalGet& get, bool allow_expression_keys) {
   if (expr.kind != BoundExprKind::BINARY || get.table == nullptr) {
     return std::nullopt;
   }
@@ -382,30 +413,54 @@ std::optional<ExtractedPredicate> TryExtractColPredicate(
     return std::nullopt;
   }
 
-  // Case 1: Case-sensitive constant prefix `LIKE` (`col LIKE 'abc%'`).
-  // Never extract `ILIKE` (case-insensitive cannot map to binary UTF-8 range).
+  // Plain `COLUMN_REF` nodes are validated strictly as plain columns so a
+  // type-mismatched or wrong-table column ref never falls back to an
+  // expression-key match.
+  auto try_resolve_key_lhs =
+      [&](const BoundExpr& lhs,
+          std::optional<uint32_t>* out_plain_col) -> bool {
+    if (lhs.kind == BoundExprKind::COLUMN_REF) {
+      *out_plain_col = TryMatchPlainKeyColumn(lhs, get);
+      return out_plain_col->has_value();
+    }
+    *out_plain_col = std::nullopt;
+    return allow_expression_keys && IsIndexableSingleTableKeyExpr(lhs, get);
+  };
+
+  auto init_extracted_predicate =
+      [](const BoundExpr& lhs,
+         std::optional<uint32_t> plain_col) -> ExtractedPredicate {
+    ExtractedPredicate pred;
+    if (plain_col.has_value()) {
+      pred.table_col_idx = *plain_col;
+    } else {
+      pred.table_col_idx = UINT32_MAX;
+      pred.canonical_lhs = CanonicalizeExprForIndexMatch(lhs);
+    }
+    return pred;
+  };
+
+  // Case 1: Case-sensitive constant prefix `LIKE` (`col LIKE 'abc%'` or
+  // `lower(col) LIKE 'abc%'`). Never extract `ILIKE` (case-insensitive cannot
+  // map to a binary UTF-8 range).
   if (bin.op == BinaryOp::LIKE) {
-    if (bin.left->kind != BoundExprKind::COLUMN_REF ||
-        bin.right->kind != BoundExprKind::CONSTANT) {
+    if (bin.right->kind != BoundExprKind::CONSTANT ||
+        bin.left->return_type.id != TypeId::TEXT) {
       return std::nullopt;
     }
 
-    const auto& col_ref = static_cast<const BoundColumnRefExpr&>(*bin.left);
     const auto& pat_const = static_cast<const BoundConstantExpr&>(*bin.right);
-    if (pat_const.value.IsNull() || col_ref.return_type.id != TypeId::TEXT ||
+    if (pat_const.value.IsNull() ||
         pat_const.value.Type().id != TypeId::TEXT) {
       return std::nullopt;
     }
 
-    if (!col_ref.binding.IsValid() ||
-        col_ref.binding.table_index != get.table_index) {
+    std::optional<uint32_t> plain_col;
+    if (!try_resolve_key_lhs(*bin.left, &plain_col)) {
       return std::nullopt;
     }
-
-    const uint32_t table_col_idx = col_ref.binding.column_index;
-    if (table_col_idx >= get.table->columns.size() ||
-        IsHiddenRowIdColumn(*get.table, table_col_idx) ||
-        get.table->columns[table_col_idx].type.id != TypeId::TEXT) {
+    if (plain_col.has_value() &&
+        get.table->columns[*plain_col].type.id != TypeId::TEXT) {
       return std::nullopt;
     }
 
@@ -415,8 +470,7 @@ std::optional<ExtractedPredicate> TryExtractColPredicate(
       return std::nullopt;
     }
 
-    ExtractedPredicate pred;
-    pred.table_col_idx = table_col_idx;
+    ExtractedPredicate pred = init_extracted_predicate(*bin.left, plain_col);
     if (analysis.is_exact_equality) {
       pred.is_prefix_like = false;
       pred.op = BinaryOp::EQ;
@@ -444,17 +498,18 @@ std::optional<ExtractedPredicate> TryExtractColPredicate(
     return std::nullopt;
   }
 
-  const BoundColumnRefExpr* col_ref = nullptr;
+  const BoundExpr* lhs_expr = nullptr;
   const BoundExpr* bound_expr = nullptr;
   BinaryOp norm_op = bin.op;
+  std::optional<uint32_t> plain_col;
 
-  if (bin.left->kind == BoundExprKind::COLUMN_REF &&
-      IsScanInvariantIndexBound(*bin.right)) {
-    col_ref = static_cast<const BoundColumnRefExpr*>(bin.left.get());
+  if (IsScanInvariantIndexBound(*bin.right) &&
+      try_resolve_key_lhs(*bin.left, &plain_col)) {
+    lhs_expr = bin.left.get();
     bound_expr = bin.right.get();
-  } else if (bin.right->kind == BoundExprKind::COLUMN_REF &&
-             IsScanInvariantIndexBound(*bin.left)) {
-    col_ref = static_cast<const BoundColumnRefExpr*>(bin.right.get());
+  } else if (IsScanInvariantIndexBound(*bin.left) &&
+             try_resolve_key_lhs(*bin.right, &plain_col)) {
+    lhs_expr = bin.right.get();
     bound_expr = bin.left.get();
     norm_op = FlipComparisonOp(bin.op);
   } else {
@@ -474,126 +529,11 @@ std::optional<ExtractedPredicate> TryExtractColPredicate(
     return std::nullopt;
   }
 
-  if (col_ref->return_type != bound_expr->return_type) {
-    return std::nullopt;
-  }
-
-  if (!col_ref->binding.IsValid() ||
-      col_ref->binding.table_index != get.table_index) {
-    return std::nullopt;
-  }
-
-  const uint32_t table_col_idx = col_ref->binding.column_index;
-  if (table_col_idx >= get.table->columns.size() ||
-      IsHiddenRowIdColumn(*get.table, table_col_idx)) {
-    return std::nullopt;
-  }
-
-  if (get.table->columns[table_col_idx].type != col_ref->return_type) {
-    return std::nullopt;
-  }
-
-  ExtractedPredicate pred;
-  pred.table_col_idx = table_col_idx;
-  pred.is_prefix_like = false;
-  pred.op = norm_op;
-  pred.bound_expr = bound_expr->Clone();
-  pred.exact_consumable = true;
-  return pred;
-}
-
-std::optional<ExtractedPredicate> TryExtractKeyPredicate(
-    const BoundExpr& expr, const LogicalGet& get) {
-  if (auto plain = TryExtractColPredicate(expr, get); plain.has_value()) {
-    return plain;
-  }
-
-  if (expr.kind != BoundExprKind::BINARY || get.table == nullptr) {
-    return std::nullopt;
-  }
-  const auto& bin = static_cast<const BoundBinaryExpr&>(expr);
-  if (bin.left == nullptr || bin.right == nullptr) {
-    return std::nullopt;
-  }
-
-  // Expression prefix `LIKE` (`lower(name) LIKE 'abc%'`).
-  if (bin.op == BinaryOp::LIKE) {
-    if (bin.right->kind != BoundExprKind::CONSTANT ||
-        bin.left->return_type.id != TypeId::TEXT ||
-        !IsIndexableSingleTableKeyExpr(*bin.left, get)) {
-      return std::nullopt;
-    }
-    const auto& pat_const = static_cast<const BoundConstantExpr&>(*bin.right);
-    if (pat_const.value.IsNull() ||
-        pat_const.value.Type().id != TypeId::TEXT) {
-      return std::nullopt;
-    }
-    const text_utils::LikePrefixAnalysis analysis =
-        text_utils::AnalyzeLikePrefix(pat_const.value.GetText());
-    if (!analysis.is_indexable) {
-      return std::nullopt;
-    }
-
-    ExtractedPredicate pred;
-    pred.table_col_idx = UINT32_MAX;
-    pred.canonical_lhs = CanonicalizeExprForIndexMatch(*bin.left);
-    if (analysis.is_exact_equality) {
-      pred.is_prefix_like = false;
-      pred.op = BinaryOp::EQ;
-      pred.bound_expr = std::make_unique<BoundConstantExpr>(
-          Value::MakeText(analysis.literal_prefix));
-      pred.exact_consumable = true;
-      return pred;
-    }
-    pred.is_prefix_like = true;
-    pred.bound_expr = std::make_unique<BoundConstantExpr>(
-        Value::MakeText(analysis.literal_prefix));
-    const std::string upper =
-        KeyCodec::PrefixUpperBound(analysis.literal_prefix);
-    if (!upper.empty()) {
-      pred.like_upper_expr =
-          std::make_unique<BoundConstantExpr>(Value::MakeText(upper));
-    }
-    pred.exact_consumable = analysis.is_exact_prefix;
-    return pred;
-  }
-
-  if (!IsRangeOrEqOp(bin.op)) {
-    return std::nullopt;
-  }
-
-  const BoundExpr* lhs_expr = nullptr;
-  const BoundExpr* bound_expr = nullptr;
-  BinaryOp norm_op = bin.op;
-
-  if (IsScanInvariantIndexBound(*bin.right) &&
-      IsIndexableSingleTableKeyExpr(*bin.left, get)) {
-    lhs_expr = bin.left.get();
-    bound_expr = bin.right.get();
-  } else if (IsScanInvariantIndexBound(*bin.left) &&
-             IsIndexableSingleTableKeyExpr(*bin.right, get)) {
-    lhs_expr = bin.right.get();
-    bound_expr = bin.left.get();
-    norm_op = FlipComparisonOp(bin.op);
-  } else {
-    return std::nullopt;
-  }
-
-  if (bound_expr->return_type.id == TypeId::SQL_NULL ||
-      bound_expr->return_type.id == TypeId::INVALID) {
-    return std::nullopt;
-  }
-  if (bound_expr->kind == BoundExprKind::CONSTANT &&
-      static_cast<const BoundConstantExpr&>(*bound_expr).value.IsNull()) {
-    return std::nullopt;
-  }
   if (lhs_expr->return_type != bound_expr->return_type) {
     return std::nullopt;
   }
 
-  ExtractedPredicate pred;
-  pred.table_col_idx = UINT32_MAX;
-  pred.canonical_lhs = CanonicalizeExprForIndexMatch(*lhs_expr);
+  ExtractedPredicate pred = init_extracted_predicate(*lhs_expr, plain_col);
   pred.is_prefix_like = false;
   pred.op = norm_op;
   pred.bound_expr = bound_expr->Clone();
@@ -606,8 +546,6 @@ std::optional<ExtractedPredicate> TryExtractKeyPredicate(
 namespace {
 
 using index_selection_detail::ExtractedPredicate;
-using index_selection_detail::TryExtractColPredicate;
-using optimizer_detail::CollectOrDisjunctViews;
 
 // Returns true iff `c` statically evaluates to FALSE or NULL for every row
 // (e.g. `FALSE`, `NULL`, `col = NULL`, `col < NULL`, `col LIKE NULL`).
@@ -1049,7 +987,7 @@ std::optional<IndexCandidateEval> EvaluateMultiRangeCandidate(
   for (const std::vector<const BoundExpr*>& combo_disjuncts : branch_combos) {
     std::vector<const BoundExpr*> branch_conjuncts;
     for (const BoundExpr* d : combo_disjuncts) {
-      CollectAndConjunctViews(d, &branch_conjuncts);
+      CollectAndConjuncts(d, &branch_conjuncts);
     }
 
     if (IsSafelySkippableEmptyBranch(branch_conjuncts)) {
@@ -1261,7 +1199,7 @@ CoreFilterIndexEval EvaluateFilterIndexCore(
     if (c != nullptr && c->kind == BoundExprKind::BOOL &&
         static_cast<const BoundBoolExpr&>(*c).op == BoolOp::OR) {
       std::vector<const BoundExpr*> disjuncts;
-      CollectOrDisjunctViews(c, &disjuncts);
+      CollectOrDisjuncts(c, &disjuncts);
       if (!disjuncts.empty() && disjuncts.size() <= kMaxIndexOrBranches) {
         top_ors.push_back(TopOrInfo{i, std::move(disjuncts)});
       }
@@ -1900,7 +1838,7 @@ std::optional<OrderedIndexCandidate> BuildIndexCandidateForOrder(
       if (c != nullptr && c->kind == BoundExprKind::BOOL &&
           static_cast<const BoundBoolExpr&>(*c).op == BoolOp::OR) {
         std::vector<const BoundExpr*> disjuncts;
-        CollectOrDisjunctViews(c, &disjuncts);
+        CollectOrDisjuncts(c, &disjuncts);
         if (!disjuncts.empty() && disjuncts.size() <= kMaxIndexOrBranches) {
           top_ors.push_back(TopOrInfo{i, std::move(disjuncts)});
         }

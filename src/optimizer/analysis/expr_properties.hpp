@@ -123,16 +123,11 @@ enum ExprPropertyBits : uint32_t {
 }
 
 // -----------------------------------------------------------------------------
-// Shared Plan & Disjunct Helpers
+// Shared Plan Helpers
 // -----------------------------------------------------------------------------
 
 // Returns true iff any node in the logical subtree rooted at `root` contains a
 // `BoundExprKind::SUBQUERY` expression.
 [[nodiscard]] bool SubtreeHasSubqueryExpr(const LogicalPlanNode* root) noexcept;
-
-// Flattens nested `BoolOp::OR` trees into non-owning leaf disjunct pointers in
-// left-to-right order, appending to `out`.
-void CollectOrDisjunctViews(const BoundExpr* expr,
-                            std::vector<const BoundExpr*>* out);
 
 }  // namespace rocksql::optimizer_detail

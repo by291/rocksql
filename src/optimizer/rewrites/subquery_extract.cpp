@@ -22,6 +22,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -253,7 +254,7 @@ std::unique_ptr<LogicalPlanNode> PushLocalFiltersIntoDependentJoinLeft(
   }
   if (sel.where_expr != nullptr) {
     std::vector<const BoundExpr*> where_views;
-    CollectAndConjunctViews(sel.where_expr.get(), &where_views);
+    CollectAndConjuncts(sel.where_expr.get(), &where_views);
     for (const BoundExpr* v : where_views) {
       if (v != nullptr && !ExprHasOuterRefAtMinDepth(v, /*min_depth=*/1) &&
           ExprMayFaultInBuild(v)) {

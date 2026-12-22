@@ -35,6 +35,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/binder.hpp"
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/expr_canonicalizer.hpp"
 #include "binder/predicate_implication.hpp"
@@ -81,40 +82,6 @@ struct BoundGinMatchNode {
   const BoundExpr* orig_pred = nullptr;
   std::vector<BoundGinMatchNode> children;
 };
-
-void CollectAndConjuncts(const BoundExpr* expr,
-                         std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        CollectAndConjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
-
-void CollectOrDisjuncts(const BoundExpr* expr,
-                        std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        CollectOrDisjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
 
 // Resolves a compile-time constant (or unfolded `__make_array` of constants) so
 // the optimizer can statically check `FULL_SCAN_REQUIRED` / `EMPTY_MATCH` and

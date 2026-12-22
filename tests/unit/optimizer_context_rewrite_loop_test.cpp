@@ -13,6 +13,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
+#include "binder/bound_expr_utils.hpp"
 #include "catalog/catalog.hpp"
 #include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/logical_plan.hpp"
@@ -85,7 +86,7 @@ size_t CountTotalFilterConjuncts(const LogicalPlanNode* node) {
   if (node->kind == LogicalPlanKind::FILTER) {
     const auto& f = static_cast<const LogicalFilter&>(*node);
     std::vector<const BoundExpr*> views;
-    CollectAndConjunctViews(f.predicate.get(), &views);
+    CollectAndConjuncts(f.predicate.get(), &views);
     count += views.size();
   }
   for (const auto& ch : node->children) {

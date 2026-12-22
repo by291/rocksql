@@ -37,6 +37,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/index_am.hpp"
 #include "common/base/index_enums.hpp"
@@ -61,40 +62,6 @@ using planner_detail::LookupLogicalProps;
 using planner_detail::LowerContext;
 using planner_detail::SlotMap;
 using ::rocksql::LowerBoundExprToPhysical;
-
-void CollectAndConjuncts(const BoundExpr* expr,
-                         std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        CollectAndConjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
-
-void CollectOrDisjuncts(const BoundExpr* expr,
-                        std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        CollectOrDisjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
 
 // Unwraps identity or widening unconstrained `GEOMETRY` casts (`GEOMETRY(T, S)`
 // -> `GEOMETRY` or identical typmod) while refusing narrowing typmod casts

@@ -23,6 +23,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "common/base/index_enums.hpp"
 #include "function/scalar_function.hpp"
@@ -1115,7 +1116,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
 
   if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
     std::vector<const BoundExpr*> conjuncts;
-    CollectAndConjunctViews(join.condition.get(), &conjuncts);
+    CollectAndConjuncts(join.condition.get(), &conjuncts);
 
     for (const BoundExpr* c : conjuncts) {
       if (c == nullptr) {
@@ -1319,7 +1320,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
     std::optional<SpatialCandidateEval> non_equi_spatial_eval;
     if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
       std::vector<const BoundExpr*> all_conjuncts;
-      CollectAndConjunctViews(join.condition.get(), &all_conjuncts);
+      CollectAndConjuncts(join.condition.get(), &all_conjuncts);
 
       non_equi_range_spec = TryExtractRangeJoinSpec(
           join.join_type, left_slots, right_slots, all_conjuncts,
@@ -1978,7 +1979,7 @@ Result<LoweredPlan> LowerJoinNode(const LogicalJoin& join,
       // Pass ALL original conjuncts so equi-keys remain preserved in
       // `PhysicalSpatialJoinNode::residual_condition`.
       std::vector<const BoundExpr*> all_conjuncts;
-      CollectAndConjunctViews(join.condition.get(), &all_conjuncts);
+      CollectAndConjuncts(join.condition.get(), &all_conjuncts);
       if (auto sp_spec = TryExtractSpatialJoinSpec(
               join.join_type, left_slots, right_slots, all_conjuncts,
               combined_stat_map, sel_cfg);

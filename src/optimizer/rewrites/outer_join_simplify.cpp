@@ -19,6 +19,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
@@ -141,7 +142,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
       auto& filter = static_cast<LogicalFilter&>(*node);
       if (filter.predicate != nullptr) {
         std::vector<const BoundExpr*> views;
-        CollectAndConjunctViews(filter.predicate.get(), &views);
+        CollectAndConjuncts(filter.predicate.get(), &views);
         for (const BoundExpr* v : views) {
           if (v != nullptr) {
             above_preds.push_back(v->Clone());
@@ -296,7 +297,7 @@ void SimplifyRecursive(LogicalPlanNode* node,
       std::vector<std::unique_ptr<BoundExpr>> on_preds;
       if (join.condition != nullptr) {
         std::vector<const BoundExpr*> views;
-        CollectAndConjunctViews(join.condition.get(), &views);
+        CollectAndConjuncts(join.condition.get(), &views);
         for (const BoundExpr* v : views) {
           if (v != nullptr) {
             on_preds.push_back(v->Clone());

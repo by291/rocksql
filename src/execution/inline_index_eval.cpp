@@ -14,6 +14,54 @@
 #include "txn/txn.hpp"
 
 namespace rocksql {
+namespace {
+
+// Populates a single-row `DataChunk` when expression or partial-predicate
+// evaluation is needed, then evaluates `idx.predicate` (if present). Sets
+// `*out_eval_chunk` to the populated chunk (`reusable_row_chunk` or
+// `local_chunk`) and `*out_included` to `false` when excluded by `FALSE`/`NULL`
+// (so callers skip expression keys on excluded rows per PostgreSQL semantics).
+[[nodiscard]] Status PrepareSingleRowAndCheckPredicate(
+    const char* caller_name, const CompiledInlineIndex& idx,
+    std::span<const LogicalType> user_schema_types, std::span<const Value> row,
+    const ExecContext* exec_ctx, DataChunk* reusable_row_chunk,
+    DataChunk* local_chunk, DataChunk** out_eval_chunk, bool* out_included) {
+  *out_eval_chunk = nullptr;
+  *out_included = true;
+
+  const bool needs_expr_eval = idx.HasPredicate() || idx.HasExpressions();
+  if (!needs_expr_eval) {
+    return Status::Ok();
+  }
+
+  if (row.size() < user_schema_types.size()) {
+    return Status::Errorf(SqlState::INTERNAL_ERROR,
+                          "{}: row width smaller than user schema",
+                          caller_name);
+  }
+
+  DataChunk* eval_chunk =
+      (reusable_row_chunk != nullptr) ? reusable_row_chunk : local_chunk;
+  detail::PopulateOneRowChunk(
+      user_schema_types, row.subspan(0, user_schema_types.size()), eval_chunk);
+  *out_eval_chunk = eval_chunk;
+
+  if (idx.predicate != nullptr) {
+    Vector pred_vec(LogicalType{TypeId::BOOLEAN}, 1);
+    if (Status st = ExpressionExecutor::Evaluate(*idx.predicate, *eval_chunk,
+                                                 &pred_vec, exec_ctx);
+        !st.ok()) {
+      return st;
+    }
+    if (pred_vec.IsNull(0) || !pred_vec.GetBool(0)) {
+      *out_included = false;
+    }
+  }
+
+  return Status::Ok();
+}
+
+}  // namespace
 
 const CompiledInlineIndex* FindCompiledInlineIndex(
     std::span<const CompiledInlineIndex> inline_indexes,
@@ -38,36 +86,17 @@ Result<std::optional<detail::EncodedIndexRecord>> EvalBtreeIndexRecord(
         static_cast<int>(idx.access_method));
   }
 
-  const bool needs_expr_eval = idx.HasPredicate() || idx.HasExpressions();
   DataChunk local_chunk;
   DataChunk* eval_chunk = nullptr;
-
-  if (needs_expr_eval) {
-    if (row.size() < user_schema_types.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "EvalBtreeIndexRecord: row width smaller than user schema");
-    }
-    eval_chunk = (reusable_row_chunk != nullptr) ? reusable_row_chunk
-                                                 : &local_chunk;
-    detail::PopulateOneRowChunk(
-        user_schema_types, row.subspan(0, user_schema_types.size()),
-        eval_chunk);
+  bool included = true;
+  if (Status st = PrepareSingleRowAndCheckPredicate(
+          "EvalBtreeIndexRecord", idx, user_schema_types, row, exec_ctx,
+          reusable_row_chunk, &local_chunk, &eval_chunk, &included);
+      !st.ok()) {
+    return st;
   }
-
-  // Evaluate partial-index `WHERE` predicate FIRST so expression keys are
-  // never evaluated on excluded rows (PostgreSQL semantics: `NULL` or `FALSE`
-  // excludes the row from the partial index).
-  if (idx.predicate != nullptr) {
-    Vector pred_vec(LogicalType{TypeId::BOOLEAN}, 1);
-    if (Status st = ExpressionExecutor::Evaluate(*idx.predicate, *eval_chunk,
-                                                 &pred_vec, exec_ctx);
-        !st.ok()) {
-      return st;
-    }
-    if (pred_vec.IsNull(0) || !pred_vec.GetBool(0)) {
-      return std::optional<detail::EncodedIndexRecord>{std::nullopt};
-    }
+  if (!included) {
+    return std::optional<detail::EncodedIndexRecord>{std::nullopt};
   }
 
   std::vector<Value> idx_vals;
@@ -136,35 +165,17 @@ Result<std::vector<std::string>> EvalGinIndexKeys(
                          "EvalGinIndexKeys: GIN index must have 1 key");
   }
 
-  const bool needs_expr_eval = idx.HasPredicate() || idx.HasExpressions();
   DataChunk local_chunk;
   DataChunk* eval_chunk = nullptr;
-
-  if (needs_expr_eval) {
-    if (row.size() < user_schema_types.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "EvalGinIndexKeys: row width smaller than user schema");
-    }
-    eval_chunk = (reusable_row_chunk != nullptr) ? reusable_row_chunk
-                                                 : &local_chunk;
-    detail::PopulateOneRowChunk(
-        user_schema_types, row.subspan(0, user_schema_types.size()),
-        eval_chunk);
+  bool included = true;
+  if (Status st = PrepareSingleRowAndCheckPredicate(
+          "EvalGinIndexKeys", idx, user_schema_types, row, exec_ctx,
+          reusable_row_chunk, &local_chunk, &eval_chunk, &included);
+      !st.ok()) {
+    return st;
   }
-
-  // Evaluate partial-index `WHERE` predicate FIRST so excluded rows never run
-  // expression evaluation or JSONB traversal.
-  if (idx.predicate != nullptr) {
-    Vector pred_vec(LogicalType{TypeId::BOOLEAN}, 1);
-    if (Status st = ExpressionExecutor::Evaluate(*idx.predicate, *eval_chunk,
-                                                 &pred_vec, exec_ctx);
-        !st.ok()) {
-      return st;
-    }
-    if (pred_vec.IsNull(0) || !pred_vec.GetBool(0)) {
-      return std::vector<std::string>{};
-    }
+  if (!included) {
+    return std::vector<std::string>{};
   }
 
   const CompiledIndexKey& k = idx.keys[0];

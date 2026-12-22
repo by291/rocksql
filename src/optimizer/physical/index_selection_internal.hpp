@@ -60,15 +60,13 @@ struct ExtractedPredicate {
   }
 };
 
-// Extracts a plain-column predicate (`col <op> invariant_bound` or `col LIKE
-// 'prefix%'`) for legacy plain-B-Tree callers (`inlj_selection.cpp`).
-[[nodiscard]] std::optional<ExtractedPredicate> TryExtractColPredicate(
-    const BoundExpr& expr, const LogicalGet& get);
-
-// Generalized extractor matching both plain column refs AND deterministic
-// single-table expressions (`CanonicalizeExprForIndexMatch(lhs) <op> bound`).
+// Generalized extractor matching plain column refs and, when
+// `allow_expression_keys` is true, deterministic single-table expressions
+// (`CanonicalizeExprForIndexMatch(lhs) <op> bound`). Enforces exact base-table
+// column-type equality on plain-column matches and `TypeId::TEXT` for `LIKE`.
 [[nodiscard]] std::optional<ExtractedPredicate> TryExtractKeyPredicate(
-    const BoundExpr& expr, const LogicalGet& get);
+    const BoundExpr& expr, const LogicalGet& get,
+    bool allow_expression_keys = true);
 
 struct SingleRangeExtraction {
   IndexScanRange range;

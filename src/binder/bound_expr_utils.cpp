@@ -8,6 +8,7 @@
 // and `CollectSelectOuterRefs` shared by `Binder`, `Planner`, and `Optimizer`.
 // =============================================================================
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 
 #include <atomic>
@@ -1143,6 +1144,69 @@ void RefreshSubqueryOuterRefs(BoundSubqueryExpr* sub) {
 
   sub->outer_col_bindings.assign(outer_bindings.begin(), outer_bindings.end());
   sub->is_correlated = any_outer_binding;
+}
+
+// -----------------------------------------------------------------------------
+// Non-Owning Boolean Chain Flattening Helpers
+// -----------------------------------------------------------------------------
+
+namespace {
+
+void CollectBoolChainLeaves(const BoundExpr* expr, BoolOp target_op,
+                            std::vector<const BoundExpr*>* out) {
+  if (expr == nullptr || out == nullptr) {
+    return;
+  }
+
+  if (expr->kind == BoundExprKind::BOOL) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    if (b.op == target_op) {
+      for (const auto& arg : b.args) {
+        CollectBoolChainLeaves(arg.get(), target_op, out);
+      }
+      return;
+    }
+  }
+
+  out->push_back(expr);
+}
+
+}  // namespace
+
+void CollectAndConjuncts(const BoundExpr* expr,
+                         std::vector<const BoundExpr*>* out) {
+  CollectBoolChainLeaves(expr, BoolOp::AND, out);
+}
+
+void CollectOrDisjuncts(const BoundExpr* expr,
+                        std::vector<const BoundExpr*>* out) {
+  CollectBoolChainLeaves(expr, BoolOp::OR, out);
+}
+
+bool CollectOrDisjunctsBounded(const BoundExpr* expr, size_t max_disjuncts,
+                               std::vector<const BoundExpr*>* out) {
+  if (expr == nullptr || out == nullptr) {
+    return false;
+  }
+
+  if (expr->kind == BoundExprKind::BOOL) {
+    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
+    if (b.op == BoolOp::OR) {
+      for (const auto& arg : b.args) {
+        if (!CollectOrDisjunctsBounded(arg.get(), max_disjuncts, out)) {
+          return false;
+        }
+      }
+      return true;
+    }
+  }
+
+  if (out->size() >= max_disjuncts) {
+    return false;
+  }
+
+  out->push_back(expr);
+  return true;
 }
 
 }  // namespace rocksql

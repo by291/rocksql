@@ -22,6 +22,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/index_am.hpp"
 #include "function/function_registry.hpp"
@@ -114,24 +115,6 @@ struct MatchedBm25Call {
     }
   }
   return chosen;
-}
-
-// Flattens top-level `AND` conjuncts into `out`.
-void CollectAndConjuncts(const BoundExpr* expr,
-                         std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        CollectAndConjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
 }
 
 // Walks unary pass-through wrappers (`FILTER`/`SORT`/`LIMIT`/`LOCK_ROWS`) to

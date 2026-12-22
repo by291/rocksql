@@ -4,7 +4,7 @@
 //
 // Implements Pass 3 (`PushDownPredicatesInPlan`) along with the shared
 // `BoolOp::AND` conjunct utilities (`FlattenAndConjuncts`,
-// `CollectAndConjunctViews`, `CombineAndConjuncts`) and correlation-safe
+// `CombineAndConjuncts`) and correlation-safe
 // column substitution (`optimizer_detail::SubstituteColumnRefs`).
 //
 // Outer-Join & Semi/Anti Pushdown Safety Invariants:
@@ -68,23 +68,6 @@ void FlattenAndConjuncts(std::unique_ptr<BoundExpr> expr,
     }
   }
   out->push_back(std::move(expr));
-}
-
-void CollectAndConjunctViews(const BoundExpr* expr,
-                             std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        CollectAndConjunctViews(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
 }
 
 std::unique_ptr<BoundExpr> CombineAndConjuncts(

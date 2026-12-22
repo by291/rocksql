@@ -27,6 +27,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/index_am.hpp"
 #include "function/scalar_function.hpp"
@@ -59,40 +60,6 @@ using ::rocksql::LowerBoundExprToPhysical;
 
 [[nodiscard]] bool BoundExprReferencesAnyColumn(const BoundExpr& expr) {
   return BoundExprHasLocalColumnRef(expr);
-}
-
-void CollectAndConjuncts(const BoundExpr* expr,
-                         std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        CollectAndConjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
-
-void CollectOrDisjuncts(const BoundExpr* expr,
-                        std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        CollectOrDisjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
 }
 
 // Unwraps an implicit `CAST` that keeps `TypeId::TEXT` or `FLOAT8` intact.

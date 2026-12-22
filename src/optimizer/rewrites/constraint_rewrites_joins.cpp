@@ -21,6 +21,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "function/aggregate_function.hpp"
 #include "optimizer/analysis/logical_properties.hpp"
@@ -439,7 +440,7 @@ std::unique_ptr<LogicalPlanNode> TryEliminateOuterJoin(
                               nullable->bindings.end());
 
   std::vector<const BoundExpr*> conjuncts;
-  CollectAndConjunctViews(join.condition.get(), &conjuncts);
+  CollectAndConjuncts(join.condition.get(), &conjuncts);
 
   BindingSet matched_eq_n_cols;
   BindingSet matched_indf_n_cols;
@@ -522,7 +523,7 @@ std::unique_ptr<LogicalPlanNode> TryEliminateFkInnerJoin(
   }
 
   std::vector<const BoundExpr*> conjuncts;
-  CollectAndConjunctViews(join.condition.get(), &conjuncts);
+  CollectAndConjuncts(join.condition.get(), &conjuncts);
   if (conjuncts.empty()) {
     return node;
   }

@@ -30,6 +30,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "catalog/partition_directory.hpp"
 #include "common/types/value.hpp"
 #include "common/types/value_compare.hpp"
@@ -69,49 +70,6 @@ constexpr size_t kMaxHashCartesianTuples = 256;
     default:
       return std::nullopt;
   }
-}
-
-// Flattens nested `AND` trees into individual conjunct pointers.
-void CollectAndConjuncts(const BoundExpr* expr,
-                         std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        CollectAndConjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
-}
-
-// Flattens nested `OR` trees into individual disjunct pointers (bounded by
-// `kMaxOrDisjuncts`). Returns false if the disjunct count exceeds the cap.
-bool CollectOrDisjuncts(const BoundExpr* expr,
-                        std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return false;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        if (!CollectOrDisjuncts(arg.get(), out)) {
-          return false;
-        }
-      }
-      return true;
-    }
-  }
-  if (out->size() >= kMaxOrDisjuncts) {
-    return false;
-  }
-  out->push_back(expr);
-  return true;
 }
 
 // Resolves `expr` to a partition key ordinal `0 .. key_arity - 1` iff `expr`
@@ -837,7 +795,8 @@ void ExtractDynamicPrunePredicates(
   if (expr->kind == BoundExprKind::BOOL &&
       static_cast<const BoundBoolExpr&>(*expr).op == BoolOp::OR) {
     std::vector<const BoundExpr*> disjuncts;
-    if (!CollectOrDisjuncts(expr, &disjuncts) || disjuncts.size() < 2) {
+    if (!CollectOrDisjunctsBounded(expr, kMaxOrDisjuncts, &disjuncts) ||
+        disjuncts.size() < 2) {
       return;
     }
     std::optional<uint32_t> key_ord;
@@ -1034,7 +993,7 @@ LogicalPartitionPruningInfo EvaluatePartitionPruningForPredicates(
     if (c != nullptr && c->kind == BoundExprKind::BOOL &&
         static_cast<const BoundBoolExpr&>(*c).op == BoolOp::OR) {
       std::vector<const BoundExpr*> disjuncts;
-      if (!CollectOrDisjuncts(c, &disjuncts)) {
+      if (!CollectOrDisjunctsBounded(c, kMaxOrDisjuncts, &disjuncts)) {
         // Exceeded `kMaxOrDisjuncts`: skip this OR conjunct conservatively.
         continue;
       }

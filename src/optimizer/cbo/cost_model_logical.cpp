@@ -20,6 +20,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "common/obs/logging.hpp"
 #include "function/scalar_function.hpp"
@@ -304,7 +305,7 @@ bool LogicalJoinHasEquiKey(const LogicalJoin& join) {
 
   if (join.join_type != JoinType::CROSS && join.condition != nullptr) {
     std::vector<const BoundExpr*> conjuncts;
-    CollectAndConjunctViews(join.condition.get(), &conjuncts);
+    CollectAndConjuncts(join.condition.get(), &conjuncts);
     for (const BoundExpr* c : conjuncts) {
       if (c == nullptr || c->kind != BoundExprKind::BINARY) {
         continue;

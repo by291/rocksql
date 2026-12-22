@@ -51,6 +51,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/physical_properties.hpp"
@@ -59,7 +60,6 @@
 namespace rocksql {
 namespace {
 
-using optimizer_detail::CollectOrDisjunctViews;
 
 bool IsUnsafeConjunct(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
@@ -425,7 +425,7 @@ std::optional<MatchedInOr> TryMatchLargeInOr(
   }
 
   std::vector<const BoundExpr*> disjuncts;
-  CollectOrDisjunctViews(conj, &disjuncts);
+  CollectOrDisjuncts(conj, &disjuncts);
   if (disjuncts.size() < threshold) {
     return std::nullopt;
   }

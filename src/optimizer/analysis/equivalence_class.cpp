@@ -29,6 +29,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/value_domain.hpp"
 #include "optimizer/optimizer.hpp"
@@ -147,7 +148,7 @@ void CollectTopFilterConstraints(const LogicalPlanNode* node,
     const auto& filter = static_cast<const LogicalFilter&>(*node);
     if (filter.predicate != nullptr) {
       std::vector<const BoundExpr*> conjuncts;
-      CollectAndConjunctViews(filter.predicate.get(), &conjuncts);
+      CollectAndConjuncts(filter.predicate.get(), &conjuncts);
       for (const BoundExpr* c : conjuncts) {
         if (c != nullptr) {
           (void)ec->AddPredicateConstraint(*c);
@@ -172,7 +173,7 @@ bool TopFiltersAlreadyGuaranteeColBound(const LogicalPlanNode* node,
     const auto& filter = static_cast<const LogicalFilter&>(*node);
     if (filter.predicate != nullptr) {
       std::vector<const BoundExpr*> conjuncts;
-      CollectAndConjunctViews(filter.predicate.get(), &conjuncts);
+      CollectAndConjuncts(filter.predicate.get(), &conjuncts);
       for (const BoundExpr* c : conjuncts) {
         if (c == nullptr || c->kind != BoundExprKind::BINARY) {
           continue;
@@ -241,7 +242,7 @@ bool TopFiltersAlreadyHaveColEqConst(const LogicalPlanNode* node,
     const auto& filter = static_cast<const LogicalFilter&>(*node);
     if (filter.predicate != nullptr) {
       std::vector<const BoundExpr*> conjuncts;
-      CollectAndConjunctViews(filter.predicate.get(), &conjuncts);
+      CollectAndConjuncts(filter.predicate.get(), &conjuncts);
       for (const BoundExpr* c : conjuncts) {
         if (c == nullptr || c->kind != BoundExprKind::BINARY) {
           continue;
@@ -558,7 +559,7 @@ bool SubtreeAlreadySatisfiesPredicate(
       if (query.kind == SubtreePredicateQuery::Kind::EXPR &&
           filter.predicate != nullptr) {
         std::vector<const BoundExpr*> conjuncts;
-        CollectAndConjunctViews(filter.predicate.get(), &conjuncts);
+        CollectAndConjuncts(filter.predicate.get(), &conjuncts);
         for (const BoundExpr* c : conjuncts) {
           if (c != nullptr && BoundExprEquals(*c, *query.target_expr)) {
             return true;
@@ -1068,7 +1069,7 @@ void CollectInnerRegionConstraints(const LogicalPlanNode* node,
         join.join_type == JoinType::CROSS) {
       if (join.condition != nullptr) {
         std::vector<const BoundExpr*> conjuncts;
-        CollectAndConjunctViews(join.condition.get(), &conjuncts);
+        CollectAndConjuncts(join.condition.get(), &conjuncts);
         for (const BoundExpr* c : conjuncts) {
           if (c != nullptr) {
             (void)ec->AddPredicateConstraint(*c);
@@ -1278,7 +1279,7 @@ std::unique_ptr<LogicalPlanNode> ProcessOuterOrSemiJoin(
   //    contradictions).
   if (join->condition != nullptr) {
     std::vector<const BoundExpr*> on_conjuncts;
-    CollectAndConjunctViews(join->condition.get(), &on_conjuncts);
+    CollectAndConjuncts(join->condition.get(), &on_conjuncts);
     for (const BoundExpr* c : on_conjuncts) {
       if (c != nullptr) {
         (void)on_ec.AddPredicateConstraint(*c);

@@ -221,23 +221,4 @@ bool SubtreeHasSubqueryExpr(const LogicalPlanNode* root) noexcept {
   return false;
 }
 
-void CollectOrDisjunctViews(const BoundExpr* expr,
-                            std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr || out == nullptr) {
-    return;
-  }
-
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::OR) {
-      for (const auto& arg : b.args) {
-        CollectOrDisjunctViews(arg.get(), out);
-      }
-      return;
-    }
-  }
-
-  out->push_back(expr);
-}
-
 }  // namespace rocksql::optimizer_detail

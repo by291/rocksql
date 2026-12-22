@@ -23,6 +23,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -902,7 +903,7 @@ std::optional<AsOfLateralPattern> ExtractAsOfLateralPattern(
       return std::nullopt;
     }
     if (flt.predicate != nullptr) {
-      CollectAndConjunctViews(flt.predicate.get(), &filter_conjuncts);
+      CollectAndConjuncts(flt.predicate.get(), &filter_conjuncts);
     }
     cur = flt.children[0].get();
   }

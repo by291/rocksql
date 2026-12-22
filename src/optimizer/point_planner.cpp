@@ -23,6 +23,7 @@
 #include <ankerl/unordered_dense.h>
 
 #include "binder/bound_expr.hpp"
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "catalog/index_am.hpp"
 #include "catalog/partition_directory.hpp"
@@ -130,25 +131,6 @@ using planner_detail::SlotMap;
     return VisitControl::STOP;
   });
   return valid;
-}
-
-// Flattens top-level `BoolOp::AND` conjuncts into non-owning leaf pointers in
-// deterministic left-to-right order.
-void FlattenAndConjuncts(const BoundExpr* expr,
-                         std::vector<const BoundExpr*>* out) {
-  if (expr == nullptr) {
-    return;
-  }
-  if (expr->kind == BoundExprKind::BOOL) {
-    const auto& b = static_cast<const BoundBoolExpr&>(*expr);
-    if (b.op == BoolOp::AND) {
-      for (const auto& arg : b.args) {
-        FlattenAndConjuncts(arg.get(), out);
-      }
-      return;
-    }
-  }
-  out->push_back(expr);
 }
 
 // Single extracted equality `table_col_idx = rhs_expr` bound to `table_index`.
@@ -270,7 +252,7 @@ struct UniquePointMatch {
   }
 
   std::vector<const BoundExpr*> conjuncts;
-  FlattenAndConjuncts(where_expr, &conjuncts);
+  CollectAndConjuncts(where_expr, &conjuncts);
   if (conjuncts.empty()) {
     return std::nullopt;
   }

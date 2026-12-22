@@ -14,6 +14,7 @@
 #include <vector>
 
 #include "binder/binder.hpp"
+#include "binder/bound_expr_utils.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/equivalence_class.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
@@ -112,7 +113,7 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
     ASSERT_NE(filt->predicate, nullptr);
 
     std::vector<const BoundExpr*> conjs;
-    CollectAndConjunctViews(filt->predicate.get(), &conjs);
+    CollectAndConjuncts(filt->predicate.get(), &conjs);
     ASSERT_EQ(conjs.size(), 2u);
     EXPECT_EQ(conjs[0]->kind, BoundExprKind::BINARY);
     EXPECT_EQ(conjs[1]->kind, BoundExprKind::BOOL);
@@ -139,7 +140,7 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
     ASSERT_NE(filt, nullptr);
 
     std::vector<const BoundExpr*> conjs;
-    CollectAndConjunctViews(filt->predicate.get(), &conjs);
+    CollectAndConjuncts(filt->predicate.get(), &conjs);
     ASSERT_EQ(conjs.size(), 2u);
     EXPECT_EQ(conjs[0]->kind, BoundExprKind::BINARY);
     EXPECT_EQ(conjs[1]->kind, BoundExprKind::BOOL);
@@ -1396,7 +1397,7 @@ TEST(OptimizerRewritesTest, UnifiedExprPropertiesBitmaskAndDisjunctViews) {
   EXPECT_TRUE(ExprHasVolatile(p_null_fn.get()));
   EXPECT_TRUE(ExprHasVolatileOrSubquery(p_null_fn.get()));
 
-  // 5. `CollectOrDisjunctViews` flattens nested ORs left-to-right.
+  // 5. `CollectOrDisjuncts` flattens nested ORs left-to-right.
   auto c1 = std::make_unique<BoundConstantExpr>(Value::MakeBool(true));
   auto c2 = std::make_unique<BoundConstantExpr>(Value::MakeBool(false));
   auto c3 = std::make_unique<BoundConstantExpr>(
@@ -1418,7 +1419,7 @@ TEST(OptimizerRewritesTest, UnifiedExprPropertiesBitmaskAndDisjunctViews) {
       std::make_unique<BoundBoolExpr>(BoolOp::OR, std::move(outer_args));
 
   std::vector<const BoundExpr*> views;
-  CollectOrDisjunctViews(outer_or.get(), &views);
+  CollectOrDisjuncts(outer_or.get(), &views);
   ASSERT_EQ(views.size(), 3u);
   EXPECT_EQ(views[0], raw1);
   EXPECT_EQ(views[1], raw2);

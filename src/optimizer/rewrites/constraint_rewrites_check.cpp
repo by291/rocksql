@@ -18,6 +18,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
 #include "optimizer/analysis/value_domain.hpp"
 #include "optimizer/optimizer_internal.hpp"
@@ -25,7 +26,6 @@
 namespace rocksql::constraint_rewrites_detail {
 namespace {
 
-using optimizer_detail::CollectOrDisjunctViews;
 using optimizer_detail::ExprHasParam;
 using optimizer_detail::ExprHasSubquery;
 using optimizer_detail::ExprHasVolatile;
@@ -72,7 +72,7 @@ struct PairColRel {
 bool TryExtractHomogeneousInOr(const BoundExpr* expr, ColumnBinding* out_col,
                                std::vector<Value>* out_vals) {
   std::vector<const BoundExpr*> branches;
-  CollectOrDisjunctViews(expr, &branches);
+  CollectOrDisjuncts(expr, &branches);
   if (branches.size() < 2) {
     return false;
   }
@@ -688,7 +688,7 @@ std::unique_ptr<LogicalPlanNode> TryPruneFilterOverGetByCheckConstraints(
   for (auto it = filter_chain.rbegin();
        it != filter_chain.rend() && !stop_at_unsafe; ++it) {
     std::vector<const BoundExpr*> conjs;
-    CollectAndConjunctViews((*it)->predicate.get(), &conjs);
+    CollectAndConjuncts((*it)->predicate.get(), &conjs);
     for (const BoundExpr* conj : conjs) {
       if (conj == nullptr) {
         continue;
@@ -709,7 +709,7 @@ std::unique_ptr<LogicalPlanNode> TryPruneFilterOverGetByCheckConstraints(
   if (!refuted) {
     for (const BoundExpr* or_expr : facts.general_or_conjuncts) {
       std::vector<const BoundExpr*> branches;
-      CollectOrDisjunctViews(or_expr, &branches);
+      CollectOrDisjuncts(or_expr, &branches);
       if (branches.empty() ||
           branches.size() > kMaxGeneralOrBranchesForCheckPruning) {
         continue;

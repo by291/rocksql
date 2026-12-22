@@ -31,6 +31,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "common/obs/logging.hpp"
 #include "common/types/jsonpath.hpp"
@@ -494,7 +495,7 @@ std::unique_ptr<BoundExpr> TryExtractOrCommonFactors(
   std::vector<size_t> safe_prefix_lens(k, 0);
 
   for (size_t i = 0; i < k; ++i) {
-    CollectAndConjunctViews(or_expr->args[i].get(), &disj_conjs[i]);
+    CollectAndConjuncts(or_expr->args[i].get(), &disj_conjs[i]);
     if (disj_conjs[i].empty() ||
         disj_conjs[i].size() > kMaxCnfConjunctsPerDisjunct) {
       return or_expr;

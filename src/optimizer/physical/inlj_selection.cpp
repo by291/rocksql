@@ -23,6 +23,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "binder/bound_expr_utils.hpp"
 #include "binder/bound_expr_visitor.hpp"
 #include "function/scalar_function.hpp"
 #include "optimizer/analysis/expr_properties.hpp"
@@ -134,7 +135,8 @@ std::optional<InljExtractedPred> TryExtractInljPredicate(
   if (bin.op == BinaryOp::LIKE) {
     LogicalGet synthetic_get(inner.table, inner.projected_col_indices,
                              inner.schema, inner.table_index);
-    auto like_pred = TryExtractColPredicate(expr, synthetic_get);
+    auto like_pred = TryExtractKeyPredicate(expr, synthetic_get,
+                                            /*allow_expression_keys=*/false);
     if (!like_pred.has_value()) {
       return std::nullopt;
     }
@@ -233,7 +235,7 @@ std::optional<InljCandidateResult> BuildBestInljCandidate(
 
   std::vector<TaggedConjunct> tagged;
   std::vector<const BoundExpr*> join_views;
-  CollectAndConjunctViews(join_condition, &join_views);
+  CollectAndConjuncts(join_condition, &join_views);
   tagged.reserve(join_views.size() + inner.local_conjuncts.size());
   for (const BoundExpr* c : join_views) {
     if (c != nullptr) {
