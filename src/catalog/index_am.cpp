@@ -453,9 +453,6 @@ std::optional<IndexAccessMethod> ParseIndexAccessMethod(
       return desc.method;
     }
   }
-  if (detail::EqualsAsciiIgnoreCase(raw, "rtree")) {
-    return IndexAccessMethod::GIST;
-  }
 
   return std::nullopt;
 }

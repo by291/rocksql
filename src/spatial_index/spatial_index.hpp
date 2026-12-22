@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Encapsulates the runtime state of one persistent native STR-Tree spatial
-// index (`CREATE INDEX ... USING gist` / `USING rtree`):
+// index (`CREATE INDEX ... USING gist`):
 //   - Immutable `std::shared_ptr<const SpatialSegment>` snapshot (`segment_`)
 //     swapped atomically on checkpoint/compaction so concurrent searches run
 //     lock-free.

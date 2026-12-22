@@ -4,9 +4,10 @@
 #
 # Verifies executor hardening & spill telemetry end-to-end against live `rocksql-server` over the
 # PostgreSQL v3 wire protocol:
-#   1. `enable_spill_compression` GUC lifecycle (`SHOW`/`SET`/`SET LOCAL`/
-#      `ROLLBACK`/`RESET`) and `EXPLAIN ANALYZE` `spill=... runs=... raw=...`
-#      compression savings on spilled `Sort` & `HashAgg`.
+#   1. `spill_compression` GUC lifecycle (`SHOW`/`SET`/`SET LOCAL`/
+#      `ROLLBACK`/`RESET`), `42704` rejection of removed
+#      `enable_spill_compression`, and `EXPLAIN ANALYZE` `spill=... runs=...
+#      raw=...` compression savings on spilled `Sort` & `HashAgg`.
 #   2. Server-side cursor (`itersize=25`) streaming over `LEFT JOIN` and
 #      `FULL JOIN`, plus streaming `LEFT JOIN ... LIMIT 5`.
 #   3. Parallel `LEFT JOIN`, `FULL JOIN`, and chained `LEFT JOIN` correctness
@@ -16,6 +17,7 @@
 from __future__ import annotations
 
 import psycopg
+import pytest
 
 from conftest import RockSqlServer
 
@@ -28,28 +30,34 @@ def _explain_analyze(cur: psycopg.Cursor, sql: str) -> str:
 def test_exec_hardening_live_wire(server: RockSqlServer) -> None:
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
-            # 1. Verify `enable_spill_compression` GUC lifecycle over wire.
-            cur.execute("SHOW enable_spill_compression")
-            assert cur.fetchone() == ("on",)
+            # 1. Verify `spill_compression` GUC lifecycle over wire and
+            #    confirm removed `enable_spill_compression` returns 42704.
+            cur.execute("SHOW spill_compression")
+            assert cur.fetchone() == ("lz4",)
 
-            cur.execute("SET enable_spill_compression = off")
-            cur.execute("SHOW enable_spill_compression")
-            assert cur.fetchone() == ("off",)
+            cur.execute("SET spill_compression = 'none'")
+            cur.execute("SHOW spill_compression")
+            assert cur.fetchone() == ("none",)
 
             cur.execute("BEGIN")
-            cur.execute("SET LOCAL enable_spill_compression = on")
-            cur.execute("SHOW enable_spill_compression")
-            assert cur.fetchone() == ("on",)
+            cur.execute("SET LOCAL spill_compression = 'zstd'")
+            cur.execute("SHOW spill_compression")
+            assert cur.fetchone() == ("zstd",)
             cur.execute("ROLLBACK")
-            cur.execute("SHOW enable_spill_compression")
-            assert cur.fetchone() == ("off",)
+            cur.execute("SHOW spill_compression")
+            assert cur.fetchone() == ("none",)
 
-            cur.execute("RESET enable_spill_compression")
-            cur.execute("SHOW enable_spill_compression")
-            assert cur.fetchone() == ("on",)
+            cur.execute("RESET spill_compression")
+            cur.execute("SHOW spill_compression")
+            assert cur.fetchone() == ("lz4",)
+
+            with pytest.raises(psycopg.errors.UndefinedObject):
+                cur.execute("SET enable_spill_compression = on")
+            with pytest.raises(psycopg.errors.UndefinedObject):
+                cur.execute("SHOW enable_spill_compression")
 
             # 2. Spilled `Sort` and `HashAgg` report `raw=...` when compressed
-            #    and omit `raw=` when `enable_spill_compression = off`.
+            #    and omit `raw=` when `spill_compression = 'none'`.
             cur.execute(
                 "CREATE TABLE p51a_spill ("
                 "id INT PRIMARY KEY, k INT NOT NULL, body TEXT NOT NULL)"
@@ -62,15 +70,15 @@ def test_exec_hardening_live_wire(server: RockSqlServer) -> None:
             cur.execute("SET work_mem = '64kB'")
 
             sort_sql = "SELECT id, body FROM p51a_spill ORDER BY k, body"
-            cur.execute("SET enable_spill_compression = on")
+            cur.execute("SET spill_compression = 'lz4'")
             comp_plan = _explain_analyze(cur, sort_sql)
             assert "spill=" in comp_plan and "raw=" in comp_plan, comp_plan
 
-            cur.execute("SET enable_spill_compression = off")
+            cur.execute("SET spill_compression = 'none'")
             raw_plan = _explain_analyze(cur, sort_sql)
             assert "spill=" in raw_plan and "raw=" not in raw_plan, raw_plan
 
-            cur.execute("RESET enable_spill_compression")
+            cur.execute("RESET spill_compression")
             cur.execute("RESET work_mem")
 
             # 3. Setup tables for streaming & parallel `LEFT`/`FULL` HashJoin.

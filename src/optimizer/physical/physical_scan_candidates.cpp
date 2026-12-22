@@ -1199,8 +1199,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
     }
   }
 
-  // Candidate 2f: Native Spatial STR-Tree (`USING gist` / `USING rtree`) filter
-  // DNF scan across 2D bounding-box, topological, and proximity predicates.
+  // Candidate 2f: Native Spatial STR-Tree (`USING gist`) filter DNF scan across
+  // 2D bounding-box, topological, and proximity predicates.
   if (toggles.enable_indexscan && toggles.enable_spatial_indexscan &&
       enclosing_filter != nullptr && !winner_is_always_prefer_pk) {
     auto spatial_filt_res = TryBuildSpatialFilterCandidate(

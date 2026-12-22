@@ -156,9 +156,8 @@ void MarkSubtreePreserveOrder(PhysicalPlanNode* node) noexcept;
     const OrderSpec& required_order, const planner_detail::LowerContext& lctx,
     bool zero_output_cols);
 
-// Native Spatial STR-Tree (`USING gist` / `USING rtree`) filter DNF and
-// Euclidean/Spherical KNN Top-K candidate builders, defined in
-// `physical_spatial_candidates.cpp`.
+// Native Spatial STR-Tree (`USING gist`) filter DNF and Euclidean/Spherical
+// KNN Top-K candidate builders, defined in `physical_spatial_candidates.cpp`.
 [[nodiscard]] Result<std::optional<LoweredPlan>> TryBuildSpatialFilterCandidate(
     const LogicalGet& get, const LogicalFilter& enclosing_filter,
     const OrderSpec& required_order, const planner_detail::LowerContext& lctx,

@@ -986,43 +986,6 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   d.push_back(
       MakeSessionBoolGuc("enable_psp_cache", &SessionGucs::enable_psp_cache));
   d.push_back(GucDescriptor{
-      "enable_spill_compression",
-      GucMutability::USERSET,
-      [](const ast::SetGucStmt& stmt, bool persist_session,
-         bool apply_effective, const GucSetContext& ctx) -> Status {
-        bool enable = (ctx.config->reset_baseline().spill_compression !=
-                       SpillCompressionCodec::NONE);
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed =
-              ParsePgBoolGuc("enable_spill_compression", stmt.value_text);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          enable = parsed.value();
-        }
-        auto apply_to = [enable](SessionGucs* target) {
-          if (!enable) {
-            target->spill_compression = SpillCompressionCodec::NONE;
-          } else if (target->spill_compression == SpillCompressionCodec::NONE) {
-            target->spill_compression = SpillCompressionCodec::LZ4;
-          }
-        };
-        if (persist_session) {
-          apply_to(&ctx.config->mutable_session());
-        }
-        if (apply_effective) {
-          apply_to(&ctx.config->mutable_effective());
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        return (ctx.config->effective().spill_compression !=
-                SpillCompressionCodec::NONE)
-                   ? "on"
-                   : "off";
-      },
-  });
-  d.push_back(GucDescriptor{
       "spill_compression",
       GucMutability::USERSET,
       [](const ast::SetGucStmt& stmt, bool persist_session,

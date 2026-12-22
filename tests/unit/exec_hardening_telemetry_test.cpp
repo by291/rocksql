@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Verifies executor hardening deliverables in isolation:
-//   - Task 2: `enable_spill_compression` GUC propagation, `OperatorMemoryPool`
+//   - Task 2: `spill_compression` codec propagation, `OperatorMemoryPool`
 //     uncompressed spill byte accounting, and `EXPLAIN ANALYZE` `raw=...`
 //     formatting.
 //   - Task 3: Streaming `LEFT`/`FULL` `HashJoin` via `HashJoinProbeOp::Drain()`,
@@ -112,7 +112,7 @@ class RepetitiveSortSource final : public PhysicalSource {
 };
 
 // =============================================================================
-// Task 2: Spill Compression Telemetry & `enable_spill_compression` GUC
+// Task 2: Spill Compression Telemetry & `spill_compression` GUC
 // =============================================================================
 
 TEST(ExecHardeningTelemetryTest, SpillCompressionTelemetryFormatting) {
@@ -174,7 +174,7 @@ TEST(ExecHardeningTelemetryTest, MemoryPoolRecordsUncompressedBytes) {
   EXPECT_EQ(tracker.SpilledBytesRaw(), 21024u);
 }
 
-TEST(ExecHardeningTelemetryTest, SortSpillRespectsEnableSpillCompressionGuc) {
+TEST(ExecHardeningTelemetryTest, SortSpillRespectsSpillCompressionCodec) {
   ScopedTestTempDir tmp("sort_compress_guc");
 
   auto run_sort = [&](bool enable_compression, uint64_t* out_disk_bytes,

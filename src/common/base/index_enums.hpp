@@ -169,7 +169,7 @@ inline constexpr uint16_t kMinSpatialNodeCapacity = 4;
 inline constexpr uint16_t kMaxSpatialNodeCapacity = 64;
 
 // Operator class selector persisted on `SpatialIndexSpec` for `USING gist`
-// (`USING rtree` alias) spatial indexes over `GEOMETRY`.
+// spatial indexes over `GEOMETRY`.
 enum class SpatialOpClassKind : uint8_t {
   GIST_GEOMETRY_OPS_2D = 0,
 };

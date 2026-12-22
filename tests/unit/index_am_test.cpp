@@ -121,9 +121,9 @@ TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {
   EXPECT_EQ(ParseIndexAccessMethod("GIN"), IndexAccessMethod::GIN);
   EXPECT_EQ(ParseIndexAccessMethod("gist"), IndexAccessMethod::GIST);
   EXPECT_EQ(ParseIndexAccessMethod("GiST"), IndexAccessMethod::GIST);
-  EXPECT_EQ(ParseIndexAccessMethod("rtree"), IndexAccessMethod::GIST);
-  EXPECT_EQ(ParseIndexAccessMethod("RTREE"), IndexAccessMethod::GIST);
 
+  EXPECT_FALSE(ParseIndexAccessMethod("rtree").has_value());
+  EXPECT_FALSE(ParseIndexAccessMethod("RTREE").has_value());
   EXPECT_FALSE(ParseIndexAccessMethod("ivfflat").has_value());
   EXPECT_FALSE(ParseIndexAccessMethod("hash").has_value());
 }

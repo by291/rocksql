@@ -251,8 +251,8 @@ struct GinIndexSpec final : public IndexAmSpec {
   }
 };
 
-// Persistent configuration for a native STR-Tree spatial index (`USING gist`
-// or `USING rtree` alias) covering one `GEOMETRY` column.
+// Persistent configuration for a native STR-Tree spatial index (`USING gist`)
+// covering one `GEOMETRY` column.
 struct SpatialIndexSpec final : public IndexAmSpec {
   static constexpr IndexAccessMethod kAccessMethod = IndexAccessMethod::GIST;
 

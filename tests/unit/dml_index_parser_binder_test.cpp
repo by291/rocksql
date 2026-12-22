@@ -1522,10 +1522,10 @@ TEST(DmlIndexParserBinderTest,
     EXPECT_EQ(spec->node_capacity, 16u);
   }
 
-  // 2. Valid USING rtree alias with explicit opclass & node_capacity = 32.
+  // 2. Valid USING gist with explicit opclass & node_capacity = 32.
   {
     auto res = bind_sql(
-        "CREATE INDEX idx_s2 ON places USING rtree (pt gist_geometry_ops_2d) "
+        "CREATE INDEX idx_s2 ON places USING gist (pt gist_geometry_ops_2d) "
         "WITH (node_capacity = 32)");
     ASSERT_TRUE(res.ok()) << res.status().message();
     auto* ci = static_cast<BoundCreateIndex*>(res.value().get());
@@ -1550,7 +1550,7 @@ TEST(DmlIndexParserBinderTest,
               4u);
 
     auto r64 = bind_sql(
-        "CREATE INDEX idx_s64 ON places USING RTREE (geom) "
+        "CREATE INDEX idx_s64 ON places USING GiST (geom) "
         "WITH (node_capacity = 64)");
     ASSERT_TRUE(r64.ok()) << r64.status().message();
     EXPECT_EQ(static_cast<BoundCreateIndex*>(r64.value().get())
@@ -1572,8 +1572,12 @@ TEST(DmlIndexParserBinderTest,
 
   expect_err("CREATE INDEX idx_bad_txt ON places USING gist (name)",
              SqlState::DATATYPE_MISMATCH);
-  expect_err("CREATE INDEX idx_bad_int ON places USING rtree (id)",
+  expect_err("CREATE INDEX idx_bad_int ON places USING gist (id)",
              SqlState::DATATYPE_MISMATCH);
+  expect_err("CREATE INDEX idx_bad_rtree ON places USING rtree (geom)",
+             SqlState::FEATURE_NOT_SUPPORTED);
+  expect_err("CREATE INDEX idx_bad_rtree_upper ON places USING RTREE (geom)",
+             SqlState::FEATURE_NOT_SUPPORTED);
   expect_err("CREATE INDEX idx_bad_vec ON places USING gist (vec)",
              SqlState::DATATYPE_MISMATCH);
   expect_err("CREATE UNIQUE INDEX idx_bad_uniq ON places USING gist (geom)",

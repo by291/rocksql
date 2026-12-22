@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Declares `PhysicalSpatialIndexScan`, the vectorized leaf `PhysicalSource`
-// executing `PhysicalSpatialIndexScanNode` (`USING gist` / `USING rtree`):
+// executing `PhysicalSpatialIndexScanNode` (`USING gist`):
 //   - `PREDICATE_FILTER`: evaluates constant or parameterized (`$1`) 2D BBox,
 //     topological, `ST_DWithin`, and `ST_DWithinSphere` DNF predicates via
 //     `SpatialSegment` (`StrTree::QueryBBox` + leaf `BBoxContains`/`BBoxEquals`

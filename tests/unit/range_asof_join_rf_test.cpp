@@ -1070,7 +1070,7 @@ TEST(RangeAsOfJoinRfTest,
   //    compressible payloads must emit `raw=` and ` ratio=X.Xx`.
   {
     ASSERT_TRUE(sess->Execute("SET work_mem = '64KB'").ok());
-    ASSERT_TRUE(sess->Execute("SET enable_spill_compression = on").ok());
+    ASSERT_TRUE(sess->Execute("SET spill_compression = 'lz4'").ok());
     const std::string exp_spill = ExplainText(
         sess.get(), "SELECT id, payload FROM prof_t ORDER BY payload DESC, id",
         /*analyze=*/true);

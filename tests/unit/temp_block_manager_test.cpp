@@ -260,22 +260,23 @@ TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
   };
 
   EXPECT_EQ(show("SHOW spill_compression"), "lz4");
-  EXPECT_EQ(show("SHOW enable_spill_compression"), "on");
 
   ASSERT_TRUE(sess->Execute("SET spill_compression = 'zstd'").ok());
   EXPECT_EQ(show("SHOW spill_compression"), "zstd");
-  EXPECT_EQ(show("SHOW enable_spill_compression"), "on");
 
-  // `SET enable_spill_compression = on` while already `zstd` preserves `zstd`.
-  ASSERT_TRUE(sess->Execute("SET enable_spill_compression = on").ok());
-  EXPECT_EQ(show("SHOW spill_compression"), "zstd");
-
-  ASSERT_TRUE(sess->Execute("SET enable_spill_compression = off").ok());
+  ASSERT_TRUE(sess->Execute("SET spill_compression = 'none'").ok());
   EXPECT_EQ(show("SHOW spill_compression"), "none");
-  EXPECT_EQ(show("SHOW enable_spill_compression"), "off");
 
-  ASSERT_TRUE(sess->Execute("SET enable_spill_compression = on").ok());
+  ASSERT_TRUE(sess->Execute("SET spill_compression = 'lz4'").ok());
   EXPECT_EQ(show("SHOW spill_compression"), "lz4");
+
+  // Legacy boolean GUC `enable_spill_compression` was removed (`42704`).
+  auto legacy_set = sess->Execute("SET enable_spill_compression = on");
+  ASSERT_FALSE(legacy_set.ok());
+  EXPECT_EQ(legacy_set.status().sql_state(), SqlState::UNDEFINED_OBJECT);
+  auto legacy_show = sess->Execute("SHOW enable_spill_compression");
+  ASSERT_FALSE(legacy_show.ok());
+  EXPECT_EQ(legacy_show.status().sql_state(), SqlState::UNDEFINED_OBJECT);
 
   auto bad = sess->Execute("SET spill_compression = 'invalid_codec'");
   ASSERT_FALSE(bad.ok());

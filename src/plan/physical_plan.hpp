@@ -652,11 +652,11 @@ struct SpatialPredicateAtom {
   [[nodiscard]] SpatialPredicateAtom Clone() const;
 };
 
-// Native multi-version STR-Tree spatial index scan (`USING gist` / `USING
-// rtree`) accelerating 2D bounding-box, topological, distance-within DNF
-// predicate scans (`PREDICATE_FILTER`) and Best-First Euclidean/Spherical
-// nearest-neighbor queries (`KNN_TOPK`) with MVCC/RYOW/SSI parity and
-// transparent full-table exact fallback.
+// Native multi-version STR-Tree spatial index scan (`USING gist`) accelerating
+// 2D bounding-box, topological, distance-within DNF predicate scans
+// (`PREDICATE_FILTER`) and Best-First Euclidean/Spherical nearest-neighbor
+// queries (`KNN_TOPK`) with MVCC/RYOW/SSI parity and transparent full-table
+// exact fallback.
 struct PhysicalSpatialIndexScanNode : PhysicalPlanNode {
   std::shared_ptr<const TableCatalogEntry> table;
   IndexCatalogEntry index;

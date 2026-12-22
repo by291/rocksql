@@ -12,10 +12,11 @@
 //      `a LEFT JOIN (b INNER JOIN empty_c)`), parallel all-NULL-build `LEFT
 //      JOIN` Runtime Filter short-circuit drain, empty-build `LEFT JOIN` with
 //      `enable_aqe = off`, and `LEFT`/`FULL JOIN ... LIMIT 5` early stop.
-//   3. `enable_spill_compression` GUC lifecycle (`SHOW` / `SET` / `SET LOCAL` /
-//      `ROLLBACK` / `RESET` / `RESET ALL`) and `EXPLAIN ANALYZE` `raw=...`
+//   3. `spill_compression` GUC lifecycle (`SHOW` / `SET` / `SET LOCAL` /
+//      `ROLLBACK` / `RESET` / `RESET ALL`), rejection of removed
+//      `enable_spill_compression` (`42704`), and `EXPLAIN ANALYZE` `raw=...`
 //      telemetry across spilled `Sort`, `HashAgg`, `HashJoin`, and `Distinct`,
-//      verifying LZ4 significantly reduces on-disk spill bytes vs `off`.
+//      verifying LZ4 significantly reduces on-disk spill bytes vs `none`.
 // =============================================================================
 
 #include <gtest/gtest.h>
@@ -412,7 +413,7 @@ TEST(ExecHardeningIntegrationTest,
 }
 
 // =============================================================================
-// 3. `enable_spill_compression` GUC & Compressed Spill Telemetry (`raw=...`)
+// 3. `spill_compression` GUC & Compressed Spill Telemetry (`raw=...`)
 // =============================================================================
 
 TEST(ExecHardeningIntegrationTest,
@@ -423,36 +424,38 @@ TEST(ExecHardeningIntegrationTest,
   Session sess(db.get());
 
   // 3a. GUC default, `SET`, transactional `SET LOCAL` + `ROLLBACK`, `RESET`,
-  //     and `RESET ALL`.
-  EXPECT_EQ(
-      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-      "on");
+  //     and `RESET ALL`, plus `42704` rejection of legacy
+  //     `enable_spill_compression`.
+  EXPECT_EQ(ExecQuery(sess, "SHOW spill_compression").rows[0][0].ToPgText(),
+            "lz4");
 
-  ExecOk(sess, "SET enable_spill_compression = off");
-  EXPECT_EQ(
-      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-      "off");
+  ExecOk(sess, "SET spill_compression = 'none'");
+  EXPECT_EQ(ExecQuery(sess, "SHOW spill_compression").rows[0][0].ToPgText(),
+            "none");
 
   ExecOk(sess, "BEGIN");
-  ExecOk(sess, "SET LOCAL enable_spill_compression = on");
-  EXPECT_EQ(
-      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-      "on");
+  ExecOk(sess, "SET LOCAL spill_compression = 'zstd'");
+  EXPECT_EQ(ExecQuery(sess, "SHOW spill_compression").rows[0][0].ToPgText(),
+            "zstd");
   ExecOk(sess, "ROLLBACK");
-  EXPECT_EQ(
-      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-      "off");
+  EXPECT_EQ(ExecQuery(sess, "SHOW spill_compression").rows[0][0].ToPgText(),
+            "none");
 
-  ExecOk(sess, "RESET enable_spill_compression");
-  EXPECT_EQ(
-      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-      "on");
+  ExecOk(sess, "RESET spill_compression");
+  EXPECT_EQ(ExecQuery(sess, "SHOW spill_compression").rows[0][0].ToPgText(),
+            "lz4");
 
-  ExecOk(sess, "SET enable_spill_compression = off");
+  ExecOk(sess, "SET spill_compression = 'none'");
   ExecOk(sess, "RESET ALL");
-  EXPECT_EQ(
-      ExecQuery(sess, "SHOW enable_spill_compression").rows[0][0].ToPgText(),
-      "on");
+  EXPECT_EQ(ExecQuery(sess, "SHOW spill_compression").rows[0][0].ToPgText(),
+            "lz4");
+
+  auto legacy_set = sess.Execute("SET enable_spill_compression = on");
+  ASSERT_FALSE(legacy_set.ok());
+  EXPECT_EQ(legacy_set.status().sql_state(), SqlState::UNDEFINED_OBJECT);
+  auto legacy_show = sess.Execute("SHOW enable_spill_compression");
+  ASSERT_FALSE(legacy_show.ok());
+  EXPECT_EQ(legacy_show.status().sql_state(), SqlState::UNDEFINED_OBJECT);
 
   // 3b. Populate a table with highly repetitive text payloads so spilled
   //     `Sort`, `HashAgg`, `HashJoin`, and `Distinct` exhibit strong LZ4
@@ -482,7 +485,7 @@ TEST(ExecHardeningIntegrationTest,
   };
 
   for (const auto& [label, sql] : spill_queries) {
-    ExecOk(sess, "SET enable_spill_compression = on");
+    ExecOk(sess, "SET spill_compression = 'lz4'");
     const std::string comp_explain = ExplainAnalyzeText(sess, sql);
     EXPECT_NE(comp_explain.find("spill="), std::string::npos)
         << label << " compressed:\n"
@@ -493,7 +496,7 @@ TEST(ExecHardeningIntegrationTest,
     const double comp_spill_bytes = ExtractFirstSpillBytes(comp_explain);
     EXPECT_GT(comp_spill_bytes, 0.0) << label << ":\n" << comp_explain;
 
-    ExecOk(sess, "SET enable_spill_compression = off");
+    ExecOk(sess, "SET spill_compression = 'none'");
     const std::string raw_explain = ExplainAnalyzeText(sess, sql);
     EXPECT_NE(raw_explain.find("spill="), std::string::npos)
         << label << " raw:\n"

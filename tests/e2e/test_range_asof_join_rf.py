@@ -199,7 +199,7 @@ def test_range_asof_rf_and_buffers_profiling(
             assert "multiget=" in buf_plan, buf_plan
 
             cur.execute("SET work_mem = '64KB'")
-            cur.execute("SET enable_spill_compression = on")
+            cur.execute("SET spill_compression = 'lz4'")
             spill_plan = _explain(
                 cur,
                 "SELECT id, pad FROM e2e_ev ORDER BY pad DESC, id",

@@ -3,8 +3,9 @@
 // =============================================================================
 //
 // End-to-end Stage 2A integration tests for RockSQL persistent native STR-Tree
-// spatial indexes (`USING gist` / `USING rtree`):
-//   1. DDL (`USING gist`, `USING rtree ... WITH (node_capacity = 8)`,
+// spatial indexes (`USING gist`):
+//   1. DDL (`USING gist`, `USING gist ... WITH (node_capacity = 8)`,
+//      rejection of removed `USING rtree` with `0A000`,
 //      `GENERATED ALWAYS AS (ST_Point(lon, lat, 4326)) STORED`), explicit-txn
 //      `25001` guard, `pg_am` (OID `783`), `pg_get_indexdef`,
 //      `pg_class.reloptions`, `pg_catalog.rocksql_spatial_indexes` (19 cols),
@@ -458,7 +459,7 @@ class SpatialIndexLifecycleTest : public ::testing::Test {
 };
 
 // =============================================================================
-// 1. DDL, USING gist / USING rtree, GENERATED STORED, 25001 Guard & pg_catalog
+// 1. DDL, USING gist, GENERATED STORED, 25001/0A000 Guards & pg_catalog
 // =============================================================================
 
 TEST_F(SpatialIndexLifecycleTest,
@@ -478,8 +479,8 @@ TEST_F(SpatialIndexLifecycleTest,
          "(3, 'empty', 'SRID=4326;POINT EMPTY'),"
          "(4, 'null_pt', NULL)");
 
-  // Online-only guard: explicit transaction block MUST reject `USING gist` and
-  // `USING rtree` with SQLSTATE `25001`.
+  // Online-only guard: explicit transaction block MUST reject `USING gist`
+  // with SQLSTATE `25001`.
   ExecOk(*sess, "BEGIN");
   EXPECT_EQ(
       ExecErr(*sess, "CREATE INDEX idx_bad_txn ON places USING gist (geom)")
@@ -487,12 +488,11 @@ TEST_F(SpatialIndexLifecycleTest,
       SqlState::ACTIVE_SQL_TRANSACTION);
   ExecOk(*sess, "ROLLBACK");
 
-  ExecOk(*sess, "BEGIN");
+  // Removed legacy SQL alias `USING rtree` MUST fail with SQLSTATE `0A000`.
   EXPECT_EQ(
       ExecErr(*sess, "CREATE INDEX idx_bad_rtree ON places USING rtree (geom)")
           .sql_state(),
-      SqlState::ACTIVE_SQL_TRANSACTION);
-  ExecOk(*sess, "ROLLBACK");
+      SqlState::FEATURE_NOT_SUPPORTED);
 
   // Validation guards: UNIQUE rejected, non-GEOMETRY rejected, invalid
   // `node_capacity` rejected (`22023`), unknown opclass rejected, expression key
@@ -509,7 +509,7 @@ TEST_F(SpatialIndexLifecycleTest,
       SqlState::DATATYPE_MISMATCH);
   EXPECT_EQ(
       ExecErr(*sess,
-              "CREATE INDEX idx_bad_cap ON places USING rtree (geom) "
+              "CREATE INDEX idx_bad_cap ON places USING gist (geom) "
               "WITH (node_capacity = 2)")
           .sql_state(),
       SqlState::INVALID_PARAMETER_VALUE);
@@ -525,11 +525,11 @@ TEST_F(SpatialIndexLifecycleTest,
           .sql_state(),
       SqlState::FEATURE_NOT_SUPPORTED);
 
-  // Create default `USING gist (geom)` and custom `USING rtree ... WITH
+  // Create default `USING gist (geom)` and custom `USING gist ... WITH
   // (node_capacity = 8)`.
   ExecOk(*sess, "CREATE INDEX idx_places_gist ON places USING gist (geom)");
   ExecOk(*sess,
-         "CREATE INDEX idx_places_rtree ON places USING rtree "
+         "CREATE INDEX idx_places_rtree ON places USING gist "
          "(geom gist_geometry_ops_2d) WITH (node_capacity = 8)");
 
   // `GENERATED ALWAYS AS (ST_Point(lon, lat, 4326)) STORED` + `USING gist`.

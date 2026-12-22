@@ -268,8 +268,7 @@ message GinIndexSpecPb {
   uint32 opclass = 1;  // 0 = JSONB_OPS, 1 = JSONB_PATH_OPS
 }
 
-// Persistent native STR-Tree spatial index parameters (`USING gist` /
-// `USING rtree`).
+// Persistent native STR-Tree spatial index parameters (`USING gist`).
 message SpatialIndexSpecPb {
   uint32 opclass = 1;        // 0 = GIST_GEOMETRY_OPS_2D
   uint32 node_capacity = 2;  // STR-Tree fanout capacity (4..64)

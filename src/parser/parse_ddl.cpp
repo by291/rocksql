@@ -2072,8 +2072,7 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   if (!access_method.empty() && access_method != "btree" &&
       access_method != "hnsw" && access_method != "bm25" &&
       access_method != "trigram" && access_method != "graph" &&
-      access_method != "gin" && access_method != "gist" &&
-      access_method != "rtree") {
+      access_method != "gin" && access_method != "gist") {
     return Unsupported(fmt::format("index access method '{}'", access_method));
   }
   const bool is_hnsw = (access_method == "hnsw");
@@ -2081,8 +2080,7 @@ Result<std::unique_ptr<ast::Statement>> ParseIndexStmt(
   const bool is_trigram = (access_method == "trigram");
   const bool is_graph = (access_method == "graph");
   const bool is_gin = (access_method == "gin");
-  const bool is_gist =
-      (access_method == "gist" || access_method == "rtree");
+  const bool is_gist = (access_method == "gist");
 
   if (!PbStr(stmt.table_space).empty()) {
     return Unsupported("TABLESPACE in CREATE INDEX");

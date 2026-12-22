@@ -468,9 +468,6 @@ class Session {
       const noexcept {
     return config_.effective().spill_compression;
   }
-  [[nodiscard]] bool effective_enable_spill_compression() const noexcept {
-    return config_.effective().spill_compression != SpillCompressionCodec::NONE;
-  }
   [[nodiscard]] const OptimizerConfig& effective_optimizer_config()
       const noexcept {
     return config_.effective().optimizer;

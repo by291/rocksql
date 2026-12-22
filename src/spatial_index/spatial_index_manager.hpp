@@ -4,8 +4,8 @@
 // spatial_index/spatial_index_manager.hpp — Per-Database STR-Tree Sidecar Mgr
 // =============================================================================
 //
-// Coordinates all persistent native STR-Tree spatial indexes (`USING gist` /
-// `USING rtree`) within one RockSQL `Database` instance:
+// Coordinates all persistent native STR-Tree spatial indexes (`USING gist`)
+// within one RockSQL `Database` instance:
 //   - Implements `SidecarEngine` (`SidecarKind::SPATIAL_INDEX`) so
 //     `SidecarCoordinator` drives startup recovery, shutdown, post-commit DDL
 //     fan-out, `VACUUM` flushes, background compaction, MVCC GC watermark
@@ -136,7 +136,7 @@ class SpatialIndexManager final : public SidecarEngine {
   // Pre-builds `tree_1.rtree` + atomic `manifest.bin` into
   // `<data_dir>/spatial_index/si_<artifact_id>/` from a committed RocksDB
   // snapshot at `snapshot_ts` for online non-blocking `CREATE INDEX ... USING
-  // gist | rtree`. Enforces `RootMemoryPool::SPATIAL_INDEX` sub-cap before
+  // gist`. Enforces `RootMemoryPool::SPATIAL_INDEX` sub-cap before
   // persisting (LRU-evicting clean cold indexes before returning `53200`).
   [[nodiscard]] Status PrebuildIndexSnapshotToDir(
       const std::shared_ptr<const TableCatalogEntry>& table,

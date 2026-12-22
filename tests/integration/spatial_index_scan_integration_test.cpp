@@ -5,7 +5,7 @@
 // End-to-end SQL integration, differential fuzzing, fault parity, and HTAP
 // concurrency verification suite for Spatial Stage 2B (`SpatialIndexScan`):
 //   1. Differential fuzzing across all 12 predicates, AND/OR DNF, TOASTed
-//      polygons, EMPTY/NULLs, GENERATED STORED columns (`USING rtree`), and
+//      polygons, EMPTY/NULLs, GENERATED STORED columns (`USING gist`), and
 //      Euclidean KNN (`<->` / `ST_Distance`).
 //   2. Antimeridian (`±180°`) and polar (`±89.5°`) spherical LBS parity.
 //   3. Strict `22023` fault parity (mixed-SRID, lon=200, NaN), no-fault EMPTY/
@@ -1059,7 +1059,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
   ASSERT_GE(fuzz_queries_run, 150);
 
   // 1c. `GENERATED ALWAYS AS (ST_Point(lon, lat, 4326)) STORED` indexed with
-  //     `USING rtree` (node_capacity = 8) + live INSERT/UPDATE/DELETE parity.
+  //     `USING gist` (node_capacity = 8) + live INSERT/UPDATE/DELETE parity.
   ExecOk(*sess,
          "CREATE TABLE gen_places ("
          "  id INT PRIMARY KEY,"
@@ -1088,12 +1088,12 @@ TEST_F(SpatialIndexScanIntegrationTest,
     ExecOk(*sess, batch);
   }
   ExecOk(*sess,
-         "CREATE INDEX idx_gen_rtree ON gen_places USING rtree (geom) "
+         "CREATE INDEX idx_gen_rtree ON gen_places USING gist (geom) "
          "WITH (node_capacity = 8)");
   ExecOk(*sess, "ANALYZE gen_places");
 
   // Mutate underlying columns `lon`/`lat` so `GENERATED ALWAYS AS ... STORED`
-  // updates propagate into the `USING rtree` sidecar.
+  // updates propagate into the `USING gist` sidecar.
   ExecOk(*sess,
          "INSERT INTO gen_places (id, lon, lat, cat) "
          "VALUES (251, -100.001, 30.001, 1)");

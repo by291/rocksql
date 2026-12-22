@@ -8,7 +8,7 @@
 --      fast-path point distances, WGS84 spherical meters (`ST_DistanceSphere`),
 --      measurements (`ST_Area`, `ST_Perimeter`, `ST_Centroid`), `ST_Extent`,
 --      and `TOAST` (`cf_blob`) externalization of high-vertex polygons.
---   2. Sidecar STR-Tree Spatial Index (`USING gist`, alias `USING rtree`):
+--   2. Sidecar STR-Tree Spatial Index (`USING gist`):
 --      Online backfill, `pg_catalog.pg_am` (`oid = 783`), `pg_get_indexdef`,
 --      `pg_catalog.rocksql_spatial_indexes` observability, `ST_Intersects` /
 --      `ST_DWithinSphere` pushdown, Best-First Iterative Filtered Exact KNN
@@ -127,8 +127,7 @@ FROM pois;
 -- 2. Sidecar STR-Tree Spatial Index (`USING gist`), Filtered KNN & MVCC RYOW
 -- =============================================================================
 
--- `USING gist` is PostgreSQL/PostGIS canonical (`oid = 783`); `USING rtree` is
--- accepted as an alias that normalizes to `gist`.
+-- `USING gist` is the canonical PostgreSQL/PostGIS access method (`oid = 783`).
 CREATE INDEX idx_pois_geom ON pois USING gist (geom) WITH (node_capacity = 16);
 ANALYZE pois;
 ANALYZE districts;
