@@ -356,7 +356,7 @@ RockSQL implements all **11 dedicated window functions** (`src/function/window_f
 
 ## 5. Operators & Built-In Function Catalog
 
-RockSQL registers **283 built-in descriptors** in `src/function/builtins/` (`RegisterScalar`: 239 incl. 9 internal syntax-desugaring helpers, `RegisterAggregate`: 20, `RegisterTable`: 24), including strict PG16 **bind-time JSONB array-literal coercion**: operators/functions expecting `TEXT[]` (`#>`, `#>>`, `#-`, `?&`, `?|`, `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_delete_path`, `jsonb_object`) accept untyped string literals (`'{a,b}'`) at bind time only; non-literal `TEXT` columns, computed `TEXT` expressions, and `TEXT`-typed parameters require `TEXT[]` or explicit `::text[]` (legacy `TEXT`-string overloads on `array_upper`/`array_to_string` were also removed in `0.2.0`). Named function arguments (`=>` / `:=`, positional prefix allowed) are supported on opt-in functions (`struct_pack`, `date_bin`, `time_bucket`, `time_bucket_gapfill`, `locf`).
+RockSQL registers **283 built-in descriptors** in `src/function/builtins/` (`RegisterScalar`: 239 incl. 19 `.is_internal = true` descriptors, `RegisterAggregate`: 20 incl. 2 internal, `RegisterTable`: 24), including strict PG16 **bind-time JSONB array-literal coercion**: operators/functions expecting `TEXT[]` (`#>`, `#>>`, `#-`, `?&`, `?|`, `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_delete_path`, `jsonb_object`) accept untyped string literals (`'{a,b}'`) at bind time only; non-literal `TEXT` columns, computed `TEXT` expressions, and `TEXT`-typed parameters require `TEXT[]` or explicit `::text[]` (legacy `TEXT`-string overloads on `array_upper`/`array_to_string` were also removed in `0.2.0`). Named function arguments (`=>` / `:=`, positional prefix allowed) are supported on opt-in functions (`struct_pack`, `date_bin`, `time_bucket`, `time_bucket_gapfill`, `locf`).
 
 ### 5.1 Built-In Operators
 
@@ -370,9 +370,9 @@ RockSQL registers **283 built-in descriptors** in `src/function/builtins/` (`Reg
 | JSONB | `->` (get object field/array elem as `jsonb`), `->>` (as `text`), `#>` (path as `jsonb`), `#>>` (path as `text`), `@>` (contains), `<@` (contained by), `?` (key exists), `?\|` (any key exists), `?&` (all keys exist), `@?` (JSONPath exists, `silent = true`), `@@` (JSONPath match, `silent = true`), `#-` (delete path), `\|\|` (concat/merge), `-` (delete key/index/`text[]`), `doc['k'][i]` (chained subscript read & batched `UPDATE` / `ON CONFLICT DO UPDATE` path assignment), `IS [NOT] JSON [VALUE \| ARRAY \| OBJECT \| SCALAR] [WITH \| WITHOUT UNIQUE KEYS]` |
 | Array & Composite | `ARRAY[...]`, `arr[i]` (1-based), `arr[lo:hi]` (slice), `arr1 \|\| arr2` / `elem \|\| arr` / `arr \|\| elem`, `arr1 @> arr2`, `arr1 <@ arr2`, `arr1 && arr2`, `ROW(...)`, `(struct_expr).field`, `(struct_expr).*` |
 
-### 5.2 Scalar Functions (230 Public / 239 Registered)
+### 5.2 Scalar Functions (220 Public / 239 Registered)
 
-*(Core SQL scalar groups are itemized below; specialized vector, full-text/trigram, graph, spatial, time-series, and KV scalar families are summarized in §5.3 and §8. Nine additional `is_internal = true` descriptors power SQL syntax desugaring.)*
+*(Core SQL scalar groups are itemized below; specialized vector, full-text/trigram, graph, spatial, time-series, and KV scalar families are summarized in §5.3 and §8. Nineteen additional `is_internal = true` scalar descriptors power SQL syntax desugaring and internal rewrites across `array_ops.cpp`, `struct.cpp`, `fulltext.cpp`, `jsonb.cpp`, and `sql_json.cpp`.)*
 
 Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, `V` = `VOLATILE`, `C` = `CATALOG_DEPENDENT`.
 
@@ -494,7 +494,7 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `trim_array(arr, n)` | 2 | I | Remove last `n` elements (`2202E` if `n < 0` or `n > len`). |
 | `array_contains(a, b)`, `array_contained_by(a, b)`, `array_overlap(a, b)` | 2 | I | Functional equivalents of `@>`, `<@`, and `&&`. |
 
-*(9 additional `is_internal = true` descriptors power SQL syntax desugaring: `__make_array`, `__row_expr`, `__make_struct`, `__struct_field_by_name`, `__struct_field`, `__array_subscript`, `__array_slice`, `__array_op_any`, `__array_op_all`.)*
+*(9 of the 19 internal scalar `is_internal = true` descriptors power array/struct SQL syntax desugaring: `__make_array`, `__row_expr`, `__make_struct`, `__struct_field_by_name`, `__struct_field`, `__array_subscript`, `__array_slice`, `__array_op_any`, `__array_op_all`.)*
 
 #### Sequences (5 functions)
 | Function | Args | Vol | Description |
