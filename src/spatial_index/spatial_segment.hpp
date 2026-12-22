@@ -6,22 +6,33 @@
 //
 // Defines the versioned, XXH3-64-checksummed immutable binary disk format and
 // in-memory representation for RockSQL's persistent STR-Tree spatial indexes
-// under `<data_dir>/spatial_index/si_<artifact_id>/`:
-//   - `tree_<gen>.rtree` (all fields Little-Endian):
-//       * 80-byte header: magic `"RSRT"`, version `1`, `node_capacity`,
-//         `node_count`, `item_count`, `empty_count`, `uniform_srid`, `flags=0`,
-//         `extent_bbox` (32B), `pk_blob_bytes`, `reserved=0`.
-//       * Body: `StrTreeNode[node_count]`, `StrTreeItem[item_count]`,
-//         `pk_offsets[item_count + 1]` (`uint32_t LE`), `pk_bytes[pk_blob_bytes]`.
-//       * 16-byte trailer: `xxh3_64` over Header + Body, magic `"RSRT"`, `pad=0`.
-//   - `manifest.bin`:
-//       * `[magic "RSMF"(4B) | version=1(u32) | applied_ts(u64) |
-//          min_visible_snapshot_ts(u64) | active_gen(u64) | item_count(u64) |
-//          empty_count(u64) | filename_len(u32) | filename | xxh3_64(u64)]`,
-//         written atomically via `atomic_file::WriteFileAtomically`.
+// under `<data_dir>/spatial_index/si_<artifact_id>/`. Both files are wrapped in
+// the canonical 32-byte `SidecarBinaryFrame` v2 envelope (`[0..8) magic8 |
+// [8..12) version=2 | [12..16) flags=0 | [16..24) payload_bytes | payload |
+// 8B XXH3-64 trailer`):
+//
+//   - `tree_<gen>.rtree` (magic `"RSQSPAT2"`, version `2`, flags `0`):
+//       * Payload [0..72) metadata (little-endian):
+//           [0..2) node_capacity (u16), [2..4) reserved0 (u16 = 0),
+//           [4..8) node_count (u32), [8..12) item_count (u32),
+//           [12..16) uniform_srid (i32), [16..24) empty_count (u64),
+//           [24..56) extent_bbox (4 x f64), [56..64) pk_blob_bytes (u64),
+//           [64..72) reserved1 (u64 = 0).
+//       * Payload [72..end) body: `StrTreeNode[node_count]`,
+//         `StrTreeItem[item_count]`, `pk_offsets[item_count + 1]` (`u32 LE`),
+//         `pk_bytes[pk_blob_bytes]`.
+//
+//   - `manifest.bin` (magic `"RSQSMAN2"`, version `2`, flags `0`):
+//       * Payload [0..44+L) (little-endian):
+//           [0..8) applied_ts (u64), [8..16) min_visible_snapshot_ts (u64),
+//           [16..24) active_gen (u64), [24..32) item_count (u64),
+//           [32..40) empty_count (u64), [40..44) filename_len (u32),
+//           [44..44+L) filename.
+//       * Committed atomically via `sidecar_frame::FinalizeAndWriteFramedFile`.
 //
 // Dependency Invariant (Rule 3k):
-//   Depends ONLY on C++20 standard headers and `common/{base,types}/`.
+//   Depends ONLY on C++20 standard headers, `common/{base,types}/`, and
+//   `sidecar/sidecar_binary_frame.hpp`.
 // =============================================================================
 
 #include <algorithm>
@@ -38,6 +49,7 @@
 #include "common/base/status.hpp"
 #include "common/types/geometry_types.hpp"
 #include "common/types/str_tree.hpp"
+#include "sidecar/sidecar_binary_frame.hpp"
 
 namespace rocksql {
 
@@ -76,10 +88,12 @@ namespace rocksql {
 
 namespace spatial_format {
 
-inline constexpr size_t kRtreeHeaderBytes = 80;
-inline constexpr size_t kRtreeTrailerBytes = 16;
-inline constexpr uint16_t kRtreeFormatVersion = 1;
-inline constexpr uint32_t kManifestFormatVersion = 1;
+inline constexpr size_t kRtreeMetaBytes = 72u;
+inline constexpr size_t kRtreeHeaderBytes =
+    sidecar_frame::kFrameHeaderBytes + kRtreeMetaBytes;
+inline constexpr size_t kRtreeTrailerBytes = sidecar_frame::kFrameTrailerBytes;
+inline constexpr uint32_t kRtreeFormatVersion = 2u;
+inline constexpr uint32_t kManifestFormatVersion = 2u;
 
 // Returns `"tree_<gen>.rtree"`.
 [[nodiscard]] std::string TreeFileName(uint64_t gen);
@@ -136,8 +150,8 @@ class SpatialSegment {
       uint16_t node_capacity, std::vector<SpatialSegmentEntry> entries,
       uint64_t empty_count, int32_t uniform_srid);
 
-  // Durably writes this segment in `.rtree` format (80B header + flat STR-Tree
-  // + `pk_offsets` + `pk_bytes` + 16B XXH3-64 trailer) via `WriteFileAtomically`.
+  // Durably writes this segment in `.rtree` v2 format wrapped in
+  // `SidecarBinaryFrame` via `FinalizeAndWriteFramedFile`.
   [[nodiscard]] Status SaveToFile(const std::filesystem::path& path) const;
 
   // Reads and validates a `.rtree` file (magic, version, XXH3-64 checksum,

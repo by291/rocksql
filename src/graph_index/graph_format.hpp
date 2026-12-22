@@ -6,11 +6,21 @@
 //
 // Defines the versioned, XXH3-64 checksum-verified little-endian binary disk
 // layout for persistent CSR/CSC graph index artifacts under
-// `<data_dir>/graph_index/g_<artifact_id>/`:
-//   - `seg_<gen>.graph` (Format v2):
-//       * Fixed 104-byte header (`magic = "RSQLGRPH"`, `version = 2`, flags:
-//         directed / has_weights / has_labels / omit_create_ts / omit_delete_ts,
-//         `key_kind`, `artifact_id`, `applied_ts`, counts, 5 section offsets)
+// `<data_dir>/graph_index/g_<artifact_id>/`. Both files are wrapped in the
+// canonical 32-byte `SidecarBinaryFrame` v2 envelope (`[0..8) magic8 |
+// [8..12) version=2 | [12..16) flags | [16..24) payload_bytes | payload |
+// 8B XXH3-64 trailer`):
+//
+//   - `seg_<gen>.graph` (magic `"RSQGRPH2"`, version `2`):
+//       * Frame `flags`: directed (bit 0) | has_weights (bit 1) |
+//         has_labels (bit 2) | omit_create_ts (bit 3) | omit_delete_ts (bit 4).
+//       * Payload [0..88) metadata (little-endian):
+//           [0] key_kind (u8), [1..8) reserved (7 zero bytes),
+//           [8..16) artifact_id (u64), [16..24) applied_ts (u64),
+//           [24..28) num_nodes (u32), [28..32) num_labels (u32),
+//           [32..40) num_edges (u64), [40..48) num_fwd_entries (u64),
+//           [48..88) section_offsets[0..4] (5 x u64, payload-relative;
+//           `section_offsets[0] == 88`).
 //       * Section 1: Strictly ascending Node Dictionary (`INT64`/`UUID`/`TEXT`)
 //       * Section 2: Strictly ascending Label Dictionary (`TEXT` offsets + arena)
 //       * Section 3: Forward CSR (`out_offsets`, `out_dst_vids`, `out_edge_ids`,
@@ -19,15 +29,19 @@
 //       * Section 5: Compact Logical Edge MVCC (`uniform_create_ts` 8B when
 //         `omit_create_ts`, else `edge_create_ts[E]`; 0B when `omit_delete_ts`,
 //         else `edge_delete_ts[E]`) + ascending `logical_pk` offsets & byte arena
-//       * Fixed 8-byte trailer: `XXH3-64` checksum over `[0 .. file_size - 8)`
-//   - `manifest.bin`:
-//       * Fixed 96-byte descriptor (`magic = "RSQLGMNF"`, `version = 1`,
-//         schema flags, `artifact_id`, `active_gen`, `applied_ts`,
-//         `durable_applied_ts`, `min_visible_snapshot_ts`, `node_count`,
-//         `live_edge_count`, `deleted_edge_count`, `XXH3-64` checksum)
 //
-// All writes use `atomic_file::WriteFileAtomically` (`tmp -> fsync -> rename ->
-// dir fsync`). Zero Protobuf or raw POSIX I/O dependencies.
+//   - `manifest.bin` (magic `"RSQGMAN2"`, version `2`):
+//       * Frame `flags`: schema bits only (bits 0..2); bits 3..4 forbidden.
+//       * 72-byte payload inside the 32-byte `SidecarBinaryFrame` envelope
+//         (104 bytes total on disk):
+//           [0] key_kind (u8), [1..8) reserved (7 zero bytes),
+//           [8..16) artifact_id (u64), [16..24) active_gen (u64),
+//           [24..32) applied_ts (u64), [32..40) durable_applied_ts (u64),
+//           [40..48) min_visible_snapshot_ts (u64), [48..56) node_count (u64),
+//           [56..64) live_edge_count (u64), [64..72) deleted_edge_count (u64).
+//
+// All writes route through `sidecar_frame::FinalizeAndWriteFramedFile`
+// (`tmp -> fsync -> rename -> dir fsync`). Zero Protobuf or raw POSIX I/O.
 //
 // Dependency Invariant (Rule 3j):
 //   Depends ONLY on `common/` and `graph_index/graph_segment.hpp`.
@@ -39,6 +53,7 @@
 
 #include "common/base/status.hpp"
 #include "graph_index/graph_segment.hpp"
+#include "sidecar/sidecar_binary_frame.hpp"
 
 namespace rocksql {
 
@@ -70,11 +85,15 @@ struct LoadedGraphSnapshot {
 
 namespace graph_format {
 
-inline constexpr size_t kSegmentHeaderBytes = 104;
-inline constexpr size_t kSegmentFooterBytes = 8;
-inline constexpr size_t kManifestBytes = 96;
-inline constexpr uint32_t kSegmentFormatVersion = 2;
-inline constexpr uint32_t kManifestFormatVersion = 1;
+inline constexpr size_t kSegmentMetaBytes = 88u;
+inline constexpr size_t kSegmentHeaderBytes =
+    sidecar_frame::kFrameHeaderBytes + kSegmentMetaBytes;
+inline constexpr size_t kSegmentFooterBytes = sidecar_frame::kFrameTrailerBytes;
+inline constexpr size_t kManifestPayloadBytes = 72u;
+inline constexpr size_t kManifestBytes =
+    sidecar_frame::kFrameOverheadBytes + kManifestPayloadBytes;
+inline constexpr uint32_t kSegmentFormatVersion = 2u;
+inline constexpr uint32_t kManifestFormatVersion = 2u;
 
 // Returns `<artifact_dir>/seg_<gen>.graph`.
 [[nodiscard]] std::filesystem::path SegmentFilePath(

@@ -5,16 +5,32 @@
 // =============================================================================
 //
 // Defines the versioned, checksum-verified binary disk layout for persistent
-// HNSW vector index artifacts under `<data_dir>/vector_index/v_<artifact_id>/`:
-//   - `graph_<gen>.hnsw`: fixed 80-byte little-endian header (with reserved
-//     `encoding` byte for future quantization formats) followed by contiguous
-//     sections (`vectors`, `is_zero_norm`, `level0_links`, `node_levels`,
-//     `upper_links`, `node_mvcc`, `pk_keys`) verified end-to-end by an XXH3-64
-//     payload checksum.
-//   - `manifest.bin`: fixed 56-byte little-endian metadata descriptor recording
-//     the active generation (`active_gen`), durable `applied_ts`, `artifact_id`,
-//     `dim`, and XXH3-64 checksum, committed atomically via
-//     `atomic_file::WriteFileAtomically`.
+// HNSW vector index artifacts under `<data_dir>/vector_index/v_<artifact_id>/`.
+// Both files are wrapped in the canonical 32-byte `SidecarBinaryFrame` v2
+// envelope (`[0..8) magic8 | [8..12) version=2 | [12..16) flags=0 |
+// [16..24) payload_bytes | payload | 8B XXH3-64 trailer`):
+//
+//   - `graph_<gen>.hnsw` (magic `"RSQHNSW2"`, version `2`, flags `0`):
+//       * Payload [0..56) metadata (little-endian):
+//           [0] metric (u8), [1] encoding (u8), [2..4) dim (u16),
+//           [4..6) m (u16), [6..8) ef_construction (u16),
+//           [8..12) max_level (i32), [12..16) entry_point (u32),
+//           [16..24) reserved (u64 = 0), [24..32) num_nodes (u64),
+//           [32..40) live_nodes (u64), [40..48) applied_ts (u64),
+//           [48..56) artifact_id (u64).
+//       * Payload [56..end) sections: `vectors` (encoding-specific),
+//         `is_zero_norm`, `level0_links`, `node_levels`, `upper_links`,
+//         `node_mvcc`, `pk_keys`.
+//
+//   - `manifest.bin` (magic `"RSQVMAN2"`, version `2`, flags `0`):
+//       * 44-byte payload inside the 32-byte `SidecarBinaryFrame` envelope
+//         (76 bytes total on disk):
+//           [0] metric (u8), [1] encoding (u8), [2..4) reserved (u16 = 0),
+//           [4..6) dim (u16), [6..8) m (u16), [8..10) ef_construction (u16),
+//           [10..12) reserved (u16 = 0), [12..20) artifact_id (u64),
+//           [20..28) active_gen (u64), [28..36) applied_ts (u64),
+//           [36..44) min_visible_snapshot_ts (u64).
+//       * Committed atomically via `sidecar_frame::FinalizeAndWriteFramedFile`.
 // =============================================================================
 
 #include <cstdint>
@@ -22,6 +38,7 @@
 #include <string>
 
 #include "common/base/status.hpp"
+#include "sidecar/sidecar_binary_frame.hpp"
 #include "vector_index/hnsw_graph.hpp"
 
 namespace rocksql {
@@ -55,10 +72,14 @@ struct LoadedHnswSnapshot {
 
 namespace hnsw_format {
 
-inline constexpr size_t kGraphHeaderBytes = 80;
-inline constexpr size_t kManifestBytes = 64;
-inline constexpr uint32_t kGraphFormatVersion = 1;
-inline constexpr uint32_t kManifestFormatVersion = 1;
+inline constexpr size_t kGraphMetaBytes = 56u;
+inline constexpr size_t kGraphHeaderBytes =
+    sidecar_frame::kFrameHeaderBytes + kGraphMetaBytes;
+inline constexpr size_t kManifestPayloadBytes = 44u;
+inline constexpr size_t kManifestBytes =
+    sidecar_frame::kFrameOverheadBytes + kManifestPayloadBytes;
+inline constexpr uint32_t kGraphFormatVersion = 2u;
+inline constexpr uint32_t kManifestFormatVersion = 2u;
 
 // Returns `<artifact_dir>/graph_<gen>.hnsw`.
 [[nodiscard]] std::filesystem::path GraphFilePath(

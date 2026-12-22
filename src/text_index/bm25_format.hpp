@@ -5,16 +5,31 @@
 // =============================================================================
 //
 // Defines the versioned, XXH3-64 checksum-verified binary disk layout for
-// persistent BM25/BM25F full-text index artifacts under
-// `<data_dir>/text_index/t_<artifact_id>/`:
-//   - `seg_<gen>.bm25`: fixed 80-byte little-endian header followed by
-//     contiguous sections (`field_weights`, `doc_table`, `term_dict`,
-//     `posting_blocks` + `positions`) verified end-to-end by an XXH3-64
-//     checksum over `header[0..72) + payload`.
-//   - `manifest.bin`: fixed 72-byte little-endian metadata descriptor recording
-//     `tokenizer`, `num_fields`, `k1`, `b`, `artifact_id`, `active_gen`,
-//     `applied_ts`, `min_visible_snapshot_ts`, and XXH3-64 checksum, committed
-//     atomically via `atomic_file::WriteFileAtomically`.
+// persistent BM25/BM25F and trigram full-text index artifacts under
+// `<data_dir>/text_index/t_<artifact_id>/`. Both files are wrapped in the
+// canonical 32-byte `SidecarBinaryFrame` v2 envelope (`[0..8) magic8 |
+// [8..12) version=2 | [12..16) flags=0 | [16..24) payload_bytes | payload |
+// 8B XXH3-64 trailer`):
+//
+//   - `seg_<gen>.bm25` (magic `"RSQBM252"`, version `2`, flags `0`):
+//       * Payload [0..56) metadata (little-endian):
+//           [0] tokenizer (u8), [1] num_fields (u8), [2] index_mode (u8),
+//           [3] mode_flags (u8), [4..8) k1 (f32), [8..12) b (f32),
+//           [12..16) reserved (u32 = 0), [16..24) num_docs (u64),
+//           [24..32) live_docs (u64), [32..40) total_weighted_len (f64),
+//           [40..48) applied_ts (u64), [48..56) artifact_id (u64).
+//       * Payload [56..end) sections: `field_weights`, `doc_table`,
+//         `term_dict`, `posting_blocks`, and flat postings/positions blobs.
+//
+//   - `manifest.bin` (magic `"RSQTMAN2"`, version `2`, flags `0`):
+//       * 48-byte payload inside the 32-byte `SidecarBinaryFrame` envelope
+//         (80 bytes total on disk):
+//           [0] tokenizer (u8), [1] num_fields (u8), [2] index_mode (u8),
+//           [3] mode_flags (u8), [4..8) k1 (f32), [8..12) b (f32),
+//           [12..16) reserved (u32 = 0), [16..24) artifact_id (u64),
+//           [24..32) active_gen (u64), [32..40) applied_ts (u64),
+//           [40..48) min_visible_snapshot_ts (u64).
+//       * Committed atomically via `sidecar_frame::FinalizeAndWriteFramedFile`.
 // =============================================================================
 
 #include <cstddef>
@@ -22,6 +37,7 @@
 #include <filesystem>
 
 #include "common/base/status.hpp"
+#include "sidecar/sidecar_binary_frame.hpp"
 #include "text_index/bm25_segment.hpp"
 
 namespace rocksql {
@@ -57,10 +73,14 @@ struct LoadedBm25Snapshot {
 
 namespace bm25_format {
 
-inline constexpr size_t kSegmentHeaderBytes = 80;
-inline constexpr size_t kManifestBytes = 72;
-inline constexpr uint32_t kSegmentFormatVersion = 1;
-inline constexpr uint32_t kManifestFormatVersion = 1;
+inline constexpr size_t kSegmentMetaBytes = 56u;
+inline constexpr size_t kSegmentHeaderBytes =
+    sidecar_frame::kFrameHeaderBytes + kSegmentMetaBytes;
+inline constexpr size_t kManifestPayloadBytes = 48u;
+inline constexpr size_t kManifestBytes =
+    sidecar_frame::kFrameOverheadBytes + kManifestPayloadBytes;
+inline constexpr uint32_t kSegmentFormatVersion = 2u;
+inline constexpr uint32_t kManifestFormatVersion = 2u;
 
 // Returns `<artifact_dir>/seg_<gen>.bm25`.
 [[nodiscard]] std::filesystem::path SegmentFilePath(

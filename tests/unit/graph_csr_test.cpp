@@ -642,8 +642,9 @@ TEST(GraphCsrTest, FormatRejectsCorruptionTruncationAndTamperedCounts) {
   {
     std::string bad = raw;
     const uint32_t huge_nodes = 0xFFFFFFFFu;
-    // `num_nodes` lives at byte offset 40 in the 104-byte header.
-    std::memcpy(bad.data() + 40, &huge_nodes, sizeof(huge_nodes));
+    // `num_nodes` lives at payload offset 24 (after the 24-byte frame header).
+    std::memcpy(bad.data() + sidecar_frame::kFrameHeaderBytes + 24u,
+                &huge_nodes, sizeof(huge_nodes));
     const uint64_t new_hash =
         XXH3_64bits(bad.data(), bad.size() - graph_format::kSegmentFooterBytes);
     std::memcpy(bad.data() + bad.size() - graph_format::kSegmentFooterBytes,
@@ -1073,7 +1074,8 @@ TEST(GraphCsrTest, FromRawPartsAndFormatRejectStrictInvariants) {
 
     std::string raw;
     ASSERT_TRUE(atomic_file::ReadEntireFile(p, &raw).ok());
-    raw[20] = 0x01;  // Non-zero reserved byte.
+    raw[sidecar_frame::kFrameHeaderBytes + 4u] =
+        0x01;  // Non-zero reserved payload byte (payload [1..8)).
     const uint64_t crc =
         XXH3_64bits(raw.data(), raw.size() - graph_format::kSegmentFooterBytes);
     std::memcpy(raw.data() + raw.size() - graph_format::kSegmentFooterBytes,

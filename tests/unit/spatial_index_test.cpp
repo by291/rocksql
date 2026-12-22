@@ -205,7 +205,9 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
 
     const auto p = dir.path() / "empty.rtree";
     ASSERT_TRUE(seg->SaveToFile(p).ok());
-    EXPECT_EQ(std::filesystem::file_size(p), 80u + 4u + 16u);
+    EXPECT_EQ(std::filesystem::file_size(p),
+              spatial_format::kRtreeHeaderBytes + sizeof(uint32_t) +
+                  spatial_format::kRtreeTrailerBytes);
 
     auto loaded_res = SpatialSegment::LoadFromFile(p);
     ASSERT_TRUE(loaded_res.ok()) << loaded_res.status().message();
@@ -274,8 +276,9 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
 
     const uint64_t file_size = std::filesystem::file_size(p);
     const uint64_t expected_size =
-        80u + orig->tree().node_count() * 40u + 5000u * 40u +
-        5001u * 4u + expected_pk_bytes + 16u;
+        spatial_format::kRtreeHeaderBytes +
+        orig->tree().node_count() * 40u + 5000u * 40u + 5001u * 4u +
+        expected_pk_bytes + spatial_format::kRtreeTrailerBytes;
     EXPECT_EQ(file_size, expected_size);
 
     auto loaded_res = SpatialSegment::LoadFromFile(p);
@@ -312,7 +315,7 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     {
       const auto bad = dir.path() / "bad_body.rtree";
       std::filesystem::copy_file(p, bad);
-      FlipFileBit(bad, 80 + 128);
+      FlipFileBit(bad, spatial_format::kRtreeHeaderBytes + 128);
       EXPECT_FALSE(SpatialSegment::LoadFromFile(bad).ok());
     }
 
@@ -320,15 +323,17 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
     {
       const auto bad = dir.path() / "bad_trailer_hash.rtree";
       std::filesystem::copy_file(p, bad);
-      FlipFileBit(bad, static_cast<size_t>(file_size - 16));
+      FlipFileBit(bad,
+                  static_cast<size_t>(file_size -
+                                      spatial_format::kRtreeTrailerBytes));
       EXPECT_FALSE(SpatialSegment::LoadFromFile(bad).ok());
     }
 
-    // Single-bit flip in trailer magic -> error.
+    // Single-bit flip in frame header magic -> error.
     {
-      const auto bad = dir.path() / "bad_trailer_magic.rtree";
+      const auto bad = dir.path() / "bad_header_magic.rtree";
       std::filesystem::copy_file(p, bad);
-      FlipFileBit(bad, static_cast<size_t>(file_size - 6));
+      FlipFileBit(bad, 2);
       EXPECT_FALSE(SpatialSegment::LoadFromFile(bad).ok());
     }
 
@@ -352,11 +357,13 @@ TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
                      std::istreambuf_iterator<char>());
       }
       const size_t offsets_pos =
-          80u + orig->tree().node_count() * sizeof(StrTreeNode) +
+          spatial_format::kRtreeHeaderBytes +
+          orig->tree().node_count() * sizeof(StrTreeNode) +
           orig->tree().item_count() * sizeof(StrTreeItem);
       // Set pk_offsets[1] > pk_offsets[2] while keeping endpoint equal.
       binary_codec::EncodeU32Le(999999u, bytes.data() + offsets_pos + 4u);
-      const size_t trailer_pos = bytes.size() - 16u;
+      const size_t trailer_pos =
+          bytes.size() - spatial_format::kRtreeTrailerBytes;
       const uint64_t new_crc =
           HashBytes64(std::string_view(bytes.data(), trailer_pos));
       binary_codec::EncodeU64Le(new_crc, bytes.data() + trailer_pos);

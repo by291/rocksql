@@ -11,15 +11,40 @@
 #include <string_view>
 #include <vector>
 
-#include "common/base/atomic_file.hpp"
 #include "common/base/binary_codec.hpp"
-#include "common/base/hash_utils.hpp"
+#include "sidecar/sidecar_binary_frame.hpp"
 
 namespace rocksql::hnsw_format {
 namespace {
 
-constexpr std::string_view kGraphMagic = "RSQHNSW1";
-constexpr std::string_view kManifestMagic = "RSQVMAN1";
+constexpr std::string_view kGraphMagic = "RSQHNSW2";
+constexpr std::string_view kManifestMagic = "RSQVMAN2";
+
+void AppendRawBytes(std::vector<uint8_t>* out, const void* data, size_t n) {
+  if (n == 0u) {
+    return;
+  }
+  const auto* p = static_cast<const uint8_t*>(data);
+  out->insert(out->end(), p, p + n);
+}
+
+void AppendU16Le(std::vector<uint8_t>* out, uint16_t v) {
+  uint8_t tmp[2];
+  binary_codec::EncodeU16Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
+  uint8_t tmp[4];
+  binary_codec::EncodeU32Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
+  uint8_t tmp[8];
+  binary_codec::EncodeU64Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
 
 [[nodiscard]] bool DecodeMetric(uint8_t raw,
                                 VectorDistanceMetric* out) noexcept {
@@ -75,9 +100,6 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
                        uint64_t applied_ts) {
   const uint64_t num_nodes = graph.num_nodes();
 
-  // Assemble contiguous little-endian payload first so we can compute exact
-  // `payload_bytes` and `checksum_xxh3` before prepending the 80-byte header.
-  std::string payload;
   const size_t section1_bytes = [&]() -> size_t {
     switch (graph.encoding()) {
       case HnswVectorEncoding::FLOAT32_RAW:
@@ -93,238 +115,169 @@ Status SaveGraphToFile(const std::filesystem::path& dest_path,
     }
     return 0;
   }();
+
   const size_t approx_payload =
-      section1_bytes + graph.is_zero_norm_raw().size() +
+      kGraphMetaBytes + section1_bytes + graph.is_zero_norm_raw().size() +
       graph.level0_links_raw().size() * sizeof(uint32_t) +
       graph.node_levels_raw().size() * sizeof(uint32_t) +
       graph.node_mvcc_raw().size() * 16u + num_nodes * 24u;
-  payload.reserve(approx_payload);
+
+  std::vector<uint8_t> buf = sidecar_frame::BeginFramedBuffer(approx_payload);
+
+  // Format-specific 56-byte metadata prefix at payload [0..56):
+  //   [0]      metric (u8)
+  //   [1]      encoding (u8)
+  //   [2..4)   dim (u16 LE)
+  //   [4..6)   m (u16 LE)
+  //   [6..8)   ef_construction (u16 LE)
+  //   [8..12)  max_level (i32 as u32 LE)
+  //   [12..16) entry_point (u32 LE)
+  //   [16..24) reserved (u64 LE = 0)
+  //   [24..32) num_nodes (u64 LE)
+  //   [32..40) live_nodes (u64 LE)
+  //   [40..48) applied_ts (u64 LE)
+  //   [48..56) artifact_id (u64 LE)
+  buf.push_back(static_cast<uint8_t>(graph.metric()));
+  buf.push_back(static_cast<uint8_t>(graph.encoding()));
+  AppendU16Le(&buf, graph.dim());
+  AppendU16Le(&buf, graph.m());
+  AppendU16Le(&buf, graph.ef_construction());
+  AppendU32Le(&buf, static_cast<uint32_t>(graph.max_level()));
+  AppendU32Le(&buf, graph.entry_point());
+  AppendU64Le(&buf, 0u);
+  AppendU64Le(&buf, num_nodes);
+  AppendU64Le(&buf, graph.live_count());
+  AppendU64Le(&buf, applied_ts);
+  AppendU64Le(&buf, artifact_id);
 
   // Section 1: encoding-specific contiguous vector payload.
   switch (graph.encoding()) {
     case HnswVectorEncoding::FLOAT32_RAW:
-      if (!graph.vectors_raw().empty()) {
-        payload.append(
-            reinterpret_cast<const char*>(graph.vectors_raw().data()),
-            graph.vectors_raw().size() * sizeof(float));
-      }
+      AppendRawBytes(&buf, graph.vectors_raw().data(),
+                     graph.vectors_raw().size() * sizeof(float));
       break;
 
     case HnswVectorEncoding::FLOAT16:
-      if (!graph.fp16_vectors_raw().empty()) {
-        payload.append(
-            reinterpret_cast<const char*>(graph.fp16_vectors_raw().data()),
-            graph.fp16_vectors_raw().size() * sizeof(uint16_t));
-      }
+      AppendRawBytes(&buf, graph.fp16_vectors_raw().data(),
+                     graph.fp16_vectors_raw().size() * sizeof(uint16_t));
       break;
 
     case HnswVectorEncoding::SQ8_PER_VECTOR:
-      if (!graph.sq8_headers_raw().empty()) {
-        payload.append(
-            reinterpret_cast<const char*>(graph.sq8_headers_raw().data()),
-            graph.sq8_headers_raw().size() * sizeof(vector_quant::Sq8Header));
-      }
-      if (!graph.sq8_codes_raw().empty()) {
-        payload.append(
-            reinterpret_cast<const char*>(graph.sq8_codes_raw().data()),
-            graph.sq8_codes_raw().size());
-      }
+      AppendRawBytes(
+          &buf, graph.sq8_headers_raw().data(),
+          graph.sq8_headers_raw().size() * sizeof(vector_quant::Sq8Header));
+      AppendRawBytes(&buf, graph.sq8_codes_raw().data(),
+                     graph.sq8_codes_raw().size());
       break;
 
     case HnswVectorEncoding::BINARY_1BIT:
-      if (!graph.bq_words_raw().empty()) {
-        payload.append(
-            reinterpret_cast<const char*>(graph.bq_words_raw().data()),
-            graph.bq_words_raw().size() * sizeof(uint64_t));
-      }
+      AppendRawBytes(&buf, graph.bq_words_raw().data(),
+                     graph.bq_words_raw().size() * sizeof(uint64_t));
       break;
   }
 
   // Section 2: `is_zero_norm` flags (`N` bytes).
-  if (!graph.is_zero_norm_raw().empty()) {
-    payload.append(
-        reinterpret_cast<const char*>(graph.is_zero_norm_raw().data()),
-        graph.is_zero_norm_raw().size());
-  }
+  AppendRawBytes(&buf, graph.is_zero_norm_raw().data(),
+                 graph.is_zero_norm_raw().size());
 
   // Section 3: flat fixed-stride Layer-0 adjacency (`N * (1 + 2*M)` u32s).
-  if (!graph.level0_links_raw().empty()) {
-    payload.append(
-        reinterpret_cast<const char*>(graph.level0_links_raw().data()),
-        graph.level0_links_raw().size() * sizeof(uint32_t));
-  }
+  AppendRawBytes(&buf, graph.level0_links_raw().data(),
+                 graph.level0_links_raw().size() * sizeof(uint32_t));
 
   // Section 4: `node_levels` (`N` u32s).
-  if (!graph.node_levels_raw().empty()) {
-    payload.append(
-        reinterpret_cast<const char*>(graph.node_levels_raw().data()),
-        graph.node_levels_raw().size() * sizeof(uint32_t));
-  }
+  AppendRawBytes(&buf, graph.node_levels_raw().data(),
+                 graph.node_levels_raw().size() * sizeof(uint32_t));
 
   // Section 5: sparse upper-layer neighbor lists for nodes with `level > 0`.
   for (const auto& node_layers : graph.upper_links_raw()) {
     for (const auto& layer_nbrs : node_layers) {
-      binary_codec::AppendU32Le(&payload,
-                                static_cast<uint32_t>(layer_nbrs.size()));
+      AppendU32Le(&buf, static_cast<uint32_t>(layer_nbrs.size()));
       for (uint32_t nbr : layer_nbrs) {
-        binary_codec::AppendU32Le(&payload, nbr);
+        AppendU32Le(&buf, nbr);
       }
     }
   }
 
   // Section 6: per-node MVCC lifespan pairs (`insert_ts`, `delete_ts`).
   for (const NodeMvccTs& mvcc : graph.node_mvcc_raw()) {
-    binary_codec::AppendU64Le(&payload, mvcc.insert_ts);
-    binary_codec::AppendU64Le(&payload, mvcc.delete_ts);
+    AppendU64Le(&buf, mvcc.insert_ts);
+    AppendU64Le(&buf, mvcc.delete_ts);
   }
 
   // Section 7: logical primary keys (`uint32_t len` + bytes).
   for (const std::string& pk : graph.pk_keys_raw()) {
-    binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(pk.size()));
-    payload.append(pk.data(), pk.size());
+    AppendU32Le(&buf, static_cast<uint32_t>(pk.size()));
+    AppendRawBytes(&buf, pk.data(), pk.size());
   }
 
-  const uint64_t payload_bytes = payload.size();
-
-  // Fixed 80-byte little-endian header:
-  //   [0..8)   magic ("RSQHNSW1")
-  //   [8..12)  format_version (u32)
-  //   [12]     metric (u8)
-  //   [13]     encoding (u8 = FLOAT32_RAW)
-  //   [14..16) dim (u16)
-  //   [16..18) m (u16)
-  //   [18..20) ef_construction (u16)
-  //   [20..24) max_level (i32 as u32)
-  //   [24..28) entry_point (u32)
-  //   [28..32) reserved (u32 = 0)
-  //   [32..40) num_nodes (u64)
-  //   [40..48) live_nodes (u64)
-  //   [48..56) applied_ts (u64)
-  //   [56..64) artifact_id (u64)
-  //   [64..72) payload_bytes (u64)
-  //   [72..80) checksum_xxh3 over header[0..72) + payload
-  std::string file_bytes;
-  file_bytes.reserve(kGraphHeaderBytes + payload.size());
-  file_bytes.append(kGraphMagic.data(), kGraphMagic.size());
-  binary_codec::AppendU32Le(&file_bytes, kGraphFormatVersion);
-  file_bytes.push_back(static_cast<char>(static_cast<uint8_t>(graph.metric())));
-  file_bytes.push_back(
-      static_cast<char>(static_cast<uint8_t>(graph.encoding())));
-  binary_codec::AppendU16Le(&file_bytes, graph.dim());
-  binary_codec::AppendU16Le(&file_bytes, graph.m());
-  binary_codec::AppendU16Le(&file_bytes, graph.ef_construction());
-  binary_codec::AppendU32Le(&file_bytes,
-                            static_cast<uint32_t>(graph.max_level()));
-  binary_codec::AppendU32Le(&file_bytes, graph.entry_point());
-  binary_codec::AppendU32Le(&file_bytes, 0u);
-  binary_codec::AppendU64Le(&file_bytes, num_nodes);
-  binary_codec::AppendU64Le(&file_bytes, graph.live_count());
-  binary_codec::AppendU64Le(&file_bytes, applied_ts);
-  binary_codec::AppendU64Le(&file_bytes, artifact_id);
-  binary_codec::AppendU64Le(&file_bytes, payload_bytes);
-
-  const uint64_t hash_pair[2] = {
-      HashBytes64(std::string_view(file_bytes.data(), 72)),
-      HashBytes64(payload),
-  };
-  const uint64_t checksum = HashBytes64(std::string_view(
-      reinterpret_cast<const char*>(hash_pair), sizeof(hash_pair)));
-  binary_codec::AppendU64Le(&file_bytes, checksum);
-  file_bytes.append(payload);
-
-  return atomic_file::WriteFileAtomically(dest_path, file_bytes);
+  return sidecar_frame::FinalizeAndWriteFramedFile(
+      dest_path.string(), kGraphMagic, kGraphFormatVersion, /*flags=*/0u, &buf);
 }
 
 Result<LoadedHnswSnapshot> LoadGraphFromFile(
     const std::filesystem::path& path) {
-  std::string raw;
-  if (Status st = atomic_file::ReadEntireFile(path, &raw); !st.ok()) {
-    return st;
+  auto frame_res = sidecar_frame::ReadFramedFile(path.string(), kGraphMagic,
+                                                 kGraphFormatVersion);
+  if (!frame_res.ok()) {
+    return frame_res.status();
   }
-
-  if (raw.size() < kGraphHeaderBytes) {
+  const sidecar_frame::FramedFileView& view = frame_res.value();
+  if (view.flags != 0u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: truncated file '{}' ({} bytes)",
-                          path.string(), raw.size());
+                          "HNSW load: unsupported frame flags 0x{:x} in '{}'",
+                          view.flags, path.string());
   }
 
-  const auto* hdr = reinterpret_cast<const uint8_t*>(raw.data());
-  if (std::string_view(raw.data(), kGraphMagic.size()) != kGraphMagic) {
+  const std::span<const uint8_t> payload = view.payload();
+  if (payload.size() < kGraphMetaBytes) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: invalid magic in '{}'", path.string());
+                          "HNSW load: truncated metadata in '{}' ({} bytes)",
+                          path.string(), payload.size());
   }
 
-  const uint32_t version = binary_codec::DecodeU32Le(hdr + 8);
-  if (version != kGraphFormatVersion) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: unsupported format version {} in '{}'",
-                          version, path.string());
-  }
-
+  const uint8_t* meta = payload.data();
   VectorDistanceMetric metric = VectorDistanceMetric::L2;
-  if (!DecodeMetric(hdr[12], &metric)) {
+  if (!DecodeMetric(meta[0], &metric)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: invalid metric byte {} in '{}'", hdr[12],
+                          "HNSW load: invalid metric byte {} in '{}'", meta[0],
                           path.string());
   }
 
   HnswVectorEncoding encoding = HnswVectorEncoding::FLOAT32_RAW;
-  if (!DecodeEncoding(hdr[13], &encoding)) {
+  if (!DecodeEncoding(meta[1], &encoding)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: unsupported encoding {} in '{}'", hdr[13],
+                          "HNSW load: unsupported encoding {} in '{}'", meta[1],
                           path.string());
   }
 
-  const uint16_t dim = binary_codec::DecodeU16Le(hdr + 14);
-  const uint16_t m = binary_codec::DecodeU16Le(hdr + 16);
-  const uint16_t ef_construction = binary_codec::DecodeU16Le(hdr + 18);
-  const int max_level =
-      static_cast<int>(static_cast<int32_t>(binary_codec::DecodeU32Le(hdr + 20)));
-  const uint32_t entry_point = binary_codec::DecodeU32Le(hdr + 24);
-  const uint64_t num_nodes = binary_codec::DecodeU64Le(hdr + 32);
-  const uint64_t applied_ts = binary_codec::DecodeU64Le(hdr + 48);
-  const uint64_t artifact_id = binary_codec::DecodeU64Le(hdr + 56);
-  const uint64_t payload_bytes = binary_codec::DecodeU64Le(hdr + 64);
-  const uint64_t expected_checksum = binary_codec::DecodeU64Le(hdr + 72);
+  const uint16_t dim = binary_codec::DecodeU16Le(meta + 2);
+  const uint16_t m = binary_codec::DecodeU16Le(meta + 4);
+  const uint16_t ef_construction = binary_codec::DecodeU16Le(meta + 6);
+  const int max_level = static_cast<int>(
+      static_cast<int32_t>(binary_codec::DecodeU32Le(meta + 8)));
+  const uint32_t entry_point = binary_codec::DecodeU32Le(meta + 12);
+  const uint64_t reserved = binary_codec::DecodeU64Le(meta + 16);
+  const uint64_t num_nodes = binary_codec::DecodeU64Le(meta + 24);
+  const uint64_t applied_ts = binary_codec::DecodeU64Le(meta + 40);
+  const uint64_t artifact_id = binary_codec::DecodeU64Le(meta + 48);
 
-  if (raw.size() != kGraphHeaderBytes + payload_bytes) {
+  if (reserved != 0u || dim == 0 || m < 2 || ef_construction < 4) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: payload size mismatch in '{}' "
-                          "(header={}, actual={})",
-                          path.string(), payload_bytes,
-                          raw.size() - kGraphHeaderBytes);
-  }
-
-  const std::string_view payload_view(raw.data() + kGraphHeaderBytes,
-                                      static_cast<size_t>(payload_bytes));
-  const uint64_t hash_pair[2] = {
-      HashBytes64(std::string_view(raw.data(), 72)),
-      HashBytes64(payload_view),
-  };
-  const uint64_t actual_checksum = HashBytes64(std::string_view(
-      reinterpret_cast<const char*>(hash_pair), sizeof(hash_pair)));
-  if (actual_checksum != expected_checksum) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: XXH3 checksum mismatch in '{}'",
+                          "HNSW load: invalid metadata parameters in '{}'",
                           path.string());
   }
 
-  if (dim == 0 || m < 2 || ef_construction < 4) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW load: invalid header parameters in '{}'",
-                          path.string());
-  }
-
+  const size_t section_bytes = payload.size() - kGraphMetaBytes;
   // Every node requires at least 16 bytes for `node_mvcc` alone; guard against
   // crafted `num_nodes` causing `size_t` multiplication overflow below.
-  if (num_nodes > payload_bytes / 16u) {
+  if (num_nodes > section_bytes / 16u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "HNSW load: implausible num_nodes {} in '{}'",
                           num_nodes, path.string());
   }
 
-  const auto* cur = reinterpret_cast<const uint8_t*>(payload_view.data());
-  const auto* end = cur + payload_view.size();
+  const uint8_t* cur = payload.data() + kGraphMetaBytes;
+  const uint8_t* end = payload.data() + payload.size();
   auto require_bytes = [&](size_t need) -> Status {
     if (static_cast<size_t>(end - cur) < need) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -515,106 +468,87 @@ Result<LoadedHnswSnapshot> LoadGraphFromFile(
 
 Status SaveManifest(const std::filesystem::path& artifact_dir,
                     const VectorIndexManifest& manifest) {
-  // Fixed 64-byte little-endian manifest:
-  //   [0..8)   magic ("RSQVMAN1")
-  //   [8..12)  version (u32 = 1)
-  //   [12]     metric (u8)
-  //   [13]     encoding (u8: 0=FLOAT32_RAW, 1=FLOAT16, 2=SQ8_PER_VECTOR,
-  //            3=BINARY_1BIT; legacy manifests carry 0)
-  //   [14..16) reserved (2 bytes = 0)
-  //   [16..18) dim (u16)
-  //   [18..20) m (u16)
-  //   [20..22) ef_construction (u16)
-  //   [22..24) reserved (u16 = 0)
-  //   [24..32) artifact_id (u64)
-  //   [32..40) active_gen (u64)
-  //   [40..48) applied_ts (u64)
-  //   [48..56) min_visible_snapshot_ts (u64)
-  //   [56..64) checksum_xxh3 over bytes [0..56)
-  std::string body;
-  body.reserve(kManifestBytes);
-  body.append(kManifestMagic.data(), kManifestMagic.size());
-  binary_codec::AppendU32Le(&body, kManifestFormatVersion);
-  body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.metric)));
-  body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.encoding)));
-  body.push_back('\0');
-  body.push_back('\0');
-  binary_codec::AppendU16Le(&body, manifest.dim);
-  binary_codec::AppendU16Le(&body, manifest.m);
-  binary_codec::AppendU16Le(&body, manifest.ef_construction);
-  binary_codec::AppendU16Le(&body, 0u);
-  binary_codec::AppendU64Le(&body, manifest.artifact_id);
-  binary_codec::AppendU64Le(&body, manifest.active_gen);
-  binary_codec::AppendU64Le(&body, manifest.applied_ts);
-  binary_codec::AppendU64Le(&body, manifest.min_visible_snapshot_ts);
+  // 44-byte manifest payload inside `SidecarBinaryFrame` v2 (76 bytes total):
+  //   [0]      metric (u8)
+  //   [1]      encoding (u8: 0=FLOAT32_RAW, 1=FLOAT16, 2=SQ8_PER_VECTOR,
+  //            3=BINARY_1BIT)
+  //   [2..4)   reserved (2 zero bytes)
+  //   [4..6)   dim (u16 LE)
+  //   [6..8)   m (u16 LE)
+  //   [8..10)  ef_construction (u16 LE)
+  //   [10..12) reserved (u16 LE = 0)
+  //   [12..20) artifact_id (u64 LE)
+  //   [20..28) active_gen (u64 LE)
+  //   [28..36) applied_ts (u64 LE)
+  //   [36..44) min_visible_snapshot_ts (u64 LE)
+  std::vector<uint8_t> buf =
+      sidecar_frame::BeginFramedBuffer(kManifestPayloadBytes);
+  buf.push_back(static_cast<uint8_t>(manifest.metric));
+  buf.push_back(static_cast<uint8_t>(manifest.encoding));
+  buf.push_back(0u);
+  buf.push_back(0u);
+  AppendU16Le(&buf, manifest.dim);
+  AppendU16Le(&buf, manifest.m);
+  AppendU16Le(&buf, manifest.ef_construction);
+  AppendU16Le(&buf, 0u);
+  AppendU64Le(&buf, manifest.artifact_id);
+  AppendU64Le(&buf, manifest.active_gen);
+  AppendU64Le(&buf, manifest.applied_ts);
+  AppendU64Le(&buf, manifest.min_visible_snapshot_ts);
 
-  const uint64_t checksum = HashBytes64(body);
-  binary_codec::AppendU64Le(&body, checksum);
-
-  return atomic_file::WriteFileAtomically(ManifestFilePath(artifact_dir), body);
+  return sidecar_frame::FinalizeAndWriteFramedFile(
+      ManifestFilePath(artifact_dir).string(), kManifestMagic,
+      kManifestFormatVersion, /*flags=*/0u, &buf);
 }
 
 Result<VectorIndexManifest> LoadManifest(
     const std::filesystem::path& artifact_dir) {
   const auto path = ManifestFilePath(artifact_dir);
-  std::string raw;
-  if (Status st = atomic_file::ReadEntireFile(path, &raw); !st.ok()) {
-    return st;
+  auto frame_res = sidecar_frame::ReadFramedFile(path.string(), kManifestMagic,
+                                                 kManifestFormatVersion);
+  if (!frame_res.ok()) {
+    return frame_res.status();
+  }
+  const sidecar_frame::FramedFileView& view = frame_res.value();
+  if (view.flags != 0u) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "HNSW manifest: unsupported frame flags 0x{:x} in '{}'", view.flags,
+        path.string());
   }
 
-  if (raw.size() != kManifestBytes) {
+  const std::span<const uint8_t> payload = view.payload();
+  if (payload.size() != kManifestPayloadBytes) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW manifest: invalid size {} in '{}'", raw.size(),
-                          path.string());
+                          "HNSW manifest: invalid payload size {} in '{}'",
+                          payload.size(), path.string());
   }
 
-  if (std::string_view(raw.data(), kManifestMagic.size()) != kManifestMagic) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW manifest: invalid magic in '{}'",
-                          path.string());
-  }
-
-  const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
-  const uint64_t expected_checksum = binary_codec::DecodeU64Le(p + 56);
-  const uint64_t actual_checksum =
-      HashBytes64(std::string_view(raw.data(), 56));
-  if (actual_checksum != expected_checksum) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW manifest: XXH3 checksum mismatch in '{}'",
-                          path.string());
-  }
-
-  const uint32_t version = binary_codec::DecodeU32Le(p + 8);
-  if (version != kManifestFormatVersion) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW manifest: unsupported version {} in '{}'",
-                          version, path.string());
-  }
-
+  const uint8_t* p = payload.data();
   VectorDistanceMetric metric = VectorDistanceMetric::L2;
-  if (!DecodeMetric(p[12], &metric)) {
+  if (!DecodeMetric(p[0], &metric)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW manifest: invalid metric {} in '{}'", p[12],
+                          "HNSW manifest: invalid metric {} in '{}'", p[0],
                           path.string());
   }
 
   HnswVectorEncoding encoding = HnswVectorEncoding::FLOAT32_RAW;
-  if (!DecodeEncoding(p[13], &encoding)) {
+  if (!DecodeEncoding(p[1], &encoding)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "HNSW manifest: invalid encoding {} in '{}'", p[13],
+                          "HNSW manifest: invalid encoding {} in '{}'", p[1],
                           path.string());
   }
 
   VectorIndexManifest out;
   out.metric = metric;
   out.encoding = encoding;
-  out.dim = binary_codec::DecodeU16Le(p + 16);
-  out.m = binary_codec::DecodeU16Le(p + 18);
-  out.ef_construction = binary_codec::DecodeU16Le(p + 20);
-  out.artifact_id = binary_codec::DecodeU64Le(p + 24);
-  out.active_gen = binary_codec::DecodeU64Le(p + 32);
-  out.applied_ts = binary_codec::DecodeU64Le(p + 40);
-  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 48);
+  out.dim = binary_codec::DecodeU16Le(p + 4);
+  out.m = binary_codec::DecodeU16Le(p + 6);
+  out.ef_construction = binary_codec::DecodeU16Le(p + 8);
+  out.artifact_id = binary_codec::DecodeU64Le(p + 12);
+  out.active_gen = binary_codec::DecodeU64Le(p + 20);
+  out.applied_ts = binary_codec::DecodeU64Le(p + 28);
+  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 36);
   return out;
 }
 

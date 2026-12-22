@@ -15,9 +15,8 @@
 #include <utility>
 #include <vector>
 
-#include "common/base/atomic_file.hpp"
 #include "common/base/binary_codec.hpp"
-#include "common/base/hash_utils.hpp"
+#include "sidecar/sidecar_binary_frame.hpp"
 
 namespace rocksql {
 
@@ -29,11 +28,43 @@ static_assert(kDefaultSpatialNodeCapacity == kDefaultStrTreeNodeCapacity &&
 
 namespace {
 
-constexpr std::string_view kRtreeMagic = "RSRT";
-constexpr std::string_view kManifestMagic = "RSMF";
-constexpr size_t kManifestFixedBytes = 60;  // 4+4+8+8+8+8+8+4 + 8 checksum
+constexpr std::string_view kRtreeMagic = "RSQSPAT2";
+constexpr std::string_view kManifestMagic = "RSQSMAN2";
+constexpr size_t kManifestFixedPayloadBytes = 44u;  // 5*u64 + u32 filename_len
 constexpr size_t kMaxTreeFilenameBytes = 4096;
 constexpr size_t kMaxStrTreeItems = static_cast<size_t>(1u) << 30;
+
+void AppendRawBytes(std::vector<uint8_t>* out, const void* data, size_t n) {
+  if (n == 0u) {
+    return;
+  }
+  const auto* p = static_cast<const uint8_t*>(data);
+  out->insert(out->end(), p, p + n);
+}
+
+void AppendU16Le(std::vector<uint8_t>* out, uint16_t v) {
+  uint8_t tmp[2];
+  binary_codec::EncodeU16Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
+  uint8_t tmp[4];
+  binary_codec::EncodeU32Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
+  uint8_t tmp[8];
+  binary_codec::EncodeU64Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendF64Le(std::vector<uint8_t>* out, double v) {
+  uint8_t tmp[8];
+  binary_codec::EncodeF64Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
 
 [[nodiscard]] bool IsValidSridSummary(int32_t srid) noexcept {
   return srid == -1 || IsValidGeometrySrid(srid);
@@ -51,11 +82,11 @@ constexpr size_t kMaxStrTreeItems = static_cast<size_t>(1u) << 30;
          name.find('\0') == std::string_view::npos;
 }
 
-void AppendBBoxLe(std::string* out, const BBox2D& bbox) {
-  binary_codec::AppendF64Le(out, bbox.min_x);
-  binary_codec::AppendF64Le(out, bbox.min_y);
-  binary_codec::AppendF64Le(out, bbox.max_x);
-  binary_codec::AppendF64Le(out, bbox.max_y);
+void AppendBBoxLe(std::vector<uint8_t>* out, const BBox2D& bbox) {
+  AppendF64Le(out, bbox.min_x);
+  AppendF64Le(out, bbox.min_y);
+  AppendF64Le(out, bbox.max_x);
+  AppendF64Le(out, bbox.max_y);
 }
 
 [[nodiscard]] BBox2D DecodeBBoxLe(const uint8_t* p) noexcept {
@@ -102,85 +133,66 @@ Status WriteSpatialManifestAtomic(const std::filesystem::path& dir,
         "SpatialManifest: invalid tree_filename '{}'", manifest.tree_filename);
   }
 
-  // Layout:
-  //   [0..4)     magic "RSMF"
-  //   [4..8)     version = 1 (u32 LE)
-  //   [8..16)    applied_ts (u64 LE)
-  //   [16..24)   min_visible_snapshot_ts (u64 LE)
-  //   [24..32)   active_gen (u64 LE)
-  //   [32..40)   item_count (u64 LE)
-  //   [40..48)   empty_count (u64 LE)
-  //   [48..52)   filename_len (u32 LE)
-  //   [52..52+L) filename
-  //   [52+L..60+L) xxh3_64 (u64 LE)
-  std::string body;
-  body.reserve(kManifestFixedBytes + manifest.tree_filename.size());
-  body.append(kManifestMagic.data(), kManifestMagic.size());
-  binary_codec::AppendU32Le(&body, spatial_format::kManifestFormatVersion);
-  binary_codec::AppendU64Le(&body, manifest.applied_ts);
-  binary_codec::AppendU64Le(&body, manifest.min_visible_snapshot_ts);
-  binary_codec::AppendU64Le(&body, manifest.active_gen);
-  binary_codec::AppendU64Le(&body, manifest.item_count);
-  binary_codec::AppendU64Le(&body, manifest.empty_count);
-  binary_codec::AppendU32Le(
-      &body, static_cast<uint32_t>(manifest.tree_filename.size()));
-  body.append(manifest.tree_filename);
+  // Manifest payload layout inside `SidecarBinaryFrame` v2:
+  //   [0..8)     applied_ts (u64 LE)
+  //   [8..16)    min_visible_snapshot_ts (u64 LE)
+  //   [16..24)   active_gen (u64 LE)
+  //   [24..32)   item_count (u64 LE)
+  //   [32..40)   empty_count (u64 LE)
+  //   [40..44)   filename_len (u32 LE)
+  //   [44..44+L) filename
+  std::vector<uint8_t> buf = sidecar_frame::BeginFramedBuffer(
+      kManifestFixedPayloadBytes + manifest.tree_filename.size());
+  AppendU64Le(&buf, manifest.applied_ts);
+  AppendU64Le(&buf, manifest.min_visible_snapshot_ts);
+  AppendU64Le(&buf, manifest.active_gen);
+  AppendU64Le(&buf, manifest.item_count);
+  AppendU64Le(&buf, manifest.empty_count);
+  AppendU32Le(&buf, static_cast<uint32_t>(manifest.tree_filename.size()));
+  AppendRawBytes(&buf, manifest.tree_filename.data(),
+                 manifest.tree_filename.size());
 
-  const uint64_t checksum = HashBytes64(body);
-  binary_codec::AppendU64Le(&body, checksum);
-
-  return atomic_file::WriteFileAtomically(
-      spatial_format::ManifestFilePath(dir), body);
+  return sidecar_frame::FinalizeAndWriteFramedFile(
+      spatial_format::ManifestFilePath(dir).string(), kManifestMagic,
+      spatial_format::kManifestFormatVersion, /*flags=*/0u, &buf);
 }
 
 Result<SpatialManifest> LoadSpatialManifest(const std::filesystem::path& dir) {
   const auto path = spatial_format::ManifestFilePath(dir);
-  std::string raw;
-  if (Status st = atomic_file::ReadEntireFile(path, &raw); !st.ok()) {
-    return st;
+  auto frame_res = sidecar_frame::ReadFramedFile(
+      path.string(), kManifestMagic, spatial_format::kManifestFormatVersion);
+  if (!frame_res.ok()) {
+    return frame_res.status();
+  }
+  const sidecar_frame::FramedFileView& view = frame_res.value();
+  if (view.flags != 0u) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "SpatialManifest: unsupported frame flags 0x{:x} in '{}'", view.flags,
+        path.string());
   }
 
-  if (raw.size() < kManifestFixedBytes) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialManifest: truncated file '{}' ({} bytes)",
-                          path.string(), raw.size());
+  const std::span<const uint8_t> payload = view.payload();
+  if (payload.size() < kManifestFixedPayloadBytes) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "SpatialManifest: truncated payload '{}' ({} bytes)", path.string(),
+        payload.size());
   }
 
-  if (std::string_view(raw.data(), kManifestMagic.size()) != kManifestMagic) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialManifest: invalid magic in '{}'",
-                          path.string());
-  }
-
-  const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
-  const uint32_t version = binary_codec::DecodeU32Le(p + 4);
-  if (version != spatial_format::kManifestFormatVersion) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialManifest: unsupported version {} in '{}'",
-                          version, path.string());
-  }
-
-  const uint32_t filename_len = binary_codec::DecodeU32Le(p + 48);
-  if (static_cast<size_t>(filename_len) > raw.size() - kManifestFixedBytes ||
-      raw.size() != kManifestFixedBytes + static_cast<size_t>(filename_len)) {
+  const uint8_t* p = payload.data();
+  const uint32_t filename_len = binary_codec::DecodeU32Le(p + 40);
+  if (static_cast<size_t>(filename_len) !=
+      payload.size() - kManifestFixedPayloadBytes) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
         "SpatialManifest: filename length mismatch in '{}' (len={}, size={})",
-        path.string(), filename_len, raw.size());
+        path.string(), filename_len, payload.size());
   }
 
-  const size_t checksum_offset = raw.size() - sizeof(uint64_t);
-  const uint64_t expected_checksum =
-      binary_codec::DecodeU64Le(p + checksum_offset);
-  const uint64_t actual_checksum =
-      HashBytes64(std::string_view(raw.data(), checksum_offset));
-  if (actual_checksum != expected_checksum) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialManifest: XXH3 checksum mismatch in '{}'",
-                          path.string());
-  }
-
-  const std::string_view filename(raw.data() + 52, filename_len);
+  const std::string_view filename(
+      reinterpret_cast<const char*>(p + kManifestFixedPayloadBytes),
+      filename_len);
   if (!IsValidPlainFilename(filename)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "SpatialManifest: invalid tree_filename '{}' in '{}'",
@@ -188,11 +200,11 @@ Result<SpatialManifest> LoadSpatialManifest(const std::filesystem::path& dir) {
   }
 
   SpatialManifest out;
-  out.applied_ts = binary_codec::DecodeU64Le(p + 8);
-  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 16);
-  out.active_gen = binary_codec::DecodeU64Le(p + 24);
-  out.item_count = binary_codec::DecodeU64Le(p + 32);
-  out.empty_count = binary_codec::DecodeU64Le(p + 40);
+  out.applied_ts = binary_codec::DecodeU64Le(p + 0);
+  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 8);
+  out.active_gen = binary_codec::DecodeU64Le(p + 16);
+  out.item_count = binary_codec::DecodeU64Le(p + 24);
+  out.empty_count = binary_codec::DecodeU64Le(p + 32);
   out.tree_filename = std::string(filename);
   return out;
 }
@@ -274,117 +286,78 @@ Status SpatialSegment::SaveToFile(const std::filesystem::path& path) const {
       pk_offsets_.size() * sizeof(uint32_t) +
       static_cast<size_t>(pk_blob_bytes);
 
-  std::string out;
-  out.reserve(spatial_format::kRtreeHeaderBytes + body_bytes +
-              spatial_format::kRtreeTrailerBytes);
+  std::vector<uint8_t> out = sidecar_frame::BeginFramedBuffer(
+      spatial_format::kRtreeMetaBytes + body_bytes);
 
-  // [Header: 80 bytes]
-  //   0..3   magic ("RSRT")
-  //   4..5   format_version (u16 = 1)
-  //   6..7   node_capacity (u16)
-  //   8..11  node_count (u32)
-  //   12..15 item_count (u32)
-  //   16..23 empty_count (u64)
-  //   24..27 uniform_srid (i32)
-  //   28..31 flags (u32 = 0)
-  //   32..63 extent_bbox (4 x f64)
-  //   64..71 pk_blob_bytes (u64)
-  //   72..79 reserved (u64 = 0)
-  out.append(kRtreeMagic.data(), kRtreeMagic.size());
-  binary_codec::AppendU16Le(&out, spatial_format::kRtreeFormatVersion);
-  binary_codec::AppendU16Le(&out, tree_.node_capacity());
-  binary_codec::AppendU32Le(&out, node_count);
-  binary_codec::AppendU32Le(&out, item_count);
-  binary_codec::AppendU64Le(&out, empty_count_);
-  binary_codec::AppendU32Le(&out, static_cast<uint32_t>(uniform_srid_));
-  binary_codec::AppendU32Le(&out, 0u);
+  // Format-specific 72-byte metadata prefix at payload [0..72):
+  //   [0..2)   node_capacity (u16 LE)
+  //   [2..4)   reserved0 (u16 LE = 0)
+  //   [4..8)   node_count (u32 LE)
+  //   [8..12)  item_count (u32 LE)
+  //   [12..16) uniform_srid (i32 as u32 LE)
+  //   [16..24) empty_count (u64 LE)
+  //   [24..56) extent_bbox (4 x f64 LE)
+  //   [56..64) pk_blob_bytes (u64 LE)
+  //   [64..72) reserved1 (u64 LE = 0)
+  AppendU16Le(&out, tree_.node_capacity());
+  AppendU16Le(&out, 0u);
+  AppendU32Le(&out, node_count);
+  AppendU32Le(&out, item_count);
+  AppendU32Le(&out, static_cast<uint32_t>(uniform_srid_));
+  AppendU64Le(&out, empty_count_);
   AppendBBoxLe(&out, tree_.extent_bbox());
-  binary_codec::AppendU64Le(&out, pk_blob_bytes);
-  binary_codec::AppendU64Le(&out, 0u);
+  AppendU64Le(&out, pk_blob_bytes);
+  AppendU64Le(&out, 0u);
 
   // [Body]
   for (const StrTreeNode& n : nodes) {
     AppendBBoxLe(&out, n.bbox);
-    binary_codec::AppendU32Le(&out, n.child_offset);
-    binary_codec::AppendU32Le(&out, n.child_count_and_leaf);
+    AppendU32Le(&out, n.child_offset);
+    AppendU32Le(&out, n.child_count_and_leaf);
   }
   for (const StrTreeItem& it : items) {
     AppendBBoxLe(&out, it.bbox);
-    binary_codec::AppendU64Le(&out, it.payload_id);
+    AppendU64Le(&out, it.payload_id);
   }
   for (uint32_t off : pk_offsets_) {
-    binary_codec::AppendU32Le(&out, off);
+    AppendU32Le(&out, off);
   }
-  out.append(pk_bytes_);
+  AppendRawBytes(&out, pk_bytes_.data(), pk_bytes_.size());
 
-  // [Trailer: 16 bytes]
-  //   xxh3_64 (u64 LE over Header + Body)
-  //   magic   ("RSRT")
-  //   pad     (u32 = 0)
-  const uint64_t checksum = HashBytes64(out);
-  binary_codec::AppendU64Le(&out, checksum);
-  out.append(kRtreeMagic.data(), kRtreeMagic.size());
-  binary_codec::AppendU32Le(&out, 0u);
-
-  return atomic_file::WriteFileAtomically(path, out);
+  return sidecar_frame::FinalizeAndWriteFramedFile(
+      path.string(), kRtreeMagic, spatial_format::kRtreeFormatVersion,
+      /*flags=*/0u, &out);
 }
 
 Result<std::shared_ptr<SpatialSegment>> SpatialSegment::LoadFromFile(
     const std::filesystem::path& path) {
-  std::string raw;
-  if (Status st = atomic_file::ReadEntireFile(path, &raw); !st.ok()) {
-    return st;
+  auto frame_res = sidecar_frame::ReadFramedFile(
+      path.string(), kRtreeMagic, spatial_format::kRtreeFormatVersion);
+  if (!frame_res.ok()) {
+    return frame_res.status();
+  }
+  const sidecar_frame::FramedFileView& view = frame_res.value();
+  if (view.flags != 0u) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "SpatialSegment: unsupported frame flags 0x{:x} in '{}'", view.flags,
+        path.string());
   }
 
-  constexpr size_t kMinFileBytes = spatial_format::kRtreeHeaderBytes +
-                                   sizeof(uint32_t) +
-                                   spatial_format::kRtreeTrailerBytes;
-  if (raw.size() < kMinFileBytes) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: truncated .rtree '{}' ({} bytes)",
-                          path.string(), raw.size());
+  constexpr size_t kMinPayloadBytes =
+      spatial_format::kRtreeMetaBytes + sizeof(uint32_t);
+  const std::span<const uint8_t> payload = view.payload();
+  if (payload.size() < kMinPayloadBytes) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "SpatialSegment: truncated .rtree payload '{}' ({} bytes)",
+        path.string(), payload.size());
   }
 
-  const auto* base = reinterpret_cast<const uint8_t*>(raw.data());
-  if (std::string_view(raw.data(), kRtreeMagic.size()) != kRtreeMagic) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: invalid header magic in '{}'",
-                          path.string());
-  }
-
-  const size_t trailer_pos = raw.size() - spatial_format::kRtreeTrailerBytes;
-  if (std::string_view(raw.data() + trailer_pos + 8, kRtreeMagic.size()) !=
-      kRtreeMagic) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: invalid trailer magic in '{}'",
-                          path.string());
-  }
-  const uint32_t trailer_pad =
-      binary_codec::DecodeU32Le(base + trailer_pos + 12);
-  if (trailer_pad != 0u) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: non-zero trailer pad 0x{:x} in '{}'",
-                          trailer_pad, path.string());
-  }
-
-  const uint64_t expected_checksum =
-      binary_codec::DecodeU64Le(base + trailer_pos);
-  const uint64_t actual_checksum =
-      HashBytes64(std::string_view(raw.data(), trailer_pos));
-  if (actual_checksum != expected_checksum) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: XXH3 checksum mismatch in '{}'",
-                          path.string());
-  }
-
-  // Parse and validate the 80-byte header.
-  const uint16_t format_version = binary_codec::DecodeU16Le(base + 4);
-  if (format_version != spatial_format::kRtreeFormatVersion) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: unsupported version {} in '{}'",
-                          format_version, path.string());
-  }
-  const uint16_t node_capacity = binary_codec::DecodeU16Le(base + 6);
+  // Parse and validate the 72-byte metadata prefix.
+  const uint8_t* meta = payload.data();
+  const uint16_t node_capacity = binary_codec::DecodeU16Le(meta + 0);
+  const uint16_t reserved0 = binary_codec::DecodeU16Le(meta + 2);
   if (node_capacity < kMinSpatialNodeCapacity ||
       node_capacity > kMaxSpatialNodeCapacity) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -392,19 +365,18 @@ Result<std::shared_ptr<SpatialSegment>> SpatialSegment::LoadFromFile(
                           node_capacity, path.string());
   }
 
-  const uint32_t node_count = binary_codec::DecodeU32Le(base + 8);
-  const uint32_t item_count = binary_codec::DecodeU32Le(base + 12);
-  const uint64_t empty_count = binary_codec::DecodeU64Le(base + 16);
+  const uint32_t node_count = binary_codec::DecodeU32Le(meta + 4);
+  const uint32_t item_count = binary_codec::DecodeU32Le(meta + 8);
   const int32_t uniform_srid =
-      static_cast<int32_t>(binary_codec::DecodeU32Le(base + 24));
-  const uint32_t flags = binary_codec::DecodeU32Le(base + 28);
-  const BBox2D hdr_extent = DecodeBBoxLe(base + 32);
-  const uint64_t pk_blob_bytes = binary_codec::DecodeU64Le(base + 64);
-  const uint64_t reserved = binary_codec::DecodeU64Le(base + 72);
+      static_cast<int32_t>(binary_codec::DecodeU32Le(meta + 12));
+  const uint64_t empty_count = binary_codec::DecodeU64Le(meta + 16);
+  const BBox2D hdr_extent = DecodeBBoxLe(meta + 24);
+  const uint64_t pk_blob_bytes = binary_codec::DecodeU64Le(meta + 56);
+  const uint64_t reserved1 = binary_codec::DecodeU64Le(meta + 64);
 
-  if (flags != 0u || reserved != 0u) {
+  if (reserved0 != 0u || reserved1 != 0u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: non-zero flags/reserved in '{}'",
+                          "SpatialSegment: non-zero reserved bytes in '{}'",
                           path.string());
   }
   if (!IsValidSridSummary(uniform_srid)) {
@@ -415,12 +387,12 @@ Result<std::shared_ptr<SpatialSegment>> SpatialSegment::LoadFromFile(
   if (item_count > kMaxStrTreeItems || node_count >= kStrTreeEmptyRoot ||
       pk_blob_bytes > std::numeric_limits<uint32_t>::max()) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "SpatialSegment: header count overflow in '{}'",
+                          "SpatialSegment: metadata count overflow in '{}'",
                           path.string());
   }
 
   const uint64_t actual_body_bytes =
-      trailer_pos - spatial_format::kRtreeHeaderBytes;
+      payload.size() - spatial_format::kRtreeMetaBytes;
   const uint64_t expected_body_bytes =
       static_cast<uint64_t>(node_count) * sizeof(StrTreeNode) +
       static_cast<uint64_t>(item_count) * sizeof(StrTreeItem) +
@@ -433,7 +405,7 @@ Result<std::shared_ptr<SpatialSegment>> SpatialSegment::LoadFromFile(
         path.string(), expected_body_bytes, actual_body_bytes);
   }
 
-  const uint8_t* cur = base + spatial_format::kRtreeHeaderBytes;
+  const uint8_t* cur = payload.data() + spatial_format::kRtreeMetaBytes;
   std::vector<StrTreeNode> nodes(node_count);
   for (uint32_t i = 0; i < node_count; ++i) {
     nodes[i].bbox = DecodeBBoxLe(cur);

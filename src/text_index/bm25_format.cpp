@@ -12,15 +12,52 @@
 #include <string_view>
 #include <vector>
 
-#include "common/base/atomic_file.hpp"
 #include "common/base/binary_codec.hpp"
-#include "common/base/hash_utils.hpp"
+#include "sidecar/sidecar_binary_frame.hpp"
 
 namespace rocksql::bm25_format {
 namespace {
 
-constexpr std::string_view kSegmentMagic = "RSQBM251";
-constexpr std::string_view kManifestMagic = "RSQTMAN1";
+constexpr std::string_view kSegmentMagic = "RSQBM252";
+constexpr std::string_view kManifestMagic = "RSQTMAN2";
+
+void AppendRawBytes(std::vector<uint8_t>* out, const void* data, size_t n) {
+  if (n == 0u) {
+    return;
+  }
+  const auto* p = static_cast<const uint8_t*>(data);
+  out->insert(out->end(), p, p + n);
+}
+
+void AppendU16Le(std::vector<uint8_t>* out, uint16_t v) {
+  uint8_t tmp[2];
+  binary_codec::EncodeU16Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
+  uint8_t tmp[4];
+  binary_codec::EncodeU32Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
+  uint8_t tmp[8];
+  binary_codec::EncodeU64Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendF32Le(std::vector<uint8_t>* out, float v) {
+  uint8_t tmp[4];
+  binary_codec::EncodeF32Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+void AppendF64Le(std::vector<uint8_t>* out, double v) {
+  uint8_t tmp[8];
+  binary_codec::EncodeF64Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
 
 [[nodiscard]] bool DecodeTokenizer(uint8_t raw,
                                    TextTokenizerKind* out) noexcept {
@@ -100,12 +137,39 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
                          "BM25 save: invalid field weight count");
   }
 
-  std::string payload;
-  payload.reserve(segment.EstimatedMemoryBytes() + 256u);
+  std::vector<uint8_t> buf = sidecar_frame::BeginFramedBuffer(
+      kSegmentMetaBytes + segment.EstimatedMemoryBytes() + 256u);
+
+  // Format-specific 56-byte metadata prefix at payload [0..56):
+  //   [0]      tokenizer (u8)
+  //   [1]      num_fields (u8)
+  //   [2]      index_mode (u8: 0 = BM25, 1 = TRIGRAM)
+  //   [3]      mode_flags (u8: TRIGRAM [0..3]=gram_size, bit 4=cjk_bigram)
+  //   [4..8)   k1 (f32 LE)
+  //   [8..12)  b (f32 LE)
+  //   [12..16) reserved (u32 LE = 0)
+  //   [16..24) num_docs (u64 LE)
+  //   [24..32) live_docs (u64 LE)
+  //   [32..40) total_weighted_len (f64 LE)
+  //   [40..48) applied_ts (u64 LE)
+  //   [48..56) artifact_id (u64 LE)
+  buf.push_back(static_cast<uint8_t>(segment.tokenizer()));
+  buf.push_back(static_cast<uint8_t>(weights.size()));
+  buf.push_back(static_cast<uint8_t>(segment.index_mode()));
+  buf.push_back(EncodeModeFlags(segment.index_mode(), segment.gram_size(),
+                                segment.cjk_bigram()));
+  AppendF32Le(&buf, segment.k1());
+  AppendF32Le(&buf, segment.b());
+  AppendU32Le(&buf, 0u);
+  AppendU64Le(&buf, segment.num_docs());
+  AppendU64Le(&buf, segment.live_docs());
+  AppendF64Le(&buf, segment.total_weighted_len());
+  AppendU64Le(&buf, applied_ts);
+  AppendU64Le(&buf, artifact_id);
 
   // Section 1: field weights (`num_fields * f32`).
   for (float w : weights) {
-    binary_codec::AppendF32Le(&payload, w);
+    AppendF32Le(&buf, w);
   }
 
   // Section 2: document table (`num_docs` entries).
@@ -113,184 +177,114 @@ Status SaveSegmentToFile(const std::filesystem::path& dest_path,
   const auto& mvccs = segment.doc_mvcc_raw();
   const auto& pks = segment.pk_keys_raw();
   for (size_t i = 0; i < mvccs.size(); ++i) {
-    binary_codec::AppendF32Le(&payload, lens[i]);
-    binary_codec::AppendU64Le(&payload, mvccs[i].insert_ts);
-    binary_codec::AppendU64Le(&payload, mvccs[i].delete_ts);
-    binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(pks[i].size()));
-    payload.append(pks[i].data(), pks[i].size());
+    AppendF32Le(&buf, lens[i]);
+    AppendU64Le(&buf, mvccs[i].insert_ts);
+    AppendU64Le(&buf, mvccs[i].delete_ts);
+    AppendU32Le(&buf, static_cast<uint32_t>(pks[i].size()));
+    AppendRawBytes(&buf, pks[i].data(), pks[i].size());
   }
 
   // Section 3: sorted term dictionary (`u32 num_terms` + entries).
   const auto& terms = segment.terms_raw();
-  binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(terms.size()));
+  AppendU32Le(&buf, static_cast<uint32_t>(terms.size()));
   for (const Bm25TermEntry& t : terms) {
-    binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(t.term.size()));
-    payload.append(t.term.data(), t.term.size());
-    binary_codec::AppendU32Le(&payload, t.doc_freq);
-    binary_codec::AppendF32Le(&payload, t.max_tf);
-    binary_codec::AppendF32Le(&payload, t.min_dl);
-    binary_codec::AppendU32Le(&payload, t.first_block);
-    binary_codec::AppendU32Le(&payload, t.num_blocks);
+    AppendU32Le(&buf, static_cast<uint32_t>(t.term.size()));
+    AppendRawBytes(&buf, t.term.data(), t.term.size());
+    AppendU32Le(&buf, t.doc_freq);
+    AppendF32Le(&buf, t.max_tf);
+    AppendF32Le(&buf, t.min_dl);
+    AppendU32Le(&buf, t.first_block);
+    AppendU32Le(&buf, t.num_blocks);
   }
 
   // Section 4: posting block metadata (`u32 num_blocks` + entries).
   const auto& blocks = segment.blocks_raw();
-  binary_codec::AppendU32Le(&payload, static_cast<uint32_t>(blocks.size()));
+  AppendU32Le(&buf, static_cast<uint32_t>(blocks.size()));
   for (const Bm25PostingBlockMeta& blk : blocks) {
-    binary_codec::AppendU32Le(&payload, blk.last_doc_id);
-    binary_codec::AppendU16Le(&payload, blk.doc_count);
-    binary_codec::AppendU16Le(&payload, 0u);  // alignment pad
-    binary_codec::AppendF32Le(&payload, blk.block_max_tf);
-    binary_codec::AppendF32Le(&payload, blk.block_min_dl);
-    binary_codec::AppendU64Le(&payload, blk.posting_offset);
-    binary_codec::AppendU32Le(&payload, blk.posting_bytes);
-    binary_codec::AppendU64Le(&payload, blk.pos_offset);
-    binary_codec::AppendU32Le(&payload, blk.pos_bytes);
+    AppendU32Le(&buf, blk.last_doc_id);
+    AppendU16Le(&buf, blk.doc_count);
+    AppendU16Le(&buf, 0u);  // alignment pad
+    AppendF32Le(&buf, blk.block_max_tf);
+    AppendF32Le(&buf, blk.block_min_dl);
+    AppendU64Le(&buf, blk.posting_offset);
+    AppendU32Le(&buf, blk.posting_bytes);
+    AppendU64Le(&buf, blk.pos_offset);
+    AppendU32Le(&buf, blk.pos_bytes);
   }
 
   // Section 5: flat postings & positions blobs (`u64 len` + bytes each).
   const auto& pblob = segment.postings_blob_raw();
-  binary_codec::AppendU64Le(&payload, pblob.size());
-  if (!pblob.empty()) {
-    payload.append(reinterpret_cast<const char*>(pblob.data()), pblob.size());
-  }
+  AppendU64Le(&buf, pblob.size());
+  AppendRawBytes(&buf, pblob.data(), pblob.size());
 
   const auto& posblob = segment.positions_blob_raw();
-  binary_codec::AppendU64Le(&payload, posblob.size());
-  if (!posblob.empty()) {
-    payload.append(reinterpret_cast<const char*>(posblob.data()),
-                   posblob.size());
-  }
+  AppendU64Le(&buf, posblob.size());
+  AppendRawBytes(&buf, posblob.data(), posblob.size());
 
-  // Fixed 80-byte little-endian header:
-  //   [0..8)   magic ("RSQBM251")
-  //   [8..12)  format_version (u32 = 1)
-  //   [12]     tokenizer (u8)
-  //   [13]     num_fields (u8)
-  //   [14]     index_mode (u8: 0 = BM25, 1 = TRIGRAM)
-  //   [15]     mode_flags (u8: TRIGRAM [0..3]=gram_size, bit 4=cjk_bigram)
-  //   [16..20) k1 (f32)
-  //   [20..24) b (f32)
-  //   [24..32) num_docs (u64)
-  //   [32..40) live_docs (u64)
-  //   [40..48) total_weighted_len (f64)
-  //   [48..56) applied_ts (u64)
-  //   [56..64) artifact_id (u64)
-  //   [64..72) payload_bytes (u64)
-  //   [72..80) checksum_xxh3 over header[0..72) + payload
-  std::string file_bytes;
-  file_bytes.reserve(kSegmentHeaderBytes + payload.size());
-  file_bytes.append(kSegmentMagic.data(), kSegmentMagic.size());
-  binary_codec::AppendU32Le(&file_bytes, kSegmentFormatVersion);
-  file_bytes.push_back(
-      static_cast<char>(static_cast<uint8_t>(segment.tokenizer())));
-  file_bytes.push_back(static_cast<char>(static_cast<uint8_t>(weights.size())));
-  file_bytes.push_back(
-      static_cast<char>(static_cast<uint8_t>(segment.index_mode())));
-  file_bytes.push_back(static_cast<char>(EncodeModeFlags(
-      segment.index_mode(), segment.gram_size(), segment.cjk_bigram())));
-  binary_codec::AppendF32Le(&file_bytes, segment.k1());
-  binary_codec::AppendF32Le(&file_bytes, segment.b());
-  binary_codec::AppendU64Le(&file_bytes, segment.num_docs());
-  binary_codec::AppendU64Le(&file_bytes, segment.live_docs());
-  binary_codec::AppendF64Le(&file_bytes, segment.total_weighted_len());
-  binary_codec::AppendU64Le(&file_bytes, applied_ts);
-  binary_codec::AppendU64Le(&file_bytes, artifact_id);
-  binary_codec::AppendU64Le(&file_bytes, payload.size());
-
-  const uint64_t hash_pair[2] = {
-      HashBytes64(std::string_view(file_bytes.data(), 72)),
-      HashBytes64(payload),
-  };
-  const uint64_t checksum = HashBytes64(std::string_view(
-      reinterpret_cast<const char*>(hash_pair), sizeof(hash_pair)));
-  binary_codec::AppendU64Le(&file_bytes, checksum);
-  file_bytes.append(payload);
-
-  return atomic_file::WriteFileAtomically(dest_path, file_bytes);
+  return sidecar_frame::FinalizeAndWriteFramedFile(
+      dest_path.string(), kSegmentMagic, kSegmentFormatVersion, /*flags=*/0u,
+      &buf);
 }
 
 Result<LoadedBm25Snapshot> LoadSegmentFromFile(
     const std::filesystem::path& path) {
-  std::string raw;
-  if (Status st = atomic_file::ReadEntireFile(path, &raw); !st.ok()) {
-    return st;
+  auto frame_res = sidecar_frame::ReadFramedFile(path.string(), kSegmentMagic,
+                                                 kSegmentFormatVersion);
+  if (!frame_res.ok()) {
+    return frame_res.status();
   }
-
-  if (raw.size() < kSegmentHeaderBytes) {
+  const sidecar_frame::FramedFileView& view = frame_res.value();
+  if (view.flags != 0u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 load: truncated file '{}' ({} bytes)",
-                          path.string(), raw.size());
+                          "BM25 load: unsupported frame flags 0x{:x} in '{}'",
+                          view.flags, path.string());
   }
 
-  const auto* hdr = reinterpret_cast<const uint8_t*>(raw.data());
-  if (std::string_view(raw.data(), kSegmentMagic.size()) != kSegmentMagic) {
+  const std::span<const uint8_t> payload = view.payload();
+  if (payload.size() < kSegmentMetaBytes) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 load: invalid magic in '{}'", path.string());
+                          "BM25 load: truncated metadata in '{}' ({} bytes)",
+                          path.string(), payload.size());
   }
 
-  const uint32_t version = binary_codec::DecodeU32Le(hdr + 8);
-  if (version != kSegmentFormatVersion) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 load: unsupported format version {} in '{}'",
-                          version, path.string());
-  }
-
+  const uint8_t* meta = payload.data();
   TextTokenizerKind tokenizer = TextTokenizerKind::STANDARD;
-  if (!DecodeTokenizer(hdr[12], &tokenizer)) {
+  if (!DecodeTokenizer(meta[0], &tokenizer)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 load: invalid tokenizer {} in '{}'", hdr[12],
+                          "BM25 load: invalid tokenizer {} in '{}'", meta[0],
                           path.string());
   }
 
-  const uint8_t num_fields = hdr[13];
+  const uint8_t num_fields = meta[1];
   TextIndexMode index_mode = TextIndexMode::BM25;
   uint8_t gram_size = 3;
   bool cjk_bigram = true;
-  if (!DecodeModeAndFlags(hdr[14], hdr[15], &index_mode, &gram_size,
+  if (!DecodeModeAndFlags(meta[2], meta[3], &index_mode, &gram_size,
                           &cjk_bigram)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "BM25 load: invalid index_mode/flags ({}/{}) in '{}'",
-                          hdr[14], hdr[15], path.string());
+                          meta[2], meta[3], path.string());
   }
-  const float k1 = binary_codec::DecodeF32Le(hdr + 16);
-  const float b = binary_codec::DecodeF32Le(hdr + 20);
-  const uint64_t num_docs = binary_codec::DecodeU64Le(hdr + 24);
-  const uint64_t live_docs = binary_codec::DecodeU64Le(hdr + 32);
-  const double total_weighted_len = binary_codec::DecodeF64Le(hdr + 40);
-  const uint64_t applied_ts = binary_codec::DecodeU64Le(hdr + 48);
-  const uint64_t artifact_id = binary_codec::DecodeU64Le(hdr + 56);
-  const uint64_t payload_bytes = binary_codec::DecodeU64Le(hdr + 64);
-  const uint64_t expected_checksum = binary_codec::DecodeU64Le(hdr + 72);
 
-  if (payload_bytes != raw.size() - kSegmentHeaderBytes) {
+  const float k1 = binary_codec::DecodeF32Le(meta + 4);
+  const float b = binary_codec::DecodeF32Le(meta + 8);
+  const uint32_t reserved = binary_codec::DecodeU32Le(meta + 12);
+  const uint64_t num_docs = binary_codec::DecodeU64Le(meta + 16);
+  const uint64_t live_docs = binary_codec::DecodeU64Le(meta + 24);
+  const double total_weighted_len = binary_codec::DecodeF64Le(meta + 32);
+  const uint64_t applied_ts = binary_codec::DecodeU64Le(meta + 40);
+  const uint64_t artifact_id = binary_codec::DecodeU64Le(meta + 48);
+
+  const size_t section_bytes = payload.size() - kSegmentMetaBytes;
+  if (reserved != 0u || num_fields == 0 || num_fields > 8u ||
+      num_docs > section_bytes / 24u) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 load: payload size mismatch in '{}'",
+                          "BM25 load: invalid metadata fields in '{}'",
                           path.string());
   }
 
-  const std::string_view payload_view(raw.data() + kSegmentHeaderBytes,
-                                      static_cast<size_t>(payload_bytes));
-  const uint64_t hash_pair[2] = {
-      HashBytes64(std::string_view(raw.data(), 72)),
-      HashBytes64(payload_view),
-  };
-  const uint64_t actual_checksum = HashBytes64(std::string_view(
-      reinterpret_cast<const char*>(hash_pair), sizeof(hash_pair)));
-  if (actual_checksum != expected_checksum) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 load: XXH3 checksum mismatch in '{}'",
-                          path.string());
-  }
-
-  if (num_fields == 0 || num_fields > 8u || num_docs > payload_bytes / 24u) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 load: invalid header fields in '{}'",
-                          path.string());
-  }
-
-  const auto* cur = reinterpret_cast<const uint8_t*>(payload_view.data());
-  const auto* end = cur + payload_view.size();
+  const uint8_t* cur = payload.data() + kSegmentMetaBytes;
+  const uint8_t* end = payload.data() + payload.size();
   auto require_bytes = [&](size_t need) -> Status {
     if (static_cast<size_t>(end - cur) < need) {
       return Status::Errorf(SqlState::INTERNAL_ERROR,
@@ -458,105 +452,89 @@ Result<LoadedBm25Snapshot> LoadSegmentFromFile(
 
 Status SaveManifest(const std::filesystem::path& artifact_dir,
                     const TextIndexManifest& manifest) {
-  // Fixed 72-byte little-endian manifest:
-  //   [0..8)   magic ("RSQTMAN1")
-  //   [8..12)  version (u32 = 1)
-  //   [12]     tokenizer (u8)
-  //   [13]     num_fields (u8)
-  //   [14]     index_mode (u8: 0 = BM25, 1 = TRIGRAM)
-  //   [15]     mode_flags (u8: TRIGRAM [0..3]=gram_size, bit 4=cjk_bigram)
-  //   [16..20) k1 (f32)
-  //   [20..24) b (f32)
-  //   [24..32) reserved (u64 = 0)
-  //   [32..40) artifact_id (u64)
-  //   [40..48) active_gen (u64)
-  //   [48..56) applied_ts (u64)
-  //   [56..64) min_visible_snapshot_ts (u64)
-  //   [64..72) checksum_xxh3 over bytes [0..64)
-  std::string body;
-  body.reserve(kManifestBytes);
-  body.append(kManifestMagic.data(), kManifestMagic.size());
-  binary_codec::AppendU32Le(&body, kManifestFormatVersion);
-  body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.tokenizer)));
-  body.push_back(static_cast<char>(manifest.num_fields));
-  body.push_back(static_cast<char>(static_cast<uint8_t>(manifest.index_mode)));
-  body.push_back(static_cast<char>(EncodeModeFlags(
-      manifest.index_mode, manifest.gram_size, manifest.cjk_bigram)));
-  binary_codec::AppendF32Le(&body, manifest.k1);
-  binary_codec::AppendF32Le(&body, manifest.b);
-  binary_codec::AppendU64Le(&body, 0u);
-  binary_codec::AppendU64Le(&body, manifest.artifact_id);
-  binary_codec::AppendU64Le(&body, manifest.active_gen);
-  binary_codec::AppendU64Le(&body, manifest.applied_ts);
-  binary_codec::AppendU64Le(&body, manifest.min_visible_snapshot_ts);
+  // 48-byte manifest payload inside `SidecarBinaryFrame` v2 (80 bytes total):
+  //   [0]      tokenizer (u8)
+  //   [1]      num_fields (u8)
+  //   [2]      index_mode (u8: 0 = BM25, 1 = TRIGRAM)
+  //   [3]      mode_flags (u8: TRIGRAM [0..3]=gram_size, bit 4=cjk_bigram)
+  //   [4..8)   k1 (f32 LE)
+  //   [8..12)  b (f32 LE)
+  //   [12..16) reserved (u32 LE = 0)
+  //   [16..24) artifact_id (u64 LE)
+  //   [24..32) active_gen (u64 LE)
+  //   [32..40) applied_ts (u64 LE)
+  //   [40..48) min_visible_snapshot_ts (u64 LE)
+  std::vector<uint8_t> buf =
+      sidecar_frame::BeginFramedBuffer(kManifestPayloadBytes);
+  buf.push_back(static_cast<uint8_t>(manifest.tokenizer));
+  buf.push_back(manifest.num_fields);
+  buf.push_back(static_cast<uint8_t>(manifest.index_mode));
+  buf.push_back(EncodeModeFlags(manifest.index_mode, manifest.gram_size,
+                                manifest.cjk_bigram));
+  AppendF32Le(&buf, manifest.k1);
+  AppendF32Le(&buf, manifest.b);
+  AppendU32Le(&buf, 0u);
+  AppendU64Le(&buf, manifest.artifact_id);
+  AppendU64Le(&buf, manifest.active_gen);
+  AppendU64Le(&buf, manifest.applied_ts);
+  AppendU64Le(&buf, manifest.min_visible_snapshot_ts);
 
-  const uint64_t checksum = HashBytes64(body);
-  binary_codec::AppendU64Le(&body, checksum);
-
-  return atomic_file::WriteFileAtomically(ManifestFilePath(artifact_dir), body);
+  return sidecar_frame::FinalizeAndWriteFramedFile(
+      ManifestFilePath(artifact_dir).string(), kManifestMagic,
+      kManifestFormatVersion, /*flags=*/0u, &buf);
 }
 
 Result<TextIndexManifest> LoadManifest(
     const std::filesystem::path& artifact_dir) {
   const auto path = ManifestFilePath(artifact_dir);
-  std::string raw;
-  if (Status st = atomic_file::ReadEntireFile(path, &raw); !st.ok()) {
-    return st;
+  auto frame_res = sidecar_frame::ReadFramedFile(path.string(), kManifestMagic,
+                                                 kManifestFormatVersion);
+  if (!frame_res.ok()) {
+    return frame_res.status();
+  }
+  const sidecar_frame::FramedFileView& view = frame_res.value();
+  if (view.flags != 0u) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "BM25 manifest: unsupported frame flags 0x{:x} in '{}'", view.flags,
+        path.string());
   }
 
-  if (raw.size() != kManifestBytes) {
+  const std::span<const uint8_t> payload = view.payload();
+  if (payload.size() != kManifestPayloadBytes) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 manifest: invalid size {} in '{}'", raw.size(),
-                          path.string());
-  }
-  if (std::string_view(raw.data(), kManifestMagic.size()) != kManifestMagic) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 manifest: invalid magic in '{}'",
-                          path.string());
+                          "BM25 manifest: invalid payload size {} in '{}'",
+                          payload.size(), path.string());
   }
 
-  const auto* p = reinterpret_cast<const uint8_t*>(raw.data());
-  const uint64_t expected_checksum = binary_codec::DecodeU64Le(p + 64);
-  const uint64_t actual_checksum =
-      HashBytes64(std::string_view(raw.data(), 64));
-  if (actual_checksum != expected_checksum) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 manifest: XXH3 checksum mismatch in '{}'",
-                          path.string());
-  }
-
-  const uint32_t version = binary_codec::DecodeU32Le(p + 8);
-  if (version != kManifestFormatVersion) {
-    return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 manifest: unsupported version {} in '{}'",
-                          version, path.string());
-  }
-
+  const uint8_t* p = payload.data();
   TextTokenizerKind tokenizer = TextTokenizerKind::STANDARD;
-  if (!DecodeTokenizer(p[12], &tokenizer)) {
+  if (!DecodeTokenizer(p[0], &tokenizer)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "BM25 manifest: invalid tokenizer {} in '{}'", p[12],
+                          "BM25 manifest: invalid tokenizer {} in '{}'", p[0],
                           path.string());
   }
 
   TextIndexManifest out;
   out.tokenizer = tokenizer;
-  out.num_fields = p[13];
-  if (!DecodeModeAndFlags(p[14], p[15], &out.index_mode, &out.gram_size,
+  out.num_fields = p[1];
+  if (!DecodeModeAndFlags(p[2], p[3], &out.index_mode, &out.gram_size,
                           &out.cjk_bigram)) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
-        "BM25 manifest: invalid index_mode/flags ({}/{}) in '{}'", p[14], p[15],
+        "BM25 manifest: invalid index_mode/flags ({}/{}) in '{}'", p[2], p[3],
         path.string());
   }
-  out.k1 = binary_codec::DecodeF32Le(p + 16);
-  out.b = binary_codec::DecodeF32Le(p + 20);
-  out.artifact_id = binary_codec::DecodeU64Le(p + 32);
-  out.active_gen = binary_codec::DecodeU64Le(p + 40);
-  out.applied_ts = binary_codec::DecodeU64Le(p + 48);
-  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 56);
-  if (out.num_fields == 0 || out.num_fields > 8u || !std::isfinite(out.k1) ||
-      !std::isfinite(out.b)) {
+
+  out.k1 = binary_codec::DecodeF32Le(p + 4);
+  out.b = binary_codec::DecodeF32Le(p + 8);
+  const uint32_t reserved = binary_codec::DecodeU32Le(p + 12);
+  out.artifact_id = binary_codec::DecodeU64Le(p + 16);
+  out.active_gen = binary_codec::DecodeU64Le(p + 24);
+  out.applied_ts = binary_codec::DecodeU64Le(p + 32);
+  out.min_visible_snapshot_ts = binary_codec::DecodeU64Le(p + 40);
+  if (reserved != 0u || out.num_fields == 0 || out.num_fields > 8u ||
+      !std::isfinite(out.k1) || !std::isfinite(out.b)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
                           "BM25 manifest: invalid parameter fields in '{}'",
                           path.string());
