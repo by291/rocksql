@@ -3,18 +3,18 @@
 // Full-Stack Declarative Partitioning & Three-Mode Columnar Storage Benchmark
 // =============================================================================
 //
-// Layer 1 Google Benchmark suite covering Stages 1A–2C of RockSQL's native
-// Declarative Partitioning and Three-Mode Columnar (`REPLICA` / `TIERED` /
+// Layer 1 Google Benchmark suite covering RockSQL's native Declarative
+// Partitioning and Three-Mode Columnar (`REPLICA` / `TIERED` /
 // `APPEND_ONLY USING pax`) engine with apples-to-apples embedded SQL A/B pairs:
 //
-//   Stage 1A / 1B — Declarative Partitioning & Static Pruning (12 Months, 48K):
+//   Declarative Partitioning & Static Pruning (12 Months, 48K):
 //     - `BM_PartitionScan_PrunedSingleMonth` vs.
 //       `BM_PartitionScan_UnprunedAll12Months`: Static range partition pruning
 //       (`1/12` partition touched vs. all 12 partitions scanned).
 //     - `BM_PartitionRouting_BulkInsert_12Parts`: Multi-partition tuple routing
 //       throughput (`4,800` rows/iter across 12 `RANGE` partitions).
 //
-//   Stage 2A — `columnar_order_by` Sort-Key Clustering & ZoneMap Pruning (64K):
+//   `columnar_order_by` Sort-Key Clustering & ZoneMap Pruning (64K):
 //     - `BM_ColumnarOrderBy_SortedZoneMapPruned` vs.
 //       `BM_ColumnarOrderBy_UnsortedPaxScan` vs.
 //       `BM_ColumnarOrderBy_RowStoreSeqScan`: Selective ~1.5% time-window
@@ -22,7 +22,7 @@
 //       clustered `columnar_order_by = 'ts, host_id'` PAX vs. unclustered PAX
 //       vs. RocksDB row store (`enable_columnar_scan = off`).
 //
-//   Stage 2B — `TIERED` Hot/Cold Storage (40K Rows):
+//   `TIERED` Hot/Cold Storage (40K Rows):
 //     - `BM_TieredCold_AnalyticalScan_Pax` vs.
 //       `BM_TieredHot_AnalyticalScan_RowStore`: Analytical aggregation on a
 //       sealed authoritative `COLD` PAX partition vs. an identical `HOT`
@@ -32,7 +32,7 @@
 //     - `BM_TieredCold_OverlayScan_With500Patches`: Cold PAX scan transparently
 //       merging 500 live `UPDATE`/`DELETE` patches from `S_patch`.
 //
-//   Stage 2C — `APPEND_ONLY` (`USING pax`) Ingest & Three-Layer Scan (16K–64K):
+//   `APPEND_ONLY` (`USING pax`) Ingest & Three-Layer Scan (16K–64K):
 //     - `BM_Ingest_AppendOnly_DirectPax_16K` vs.
 //       `BM_Ingest_HeapWithReplica_16K`: Bulk 16,384-row `INSERT ... SELECT`
 //       direct to `.pax` (zero `cf_data` write) vs. Heap + `columnar_mode = 'replica'`.
@@ -46,11 +46,9 @@
 
 #include <benchmark/benchmark.h>
 
-#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -59,14 +57,12 @@
 
 #include "catalog/catalog.hpp"
 #include "common/base/config.hpp"
-#include "common/obs/logging.hpp"
+#include "micro_bench_common.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {
 namespace {
-
-namespace fs = std::filesystem;
 
 constexpr int kPartMonths = 12;
 constexpr int kPartRowsPerMonth = 4000;  // 48,000 total rows across 12 months
@@ -78,24 +74,8 @@ constexpr int kBulkIngestRows = 16384;
 constexpr int kAppendOnlyScanRows = 65536;
 constexpr int kAppendOnlyStageRows = 1000;
 
-void EnsureErrorLoggingOnce() {
-  static const bool kInit = []() {
-    LogConfig log_cfg;
-    log_cfg.level = "error";
-    (void)InitLogging(log_cfg);
-    return true;
-  }();
-  (void)kInit;
-}
-
 void MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    std::fprintf(stderr,
-                 "[bench_partition_columnar] SQL failed: %s\n  error: %s\n",
-                 std::string(sql).c_str(), res.status().message().c_str());
-    std::abort();
-  }
+  bench::MustExec(*sess, sql);
 }
 
 [[nodiscard]] int64_t QueryScalarInt8(Session* sess, std::string_view sql) {
@@ -144,8 +124,8 @@ void AssertPlanContains(Session* sess, std::string_view explain_sql,
 // =============================================================================
 
 struct PartitionColumnarBenchEnv {
-  fs::path data_dir;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
 
   // Verified reference counts checked during setup to catch silent regressions.
   int64_t expected_part_single_month_cnt = 0;
@@ -161,36 +141,16 @@ struct PartitionColumnarBenchEnv {
   int64_t ao_pure_pax_bytes = 0;
 
   PartitionColumnarBenchEnv() {
-    EnsureErrorLoggingOnce();
-
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    data_dir = fs::temp_directory_path() /
-               ("rocksql_bench_partition_columnar_" + std::to_string(nonce));
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = data_dir.string();
-    cfg.sync_wal = false;
-    cfg.gc_interval_ms = 0;
-    cfg.auto_analyze_interval_ms = 0;
-    cfg.partition_maintenance_interval_ms = 0;
-    cfg.append_only_maintenance_interval_ms = 0;
-    cfg.block_cache_bytes = 128ULL * 1024ULL * 1024ULL;
-
-    auto open_res = Database::Open(cfg);
-    if (!open_res.ok()) {
-      std::fprintf(stderr,
-                   "[bench_partition_columnar] Database::Open failed: %s\n",
-                   open_res.status().message().c_str());
-      std::abort();
-    }
-    db = std::move(open_res).value();
-    auto sess = db->CreateSession();
+    bench_db.OpenOrAbort("partition_columnar", [](DbConfig& cfg) {
+      cfg.partition_maintenance_interval_ms = 0;
+      cfg.append_only_maintenance_interval_ms = 0;
+      cfg.block_cache_bytes = 128ULL * 1024ULL * 1024ULL;
+    });
+    db = bench_db.db();
+    auto sess = bench_db.NewSession();
 
     // -------------------------------------------------------------------------
-    // 1. Stage 1A / 1B: 12-Month Range-Partitioned Tables (Scan & Routing)
+    // 1. 12-Month Range-Partitioned Tables (Scan & Routing)
     // -------------------------------------------------------------------------
     MustExec(sess.get(),
              "CREATE TABLE orders_12m ("
@@ -228,7 +188,7 @@ struct PartitionColumnarBenchEnv {
     }
 
     // -------------------------------------------------------------------------
-    // 2. Stage 2A: `columnar_order_by` Sort-Key Clustering & ZoneMap Pruning
+    // 2. `columnar_order_by` Sort-Key Clustering & ZoneMap Pruning
     // -------------------------------------------------------------------------
     MustExec(sess.get(),
              "CREATE TABLE events_unsorted ("
@@ -264,7 +224,7 @@ struct PartitionColumnarBenchEnv {
              "INSERT INTO events_sorted SELECT * FROM events_unsorted");
 
     // -------------------------------------------------------------------------
-    // 3. Stage 2B: `TIERED` Hot vs. Cold Partition, PK Bloom & Patch Overlay
+    // 3. `TIERED` Hot vs. Cold Partition, PK Bloom & Patch Overlay
     // -------------------------------------------------------------------------
     MustExec(sess.get(),
              "CREATE TABLE tiered_bench ("
@@ -324,7 +284,7 @@ struct PartitionColumnarBenchEnv {
                           "12345 AND bucket = 5");
 
     // -------------------------------------------------------------------------
-    // 4. Stage 2C: `APPEND_ONLY` (`USING pax`) Scan & Dual-Path Ingest Tables
+    // 4. `APPEND_ONLY` (`USING pax`) Scan & Dual-Path Ingest Tables
     // -------------------------------------------------------------------------
     MustExec(sess.get(),
              "CREATE TABLE ao_scan_pure ("
@@ -453,12 +413,6 @@ struct PartitionColumnarBenchEnv {
         "SELECT pax_disk_bytes FROM pg_catalog.rocksql_columnar_tables "
         "WHERE table_name = 'ao_scan_pure'");
   }
-
-  ~PartitionColumnarBenchEnv() {
-    db.reset();
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
-  }
 };
 
 PartitionColumnarBenchEnv& GetEnv() {
@@ -471,7 +425,7 @@ PartitionColumnarBenchEnv& GetEnv() {
 }
 
 // =============================================================================
-// Stage 1A / 1B Benchmarks: Partition Pruning & Multi-Partition Routing
+// Declarative Partitioning Benchmarks: Partition Pruning & Multi-Part Routing
 // =============================================================================
 
 void BM_PartitionScan_PrunedSingleMonth(benchmark::State& state) {
@@ -535,7 +489,7 @@ void BM_PartitionRouting_BulkInsert_12Parts(benchmark::State& state) {
 BENCHMARK(BM_PartitionRouting_BulkInsert_12Parts);
 
 // =============================================================================
-// Stage 2A Benchmarks: `columnar_order_by` Sort-Key ZoneMap Pruning (64K Rows)
+// `columnar_order_by` Sort-Key ZoneMap Pruning Benchmarks (64K Rows)
 // =============================================================================
 
 void BM_ColumnarOrderBy_SortedZoneMapPruned(benchmark::State& state) {
@@ -602,7 +556,7 @@ void BM_ColumnarOrderBy_RowStoreSeqScan(benchmark::State& state) {
 BENCHMARK(BM_ColumnarOrderBy_RowStoreSeqScan);
 
 // =============================================================================
-// Stage 2B Benchmarks: `TIERED` Cold PAX vs. Hot RowStore & PK Bloom / Patch
+// `TIERED` Cold PAX vs. Hot RowStore & PK Bloom / Patch Benchmarks
 // =============================================================================
 
 void BM_TieredCold_AnalyticalScan_Pax(benchmark::State& state) {
@@ -688,7 +642,7 @@ void BM_TieredCold_OverlayScan_With500Patches(benchmark::State& state) {
 BENCHMARK(BM_TieredCold_OverlayScan_With500Patches);
 
 // =============================================================================
-// Stage 2C Benchmarks: `APPEND_ONLY` (`USING pax`) Ingest & Three-Layer Scan
+// `APPEND_ONLY` (`USING pax`) Ingest & Three-Layer Scan Benchmarks
 // =============================================================================
 
 void BM_Ingest_AppendOnly_DirectPax_16K(benchmark::State& state) {

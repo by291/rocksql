@@ -31,6 +31,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/types/vector_ops.hpp"
+#include "micro_bench_common.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "vector_index/hnsw_graph.hpp"
@@ -222,23 +223,15 @@ struct SharedSqlFixture {
   static constexpr int kRows = 2000;
   static constexpr uint16_t kDim = 32;
 
-  std::filesystem::path dir;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
   std::string query_vec;
 
   SharedSqlFixture() {
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_bench_vec_sql_" + std::to_string(nonce));
-    std::filesystem::remove_all(dir);
+    bench_db.OpenOrAbort("vec_sql");
+    db = bench_db.db();
 
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.sync_wal = false;
-    db = Database::Open(cfg).value();
-
-    Session sess(db.get());
+    Session sess(db);
     (void)sess.Execute(
         "CREATE TABLE docs ("
         "  id INT PRIMARY KEY,"
@@ -270,12 +263,6 @@ struct SharedSqlFixture {
     (void)sess.Execute("ANALYZE docs");
     query_vec = FormatVec(MakeUnitVector(rng, kDim));
   }
-
-  ~SharedSqlFixture() {
-    db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-  }
 };
 
 const SharedSqlFixture& GetSqlFixture() {
@@ -304,7 +291,7 @@ void BM_SqlThreeWayHybrid(benchmark::State& state) {
         fix.query_vec);
   }
 
-  Session sess(fix.db.get());
+  Session sess(fix.db);
   for (auto _ : state) {
     auto res = sess.Execute(sql);
     benchmark::DoNotOptimize(res);

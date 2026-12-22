@@ -19,12 +19,10 @@
 // =============================================================================
 
 #include <benchmark/benchmark.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <string>
@@ -32,8 +30,8 @@
 #include <vector>
 
 #include "common/base/config.hpp"
-#include "common/obs/logging.hpp"
 #include "common/types/value.hpp"
+#include "micro_bench_common.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/kv_store.hpp"
@@ -41,23 +39,11 @@
 namespace rocksql {
 namespace {
 
-namespace fs = std::filesystem;
-
 constexpr size_t kNumHotKeys = 10000;
 
-void MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    std::fprintf(stderr, "Benchmark SQL failed: %.*s\n  error: %s\n",
-                 static_cast<int>(sql.size()), sql.data(),
-                 res.status().message().c_str());
-    std::abort();
-  }
-}
-
 struct KvBenchFixture {
-  fs::path dir;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
   std::unique_ptr<Session> sess;
   std::vector<std::string> hot_keys;
   std::vector<std::string> miss_keys;
@@ -67,29 +53,9 @@ struct KvBenchFixture {
   std::string payload_64b;
 
   KvBenchFixture() {
-    LogConfig log_cfg;
-    log_cfg.level = "error";
-    (void)InitLogging(log_cfg);
-
-    dir = fs::temp_directory_path() /
-          ("rocksql_bench_kv_" + std::to_string(getpid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.sync_wal = false;
-    cfg.kv_sync_wal = false;
-    cfg.gc_interval_ms = 0;
-
-    auto open_res = Database::Open(cfg);
-    if (!open_res.ok()) {
-      std::fprintf(stderr, "Database::Open failed: %s\n",
-                   open_res.status().message().c_str());
-      std::abort();
-    }
-    db = std::move(open_res).value();
-    sess = db->CreateSession();
+    bench_db.OpenOrAbort("kv", [](DbConfig& cfg) { cfg.kv_sync_wal = false; });
+    db = bench_db.db();
+    sess = bench_db.NewSession();
 
     payload_64b.assign(64, 'v');
     hot_keys.reserve(kNumHotKeys);
@@ -140,15 +106,15 @@ struct KvBenchFixture {
     (void)db->kv()->Put("bench", "cas_key", "v0");
 
     // Seed an identical 10,000-row SQL PK table for apples-to-apples baseline.
-    MustExec(sess.get(),
-             "CREATE TABLE kv_sql_baseline ("
-             "  k TEXT PRIMARY KEY,"
-             "  v TEXT NOT NULL"
-             ")");
-    MustExec(sess.get(),
-             "INSERT INTO kv_sql_baseline "
-             "SELECT 'k' || lpad(g::text, 6, '0'), repeat('v', 64) "
-             "FROM generate_series(0, 9999) AS g");
+    bench::MustExec(*sess,
+                    "CREATE TABLE kv_sql_baseline ("
+                    "  k TEXT PRIMARY KEY,"
+                    "  v TEXT NOT NULL"
+                    ")");
+    bench::MustExec(*sess,
+                    "INSERT INTO kv_sql_baseline "
+                    "SELECT 'k' || lpad(g::text, 6, '0'), repeat('v', 64) "
+                    "FROM generate_series(0, 9999) AS g");
 
     // Pre-parse Extended Protocol statements (both KV Direct and SQL PK).
     if (!sess->Parse("ext_kv_get", "SELECT rocksql_kv_get($1, $2)", {}).ok()) {
@@ -174,9 +140,8 @@ struct KvBenchFixture {
 
   ~KvBenchFixture() {
     sess.reset();
-    db.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+    db = nullptr;
+    bench_db.Reset();
   }
 };
 

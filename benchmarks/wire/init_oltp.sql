@@ -1,9 +1,10 @@
 -- =============================================================================
 -- benchmarks/wire/init_oltp.sql — Layer 3 Live TCP OLTP Schema & Seed Loader
 -- =============================================================================
--- RockSQL does not support `COPY ... FROM STDIN` or `fillfactor`, so `pgbench -i`
--- cannot be used. This script initializes `wire_accounts` using standard SQL
--- `generate_series` and collects optimizer statistics via `ANALYZE`.
+-- RockSQL does not support PostgreSQL `fillfactor` storage parameters, so
+-- `pgbench -i` cannot be used directly. This script initializes `wire_accounts`
+-- using standard SQL `generate_series` and collects optimizer statistics via
+-- `ANALYZE`.
 --
 -- Parameterized by `:scale_rows` (50,000 quick / 200,000 standard / 1,000,000 large).
 -- =============================================================================

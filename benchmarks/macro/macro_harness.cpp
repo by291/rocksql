@@ -33,9 +33,11 @@
 #include <utility>
 #include <vector>
 
+#include "common/base/status.hpp"
 #include "common/obs/session_activity.hpp"
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
+#include "server/session.hpp"
 
 namespace rocksql {
 namespace {
@@ -876,6 +878,17 @@ void WriteMacroJson(const std::string& path, const MacroOptions& opts,
   ofs.flush();
   if (!ofs.good()) {
     throw std::runtime_error("Failed writing --json-out file: " + path);
+  }
+}
+
+void ExecSqlOrThrow(Session* sess, std::string_view sql,
+                    std::string_view context) {
+  auto res = sess->Execute(sql);
+  if (!res.ok()) {
+    throw std::runtime_error(
+        std::string(context) + ": [" +
+        std::string(SqlStateCode(res.status().sql_state())) + "] " +
+        std::string(res.status().message()));
   }
 }
 

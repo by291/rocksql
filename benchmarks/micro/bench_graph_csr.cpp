@@ -53,6 +53,7 @@
 #include "graph_index/graph_read_view.hpp"
 #include "graph_index/graph_segment.hpp"
 #include "graph_index/graph_types.hpp"
+#include "micro_bench_common.hpp"
 #include "runtime/cooperative_scheduler.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -150,11 +151,11 @@ std::string MakeRagText(std::mt19937_64& rng, size_t words) {
 // Lazily initialized process-shared direct CSR segment + embedded `Database`
 // fixture so benchmark setup runs once and temporary data is removed on exit.
 struct SharedGraphBenchFixture {
-  fs::path data_dir;
   std::string init_error;
   std::vector<SyntheticEdge> edges;
   std::shared_ptr<const GraphSegment> direct_seg;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
   std::unique_ptr<Session> sess;
 
   SharedGraphBenchFixture() {
@@ -191,24 +192,12 @@ struct SharedGraphBenchFixture {
     // 2. Open an embedded `Database` with BOTH a B-Tree index (for fair
     //    `WITH RECURSIVE` comparison) and a native `USING graph` CSR index,
     //    plus a 1,000-node GraphRAG table carrying HNSW + BM25 + graph edges.
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    data_dir = fs::temp_directory_path() /
-               ("rocksql_bench_graph_csr_" + std::to_string(nonce));
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = data_dir.string();
-    cfg.sync_wal = false;
-    cfg.gc_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    if (!db_res.ok()) {
-      init_error = std::string(db_res.status().message());
+    if (Status st = bench_db.Open("graph_csr"); !st.ok()) {
+      init_error = std::string(st.message());
       return;
     }
-    db = std::move(db_res).value();
-    sess = db->CreateSession();
+    db = bench_db.db();
+    sess = bench_db.NewSession();
 
     auto exec_checked = [&](std::string_view sql) -> bool {
       if (!init_error.empty()) {
@@ -360,11 +349,8 @@ struct SharedGraphBenchFixture {
 
   ~SharedGraphBenchFixture() {
     sess.reset();
-    db.reset();
-    if (!data_dir.empty()) {
-      std::error_code ec;
-      fs::remove_all(data_dir, ec);
-    }
+    db = nullptr;
+    bench_db.Reset();
   }
 };
 
@@ -905,10 +891,7 @@ struct LargeGraphBenchFixture {
     seg = std::make_shared<const GraphSegment>(std::move(built).value());
 
     // Persist the 50K/500K Format v2 segment once for cold-reload benchmarks.
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    seg_tmp_dir = fs::temp_directory_path() /
-                  fmt::format("rocksql_bench_graph_v2_load_500k_{}", nonce);
+    seg_tmp_dir = bench::MakeUniqueTempDir("graph_v2_load_500k");
     std::error_code ec;
     fs::remove_all(seg_tmp_dir, ec);
     ec.clear();

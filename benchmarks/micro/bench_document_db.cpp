@@ -2,11 +2,11 @@
 // benchmarks/micro/bench_document_db.cpp — Full-Stack Document DB & TOAST Bench
 // =============================================================================
 //
-// Layer 1 Google Benchmark suite covering all five stages of RockSQL's native
-// SQL document database stack (both direct engine kernels and apples-to-apples
-// embedded SQL A/B comparisons):
+// Layer 1 Google Benchmark suite covering RockSQL's native SQL document
+// database stack (both direct engine kernels and apples-to-apples embedded SQL
+// A/B comparisons):
 //
-//   Stage 1 — Native Binary JSONB Kernels:
+//   Native Binary JSONB Kernels:
 //     - `BM_JsonbParseTextToBinary_1KB` / `BM_JsonbParseTextToBinary_16KB`:
 //       `simdjson` On-Demand RFC 8259 ingestion into canonical Binary JSONB.
 //     - `BM_JsonbBinaryGetFieldAndExtractPath`: Zero-DOM O(log N) key lookup
@@ -14,7 +14,7 @@
 //     - `BM_JsonbBinaryContains`: Zero-DOM `@>` containment check.
 //     - `BM_JsonbBinarySetPatch`: Zero-DOM O(depth) `jsonb_set` subtree patch.
 //
-//   Stage 2 — Inline GIN Inverted Index (`jsonb_ops` & `jsonb_path_ops`):
+//   Inline GIN Inverted Index (`jsonb_ops` & `jsonb_path_ops`):
 //     - `BM_GinExtractKeys_JsonbOps` / `BM_GinExtractKeys_PathOps`: Zero-DOM
 //       prefix-free GIN term extraction throughput.
 //     - `BM_SqlGinContains_Selective_JsonbOps` vs.
@@ -23,20 +23,20 @@
 //     - `BM_SqlGinExistsKey_JsonbOps` vs. `BM_SqlSeqScanExistsKey`: 10K-doc
 //       top-level `?` key-existence speedup.
 //
-//   Stage 3 — SQL/JSON Path (`JSONPath`) Engine & GIN Pushdown:
+//   SQL/JSON Path (`JSONPath`) Engine & GIN Pushdown:
 //     - `BM_JsonPathCompile`: `ParseJsonPath` compilation latency.
 //     - `BM_JsonPathEvalMatchDirect`: Zero-DOM `EvalJsonPathMatch` over Binary
 //       JSONB with array filter predicates.
 //     - `BM_SqlJsonPathMatch_GinPushdown` vs. `BM_SqlJsonPathMatch_SeqScan`:
 //       End-to-end SQL `@@` predicate with GIN index pushdown vs. SeqScan.
 //
-//   Stage 4 — SQL/JSON Query Functions & `JSON_TABLE`:
+//   SQL/JSON Query Functions & `JSON_TABLE`:
 //     - `BM_SqlJsonValueAndQuery_Batch1K`: Vectorized `JSON_VALUE`,
 //       `JSON_QUERY`, and `JSON_EXISTS` extraction across 1,000 documents.
 //     - `BM_SqlJsonTableLateralExpand`: `LATERAL JSON_TABLE` expanding 500
 //       documents x 4 nested items (2,000 relational rows) + aggregation.
 //
-//   Stage 5 — TOAST + `cf_blob` Integrated BlobDB (Separation vs. Inline):
+//   TOAST + `cf_blob` Integrated BlobDB (Separation vs. Inline):
 //     - `BM_ToastCodecRoundTrip_LZ4_24KB` / `BM_ToastCodecRoundTrip_ZSTD_24KB`:
 //       Direct `ToastCodec` compress + decompress round-trip throughput.
 //     - `BM_SqlToastMetadataScan_Toasted` vs. `BM_SqlToastMetadataScan_Inline`:
@@ -52,9 +52,7 @@
 #include <benchmark/benchmark.h>
 
 #include <array>
-#include <chrono>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -65,19 +63,17 @@
 
 #include "common/base/config.hpp"
 #include "common/base/index_enums.hpp"
-#include "common/obs/logging.hpp"
 #include "common/types/jsonb_gin.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/jsonpath.hpp"
 #include "common/types/value.hpp"
+#include "micro_bench_common.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/toast_codec.hpp"
 
 namespace rocksql {
 namespace {
-
-namespace fs = std::filesystem;
 
 constexpr int kGinDocCount = 10000;
 constexpr int kToastDocCount = 2000;
@@ -98,16 +94,6 @@ constexpr std::array<std::string_view, 4> kTiers = {
 constexpr std::array<std::string_view, 6> kCities = {
     "San Francisco", "Tokyo", "Singapore", "Frankfurt", "London", "Shanghai",
 };
-
-void EnsureErrorLoggingOnce() {
-  static const bool kInit = []() {
-    LogConfig log_cfg;
-    log_cfg.level = "error";
-    (void)InitLogging(log_cfg);
-    return true;
-  }();
-  (void)kInit;
-}
 
 // Builds a deterministic semi-compressible payload resembling realistic
 // document text (repeated technical vocabulary mixed with per-row entropy) so
@@ -183,12 +169,7 @@ std::string MakeOrderJsonText(int id) {
 }
 
 void MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    std::fprintf(stderr, "[bench_document_db] SQL failed: %s\n  error: %s\n",
-                 std::string(sql).c_str(), res.status().message().c_str());
-    std::abort();
-  }
+  bench::MustExec(*sess, sql);
 }
 
 int64_t QueryScalarInt8(Session* sess, std::string_view sql) {
@@ -206,10 +187,10 @@ int64_t QueryScalarInt8(Session* sess, std::string_view sql) {
 // =============================================================================
 
 struct DocumentBenchEnv {
-  fs::path data_dir;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
 
-  // Pre-encoded payloads for pure Stage 1 / Stage 2 / Stage 3 / Stage 5 kernel
+  // Pre-encoded payloads for pure JSONB / GIN / JSONPath / TOAST kernel
   // microbenchmarks.
   std::string json_text_1kb;
   std::string json_text_16kb;
@@ -221,8 +202,6 @@ struct DocumentBenchEnv {
   std::string toast_raw_24kb;
 
   DocumentBenchEnv() {
-    EnsureErrorLoggingOnce();
-
     // 1. Pre-build kernel inputs.
     json_text_1kb = MakeOrderJsonText(42);
     json_text_16kb = fmt::format(
@@ -245,29 +224,12 @@ struct DocumentBenchEnv {
 
     // 2. Open an isolated temporary embedded `Database` (`sync_wal = false`,
     //    `gc_interval_ms = 0`) for reproducible embedded SQL benchmarks.
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    data_dir = fs::temp_directory_path() /
-               ("rocksql_bench_document_db_" + std::to_string(nonce));
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
+    bench_db.OpenOrAbort("document_db", [](DbConfig& cfg) {
+      cfg.blob_file_size_bytes = 4u * 1024u * 1024u;
+    });
+    db = bench_db.db();
 
-    DbConfig cfg;
-    cfg.data_dir = data_dir.string();
-    cfg.sync_wal = false;
-    cfg.gc_interval_ms = 0;
-    cfg.auto_analyze_interval_ms = 0;
-    cfg.blob_file_size_bytes = 4u * 1024u * 1024u;
-
-    auto db_res = Database::Open(cfg);
-    if (!db_res.ok()) {
-      std::fprintf(stderr, "[bench_document_db] Database::Open failed: %s\n",
-                   db_res.status().message().c_str());
-      std::abort();
-    }
-    db = std::move(db_res).value();
-
-    auto sess = db->CreateSession();
+    auto sess = bench_db.NewSession();
 
     // --- Dataset A: 10,000 JSONB order docs for GIN / JSONPath / SQL/JSON ---
     MustExec(
@@ -353,12 +315,6 @@ struct DocumentBenchEnv {
     MustExec(sess.get(), "ANALYZE docs_toast_lz4");
     MustExec(sess.get(), "ANALYZE docs_inline");
   }
-
-  ~DocumentBenchEnv() {
-    db.reset();
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
-  }
 };
 
 DocumentBenchEnv& Env() {
@@ -367,7 +323,7 @@ DocumentBenchEnv& Env() {
 }
 
 // =============================================================================
-// Stage 1: Native Binary JSONB Kernels
+// Native Binary JSONB Kernels
 // =============================================================================
 
 void BM_JsonbParseTextToBinary_1KB(benchmark::State& state) {
@@ -429,7 +385,7 @@ void BM_JsonbBinarySetPatch(benchmark::State& state) {
 BENCHMARK(BM_JsonbBinarySetPatch);
 
 // =============================================================================
-// Stage 2: GIN Inverted Index (`jsonb_ops` & `jsonb_path_ops`) vs. SeqScan
+// GIN Inverted Index (`jsonb_ops` & `jsonb_path_ops`) vs. SeqScan
 // =============================================================================
 
 void BM_GinExtractKeys_JsonbOps(benchmark::State& state) {
@@ -596,7 +552,7 @@ void BM_SqlSeqScanExistsKey(benchmark::State& state) {
 BENCHMARK(BM_SqlSeqScanExistsKey);
 
 // =============================================================================
-// Stage 3: SQL/JSON Path (`JSONPath`) Engine & GIN Pushdown
+// SQL/JSON Path (`JSONPath`) Engine & GIN Pushdown
 // =============================================================================
 
 void BM_JsonPathCompile(benchmark::State& state) {
@@ -651,7 +607,7 @@ void BM_SqlJsonPathMatch_SeqScan(benchmark::State& state) {
 BENCHMARK(BM_SqlJsonPathMatch_SeqScan);
 
 // =============================================================================
-// Stage 4: SQL/JSON Query Functions & `JSON_TABLE`
+// SQL/JSON Query Functions & `JSON_TABLE`
 // =============================================================================
 
 void BM_SqlJsonValueAndQuery_Batch1K(benchmark::State& state) {
@@ -690,7 +646,7 @@ void BM_SqlJsonTableLateralExpand(benchmark::State& state) {
 BENCHMARK(BM_SqlJsonTableLateralExpand);
 
 // =============================================================================
-// Stage 5: TOAST + `cf_blob` Integrated BlobDB (Toasted vs. Inline)
+// TOAST + `cf_blob` Integrated BlobDB (Toasted vs. Inline)
 // =============================================================================
 
 void BM_ToastCodecRoundTrip_LZ4_24KB(benchmark::State& state) {

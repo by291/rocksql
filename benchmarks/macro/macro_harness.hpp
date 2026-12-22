@@ -32,6 +32,7 @@
 namespace rocksql {
 
 class Database;
+class Session;
 
 // Dataset and runtime scale tiers for Layer 2 macro workloads.
 enum class BenchScale {
@@ -213,6 +214,11 @@ void ParseExplainTelemetry(std::string_view explain_text,
 // `{"suite_layer": "macro", "results": [...]}`.
 void WriteMacroJson(const std::string& path, const MacroOptions& opts,
                     const std::vector<MacroBenchResult>& results);
+
+// Executes `sql` on `sess` and throws `std::runtime_error` formatted with
+// `context`, SQLSTATE, and error message on failure.
+void ExecSqlOrThrow(Session* sess, std::string_view sql,
+                    std::string_view context);
 
 // Workload suite entrypoints.
 void RunOltpSuite(const MacroOptions& opts, std::vector<MacroBenchResult>* out);

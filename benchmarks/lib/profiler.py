@@ -41,6 +41,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from benchmarks.lib.schema import ALL_MICRO_BINARIES
 from benchmarks.lib.supervisor import (
     GuardrailConfig,
     ManagedScratchDir,
@@ -62,11 +63,7 @@ from benchmarks.lib.wire_runner import (
     parse_pgbench_output,
 )
 
-_MICRO_BINARIES = (
-    "rocksql_bench_storage_runtime",
-    "rocksql_bench_columnar_exec",
-    "rocksql_bench_txn_engine",
-)
+_MICRO_BINARIES: tuple[str, ...] = ALL_MICRO_BINARIES
 
 _CALLGRAPH_LINE_RE = re.compile(r"^([ +!:|]*?)(\d+)\s+(.+?)\s*$")
 _TOP_OF_STACK_RE = re.compile(r"^\s*(.+?)\s{2,}(\d+)\s*$")

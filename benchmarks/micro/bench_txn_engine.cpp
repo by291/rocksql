@@ -24,14 +24,11 @@
 // =============================================================================
 
 #include <benchmark/benchmark.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <mutex>
 #include <numeric>
@@ -50,6 +47,7 @@
 #include "common/obs/logging.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
+#include "micro_bench_common.hpp"
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
@@ -62,19 +60,8 @@
 namespace rocksql {
 namespace {
 
-namespace fs = std::filesystem;
-
 constexpr uint32_t kKvTableRows = 10'000;
 constexpr uint32_t kJoinTableRows = 200;
-
-void EnsureErrorLoggingOnce() {
-  static std::once_flag once;
-  std::call_once(once, []() {
-    LogConfig log_cfg;
-    log_cfg.level = "error";
-    (void)InitLogging(log_cfg);
-  });
-}
 
 // Shared Google Benchmark fixture owning a temporary RockSQL `Database` and
 // `Session` with quiet deterministic defaults (`log_level = "error"`,
@@ -84,31 +71,16 @@ class TempDbFixtureBase : public benchmark::Fixture {
  protected:
   bool InitTempDb(std::string_view tag,
                   std::span<const std::string_view> setup_sql) {
-    EnsureErrorLoggingOnce();
-
-    static std::atomic<uint64_t> dir_seq{0};
-    temp_dir_ = fs::temp_directory_path() /
-                ("rocksql_bench_te_" + std::string(tag) + "_" +
-                 std::to_string(++dir_seq) + "_" +
-                 std::to_string(static_cast<uint64_t>(::getpid())));
-    std::error_code ec;
-    fs::remove_all(temp_dir_, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = temp_dir_.string();
-    cfg.sync_wal = false;
-    cfg.log_level = "error";
-    cfg.gc_interval_ms = 0;
-    cfg.auto_analyze_interval_ms = 0;
-    cfg.block_cache_bytes = 64ULL * 1024ULL * 1024ULL;
-
-    auto db_res = Database::Open(cfg);
-    if (!db_res.ok()) {
-      setup_error_ = std::string(db_res.status().message());
+    Status open_st =
+        bench_db_.Open("te_" + std::string(tag), [](DbConfig& cfg) {
+          cfg.block_cache_bytes = 64ULL * 1024ULL * 1024ULL;
+        });
+    if (!open_st.ok()) {
+      setup_error_ = std::string(open_st.message());
       return false;
     }
-    db_ = std::move(db_res).value();
-    sess_ = db_->CreateSession();
+    db_ = bench_db_.db();
+    sess_ = bench_db_.NewSession();
 
     for (std::string_view sql : setup_sql) {
       if (auto res = sess_->Execute(sql); !res.ok()) {
@@ -128,17 +100,13 @@ class TempDbFixtureBase : public benchmark::Fixture {
 
   void CleanupDb() noexcept {
     sess_.reset();
-    db_.reset();
+    db_ = nullptr;
     setup_error_.clear();
-    if (!temp_dir_.empty()) {
-      std::error_code ec;
-      fs::remove_all(temp_dir_, ec);
-      temp_dir_.clear();
-    }
+    bench_db_.Reset();
   }
 
-  fs::path temp_dir_;
-  std::unique_ptr<Database> db_;
+  bench::ScopedBenchDb bench_db_;
+  Database* db_ = nullptr;
   std::unique_ptr<Session> sess_;
   std::string setup_error_;
 };

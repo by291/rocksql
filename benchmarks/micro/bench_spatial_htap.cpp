@@ -2,11 +2,11 @@
 // benchmarks/micro/bench_spatial_htap.cpp — Full-Stack Spatial HTAP Benchmark
 // =============================================================================
 //
-// Layer 1 Google Benchmark suite covering all six stages of RockSQL's native
-// Spatial HTAP stack (both direct C++20 compute/index kernels and
-// apples-to-apples embedded SQL A/B comparisons):
+// Layer 1 Google Benchmark suite covering RockSQL's native Spatial HTAP stack
+// (both direct C++20 compute/index kernels and apples-to-apples embedded SQL
+// A/B comparisons):
 //
-//   Stage 1A / 1B — RSG1 Envelope Codec & Hybrid Geometry Compute Kernels:
+//   RSG1 Envelope Codec & Hybrid Geometry Compute Kernels:
 //     - `BM_SpatialCodec_ParseWkt_Point` / `BM_SpatialCodec_ParseWkt_Polygon64`
 //       / `BM_SpatialCodec_ParseGeoJson_Polygon64`: WKT & GeoJSON -> canonical
 //       40-byte-header `RSG1` encoding throughput.
@@ -17,12 +17,12 @@
 //       `BM_SpatialOps_PolygonContains_Unprepared`: 128-vertex polygon
 //       point-in-polygon speedup via `GEOSPreparedGeometry`.
 //
-//   Stage 2A — Flat-Array STR-Tree Kernel (`src/common/types/str_tree.*`):
+//   Flat-Array STR-Tree Kernel (`src/common/types/str_tree.*`):
 //     - `BM_StrTree_Build_10K`: Bulk Sort-Tile-Recursive tree construction.
 //     - `BM_StrTree_QueryBBox_10K`: Iterative BBox window search (~1% window).
 //     - `BM_StrTree_KnnTop10_10K`: Best-First incremental Euclidean Top-10 KNN.
 //
-//   Stage 2B — SQL OLTP Sidecar Spatial Index (`USING gist`) A/B (10K POIs):
+//   SQL OLTP Sidecar Spatial Index (`USING gist`) A/B (10K POIs):
 //     - `BM_SqlSpatialIntersects_RTree` vs. `BM_SqlSpatialIntersects_SeqScan`:
 //       Selective polygon containment/intersection (`spatial.enable_indexscan`).
 //     - `BM_SqlSpatialDWithinSphere_RTree` vs.
@@ -31,13 +31,13 @@
 //       `BM_SqlSpatialFilteredKnnTop10_SeqScan`: Exact filtered KNN
 //       (`WHERE category = 'cafe' ORDER BY geom <-> pt LIMIT 10`).
 //
-//   Stage 3A — SQL OLAP PAX Two-Level Spatial ZoneMap Pruning A/B (24K Rows):
+//   SQL OLAP PAX Two-Level Spatial ZoneMap Pruning A/B (24K Rows):
 //     - `BM_SqlPaxSpatialZoneMap_ColumnarPruned` vs.
 //       `BM_SqlPaxSpatialZoneMap_RowStoreSeqScan`: Zero-index RowGroup (8K) +
 //       Mini-Block (4K) spatial ZoneMap pruning over a wide `columnar_mode = 'replica'`
 //       table (`enable_columnar_scan = on` vs. `off`).
 //
-//   Stage 3B — SQL OLAP Native Parallel `SPATIAL_JOIN` A/B (Zero Index):
+//   SQL OLAP Native Parallel `SPATIAL_JOIN` A/B (Zero Index):
 //     - `BM_SqlSpatialJoin_PointInPolygon_Parallel` vs.
 //       `BM_SqlSpatialJoin_PointInPolygon_NestLoop`: 4,000 points x 64
 //       48-vertex polygons (`StrTree` + worker-local `PreparedGeometryLruCache`
@@ -51,13 +51,11 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <numbers>
 #include <string>
@@ -68,19 +66,17 @@
 #include <fmt/format.h>
 
 #include "common/base/config.hpp"
-#include "common/obs/logging.hpp"
 #include "common/types/geometry_codec.hpp"
 #include "common/types/geometry_geos.hpp"
 #include "common/types/geometry_ops.hpp"
 #include "common/types/geometry_types.hpp"
 #include "common/types/str_tree.hpp"
+#include "micro_bench_common.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {
 namespace {
-
-namespace fs = std::filesystem;
 
 constexpr int kPoiRowCount = 10000;
 constexpr int kPaxRowCount =
@@ -93,16 +89,6 @@ constexpr int kSphereStationCount = 200;
 constexpr std::array<std::string_view, 5> kCategories = {
     "cafe", "restaurant", "hotel", "park", "shop",
 };
-
-void EnsureErrorLoggingOnce() {
-  static const bool kInit = []() {
-    LogConfig log_cfg;
-    log_cfg.level = "error";
-    (void)InitLogging(log_cfg);
-    return true;
-  }();
-  (void)kInit;
-}
 
 // Builds a deterministic regular convex polygon WKT with `num_segments` edges
 // centered at `(cx, cy)` with radius `radius` degrees.
@@ -164,12 +150,7 @@ void EnsureErrorLoggingOnce() {
 }
 
 void MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    std::fprintf(stderr, "[bench_spatial_htap] SQL failed: %s\n  error: %s\n",
-                 std::string(sql).c_str(), res.status().message().c_str());
-    std::abort();
-  }
+  bench::MustExec(*sess, sql);
 }
 
 [[nodiscard]] int64_t QueryScalarInt8(Session* sess, std::string_view sql) {
@@ -218,10 +199,10 @@ void AssertPlanContains(Session* sess, std::string_view explain_sql,
 // =============================================================================
 
 struct SpatialBenchEnv {
-  fs::path data_dir;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
 
-  // Stage 1A / 1B / 2A direct kernel inputs.
+  // Direct RSG1 codec, geometry compute, and STR-Tree kernel inputs.
   std::string wkt_point;
   std::string wkt_poly64;
   std::string geojson_poly64;
@@ -244,10 +225,8 @@ struct SpatialBenchEnv {
   int64_t expected_sphere_join_cnt = 0;
 
   SpatialBenchEnv() {
-    EnsureErrorLoggingOnce();
-
     // -------------------------------------------------------------------------
-    // 1. Pre-build Stage 1A / 1B / 2A direct kernel inputs
+    // 1. Pre-build direct RSG1 / geometry / STR-Tree kernel inputs
     // -------------------------------------------------------------------------
     wkt_point = "SRID=4326;POINT(116.397428 39.909230)";
     wkt_poly64 = MakeRegularPolygonWkt(116.40, 39.91, 0.05, 64);
@@ -281,29 +260,11 @@ struct SpatialBenchEnv {
     // -------------------------------------------------------------------------
     // 2. Open an isolated embedded Database (`worker_threads = 4`, deterministic)
     // -------------------------------------------------------------------------
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    data_dir = fs::temp_directory_path() /
-               ("rocksql_bench_spatial_htap_" + std::to_string(nonce));
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
+    bench_db.OpenOrAbort("spatial_htap",
+                         [](DbConfig& cfg) { cfg.worker_threads = 4; });
+    db = bench_db.db();
 
-    DbConfig cfg;
-    cfg.data_dir = data_dir.string();
-    cfg.sync_wal = false;
-    cfg.gc_interval_ms = 0;
-    cfg.auto_analyze_interval_ms = 0;
-    cfg.worker_threads = 4;
-
-    auto db_res = Database::Open(cfg);
-    if (!db_res.ok()) {
-      std::fprintf(stderr, "[bench_spatial_htap] Database::Open failed: %s\n",
-                   db_res.status().message().c_str());
-      std::abort();
-    }
-    db = std::move(db_res).value();
-
-    auto sess = db->CreateSession();
+    auto sess = bench_db.NewSession();
 
     // -------------------------------------------------------------------------
     // 3. Dataset A: 10,000 POIs with Sidecar `USING gist` STR-Tree Index
@@ -557,12 +518,6 @@ struct SpatialBenchEnv {
         "SELECT COUNT(*) FROM sphere_probes p "
         "JOIN sphere_stations s ON ST_DWithinSphere(p.geom, s.geom, 3000.0)");
   }
-
-  ~SpatialBenchEnv() {
-    db.reset();
-    std::error_code ec;
-    fs::remove_all(data_dir, ec);
-  }
 };
 
 SpatialBenchEnv& Env() {
@@ -571,7 +526,7 @@ SpatialBenchEnv& Env() {
 }
 
 // =============================================================================
-// Stage 1A / 1B — RSG1 Codec & Hybrid Geometry Compute Kernel Benchmarks
+// RSG1 Codec & Hybrid Geometry Compute Kernel Benchmarks
 // =============================================================================
 
 void BM_SpatialCodec_ParseWkt_Point(benchmark::State& state) {
@@ -652,7 +607,7 @@ void BM_SpatialOps_PolygonContains_Unprepared(benchmark::State& state) {
 BENCHMARK(BM_SpatialOps_PolygonContains_Unprepared);
 
 // =============================================================================
-// Stage 2A — Reusable Flat-Array STR-Tree Kernel Benchmarks
+// Reusable Flat-Array STR-Tree Kernel Benchmarks
 // =============================================================================
 
 void BM_StrTree_Build_10K(benchmark::State& state) {
@@ -695,7 +650,7 @@ void BM_StrTree_KnnTop10_10K(benchmark::State& state) {
 BENCHMARK(BM_StrTree_KnnTop10_10K);
 
 // =============================================================================
-// Stage 2B — SQL OLTP Sidecar STR-Tree (`USING gist`) vs. `SeqScan` A/B
+// SQL OLTP Sidecar STR-Tree (`USING gist`) vs. `SeqScan` A/B
 // =============================================================================
 
 void BM_SqlSpatialIntersects_RTree(benchmark::State& state) {
@@ -805,7 +760,7 @@ void BM_SqlSpatialFilteredKnnTop10_SeqScan(benchmark::State& state) {
 BENCHMARK(BM_SqlSpatialFilteredKnnTop10_SeqScan);
 
 // =============================================================================
-// Stage 3A — SQL OLAP PAX Two-Level Spatial ZoneMap Pruning vs. RowStore A/B
+// SQL OLAP PAX Two-Level Spatial ZoneMap Pruning vs. RowStore A/B
 // =============================================================================
 
 void BM_SqlPaxSpatialZoneMap_ColumnarPruned(benchmark::State& state) {
@@ -843,7 +798,7 @@ void BM_SqlPaxSpatialZoneMap_RowStoreSeqScan(benchmark::State& state) {
 BENCHMARK(BM_SqlPaxSpatialZoneMap_RowStoreSeqScan);
 
 // =============================================================================
-// Stage 3B — SQL OLAP Native Parallel `SPATIAL_JOIN` vs. `NestedLoopJoin` A/B
+// SQL OLAP Native Parallel `SPATIAL_JOIN` vs. `NestedLoopJoin` A/B
 // =============================================================================
 
 void BM_SqlSpatialJoin_PointInPolygon_Parallel(benchmark::State& state) {

@@ -122,7 +122,8 @@ python3 benchmarks/bench.py clean --all
 
 ### Adding a Layer 1 Micro Benchmark
 
-Add a `BENCHMARK(...)` case to the narrowest matching file under `benchmarks/micro/` (`bench_storage_runtime.cpp`, `bench_columnar_exec.cpp`, or `bench_txn_engine.cpp`):
+Add a `BENCHMARK(...)` case to the narrowest matching file under `benchmarks/micro/` (`bench_storage_runtime.cpp`, `bench_columnar_exec.cpp`, `bench_txn_engine.cpp`, `bench_vector_hnsw.cpp`, `bench_bm25_search.cpp`, `bench_graph_csr.cpp`, `bench_document_db.cpp`, `bench_spatial_htap.cpp`, `bench_partition_columnar_modes.cpp`, `bench_pax_ts_codecs.cpp`, `bench_timeseries.cpp`, or `bench_kv.cpp`):
+- Reuse `benchmarks/micro/micro_bench_common.hpp` (`ScopedBenchDb`, `MustExec`, `MakeUniqueTempDir`) for embedded `Database` micro benchmarks.
 - Construct deterministic input buffers outside `for (auto _ : state)`.
 - Use `benchmark::DoNotOptimize(...)`, `state.SetItemsProcessed(...)`, and `state.SetBytesProcessed(...)`.
 - Rebuild only that target (e.g., `cmake --build build-bench --target rocksql_bench_columnar_exec -j`) and verify `python3 scripts/check_layer_deps.py` stays green.

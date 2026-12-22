@@ -1142,161 +1142,99 @@ option(ROCKSQL_BUILD_BENCHMARKS "Build RockSQL benchmark executables" ON)
 if(ROCKSQL_BUILD_BENCHMARKS)
   find_package(benchmark CONFIG REQUIRED)
 
-  # ---------------------------------------------------------------------------
+  function(rocksql_add_micro_benchmark target_name source_file link_lib)
+    add_executable(${target_name} ${source_file})
+    target_link_libraries(${target_name}
+      PRIVATE
+        ${link_lib}
+        benchmark::benchmark_main
+    )
+    target_compile_options(${target_name} PRIVATE -Wall -Wextra -Wpedantic)
+  endfunction()
+
   # Layer 1 Micro: Storage & Runtime (`RowCodec`, `KeyCodec`, `TupleDataCollection`, `SwissTable`)
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_storage_runtime
+  rocksql_add_micro_benchmark(
+    rocksql_bench_storage_runtime
     benchmarks/micro/bench_storage_runtime.cpp
+    rocksql_storage
   )
-  target_link_libraries(rocksql_bench_storage_runtime
-    PRIVATE
-      rocksql_storage
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_storage_runtime PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Columnar & Vectorized Execution (`PaxCodec`, `PaxSegment`, `VectorExpr`)
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_columnar_exec
+  rocksql_add_micro_benchmark(
+    rocksql_bench_columnar_exec
     benchmarks/micro/bench_columnar_exec.cpp
+    rocksql_execution
   )
-  target_link_libraries(rocksql_bench_columnar_exec
-    PRIVATE
-      rocksql_execution
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_columnar_exec PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Transaction, LockManager, PointExecutor & PlanCache
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_txn_engine
+  rocksql_add_micro_benchmark(
+    rocksql_bench_txn_engine
     benchmarks/micro/bench_txn_engine.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_txn_engine
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_txn_engine PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Native Vector Search (SIMD, HNSW, 3-Way Hybrid SQL)
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_vector_hnsw
+  rocksql_add_micro_benchmark(
+    rocksql_bench_vector_hnsw
     benchmarks/micro/bench_vector_hnsw.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_vector_hnsw
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_vector_hnsw PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Native BM25 Full-Text & Hybrid RRF Search
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_bm25_search
+  rocksql_add_micro_benchmark(
+    rocksql_bench_bm25_search
     benchmarks/micro/bench_bm25_search.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_bm25_search
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_bm25_search PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Native CSR/CSC Graph Index & ACID GraphRAG
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_graph_csr
+  rocksql_add_micro_benchmark(
+    rocksql_bench_graph_csr
     benchmarks/micro/bench_graph_csr.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_graph_csr
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_graph_csr PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Full-Stack Document Database (JSONB/GIN/JSONPath/SQL-JSON/TOAST)
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_document_db
+  rocksql_add_micro_benchmark(
+    rocksql_bench_document_db
     benchmarks/micro/bench_document_db.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_document_db
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_document_db PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Full-Stack Spatial HTAP (RSG1/STR-Tree/PAX ZoneMaps/SPATIAL_JOIN)
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_spatial_htap
+  rocksql_add_micro_benchmark(
+    rocksql_bench_spatial_htap
     benchmarks/micro/bench_spatial_htap.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_spatial_htap
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_spatial_htap PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Declarative Partitioning & Three-Mode Columnar Storage
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_partition_columnar
+  rocksql_add_micro_benchmark(
+    rocksql_bench_partition_columnar
     benchmarks/micro/bench_partition_columnar_modes.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_partition_columnar
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_partition_columnar PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
-  # Layer 1 Micro: Stage 3B PAX Time-Series Lossless Codecs
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_pax_ts_codecs
+  # Layer 1 Micro: PAX Time-Series Lossless Codecs (`DELTA_OF_DELTA`, `ALP`, `CHIMP128`)
+  rocksql_add_micro_benchmark(
+    rocksql_bench_pax_ts_codecs
     benchmarks/micro/bench_pax_ts_codecs.cpp
+    rocksql_sidecars
   )
-  target_link_libraries(rocksql_bench_pax_ts_codecs
-    PRIVATE
-      rocksql_sidecars
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_pax_ts_codecs PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
-  # Layer 1 Micro: Stage 3A/3B/3C End-to-End Time-Series & CAGG Benchmark
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_timeseries
+  # Layer 1 Micro: End-to-End Time-Series & Continuous Aggregate Benchmark
+  rocksql_add_micro_benchmark(
+    rocksql_bench_timeseries
     benchmarks/micro/bench_timeseries.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_timeseries
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_timeseries PRIVATE -Wall -Wextra -Wpedantic)
 
-  # ---------------------------------------------------------------------------
   # Layer 1 Micro: Low-Latency Non-MVCC KV Engine Benchmark
-  # ---------------------------------------------------------------------------
-  add_executable(rocksql_bench_kv
+  rocksql_add_micro_benchmark(
+    rocksql_bench_kv
     benchmarks/micro/bench_kv.cpp
+    rocksql_server
   )
-  target_link_libraries(rocksql_bench_kv
-    PRIVATE
-      rocksql_server
-      benchmark::benchmark_main
-  )
-  target_compile_options(rocksql_bench_kv PRIVATE -Wall -Wextra -Wpedantic)
 
   # ---------------------------------------------------------------------------
   # Layer 2 Macro: Embedded SQL, OLTP, OLAP & Mixed-Workload HTAP Runner

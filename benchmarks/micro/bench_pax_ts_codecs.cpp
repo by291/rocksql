@@ -1,11 +1,11 @@
 // =============================================================================
-// benchmarks/micro/bench_pax_ts_codecs.cpp — Stage 3B PAX Time-Series Codec
+// benchmarks/micro/bench_pax_ts_codecs.cpp — PAX Time-Series Lossless Codecs
 //                                            Micro-Benchmark Suite
 // =============================================================================
 //
 // Compares compression ratio (`bytes_per_row`, `ratio_vs_plain`), encode MB/s,
 // full-block decode MB/s, and 10% late-materialization `SelectionVector` decode
-// throughput across Stage 3B lossless codecs (`DELTA_OF_DELTA`, `ALP`,
+// throughput across PAX time-series lossless codecs (`DELTA_OF_DELTA`, `ALP`,
 // `CHIMP128`) vs legacy baselines (`DELTA_BITPACK+ZSTD`, `DICTIONARY+ZSTD`,
 // `PLAIN+ZSTD`) on realistic 4,096-row IoT time-series Mini-Blocks.
 // =============================================================================

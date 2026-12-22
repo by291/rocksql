@@ -1351,13 +1351,17 @@ def test_bench_suite_choices_cover_all_benchmark_binaries(
     with pytest.raises(SystemExit):
         parser.parse_args(["run", "--suite", "nonexistent"])
 
-    # Cross-check against CMake `add_executable(rocksql_bench_...)` so newly
-    # added benchmark binaries cannot silently go unwired in `bench.py`.
+    # Cross-check against CMake `add_executable(rocksql_bench_...)` and
+    # `rocksql_add_micro_benchmark(rocksql_bench_...)` so newly added benchmark
+    # binaries cannot silently go unwired in `bench.py` or `profiler.py`.
     cmake_text = (Path(__file__).resolve().parents[2] / "CMakeLists.txt").read_text(
         encoding="utf-8"
     )
     cmake_bench_targets = set(
-        re.findall(r"add_executable\((rocksql_bench_[A-Za-z0-9_]+)\b", cmake_text)
+        re.findall(
+            r"(?:add_executable|rocksql_add_micro_benchmark)\(\s*(rocksql_bench_[A-Za-z0-9_]+)\b",
+            cmake_text,
+        )
     )
     wired_bench_targets = {
         binary
@@ -1367,6 +1371,15 @@ def test_bench_suite_choices_cover_all_benchmark_binaries(
     }
     assert len(cmake_bench_targets) == 13
     assert wired_bench_targets == cmake_bench_targets
+
+    # Verify `profiler._MICRO_BINARIES` covers every micro target in CMake
+    # (all `rocksql_bench_*` targets except `rocksql_bench_macro`).
+    import benchmarks.lib.profiler as profiler_mod
+
+    expected_micro_targets = cmake_bench_targets - {"rocksql_bench_macro"}
+    assert len(expected_micro_targets) == 12
+    assert set(profiler_mod._MICRO_BINARIES) == expected_micro_targets
+    assert len(profiler_mod._MICRO_BINARIES) == len(expected_micro_targets)
 
     # Verify `_cmd_run` dispatches every specialized micro suite through
     # `_run_micro_suite` with its exact suite tuple.

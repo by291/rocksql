@@ -1,12 +1,12 @@
 // =============================================================================
-// benchmarks/micro/bench_timeseries.cpp — Stage 3A/3B/3C Time-Series Benchmark
+// benchmarks/micro/bench_timeseries.cpp — End-to-End Time-Series & CAGG Bench
 // =============================================================================
 //
 // End-to-end Google Benchmark suite comparing:
 //   1. `BM_TimeSeries_RawAppendOnlyPax_HourlyAgg_100K`:
 //      Hourly `time_bucket('1 hour', ts)` aggregation directly over 100,000 raw
-//      `APPEND_ONLY` (`USING pax`) telemetry rows compressed with Stage 3B
-//      `DELTA_OF_DELTA` + `ALP`.
+//      `APPEND_ONLY` (`USING pax`) telemetry rows compressed with lossless
+//      time-series codecs (`DELTA_OF_DELTA` + `ALP`).
 //   2. `BM_TimeSeries_CaggMaterialized_HourlyAgg_100K`:
 //      Identical hourly dashboard query served from a `TIERED` Continuous
 //      Aggregate (`WHERE bucket < W`, dead-branch folded directly to backing).
@@ -22,35 +22,21 @@
 // =============================================================================
 
 #include <benchmark/benchmark.h>
-#include <unistd.h>
 
 #include <atomic>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
 
 #include "common/base/config.hpp"
-#include "common/obs/logging.hpp"
 #include "common/types/value.hpp"
+#include "micro_bench_common.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 
 namespace rocksql {
 namespace {
-
-namespace fs = std::filesystem;
-
-void MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    std::fprintf(stderr, "Benchmark SQL failed: %.*s\n  error: %s\n",
-                 static_cast<int>(sql.size()), sql.data(),
-                 res.status().message().c_str());
-    std::abort();
-  }
-}
 
 int64_t ParseTs(std::string_view iso) {
   auto res = Value::ParseFromText(TypeId::TIMESTAMP, iso);
@@ -61,35 +47,19 @@ int64_t ParseTs(std::string_view iso) {
 }
 
 struct TimeSeriesBenchFixture {
-  fs::path dir;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
   std::unique_ptr<Session> sess;
   std::atomic<int64_t> fake_clock{0};
   double pax_compression_ratio = 1.0;
 
   TimeSeriesBenchFixture() {
-    LogConfig log_cfg;
-    log_cfg.level = "error";
-    (void)InitLogging(log_cfg);
-
-    dir = fs::temp_directory_path() /
-          ("rocksql_bench_ts_" + std::to_string(getpid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.sync_wal = false;
-    cfg.pax_enable_ts_codecs = true;
-    cfg.pax_direct_write_min_rows = 1000;
-    auto open_res = Database::Open(cfg);
-    if (!open_res.ok()) {
-      std::fprintf(stderr, "Database::Open failed: %s\n",
-                   open_res.status().message().c_str());
-      std::abort();
-    }
-    db = std::move(open_res).value();
-    sess = db->CreateSession();
+    bench_db.OpenOrAbort("ts", [](DbConfig& cfg) {
+      cfg.pax_enable_ts_codecs = true;
+      cfg.pax_direct_write_min_rows = 1000;
+    });
+    db = bench_db.db();
+    sess = bench_db.NewSession();
 
     // Pin clock at end of the 100-hour historical window so `W` lands cleanly
     // at `2025-01-05 04:00:00`, leaving `[2025-01-05 04:00, 05:00)` live.
@@ -100,29 +70,29 @@ struct TimeSeriesBenchFixture {
     // Create `APPEND_ONLY USING pax` raw table and seed 100,000 rows spanning
     // 100 hours (`2025-01-01 00:00:00` .. `2025-01-05 03:59:59`, 1,000 rows/hr,
     // 10 devices -> 1,000 rollup rows in CAGG).
-    MustExec(sess.get(),
-             "CREATE TABLE telemetry ("
-             "  ts TIMESTAMP NOT NULL,"
-             "  device_id INT NOT NULL,"
-             "  temp_c DOUBLE PRECISION NOT NULL,"
-             "  cpu_pct DOUBLE PRECISION NOT NULL"
-             ") USING pax WITH (columnar_order_by = 'device_id, ts')");
+    bench::MustExec(*sess,
+                    "CREATE TABLE telemetry ("
+                    "  ts TIMESTAMP NOT NULL,"
+                    "  device_id INT NOT NULL,"
+                    "  temp_c DOUBLE PRECISION NOT NULL,"
+                    "  cpu_pct DOUBLE PRECISION NOT NULL"
+                    ") USING pax WITH (columnar_order_by = 'device_id, ts')");
 
-    MustExec(sess.get(),
-             "INSERT INTO telemetry "
-             "SELECT "
-             "  '2025-01-01 00:00:00'::timestamp + "
-             "    (((g * 3600) / 1000)::text || ' seconds')::interval, "
-             "  (g % 10) + 1, "
-             "  20.0 + ((g % 40) * 0.25), "
-             "  10.0 + ((g % 80) * 0.5) "
-             "FROM generate_series(0, 99999) AS g");
+    bench::MustExec(*sess,
+                    "INSERT INTO telemetry "
+                    "SELECT "
+                    "  '2025-01-01 00:00:00'::timestamp + "
+                    "    (((g * 3600) / 1000)::text || ' seconds')::interval, "
+                    "  (g % 10) + 1, "
+                    "  20.0 + ((g % 40) * 0.25), "
+                    "  10.0 + ((g % 80) * 0.5) "
+                    "FROM generate_series(0, 99999) AS g");
 
-    // Flush & compact into Stage 3B PAX segments before measuring compression.
+    // Flush & compact into PAX time-series segments before measuring ratio.
     (void)db->RunAppendOnlyMaintenanceNow(/*force_flush=*/true,
                                           /*force_compact=*/true);
 
-    // Measure Stage 3B PAX compression ratio from `rocksql_pax_encoding_stats`.
+    // Measure PAX compression ratio from `rocksql_pax_encoding_stats`.
     auto stats_res = sess->Execute(
         "SELECT CAST(SUM(row_count * 8) AS DOUBLE PRECISION) / "
         "       CAST(SUM(compressed_bytes) AS DOUBLE PRECISION) "
@@ -137,29 +107,30 @@ struct TimeSeriesBenchFixture {
     }
 
     // Create Continuous Aggregate and materialize the 100 historical hours.
-    MustExec(sess.get(),
-             "CREATE MATERIALIZED VIEW mv_telemetry_hourly WITH ("
-             "  continuous = on, realtime = on, refresh_lag = '0 seconds',"
-             "  partition_interval = '1 day'"
-             ") AS SELECT "
-             "  time_bucket('1 hour', ts) AS bucket, "
-             "  device_id, "
-             "  COUNT(*) AS cnt, "
-             "  AVG(temp_c) AS avg_temp, "
-             "  MAX(cpu_pct) AS max_cpu "
-             "FROM telemetry GROUP BY 1, 2");
+    bench::MustExec(*sess,
+                    "CREATE MATERIALIZED VIEW mv_telemetry_hourly WITH ("
+                    "  continuous = on, realtime = on, refresh_lag = '0 "
+                    "seconds',"
+                    "  partition_interval = '1 day'"
+                    ") AS SELECT "
+                    "  time_bucket('1 hour', ts) AS bucket, "
+                    "  device_id, "
+                    "  COUNT(*) AS cnt, "
+                    "  AVG(temp_c) AS avg_temp, "
+                    "  MAX(cpu_pct) AS max_cpu "
+                    "FROM telemetry GROUP BY 1, 2");
 
     // Append 1,000 live tail rows into hour 100 (`>= W = 2025-01-05 04:00:00`)
     // for real-time fusion benchmarks.
-    MustExec(sess.get(),
-             "INSERT INTO telemetry "
-             "SELECT "
-             "  '2025-01-05 04:00:00'::timestamp + "
-             "    (((g * 3600) / 1000)::text || ' seconds')::interval, "
-             "  (g % 10) + 1, "
-             "  22.5 + ((g % 20) * 0.25), "
-             "  15.0 + ((g % 50) * 0.5) "
-             "FROM generate_series(0, 999) AS g");
+    bench::MustExec(*sess,
+                    "INSERT INTO telemetry "
+                    "SELECT "
+                    "  '2025-01-05 04:00:00'::timestamp + "
+                    "    (((g * 3600) / 1000)::text || ' seconds')::interval, "
+                    "  (g % 10) + 1, "
+                    "  22.5 + ((g % 20) * 0.25), "
+                    "  15.0 + ((g % 50) * 0.5) "
+                    "FROM generate_series(0, 999) AS g");
   }
 
   ~TimeSeriesBenchFixture() {
@@ -167,9 +138,8 @@ struct TimeSeriesBenchFixture {
       db->SetPartitionClockForTest(nullptr);
     }
     sess.reset();
-    db.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+    db = nullptr;
+    bench_db.Reset();
   }
 };
 
@@ -223,20 +193,20 @@ void BM_TimeSeries_CaggIncrementalRefresh_1KDirty(benchmark::State& state) {
     state.PauseTiming();
     // Touch 1,000 rows in a single existing dirty bucket (`2025-01-05 03:00`).
     const int offset = (iter++ % 5);
-    MustExec(fx.sess.get(),
-             "INSERT INTO telemetry "
-             "SELECT "
-             "  '2025-01-05 03:00:00'::timestamp + "
-             "    ((g * 3)::text || ' seconds')::interval, "
-             "  (g % 10) + 1, "
-             "  21.0 + " +
-                 std::to_string(offset) +
-                 ", 30.0 "
-                 "FROM generate_series(0, 999) AS g");
+    bench::MustExec(*fx.sess,
+                    "INSERT INTO telemetry "
+                    "SELECT "
+                    "  '2025-01-05 03:00:00'::timestamp + "
+                    "    ((g * 3)::text || ' seconds')::interval, "
+                    "  (g % 10) + 1, "
+                    "  21.0 + " +
+                        std::to_string(offset) +
+                        ", 30.0 "
+                        "FROM generate_series(0, 999) AS g");
     state.ResumeTiming();
 
-    MustExec(fx.sess.get(),
-             "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_telemetry_hourly");
+    bench::MustExec(
+        *fx.sess, "REFRESH MATERIALIZED VIEW CONCURRENTLY mv_telemetry_hourly");
   }
   state.SetItemsProcessed(state.iterations() * 1000);
 }

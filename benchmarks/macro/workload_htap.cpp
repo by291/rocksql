@@ -146,17 +146,6 @@ Status ExecuteOnScheduler(CooperativeScheduler* scheduler, WorkloadTier tier,
   return std::move(slot->status);
 }
 
-void ExecSqlOrThrow(Session* sess, std::string_view sql,
-                    std::string_view context) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    throw std::runtime_error(
-        std::string(context) + ": [" +
-        std::string(SqlStateCode(res.status().sql_state())) + "] " +
-        std::string(res.status().message()));
-  }
-}
-
 std::string BuildCreateHtapWideSql() {
   std::ostringstream oss;
   oss << "CREATE TABLE htap_wide ("

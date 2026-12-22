@@ -32,6 +32,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "catalog/index_am.hpp"
+#include "micro_bench_common.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "text/text_query.hpp"
@@ -260,27 +261,16 @@ BENCHMARK(BM_Bm25BlockMaxWandTopK)->Arg(10)->Arg(50);
 // -----------------------------------------------------------------------------
 
 struct SharedHybridSqlFixture {
-  std::filesystem::path dir;
-  std::unique_ptr<Database> db;
+  bench::ScopedBenchDb bench_db;
+  Database* db = nullptr;
 
   SharedHybridSqlFixture() {
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_bench_bm25_" + std::to_string(nonce));
-    std::filesystem::remove_all(dir);
-
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    cfg.auto_analyze_interval_ms = 0;
-    auto res = Database::Open(cfg);
-    if (!res.ok()) {
+    if (!bench_db.Open("bm25").ok()) {
       return;
     }
-    db = std::move(res).value();
+    db = bench_db.db();
 
-    auto sess = db->CreateSession();
+    auto sess = bench_db.NewSession();
     (void)sess->Execute(
         "CREATE TABLE docs ("
         "  id INT PRIMARY KEY,"
@@ -312,12 +302,6 @@ struct SharedHybridSqlFixture {
         "CREATE INDEX idx_docs_bm25f ON docs USING bm25 (title, body) "
         "WITH (tokenizer = 'standard', weights = '2.0,1.0')");
     (void)sess->Execute("ANALYZE docs");
-  }
-
-  ~SharedHybridSqlFixture() {
-    db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 

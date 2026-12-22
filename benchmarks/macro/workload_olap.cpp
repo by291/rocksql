@@ -248,17 +248,6 @@ std::string ComputeOlapSchemaFingerprint(BenchScale scale,
   return fp.str();
 }
 
-void ExecSqlOrThrow(Session* sess, std::string_view sql,
-                    std::string_view context) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    throw std::runtime_error(
-        std::string(context) + ": [" +
-        std::string(SqlStateCode(res.status().sql_state())) + "] " +
-        std::string(res.status().message()));
-  }
-}
-
 void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
   auto sess = db->CreateSession();
 

@@ -188,28 +188,17 @@ std::string RunExplainCapture(Database* db, std::string_view sql,
   return out;
 }
 
-Status ExecSqlOrThrow(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  if (!res.ok()) {
-    return res.status();
-  }
-  return Status::Ok();
-}
-
 void PopulateOltpDataset(Database* db, const OltpScaleSpec& spec) {
   auto sess = db->CreateSession();
 
-  if (Status st = ExecSqlOrThrow(sess.get(),
-                                 "CREATE TABLE accounts ("
-                                 "  id BIGINT PRIMARY KEY,"
-                                 "  group_id INT NOT NULL,"
-                                 "  balance BIGINT NOT NULL,"
-                                 "  payload TEXT NOT NULL"
-                                 ")");
-      !st.ok()) {
-    throw std::runtime_error("OLTP CREATE TABLE failed: " +
-                             std::string(st.message()));
-  }
+  ExecSqlOrThrow(sess.get(),
+                 "CREATE TABLE accounts ("
+                 "  id BIGINT PRIMARY KEY,"
+                 "  group_id INT NOT NULL,"
+                 "  balance BIGINT NOT NULL,"
+                 "  payload TEXT NOT NULL"
+                 ")",
+                 "OLTP CREATE TABLE failed");
 
   for (uint64_t start = 1; start <= spec.rows; start += spec.load_batch_size) {
     if (IsStopRequested()) {
@@ -227,27 +216,18 @@ void PopulateOltpDataset(Database* db, const OltpScaleSpec& spec) {
         "       'acct_' || CAST(g AS TEXT) || '_' || repeat('x', 48) "
         "FROM generate_series(" +
         std::to_string(start) + ", " + std::to_string(end) + ") AS g";
-    if (Status st = ExecSqlOrThrow(sess.get(), insert_sql); !st.ok()) {
-      throw std::runtime_error("OLTP batch INSERT failed: " +
-                               std::string(st.message()));
-    }
+    ExecSqlOrThrow(sess.get(), insert_sql, "OLTP batch INSERT failed");
   }
 
   if (IsStopRequested()) {
     return;
   }
 
-  if (Status st = ExecSqlOrThrow(
-          sess.get(), "CREATE INDEX idx_accounts_group ON accounts (group_id)");
-      !st.ok()) {
-    throw std::runtime_error("OLTP CREATE INDEX failed: " +
-                             std::string(st.message()));
-  }
+  ExecSqlOrThrow(sess.get(),
+                 "CREATE INDEX idx_accounts_group ON accounts (group_id)",
+                 "OLTP CREATE INDEX failed");
 
-  if (Status st = ExecSqlOrThrow(sess.get(), "ANALYZE accounts"); !st.ok()) {
-    throw std::runtime_error("OLTP ANALYZE failed: " +
-                             std::string(st.message()));
-  }
+  ExecSqlOrThrow(sess.get(), "ANALYZE accounts", "OLTP ANALYZE failed");
 
   if (auto vac = db->RunVacuum(); !vac.ok()) {
     throw std::runtime_error("OLTP RunVacuum failed: " +

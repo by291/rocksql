@@ -26,6 +26,36 @@ from typing import Any
 
 SCHEMA_VERSION = 1
 
+# Canonical Layer 1 micro benchmark suites shared by `bench.py` and
+# `profiler.py` so binary discovery cannot drift from `CMakeLists.txt`.
+CORE_MICRO_SUITES: tuple[tuple[str, str], ...] = (
+    ("storage_runtime", "rocksql_bench_storage_runtime"),
+    ("columnar_exec", "rocksql_bench_columnar_exec"),
+    ("txn_engine", "rocksql_bench_txn_engine"),
+)
+
+# Named specialized Layer 1 micro suites dispatched individually via `--suite`
+# (kept separate from `CORE_MICRO_SUITES` so `--suite micro` and `--suite all`
+# stay focused on the core three micro binaries unless explicitly requested).
+SPECIALIZED_MICRO_SUITES: dict[str, tuple[tuple[str, str], ...]] = {
+    "vector": (("vector_hnsw", "rocksql_bench_vector_hnsw"),),
+    "text": (("bm25_search", "rocksql_bench_bm25_search"),),
+    "graph": (("graph_csr", "rocksql_bench_graph_csr"),),
+    "document": (("document_db", "rocksql_bench_document_db"),),
+    "spatial": (("spatial_htap", "rocksql_bench_spatial_htap"),),
+    "columnar": (("partition_columnar", "rocksql_bench_partition_columnar"),),
+    "timeseries": (
+        ("pax_ts_codecs", "rocksql_bench_pax_ts_codecs"),
+        ("timeseries", "rocksql_bench_timeseries"),
+    ),
+    "kv": (("kv", "rocksql_bench_kv"),),
+}
+
+ALL_MICRO_BINARIES: tuple[str, ...] = (
+    *(binary for _, binary in CORE_MICRO_SUITES),
+    *(binary for suites in SPECIALIZED_MICRO_SUITES.values() for _, binary in suites),
+)
+
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
 # Built-in Google Benchmark JSON entry keys that are structural metadata or

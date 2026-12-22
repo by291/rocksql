@@ -54,6 +54,9 @@ from benchmarks.lib.compare import (
 )
 from benchmarks.lib.profiler import profile_benchmark
 from benchmarks.lib.schema import (
+    ALL_MICRO_BINARIES,
+    CORE_MICRO_SUITES,
+    SPECIALIZED_MICRO_SUITES,
     adapt_google_benchmark,
     adapt_macro_json,
     build_run_document,
@@ -79,54 +82,10 @@ _PRESET_BUILD_DIRS: dict[str, Path] = {
     "default": _REPO_ROOT / "build",
 }
 
-_MICRO_SUITES: tuple[tuple[str, str], ...] = (
-    ("storage_runtime", "rocksql_bench_storage_runtime"),
-    ("columnar_exec", "rocksql_bench_columnar_exec"),
-    ("txn_engine", "rocksql_bench_txn_engine"),
+_MICRO_SUITES: tuple[tuple[str, str], ...] = CORE_MICRO_SUITES
+_SPECIALIZED_MICRO_SUITES: dict[str, tuple[tuple[str, str], ...]] = (
+    SPECIALIZED_MICRO_SUITES
 )
-
-_VECTOR_SUITES: tuple[tuple[str, str], ...] = (
-    ("vector_hnsw", "rocksql_bench_vector_hnsw"),
-)
-
-_TEXT_SUITES: tuple[tuple[str, str], ...] = (
-    ("bm25_search", "rocksql_bench_bm25_search"),
-)
-
-_GRAPH_SUITES: tuple[tuple[str, str], ...] = (("graph_csr", "rocksql_bench_graph_csr"),)
-
-_DOCUMENT_SUITES: tuple[tuple[str, str], ...] = (
-    ("document_db", "rocksql_bench_document_db"),
-)
-
-_SPATIAL_SUITES: tuple[tuple[str, str], ...] = (
-    ("spatial_htap", "rocksql_bench_spatial_htap"),
-)
-
-_COLUMNAR_SUITES: tuple[tuple[str, str], ...] = (
-    ("partition_columnar", "rocksql_bench_partition_columnar"),
-)
-
-_TIMESERIES_SUITES: tuple[tuple[str, str], ...] = (
-    ("pax_ts_codecs", "rocksql_bench_pax_ts_codecs"),
-    ("timeseries", "rocksql_bench_timeseries"),
-)
-
-_KV_SUITES: tuple[tuple[str, str], ...] = (("kv", "rocksql_bench_kv"),)
-
-# Named specialized Layer 1 micro suites dispatched individually via `--suite`
-# (kept separate from `_MICRO_SUITES` so `--suite micro` and `--suite all` stay
-# focused on the core three micro binaries unless explicitly requested).
-_SPECIALIZED_MICRO_SUITES: dict[str, tuple[tuple[str, str], ...]] = {
-    "vector": _VECTOR_SUITES,
-    "text": _TEXT_SUITES,
-    "graph": _GRAPH_SUITES,
-    "document": _DOCUMENT_SUITES,
-    "spatial": _SPATIAL_SUITES,
-    "columnar": _COLUMNAR_SUITES,
-    "timeseries": _TIMESERIES_SUITES,
-    "kv": _KV_SUITES,
-}
 
 _MICRO_SCALE_SETTINGS: dict[str, tuple[str, int]] = {
     "quick": ("0.1s", 3),
@@ -1014,7 +973,11 @@ def _cmd_profile(args: argparse.Namespace) -> int:
         print(f"ERROR [{exc.reason}]: {exc}", file=sys.stderr)
         return 1
 
-    required_bins = _required_binaries_for_suite(args.layer)
+    required_bins = (
+        list(ALL_MICRO_BINARIES)
+        if args.layer == "micro"
+        else _required_binaries_for_suite(args.layer)
+    )
     try:
         # Micro profiling accepts partial single-target builds; `profile_benchmark`
         # validates that `--filter` matches one of the compiled binaries.
