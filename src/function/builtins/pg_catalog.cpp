@@ -884,16 +884,35 @@ Status EvalPgGetViewDefRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+// Scalar compatibility bridge for PostgreSQL 18 `psql \d` / `\d+`, which
+// emits `SELECT pg_catalog.pg_partition_ancestors('oid') UNION ALL VALUES (...)`
+// without a `FROM` clause (RockSQL lacks general SELECT-list SRF expansion).
+// Multi-row `FROM pg_partition_ancestors(...)` queries resolve to the real TVF
+// registered in `src/function/builtins/table.cpp`. Returning `parent_table_id`
+// for a child partition ensures the `UNION ALL VALUES (child_oid)` subquery in
+// `psql \d` covers both parent and child OIDs for 2-level partitioning.
 Status EvalPgPartitionAncestorsRow(const LogicalType& /*return_type*/,
                                    const std::vector<Vector>& arg_vecs,
                                    size_t in_idx, Vector* dst, size_t out_idx,
-                                   const FunctionContext* /*ctx*/) {
+                                   const FunctionContext* ctx) {
   if (arg_vecs[0].IsNull(in_idx)) {
     dst->SetNull(out_idx);
     return Status::Ok();
   }
 
-  dst->SetInt8(out_idx, arg_vecs[0].GetInt8(in_idx));
+  const int64_t rel_oid = arg_vecs[0].GetInt8(in_idx);
+  if (ctx != nullptr && ctx->catalog != nullptr) {
+    if (const auto tid_opt = DecodePgTableOid(rel_oid); tid_opt.has_value()) {
+      auto tbl_res = ctx->CatalogView().GetTableById(*tid_opt);
+      if (tbl_res.ok() && tbl_res.value() != nullptr &&
+          tbl_res.value()->IsPartitionChild()) {
+        dst->SetInt8(out_idx, PgTableOid(tbl_res.value()->parent_table_id));
+        return Status::Ok();
+      }
+    }
+  }
+
+  dst->SetInt8(out_idx, rel_oid);
   return Status::Ok();
 }
 
@@ -1361,13 +1380,16 @@ void RegisterPgCatalogBuiltins(FunctionRegistry& registry) {
       .eval = &RunScalarRowLoop<&EvalPgGetViewDefRow>,
   });
 
+  // Scalar bridge kept alongside the TVF in `table.cpp` for PG18 `psql \d`
+  // SELECT-list subqueries; marked `CATALOG_DEPENDENT` because it reads the
+  // partition parent link from the live catalog.
   registry.RegisterScalar(ScalarFunction{
       .name = "pg_partition_ancestors",
       .explain_name = "pg_partition_ancestors",
       .aliases = {},
       .min_args = 1,
       .max_args = 1,
-      .volatility = FunctionVolatility::IMMUTABLE,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
       .arg_hint = &HintAllInt8,
       .resolve = &ResolveUnaryOid<TypeId::INT8>,
       .eval = &RunScalarRowLoop<&EvalPgPartitionAncestorsRow>,

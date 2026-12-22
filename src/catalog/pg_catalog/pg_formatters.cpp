@@ -324,6 +324,55 @@ std::string FormatPartitionBoundDatumSql(const PartitionBoundDatum& d) {
   return rendered;
 }
 
+// Formats one lexicographic `RANGE` lower (`>=`) or upper (`<`) bound clause.
+// Stops at the first `MINVALUE`/`MAXVALUE` component so mixed finite/unbounded
+// tuples (e.g., `(10, MINVALUE) TO (20, MAXVALUE)`) emit valid PG16 SQL
+// (`(a >= 10)` and `(a <= 20)`) instead of embedding `MINVALUE`/`MAXVALUE`.
+std::optional<std::string> FormatRangeBoundClause(
+    const std::vector<std::string>& key_cols,
+    const std::vector<PartitionBoundDatum>& bound_tuple, bool is_lower) {
+  size_t finite_prefix = 0;
+  while (finite_prefix < key_cols.size() &&
+         bound_tuple[finite_prefix].kind == PartitionBoundKind::VALUE) {
+    ++finite_prefix;
+  }
+
+  std::string_view op;
+  if (finite_prefix == key_cols.size()) {
+    op = is_lower ? ">=" : "<";
+  } else {
+    const PartitionBoundKind stop_kind = bound_tuple[finite_prefix].kind;
+    if (finite_prefix == 0u) {
+      if ((is_lower && stop_kind == PartitionBoundKind::MINVALUE) ||
+          (!is_lower && stop_kind == PartitionBoundKind::MAXVALUE)) {
+        return std::nullopt;  // Unbounded side imposes no restriction.
+      }
+      return std::string("(false)");
+    }
+    if (is_lower) {
+      op = (stop_kind == PartitionBoundKind::MINVALUE) ? ">=" : ">";
+    } else {
+      op = (stop_kind == PartitionBoundKind::MAXVALUE) ? "<=" : "<";
+    }
+  }
+
+  if (finite_prefix == 1u) {
+    return fmt::format("({} {} {})", key_cols[0], op,
+                       FormatPartitionBoundDatumSql(bound_tuple[0]));
+  }
+
+  std::vector<std::string> cols;
+  std::vector<std::string> vals;
+  cols.reserve(finite_prefix);
+  vals.reserve(finite_prefix);
+  for (size_t i = 0; i < finite_prefix; ++i) {
+    cols.push_back(key_cols[i]);
+    vals.push_back(FormatPartitionBoundDatumSql(bound_tuple[i]));
+  }
+  return fmt::format("(({}) {} ({}))", fmt::join(cols, ", "), op,
+                     fmt::join(vals, ", "));
+}
+
 std::optional<std::string> FormatPartitionBoundPredicate(
     PartitionStrategy strategy, int64_t parent_oid,
     const std::vector<std::string>& key_cols, const PartitionBoundSpec& bound) {
@@ -343,44 +392,15 @@ std::optional<std::string> FormatPartitionBoundPredicate(
       clauses.push_back(fmt::format("({} IS NOT NULL)", col));
     }
 
-    bool all_min = true;
-    bool all_max = true;
-    for (size_t i = 0; i < key_cols.size(); ++i) {
-      all_min = all_min && bound.range_lower[i].kind == PartitionBoundKind::MINVALUE;
-      all_max = all_max && bound.range_upper[i].kind == PartitionBoundKind::MAXVALUE;
+    if (auto lo = FormatRangeBoundClause(key_cols, bound.range_lower,
+                                         /*is_lower=*/true);
+        lo.has_value()) {
+      clauses.push_back(std::move(*lo));
     }
-
-    if (key_cols.size() == 1u) {
-      if (!all_min) {
-        clauses.push_back(
-            fmt::format("({} >= {})", key_cols[0],
-                        FormatPartitionBoundDatumSql(bound.range_lower[0])));
-      }
-      if (!all_max) {
-        clauses.push_back(
-            fmt::format("({} < {})", key_cols[0],
-                        FormatPartitionBoundDatumSql(bound.range_upper[0])));
-      }
-    } else {
-      const std::string lhs = fmt::format("({})", fmt::join(key_cols, ", "));
-      if (!all_min) {
-        std::vector<std::string> lo_vals;
-        lo_vals.reserve(bound.range_lower.size());
-        for (const PartitionBoundDatum& d : bound.range_lower) {
-          lo_vals.push_back(FormatPartitionBoundDatumSql(d));
-        }
-        clauses.push_back(
-            fmt::format("({} >= ({}))", lhs, fmt::join(lo_vals, ", ")));
-      }
-      if (!all_max) {
-        std::vector<std::string> hi_vals;
-        hi_vals.reserve(bound.range_upper.size());
-        for (const PartitionBoundDatum& d : bound.range_upper) {
-          hi_vals.push_back(FormatPartitionBoundDatumSql(d));
-        }
-        clauses.push_back(
-            fmt::format("({} < ({}))", lhs, fmt::join(hi_vals, ", ")));
-      }
+    if (auto hi = FormatRangeBoundClause(key_cols, bound.range_upper,
+                                         /*is_lower=*/false);
+        hi.has_value()) {
+      clauses.push_back(std::move(*hi));
     }
 
     return fmt::format("({})", fmt::join(clauses, " AND "));

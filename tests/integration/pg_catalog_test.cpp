@@ -1060,4 +1060,82 @@ TEST(PgCatalogTest, PsqlVerboseMetaCommandCatalogSupport) {
   EXPECT_EQ(seq_owner.rows[0][1].GetText(), "a");
 }
 
+TEST(PgCatalogTest, PartitionHelpersAndMixedRangeBounds) {
+  ScopedTempDir dir("rocksql_pg_catalog_partition_helpers_test");
+  auto db = OpenTestDb(dir);
+  auto s = db->CreateSession();
+
+  ASSERT_TRUE(s->Execute(
+                   "CREATE TABLE mr (a INT NOT NULL, b INT NOT NULL) "
+                   "PARTITION BY RANGE (a, b);"
+                   "CREATE TABLE mr_p1 PARTITION OF mr "
+                   "FOR VALUES FROM (10, MINVALUE) TO (20, MAXVALUE);"
+                   "CREATE TABLE mr_p2 PARTITION OF mr "
+                   "FOR VALUES FROM (20, MAXVALUE) TO (30, MINVALUE);"
+                   "CREATE TABLE mr_p3 PARTITION OF mr "
+                   "FOR VALUES FROM (MINVALUE, MINVALUE) TO (10, MINVALUE);"
+                   "CREATE TABLE mr_def PARTITION OF mr DEFAULT;")
+                  .ok());
+
+  QueryResult keydef = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.pg_get_partkeydef('mr'::pg_catalog.regclass)");
+  ASSERT_EQ(keydef.rows.size(), 1u);
+  EXPECT_EQ(keydef.rows[0][0].GetText(), "RANGE (a, b)");
+
+  QueryResult c1 = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.pg_get_partition_constraintdef("
+      "  'mr_p1'::pg_catalog.regclass)");
+  ASSERT_EQ(c1.rows.size(), 1u);
+  EXPECT_EQ(c1.rows[0][0].GetText(),
+            "((a IS NOT NULL) AND (b IS NOT NULL) AND (a >= 10) AND (a <= 20))");
+
+  QueryResult c2 = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.pg_get_partition_constraintdef("
+      "  'mr_p2'::pg_catalog.regclass)");
+  ASSERT_EQ(c2.rows.size(), 1u);
+  EXPECT_EQ(c2.rows[0][0].GetText(),
+            "((a IS NOT NULL) AND (b IS NOT NULL) AND (a > 20) AND (a < 30))");
+
+  QueryResult c3 = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.pg_get_partition_constraintdef("
+      "  'mr_p3'::pg_catalog.regclass)");
+  ASSERT_EQ(c3.rows.size(), 1u);
+  EXPECT_EQ(c3.rows[0][0].GetText(),
+            "((a IS NOT NULL) AND (b IS NOT NULL) AND (a < 10))");
+
+  QueryResult def_c = MustExecOne(
+      s.get(),
+      "SELECT pg_catalog.pg_get_partition_constraintdef("
+      "  'mr_def'::pg_catalog.regclass)");
+  ASSERT_EQ(def_c.rows.size(), 1u);
+  EXPECT_EQ(def_c.rows[0][0].GetText().rfind("NOT (", 0), 0u);
+  EXPECT_EQ(def_c.rows[0][0].GetText().find("MINVALUE"), std::string::npos);
+  EXPECT_EQ(def_c.rows[0][0].GetText().find("MAXVALUE"), std::string::npos);
+
+  QueryResult anc = MustExecOne(
+      s.get(),
+      "SELECT relid FROM pg_catalog.pg_partition_ancestors("
+      "  'mr_p1'::pg_catalog.regclass)");
+  ASSERT_EQ(anc.rows.size(), 2u);
+  EXPECT_NE(anc.rows[0][0].GetInt8(), anc.rows[1][0].GetInt8());
+
+  // Scalar bridge returns the parent OID for a partition child and self OID for
+  // a root table so PG18 `psql \d` covers both in `UNION ALL VALUES (...)`.
+  QueryResult scalar_child = MustExecOne(
+      s.get(),
+      "SELECT pg_partition_ancestors('mr_p1'::pg_catalog.regclass)");
+  ASSERT_EQ(scalar_child.rows.size(), 1u);
+  EXPECT_EQ(scalar_child.rows[0][0].GetInt8(), anc.rows[1][0].GetInt8());
+
+  QueryResult scalar_root = MustExecOne(
+      s.get(),
+      "SELECT pg_partition_ancestors('mr'::pg_catalog.regclass)");
+  ASSERT_EQ(scalar_root.rows.size(), 1u);
+  EXPECT_EQ(scalar_root.rows[0][0].GetInt8(), anc.rows[1][0].GetInt8());
+}
+
 }  // namespace

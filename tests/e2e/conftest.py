@@ -24,6 +24,7 @@ import shutil
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from collections.abc import Callable, Iterator, Sequence
@@ -36,6 +37,7 @@ import pytest
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SERVER_STARTED_RE = re.compile(r"server_started\b.*\bport=(\d+)")
 _PG_LISTENING_UDS_RE = re.compile(r'pg_server_listening\b.*\bunix_socket="([^"]*)"')
+_MACOS_SUN_PATH_LIMIT = 104
 _PG_PROTOCOL_V3 = 196608  # (3 << 16) | 0
 _PG_SSL_REQUEST_CODE = 80877103  # (1234 << 16) | 5679
 
@@ -201,6 +203,15 @@ class RockSqlServer:
         if self._configured_unix_socket_dir is not None and not _has_flag(
             "--unix-socket-dir"
         ):
+            if self._configured_unix_socket_dir:
+                probe_sock = Path(self._configured_unix_socket_dir) / ".s.PGSQL.65535"
+                probe_bytes = len(str(probe_sock).encode("utf-8"))
+                if probe_bytes >= _MACOS_SUN_PATH_LIMIT:
+                    raise ValueError(
+                        f"unix_socket_dir path too long for sun_path limit "
+                        f"({probe_bytes} >= {_MACOS_SUN_PATH_LIMIT} bytes): "
+                        f"{probe_sock}"
+                    )
             cmd.extend(["--unix-socket-dir", self._configured_unix_socket_dir])
         cmd.extend(self.extra_args)
 
@@ -705,6 +716,16 @@ class PgRawClient:
     def decode_command_complete(body: bytes) -> str:
         """Decode a `CommandComplete` ('C') command tag string."""
         return body.rstrip(b"\x00").decode("utf-8")
+
+
+@pytest.fixture
+def uds_dir() -> Iterator[Path]:
+    """Create a short `/tmp` directory safe for macOS 104-byte `sun_path`."""
+    path = Path(tempfile.mkdtemp(prefix="rsq_uds_", dir="/tmp"))
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path, ignore_errors=True)
 
 
 @pytest.fixture

@@ -17,14 +17,11 @@
 
 from __future__ import annotations
 
-import shutil
 import stat
-import tempfile
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from pathlib import Path
 
-import pytest
 from conftest import RockSqlServer
 
 _EXPECTED_KV_STATS_COLUMNS = [
@@ -45,16 +42,6 @@ _EXPECTED_KV_STATS_COLUMNS = [
     "sst_bytes",
     "memtable_bytes",
 ]
-
-
-@pytest.fixture
-def uds_dir() -> Iterator[Path]:
-    """Create a short `/tmp` directory safe for macOS 104-byte `sun_path`."""
-    path = Path(tempfile.mkdtemp(prefix="rsq_uds_", dir="/tmp"))
-    try:
-        yield path
-    finally:
-        shutil.rmtree(path, ignore_errors=True)
 
 
 def _fetch_kv_stats(server: RockSqlServer) -> dict[str, int]:

@@ -39,7 +39,7 @@ using namespace rocksql;
 
 namespace {
 
-constexpr std::array<std::string_view, 237> kExpectedScalarBuiltins = {
+constexpr std::array<std::string_view, 239> kExpectedScalarBuiltins = {
     // array_funcs.cpp
     "array_length", "array_upper", "array_lower", "cardinality",
     "array_ndims", "array_dims", "array_to_string", "string_to_array",
@@ -106,6 +106,7 @@ constexpr std::array<std::string_view, 237> kExpectedScalarBuiltins = {
     "current_schema", "current_schemas", "current_database", "version",
     "pg_get_userbyid", "pg_table_is_visible", "format_type", "pg_get_expr",
     "pg_get_constraintdef", "pg_get_viewdef", "pg_partition_ancestors",
+    "pg_get_partkeydef", "pg_get_partition_constraintdef",
     "pg_get_statisticsobjdef_columns", "pg_get_indexdef",
     "pg_relation_is_publishable", "pg_backend_pid", "pg_cancel_backend",
     "pg_terminate_backend", "pg_sleep", "pg_notify", "col_description",
@@ -221,7 +222,8 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
   // Catalog-dependent pg_catalog helpers must NOT be folded in stateless RBO.
   for (std::string_view name :
        {"pg_get_indexdef", "pg_relation_is_publishable", "pg_get_constraintdef",
-        "pg_get_serial_sequence", "pg_get_viewdef", "current_schema",
+        "pg_get_serial_sequence", "pg_get_viewdef", "pg_partition_ancestors",
+        "pg_get_partkeydef", "pg_get_partition_constraintdef", "current_schema",
         "current_schemas", "pg_table_is_visible", "format_type"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
@@ -234,7 +236,7 @@ TEST(FunctionRegistryTest, VolatilityClassification) {
        {"abs", "lower", "upper", "length", "array_upper", "array_to_string",
         "__array_subscript", "__array_op_any", "__array_op_all",
         "current_database", "version", "pg_get_userbyid", "pg_get_expr",
-        "pg_partition_ancestors", "pg_get_statisticsobjdef_columns"}) {
+        "pg_get_statisticsobjdef_columns"}) {
     const ScalarFunction* fn = registry.LookupScalar(name);
     ASSERT_NE(fn, nullptr) << name;
     EXPECT_EQ(fn->volatility, FunctionVolatility::IMMUTABLE) << name;
