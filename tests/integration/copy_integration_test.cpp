@@ -487,7 +487,7 @@ TEST_F(CopyIntegrationTest,
       category TEXT,
       body TEXT,
       emb VECTOR(3)
-    ) WITH (columnar_replica = on);
+    ) WITH (columnar_mode = 'replica');
   )");
   ExecOk(*sess, "CREATE INDEX idx_docs_cat ON docs (category);");
   ExecOk(*sess,

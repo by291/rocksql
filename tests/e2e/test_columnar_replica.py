@@ -4,7 +4,7 @@
 #
 # End-to-end tests exercising the native PAX per-table columnar replica over a
 # live TCP PostgreSQL v3 wire connection (`rocksql-server` + `psycopg`):
-#   1. `CREATE TABLE ... WITH (columnar_replica = on, columnar_compression =
+#   1. `CREATE TABLE ... WITH (columnar_mode = 'replica', columnar_compression =
 #      'zstd', columnar_row_group_rows = 2048)` and `ALTER TABLE ... SET / RESET`
 #      reloptions lifecycle + wire error codes (`22023`, `25001`).
 #   2. `EXPLAIN (ANALYZE, BUFFERS)` verifying `ColumnarScan on ...
@@ -99,7 +99,7 @@ def test_columnar_replica_ddl_explain_and_telemetry_wire(
                 "  p4 TEXT NOT NULL, p5 TEXT NOT NULL, p6 TEXT NOT NULL,"
                 "  p7 TEXT NOT NULL, p8 TEXT NOT NULL"
                 ") WITH ("
-                "  columnar_replica = on,"
+                "  columnar_mode = 'replica',"
                 "  columnar_compression = 'zstd',"
                 "  columnar_row_group_rows = 2048"
                 ")"
@@ -176,9 +176,9 @@ def test_columnar_replica_ddl_explain_and_telemetry_wire(
             assert res_rows[0][0] == 1
             assert res_rows[0][1] == 2048
 
-            # Verify `ALTER TABLE ... SET (columnar_replica = off)` disables
+            # Verify `ALTER TABLE ... SET (columnar_mode = 'none')` disables
             # the replica, removes it from telemetry, and routes to SeqScan.
-            cur.execute("ALTER TABLE wire_wide SET (columnar_replica = off)")
+            cur.execute("ALTER TABLE wire_wide SET (columnar_mode = 'none')")
             cur.execute(
                 "SELECT * FROM pg_catalog.rocksql_columnar_replicas "
                 "WHERE table_name = 'wire_wide'"
@@ -191,11 +191,11 @@ def test_columnar_replica_ddl_explain_and_telemetry_wire(
             assert "ColumnarScan" not in plan_off, plan_off
             assert "SeqScan on wire_wide" in plan_off, plan_off
 
-            # Re-enable via online backfill `ALTER TABLE ... SET (columnar_replica = on)`
+            # Re-enable via online backfill `ALTER TABLE ... SET (columnar_mode = 'replica')`
             # with LZ4 compression and smaller RowGroup target.
             cur.execute(
                 "ALTER TABLE wire_wide SET ("
-                "  columnar_replica = on,"
+                "  columnar_mode = 'replica',"
                 "  columnar_compression = 'lz4',"
                 "  columnar_row_group_rows = 1024"
                 ")"
@@ -226,20 +226,20 @@ def test_columnar_replica_ddl_explain_and_telemetry_wire(
             with pytest.raises(psycopg.errors.InvalidParameterValue):
                 cur.execute("ALTER TABLE wire_wide SET (unknown_col_opt = on)")
 
-            # Verify `ALTER TABLE ... RESET (columnar_replica)` inside an
+            # Verify `ALTER TABLE ... RESET (columnar_mode)` inside an
             # explicit transaction fails with SQLSTATE 25001.
             cur.execute("BEGIN")
             try:
                 with pytest.raises(psycopg.errors.ActiveSqlTransaction):
                     cur.execute(
-                        "ALTER TABLE wire_wide RESET (columnar_replica)"
+                        "ALTER TABLE wire_wide RESET (columnar_mode)"
                     )
             finally:
                 cur.execute("ROLLBACK")
 
-            # Verify `ALTER TABLE ... RESET (columnar_replica)` cleanly
+            # Verify `ALTER TABLE ... RESET (columnar_mode)` cleanly
             # disables the replica outside an explicit transaction.
-            cur.execute("ALTER TABLE wire_wide RESET (columnar_replica)")
+            cur.execute("ALTER TABLE wire_wide RESET (columnar_mode)")
             cur.execute(
                 "SELECT * FROM pg_catalog.rocksql_columnar_replicas "
                 "WHERE table_name = 'wire_wide'"
@@ -263,7 +263,7 @@ def test_columnar_replica_dml_ddl_parity_and_restart_durability_wire(
                 "  p1 TEXT NOT NULL, p2 TEXT NOT NULL, p3 TEXT NOT NULL,"
                 "  p4 TEXT NOT NULL, p5 TEXT NOT NULL, p6 TEXT NOT NULL"
                 ") WITH ("
-                "  columnar_replica = on,"
+                "  columnar_mode = 'replica',"
                 "  columnar_compression = 'zstd',"
                 "  columnar_row_group_rows = 1024"
                 ")"

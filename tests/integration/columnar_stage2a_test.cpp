@@ -342,7 +342,7 @@ TEST(ColumnarStage2ATest,
            "  dev TEXT, "
            "  ts BIGINT, "
            "  extra INT"
-           ") WITH (columnar_replica = on, columnar_order_by = 'dev, ts DESC')");
+           ") WITH (columnar_mode = 'replica', columnar_order_by = 'dev, ts DESC')");
 
   // Check `pg_class.reloptions` and `pg_catalog.rocksql_columnar_replicas`.
   {
@@ -423,13 +423,13 @@ TEST(ColumnarStage2ATest,
            "  grp TEXT, "
            "  PRIMARY KEY (ts, id)"
            ") PARTITION BY RANGE (ts) "
-           "WITH (columnar_replica = on, columnar_order_by = 'grp, ts DESC')");
+           "WITH (columnar_mode = 'replica', columnar_order_by = 'grp, ts DESC')");
   MustExec(sess.get(),
            "CREATE TABLE p_ev_1 PARTITION OF p_ev "
            "FOR VALUES FROM (0) TO (100)");
   MustExec(sess.get(),
            "CREATE TABLE p_ev_none PARTITION OF p_ev "
-           "FOR VALUES FROM (100) TO (200) WITH (columnar_replica = off)");
+           "FOR VALUES FROM (100) TO (200) WITH (columnar_mode = 'none')");
 
   EXPECT_EQ(MustExec(sess.get(),
                      "SELECT order_by FROM pg_catalog.rocksql_columnar_replicas "
@@ -459,7 +459,7 @@ TEST(ColumnarStage2ATest,
   // is rejected with `2BP01` on both standalone tables and partitioned parents.
   MustExec(sess.get(),
            "CREATE TABLE t_type_guard (id INT PRIMARY KEY, v TEXT) "
-           "WITH (columnar_replica = on, columnar_order_by = 'v')");
+           "WITH (columnar_mode = 'replica', columnar_order_by = 'v')");
   EXPECT_EQ(ExecStatus(sess.get(),
                        "ALTER TABLE t_type_guard ALTER COLUMN v TYPE JSONB "
                        "USING v::jsonb")
@@ -473,7 +473,7 @@ TEST(ColumnarStage2ATest,
   // in `ALTER TABLE ... SET (columnar_order_by = '_rowid')`.
   MustExec(sess.get(),
            "CREATE TABLE t_keyless (a INT NOT NULL, b INT) "
-           "WITH (columnar_replica = on)");
+           "WITH (columnar_mode = 'replica')");
   EXPECT_EQ(
       ExecStatus(sess.get(),
                  "ALTER TABLE t_keyless SET (columnar_order_by = '_rowid')")
@@ -506,7 +506,7 @@ TEST(ColumnarStage2ATest,
            "  device TEXT, "
            "  ts INT, "
            "  payload TEXT"
-           ") WITH (columnar_replica = on, columnar_row_group_rows = 1024)");
+           ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
 
   // Insert 400 interleaved rows (`ts` in `[100, 499]`) and flush -> unsorted.
   MustExec(sess.get(), "BEGIN");

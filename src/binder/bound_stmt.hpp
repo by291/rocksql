@@ -87,7 +87,6 @@ struct BoundStatement {
 // `Binder::BindTableStorageOptions` for `CREATE TABLE ... WITH (...)`,
 // `ALTER TABLE ... SET (...)`, and `ALTER TABLE ... RESET (...)`.
 struct BoundTableStorageOptions {
-  std::optional<bool> columnar_replica;
   std::optional<ColumnarCompression> columnar_compression;
   std::optional<uint32_t> columnar_row_group_rows;
   std::optional<uint32_t> toast_threshold;

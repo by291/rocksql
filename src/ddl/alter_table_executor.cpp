@@ -1001,10 +1001,10 @@ Status HandleDropConstraint(const TableCatalogEntry& cur,
 //         `ACCESS_EXCLUSIVE` MDL) defers `.pax` construction to post-commit
 //         `ColumnarManager::OnReplicaCommitted` so the new replica reflects the
 //         post-DDL committed schema and rows.
-//       - Disable (`columnar_replica = off` / `RESET (columnar_replica)`)
-//         clears `columnar_replica` (`replica_only = true`), enqueues
-//         `old_replica_id` in `DeferredDropQueue`, and detaches on commit
-//         (clean no-op if already disabled).
+//       - Disable (`columnar_mode = 'none'` / `RESET (columnar_mode)`)
+//         clears `columnar_replica` runtime metadata (`replica_only = true`),
+//         enqueues `old_replica_id` in `DeferredDropQueue`, and detaches on
+//         commit (clean no-op if already disabled).
 Status HandleSetOrResetRelOptions(
     const TableCatalogEntry& cur, const ast::AlterTableAction& act,
     const ddl::DdlContext& ctx, bool pure_reloptions_stmt, Catalog* catalog,
@@ -1036,25 +1036,9 @@ Status HandleSetOrResetRelOptions(
   }
 
   const ColumnarStorageMode current_mode = cur.columnar_mode;
-  if (current_mode == ColumnarStorageMode::APPEND_ONLY &&
-      opts.columnar_replica.has_value()) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "columnar_replica cannot be used on an append_only (USING pax) table");
-  }
-
   ColumnarStorageMode target_mode = current_mode;
   if (opts.columnar_mode.has_value()) {
     target_mode = *opts.columnar_mode;
-  } else if (opts.columnar_replica.has_value()) {
-    if (current_mode == ColumnarStorageMode::TIERED && !is_reset) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "columnar_replica cannot be used on a columnar_mode = 'tiered' "
-          "table; use columnar_hot_replica or columnar_mode instead");
-    }
-    target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
-                                         : ColumnarStorageMode::NONE;
   }
 
   // Reject cross-family `columnar_mode` transitions to/from `APPEND_ONLY`.
@@ -1092,8 +1076,7 @@ Status HandleSetOrResetRelOptions(
   }
 
   const bool touches_heavy_columnar =
-      opts.columnar_replica.has_value() || opts.columnar_mode.has_value() ||
-      opts.columnar_compression.has_value() ||
+      opts.columnar_mode.has_value() || opts.columnar_compression.has_value() ||
       opts.columnar_row_group_rows.has_value() ||
       opts.columnar_hot_replica.has_value();
   const bool touches_order_by = opts.columnar_order_by.has_value();
@@ -1120,8 +1103,7 @@ Status HandleSetOrResetRelOptions(
         if (!is_reset) {
           return Status::Error(
               SqlState::INVALID_PARAMETER_VALUE,
-              "columnar_order_by requires columnar_mode != 'none' (or "
-              "columnar_replica = on)");
+              "columnar_order_by requires columnar_mode != 'none'");
         }
       } else {
         std::vector<uint32_t> target_col_ids;
@@ -1168,27 +1150,27 @@ Status HandleSetOrResetRelOptions(
   const bool target_has_columnar_opts =
       (target_mode != ColumnarStorageMode::NONE);
 
-  // Reject conflicting `SET (columnar_replica = off, columnar_compression = ...)`
+  // Reject conflicting `SET (columnar_mode = 'none', columnar_compression = ...)`
   // or configuring columnar parameters on a disabled table without enabling it.
   if (!is_reset && !target_has_columnar_opts &&
       (opts.columnar_compression.has_value() ||
        opts.columnar_row_group_rows.has_value() || touches_order_by)) {
     if (touches_order_by) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "columnar_order_by requires columnar_mode != 'none' (or "
-          "columnar_replica = on)");
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "columnar_order_by requires columnar_mode != 'none'");
     }
-    if (opts.columnar_replica.has_value() && !*opts.columnar_replica) {
+    if (opts.columnar_mode.has_value() &&
+        *opts.columnar_mode == ColumnarStorageMode::NONE) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
-          "cannot set columnar_compression or columnar_row_group_rows while "
-          "disabling columnar_replica");
+          "cannot set columnar_compression or columnar_row_group_rows with "
+          "columnar_mode = 'none'");
     }
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
         "cannot configure columnar_compression or columnar_row_group_rows "
-        "when columnar_replica is disabled; specify columnar_replica = on");
+        "when columnar_mode is 'none'; specify columnar_mode = 'replica' or "
+        "'tiered'");
   }
 
   // Case 0a: Target is `APPEND_ONLY` (`USING pax`) — pure O(1) metadata-only
@@ -1345,7 +1327,7 @@ Status HandleSetOrResetRelOptions(
     if (ctx.in_explicit_txn && currently_has_ready_replica) {
       return Status::Error(
           SqlState::ACTIVE_SQL_TRANSACTION,
-          "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
+          "ALTER TABLE SET/RESET (columnar_mode ...) cannot run inside a "
           "transaction block");
     }
 
@@ -1445,7 +1427,7 @@ Status HandleSetOrResetRelOptions(
   if (ctx.in_explicit_txn) {
     return Status::Error(
         SqlState::ACTIVE_SQL_TRANSACTION,
-        "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
+        "ALTER TABLE SET/RESET (columnar_mode ...) cannot run inside a "
         "transaction block");
   }
 

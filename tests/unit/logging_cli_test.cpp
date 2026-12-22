@@ -2598,7 +2598,7 @@ TEST(LoggingV2Test, ColumnarRecoverOnOpenLogsCorruptPaxErrorBeforeFullRebuild) {
     auto sess = db->CreateSession(/*conn_id=*/401);
     ASSERT_TRUE(
         sess->Execute("CREATE TABLE pax_corrupt_t (id INT PRIMARY KEY, v TEXT) "
-                      "WITH (columnar_replica = on)")
+                      "WITH (columnar_mode = 'replica')")
             .ok());
     ASSERT_TRUE(sess->Execute("INSERT INTO pax_corrupt_t VALUES "
                               "(1, 'alpha'), (2, 'beta'), (3, 'gamma')")
@@ -2934,7 +2934,7 @@ TEST(LoggingV2Test, ColumnarLifecycleLogsBackfillActivateFlushAndDisable) {
   // Enable columnar replica via online backfill -> backfill_started/complete +
   // replica_activated (prebuilt=true).
   ASSERT_TRUE(
-      sess->Execute("ALTER TABLE col_lc SET (columnar_replica = on)").ok());
+      sess->Execute("ALTER TABLE col_lc SET (columnar_mode = 'replica')").ok());
 
   // Insert post-activation row and force flush -> columnar_delta_flushed.
   ASSERT_TRUE(sess->Execute("INSERT INTO col_lc VALUES (3, 'c')").ok());
@@ -2947,7 +2947,7 @@ TEST(LoggingV2Test, ColumnarLifecycleLogsBackfillActivateFlushAndDisable) {
 
   // Disable columnar replica -> columnar_replica_disabled.
   ASSERT_TRUE(
-      sess->Execute("ALTER TABLE col_lc SET (columnar_replica = off)").ok());
+      sess->Execute("ALTER TABLE col_lc SET (columnar_mode = 'none')").ok());
 
   const std::string logs = capture.Joined();
   EXPECT_NE(logs.find("[info] [columnar]"), std::string::npos) << logs;
@@ -3000,9 +3000,10 @@ TEST(LoggingV2Test, DdlAlterTableViewsSchemasTruncateAndAdminBackendAuditLogs) {
 
   // Columnar replica toggle audit.
   ASSERT_TRUE(
-      sess->Execute("ALTER TABLE audit_s2.t SET (columnar_replica = on)").ok());
+      sess->Execute("ALTER TABLE audit_s2.t SET (columnar_mode = 'replica')")
+          .ok());
   ASSERT_TRUE(
-      sess->Execute("ALTER TABLE audit_s2.t SET (columnar_replica = off)")
+      sess->Execute("ALTER TABLE audit_s2.t SET (columnar_mode = 'none')")
           .ok());
 
   // Views, extended stats, CTAS, TRUNCATE, DROP TABLE, DROP SCHEMA CASCADE.

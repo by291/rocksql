@@ -750,7 +750,7 @@ TEST(HashJoinSwissTableIntegrationTest,
          "  o_orderkey BIGINT PRIMARY KEY,"
          "  o_orderdate DATE NOT NULL,"
          "  o_orderpriority TEXT NOT NULL"
-         ") WITH (columnar_replica = on)");
+         ") WITH (columnar_mode = 'replica')");
   ExecOk(sess,
          "CREATE TABLE q4_lineitem ("
          "  l_orderkey BIGINT NOT NULL,"
@@ -758,7 +758,7 @@ TEST(HashJoinSwissTableIntegrationTest,
          "  l_commitdate DATE NOT NULL,"
          "  l_receiptdate DATE NOT NULL,"
          "  PRIMARY KEY (l_orderkey, l_linenumber)"
-         ") WITH (columnar_replica = on)");
+         ") WITH (columnar_mode = 'replica')");
   ExecOk(sess,
          "INSERT INTO q4_orders "
          "SELECT CAST(g AS BIGINT), "

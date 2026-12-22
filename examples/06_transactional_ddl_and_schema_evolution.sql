@@ -6,7 +6,7 @@
 --      support full atomic COMMIT, ROLLBACK, and SAVEPOINT partial rollback.
 --   2. O(1) Schema Evolution: ADD COLUMN (with constant default) and DROP COLUMN
 --      update metadata only (RowCodec v2 `schema_history`) with zero data rewrite.
---   3. Online non-blocking columnar activation: `ALTER TABLE ... SET (columnar_replica = on)`
+--   3. Online non-blocking columnar activation: `ALTER TABLE ... SET (columnar_mode = 'replica')`
 --      acquires only SHARE_UPDATE_EXCLUSIVE MDL without stalling OLTP traffic.
 -- =============================================================================
 
@@ -66,7 +66,7 @@ ORDER BY item_id;
 -- -----------------------------------------------------------------------------
 -- 3. Online non-blocking activation of a native PAX columnar replica
 -- -----------------------------------------------------------------------------
-ALTER TABLE items SET (columnar_replica = on, columnar_compression = 'zstd');
+ALTER TABLE items SET (columnar_mode = 'replica', columnar_compression = 'zstd');
 
 SELECT schema_name, table_name, state, compression, live_rows, delta_rows
 FROM pg_catalog.rocksql_columnar_replicas

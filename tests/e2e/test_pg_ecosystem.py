@@ -111,7 +111,7 @@ def test_psql_verbose_meta_commands(server: RockSqlServer) -> None:
         "CREATE TABLE col_t ("
         "  id BIGINT PRIMARY KEY,"
         "  val DOUBLE PRECISION"
-        ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+        ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
         "        columnar_row_group_rows = 32768);\n"
         "CREATE VIEW v_plain AS SELECT id, name FROM plain_t;\n"
         "CREATE SEQUENCE seq_standalone START 10;\n"
@@ -140,7 +140,7 @@ def test_psql_verbose_meta_commands(server: RockSqlServer) -> None:
     assert rc_d2 == 0, out_d2
     assert "ERROR" not in out_d2, out_d2
     assert (
-        "Options: columnar_replica=on, columnar_compression=zstd, "
+        "Options: columnar_mode=replica, columnar_compression=zstd, "
         "columnar_row_group_rows=32768" in out_d2
     ), out_d2
 

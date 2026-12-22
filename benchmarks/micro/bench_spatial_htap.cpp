@@ -34,7 +34,7 @@
 //   Stage 3A — SQL OLAP PAX Two-Level Spatial ZoneMap Pruning A/B (24K Rows):
 //     - `BM_SqlPaxSpatialZoneMap_ColumnarPruned` vs.
 //       `BM_SqlPaxSpatialZoneMap_RowStoreSeqScan`: Zero-index RowGroup (8K) +
-//       Mini-Block (4K) spatial ZoneMap pruning over a wide `columnar_replica`
+//       Mini-Block (4K) spatial ZoneMap pruning over a wide `columnar_mode = 'replica'`
 //       table (`enable_columnar_scan = on` vs. `off`).
 //
 //   Stage 3B — SQL OLAP Native Parallel `SPATIAL_JOIN` A/B (Zero Index):
@@ -356,7 +356,7 @@ struct SpatialBenchEnv {
              "  pad2    TEXT NOT NULL,"
              "  geom    GEOMETRY(Point, 4326) NOT NULL"
              ") WITH ("
-             "  columnar_replica = on,"
+             "  columnar_mode = 'replica',"
              "  columnar_compression = 'zstd',"
              "  columnar_row_group_rows = 8192"
              ")");

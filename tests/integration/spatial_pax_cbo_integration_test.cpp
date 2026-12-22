@@ -441,7 +441,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  grp INT NOT NULL,"
          "  geom GEOMETRY NOT NULL,"
          "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-         ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+         ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
          "        columnar_row_group_rows = 16384)");
 
   // Mini-Block layout (0-based `mb = (id - 1) / 4096`):
@@ -650,7 +650,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  id INT PRIMARY KEY,"
          "  geom GEOMETRY,"
          "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-         ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+         ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
          "        columnar_row_group_rows = 4096)");
 
   // 8,192 rows across 2 RowGroups: RG 0 in [0, 1], RG 1 in [40, 41], plus
@@ -793,7 +793,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  on_call BOOLEAN NOT NULL,"
          "  geom GEOMETRY NOT NULL,"
          "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-         ") WITH (columnar_replica = on, columnar_row_group_rows = 4096)");
+         ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 4096)");
   ExecOk(*admin,
          "INSERT INTO doctors_geo "
          "SELECT "
@@ -881,7 +881,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
                "  x INT NOT NULL,"
                "  geom GEOMETRY,"
                "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-               ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+               ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
                "        columnar_row_group_rows = 8192)",
                name));
   };
@@ -1096,7 +1096,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  id INT PRIMARY KEY,"
          "  geom GEOMETRY NOT NULL,"
          "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-         ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+         ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
          "        columnar_row_group_rows = 16384)");
 
   // Row 1 is a single stray outlier at `(0.0, 0.0)` inside RG 0, testing

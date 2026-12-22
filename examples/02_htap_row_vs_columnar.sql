@@ -32,7 +32,7 @@ CREATE TABLE events (
     pad4       TEXT NOT NULL,
     payload    JSONB
 ) WITH (
-    columnar_replica = on,
+    columnar_mode = 'replica',
     columnar_compression = 'zstd',
     columnar_row_group_rows = 32768
 );

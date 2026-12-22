@@ -165,7 +165,7 @@ CREATE TABLE events_unsorted (
   host_id  INT    NOT NULL,
   latency  DOUBLE PRECISION NOT NULL,
   payload  TEXT   NOT NULL
-) WITH (columnar_replica = on);
+) WITH (columnar_mode = 'replica');
 
 CREATE TABLE events_clustered (
   id       INT PRIMARY KEY,
@@ -174,7 +174,7 @@ CREATE TABLE events_clustered (
   latency  DOUBLE PRECISION NOT NULL,
   payload  TEXT   NOT NULL
 ) WITH (
-  columnar_replica  = on,
+  columnar_mode     = 'replica',
   columnar_order_by = 'ts, host_id'
 );
 

@@ -821,7 +821,7 @@ TEST(PartitionDdlTest,
   t.MustExec(
       "CREATE TABLE metrics ("
       "ts INT NOT NULL, val INT, body TEXT, PRIMARY KEY (ts)) "
-      "PARTITION BY RANGE (ts) WITH (columnar_replica = on)");
+      "PARTITION BY RANGE (ts) WITH (columnar_mode = 'replica')");
   t.MustExec(
       "CREATE TABLE metrics_p1 PARTITION OF metrics "
       "FOR VALUES FROM (0) TO (100)");

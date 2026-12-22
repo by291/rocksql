@@ -35,7 +35,7 @@
 //   Stage 2C — `APPEND_ONLY` (`USING pax`) Ingest & Three-Layer Scan (16K–64K):
 //     - `BM_Ingest_AppendOnly_DirectPax_16K` vs.
 //       `BM_Ingest_HeapWithReplica_16K`: Bulk 16,384-row `INSERT ... SELECT`
-//       direct to `.pax` (zero `cf_data` write) vs. Heap + `columnar_replica`.
+//       direct to `.pax` (zero `cf_data` write) vs. Heap + `columnar_mode = 'replica'`.
 //     - `BM_Ingest_AppendOnly_OltpStage_10Rows`: Low-latency 10-row OLTP
 //       micro-batch insert into `APPEND_ONLY` `S_stage`.
 //     - `BM_Scan_AppendOnly_PurePax_64K` vs.
@@ -238,7 +238,7 @@ struct PartitionColumnarBenchEnv {
              "  latency DOUBLE PRECISION NOT NULL,"
              "  code    INT    NOT NULL,"
              "  tag     TEXT   NOT NULL"
-             ") WITH (columnar_replica = on)");
+             ") WITH (columnar_mode = 'replica')");
     MustExec(sess.get(),
              "CREATE TABLE events_sorted ("
              "  id      INT PRIMARY KEY,"
@@ -247,7 +247,7 @@ struct PartitionColumnarBenchEnv {
              "  latency DOUBLE PRECISION NOT NULL,"
              "  code    INT    NOT NULL,"
              "  tag     TEXT   NOT NULL"
-             ") WITH (columnar_replica = on, columnar_order_by = 'ts, host_id')");
+             ") WITH (columnar_mode = 'replica', columnar_order_by = 'ts, host_id')");
 
     // Insert 65,536 rows in scrambled timestamp order (`(g * 19997) % 65536`)
     // so unclustered segments span the full `[0, 65535]` range in every block
@@ -374,7 +374,7 @@ struct PartitionColumnarBenchEnv {
              "  host_id INT    NOT NULL,"
              "  val     DOUBLE PRECISION NOT NULL,"
              "  tag     TEXT   NOT NULL"
-             ") WITH (columnar_replica = on, columnar_order_by = 'ts')");
+             ") WITH (columnar_mode = 'replica', columnar_order_by = 'ts')");
     MustExec(sess.get(),
              "CREATE TABLE ingest_stage_sink ("
              "  ts      BIGINT NOT NULL,"

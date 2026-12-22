@@ -331,7 +331,7 @@ TEST(ColumnarReplicaIntegrationTest,
            "  dt DATE,"
            "  tag TEXT,"
            "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-           ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+           ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
            "        columnar_row_group_rows = 1024)");
 
   // Keyless (`_rowid`) wide table with LZ4 columnar compression.
@@ -341,7 +341,7 @@ TEST(ColumnarReplicaIntegrationTest,
            "  val BIGINT,"
            "  tag TEXT,"
            "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-           ") WITH (columnar_replica = on, columnar_compression = 'lz4', "
+           ") WITH (columnar_mode = 'replica', columnar_compression = 'lz4', "
            "        columnar_row_group_rows = 1024)");
 
   // Small dimension table for join + RuntimeFilter pushdown verification.
@@ -670,7 +670,7 @@ TEST(ColumnarReplicaIntegrationTest,
            "  grp INT NOT NULL,"
            "  val BIGINT NOT NULL,"
            "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT"
-           ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+           ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
            "        columnar_row_group_rows = 1024)");
   MustExec(admin.get(), "CREATE TABLE rr_anchor (k INT PRIMARY KEY)");
   MustExec(admin.get(), "INSERT INTO rr_anchor VALUES (1)");
@@ -828,7 +828,7 @@ TEST(ColumnarReplicaIntegrationTest,
            "  on_call BOOLEAN NOT NULL,"
            "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT,"
            "  p7 TEXT, p8 TEXT"
-           ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+           ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
            "        columnar_row_group_rows = 1024)");
 
   // Populate 2,048 rows across 2 RowGroups (`shift_grp` in [1, 20]):
@@ -958,7 +958,7 @@ TEST(ColumnarReplicaIntegrationTest,
            "  grp INT NOT NULL,"
            "  val INT NOT NULL,"
            "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT"
-           ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+           ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
            "        columnar_row_group_rows = 1024)");
 
   MustExec(sess.get(),
@@ -1103,7 +1103,7 @@ TEST(ColumnarReplicaIntegrationTest,
            "  grp INT NOT NULL,"
            "  val BIGINT NOT NULL,"
            "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT"
-           ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+           ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
            "        columnar_row_group_rows = 1024)");
 
   MustExec(sess.get(),

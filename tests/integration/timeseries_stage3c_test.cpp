@@ -415,13 +415,13 @@ TEST(TimeSeriesStage3CTest, AllFourSourceStorageModesAppendOnlyAndReplica) {
       "SELECT time_bucket('1 hour', ts) AS b, dev, COUNT(*) AS cnt, "
       "SUM(v) AS s FROM ao_metrics GROUP BY 1, 2 ORDER BY 1, 2");
 
-  // Mode 2: REPLICA (`columnar_replica = on`).
+  // Mode 2: REPLICA (`columnar_mode = 'replica'`).
   MustExec(env.session.get(),
            "CREATE TABLE rep_metrics ("
            "  id INT PRIMARY KEY,"
            "  ts TIMESTAMP NOT NULL,"
            "  v INT"
-           ") WITH (columnar_replica = on)");
+           ") WITH (columnar_mode = 'replica')");
   MustExec(env.session.get(),
            "CREATE MATERIALIZED VIEW mv_rep WITH ("
            "  continuous = on, realtime = on, refresh_lag = '0 seconds'"

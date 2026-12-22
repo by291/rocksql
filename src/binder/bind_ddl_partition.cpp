@@ -952,14 +952,6 @@ Status Binder::ValidateAlterPartitionedTableAction(
                 "alter parent table instead",
                 table.table_name);
           }
-          if (lower == "columnar_replica" &&
-              table.columnar_mode == ColumnarStorageMode::TIERED) {
-            return Status::Errorf(
-                SqlState::FEATURE_NOT_SUPPORTED,
-                "cannot set or reset columnar_replica on tiered partition "
-                "\"{}\"; use columnar_hot_replica on parent table instead",
-                table.table_name);
-          }
           if (lower == "columnar_hot_replica" ||
               lower == "columnar_tier_after") {
             return Status::Errorf(
@@ -1175,11 +1167,6 @@ Status ValidateCreateTableAccessMethodAndOptions(
         for (char ch : raw.key) {
           key.push_back(text_utils::ToLowerAscii(ch));
         }
-        if (key == "columnar_replica") {
-          return Status::Error(
-              SqlState::INVALID_PARAMETER_VALUE,
-              "USING pax conflicts with columnar_replica option");
-        }
         if (key == "columnar_mode" &&
             raw.value_kind == ast::TableStorageOption::ValueKind::STRING) {
           std::string val;
@@ -1226,23 +1213,6 @@ Status ValidateCreateTableAccessMethodAndOptions(
     target_mode = ColumnarStorageMode::APPEND_ONLY;
   } else if (opts.columnar_mode.has_value()) {
     target_mode = *opts.columnar_mode;
-  } else if (opts.columnar_replica.has_value()) {
-    if (parent_defaults != nullptr &&
-        parent_defaults->columnar_mode == ColumnarStorageMode::TIERED) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "columnar_replica cannot be set on a partition of a tiered table; "
-          "use columnar_hot_replica instead");
-    }
-    if (parent_defaults != nullptr &&
-        parent_defaults->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "columnar_replica cannot be set on a partition of an append_only "
-          "(USING pax) table");
-    }
-    target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
-                                         : ColumnarStorageMode::NONE;
   }
 
   if (parent_defaults == nullptr && !req->is_partitioned &&
@@ -1291,17 +1261,15 @@ Status ValidateCreateTableAccessMethodAndOptions(
 
   if (target_mode == ColumnarStorageMode::NONE) {
     if (opts.columnar_order_by.has_value()) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "columnar_order_by requires columnar_mode != 'none' (or "
-          "columnar_replica = on)");
+      return Status::Error(SqlState::INVALID_PARAMETER_VALUE,
+                           "columnar_order_by requires columnar_mode != 'none'");
     }
     if (opts.columnar_compression.has_value() ||
         opts.columnar_row_group_rows.has_value()) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "cannot set columnar_compression or columnar_row_group_rows without "
-          "columnar_replica = on or columnar_mode = 'replica'/'tiered'");
+          "columnar_mode = 'replica', 'tiered', or 'append_only'");
     }
     req->columnar_mode = ColumnarStorageMode::NONE;
     req->columnar_options.reset();

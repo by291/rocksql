@@ -1438,7 +1438,7 @@ TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
            "  idx_k INT NOT NULL,"
            "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT,"
            "  p5 TEXT, p6 TEXT, p7 TEXT, p8 TEXT"
-           ") WITH (columnar_replica = on, columnar_row_group_rows = 1024)")
+           ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)")
           .ok());
   ASSERT_TRUE(s->Execute("CREATE INDEX idx_wf_k ON wide_fact (idx_k)").ok());
   ASSERT_TRUE(

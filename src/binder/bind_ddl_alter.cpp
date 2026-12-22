@@ -1064,54 +1064,6 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
                             "parameter \"{}\" specified more than once", key);
     }
 
-    if (key == "columnar_replica") {
-      if (is_reset) {
-        out.columnar_replica = false;
-        continue;
-      }
-
-      switch (opt.value_kind) {
-        case ast::TableStorageOption::ValueKind::NONE:
-          out.columnar_replica = true;
-          break;
-        case ast::TableStorageOption::ValueKind::BOOLEAN:
-          out.columnar_replica = opt.bool_val;
-          break;
-        case ast::TableStorageOption::ValueKind::INTEGER:
-          if (opt.int_val == 1) {
-            out.columnar_replica = true;
-          } else if (opt.int_val == 0) {
-            out.columnar_replica = false;
-          } else {
-            return Status::Errorf(
-                SqlState::INVALID_PARAMETER_VALUE,
-                "invalid value \"{}\" for boolean parameter \"{}\"",
-                opt.int_val, key);
-          }
-          break;
-        case ast::TableStorageOption::ValueKind::STRING: {
-          const std::string val = to_lower_ascii(opt.str_val);
-          if (val == "on" || val == "true" || val == "1") {
-            out.columnar_replica = true;
-          } else if (val == "off" || val == "false" || val == "0") {
-            out.columnar_replica = false;
-          } else {
-            return Status::Errorf(
-                SqlState::INVALID_PARAMETER_VALUE,
-                "invalid value \"{}\" for boolean parameter \"{}\"",
-                opt.str_val, key);
-          }
-          break;
-        }
-        case ast::TableStorageOption::ValueKind::FLOAT:
-          return Status::Errorf(
-              SqlState::INVALID_PARAMETER_VALUE,
-              "invalid value \"{}\" for boolean parameter \"{}\"", opt.str_val,
-              key);
-      }
-      continue;
-    }
-
     if (key == "columnar_compression") {
       if (is_reset) {
         out.columnar_compression = ColumnarCompression::ZSTD;
@@ -1473,25 +1425,6 @@ Result<BoundTableStorageOptions> Binder::BindTableStorageOptions(
 
     return Status::Errorf(SqlState::INVALID_PARAMETER_VALUE,
                           "unrecognized parameter \"{}\"", key);
-  }
-
-  // Validate cross-option consistency (`22023`) BEFORE checking Stage 1A
-  // feature activation gates (`0A000`) so contradictory parameter combinations
-  // always report `INVALID_PARAMETER_VALUE`.
-  if (!is_reset && out.columnar_replica.has_value() &&
-      out.columnar_mode.has_value()) {
-    const bool want_replica = *out.columnar_replica;
-    const ColumnarStorageMode mode = *out.columnar_mode;
-    const bool consistent =
-        (want_replica && mode == ColumnarStorageMode::REPLICA) ||
-        (!want_replica && mode == ColumnarStorageMode::NONE);
-    if (!consistent) {
-      return Status::Errorf(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "conflicting options: columnar_replica = {} cannot be combined with "
-          "columnar_mode = '{}'",
-          want_replica ? "on" : "off", ColumnarStorageModeName(mode));
-    }
   }
 
   return out;

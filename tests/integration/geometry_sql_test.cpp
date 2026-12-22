@@ -760,7 +760,7 @@ TEST_F(GeometrySqlTest, PaxColumnarReplicaPassThroughAndParity) {
            "  id INT PRIMARY KEY,"
            "  grp INT NOT NULL,"
            "  g GEOMETRY"
-           ") WITH (columnar_replica = on)");
+           ") WITH (columnar_mode = 'replica')");
 
     // Insert mixed Points, EMPTY geometries, NULLs, LineStrings, MultiPolygons,
     // GeometryCollections, and a 1,051-vertex TOASTed polygon (>16 KB).

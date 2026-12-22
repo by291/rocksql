@@ -286,7 +286,7 @@ TEST_F(GeneratedColumnsTest, OnConflictCopyFkCascadeAndPaxSync) {
   EXPECT_EQ(r_fk.rows[0][1].GetInt4(), 20);
 
   // 4. PAX columnar replica syncs generated columns cleanly.
-  ExecOk(*sess, "ALTER TABLE copy_t SET (columnar_replica = on)");
+  ExecOk(*sess, "ALTER TABLE copy_t SET (columnar_mode = 'replica')");
   auto r_pax = ExecOk(*sess, "SELECT SUM(doubled) FROM copy_t");
   ASSERT_EQ(r_pax.rows.size(), 1u);
   EXPECT_EQ(r_pax.rows[0][0].GetInt8(), 70);

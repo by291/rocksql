@@ -259,12 +259,12 @@ TEST(TimeSeriesStage3BIntegrationTest,
   EXPECT_DOUBLE_EQ(agg_on.rows[0][4].GetFloat8(),
                    agg_off.rows[0][4].GetFloat8());
 
-  // --- Mode 2: `REPLICA` (`columnar_replica = on`) --------------------------
+  // --- Mode 2: `REPLICA` (`columnar_mode = 'replica'`) --------------------------
   MustExec(sess,
            "CREATE TABLE rep_metrics ("
            "  ts TIMESTAMPTZ NOT NULL, dev INT NOT NULL, "
            "  temp_c DOUBLE PRECISION, signal_fft DOUBLE PRECISION"
-           ") WITH (columnar_replica = on, columnar_order_by = 'ts')");
+           ") WITH (columnar_mode = 'replica', columnar_order_by = 'ts')");
   MustExec(sess, "INSERT INTO rep_metrics " + populate_sql_suffix);
   ASSERT_TRUE(env.db->FlushColumnarReplicas().ok());
 

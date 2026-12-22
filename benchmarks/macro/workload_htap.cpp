@@ -167,7 +167,7 @@ std::string BuildCreateHtapWideSql() {
   for (int c = 1; c <= 46; ++c) {
     oss << ", pad" << (c < 10 ? "0" : "") << c << " TEXT NOT NULL";
   }
-  oss << ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+  oss << ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       << "columnar_row_group_rows = 4096)";
   return oss.str();
 }

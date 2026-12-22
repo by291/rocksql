@@ -142,7 +142,7 @@ class PartitionBinderTest : public ::testing::Test {
 };
 
 TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
-  // Valid Stage 1A modes (`none`, `replica`, legacy `columnar_replica`).
+  // Valid Stage 1A modes (`none`, `replica`).
   {
     auto res = BindSql(
         "CREATE TABLE t_rep (a INT) WITH (columnar_mode = 'replica', "
@@ -156,14 +156,51 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
     EXPECT_FALSE(ct.request.columnar_replica.has_value());
   }
 
-  // Conflicting `columnar_replica` and `columnar_mode` -> 22023.
+  // Removed legacy SQL `columnar_replica` option is rejected with `22023` in
+  // `CREATE TABLE`, `ALTER TABLE ... SET`, and `ALTER TABLE ... RESET`.
+  {
+    auto res =
+        BindSql("CREATE TABLE t_legacy (a INT) WITH (columnar_replica = on)");
+    EXPECT_EQ(res.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+    EXPECT_NE(res.status().message().find("unrecognized parameter"),
+              std::string::npos)
+        << res.status().message();
+  }
+  {
+    auto set_ast =
+        Parser::Parse("ALTER TABLE t_rep SET (columnar_replica = on)");
+    ASSERT_TRUE(set_ast.ok()) << set_ast.status().message();
+    const auto& set_stmt =
+        static_cast<const ast::AlterTableStmt&>(*set_ast.value()[0]);
+    auto set_res = Binder::BindTableStorageOptions(
+        set_stmt.actions[0].storage_options, /*is_reset=*/false);
+    EXPECT_EQ(set_res.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
+    EXPECT_NE(set_res.status().message().find("unrecognized parameter"),
+              std::string::npos)
+        << set_res.status().message();
+
+    auto reset_ast =
+        Parser::Parse("ALTER TABLE t_rep RESET (columnar_replica)");
+    ASSERT_TRUE(reset_ast.ok()) << reset_ast.status().message();
+    const auto& reset_stmt =
+        static_cast<const ast::AlterTableStmt&>(*reset_ast.value()[0]);
+    auto reset_res = Binder::BindTableStorageOptions(
+        reset_stmt.actions[0].storage_options, /*is_reset=*/true);
+    EXPECT_EQ(reset_res.status().sql_state(),
+              SqlState::INVALID_PARAMETER_VALUE);
+    EXPECT_NE(reset_res.status().message().find("unrecognized parameter"),
+              std::string::npos)
+        << reset_res.status().message();
+  }
+
+  // Removed `columnar_replica` combined with `columnar_mode` or `USING pax` ->
+  // 22023.
   EXPECT_EQ(BindSql("CREATE TABLE t_bad (a INT) "
                     "WITH (columnar_replica = on, columnar_mode = 'none')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
 
-  // Conflicting `USING pax` with `columnar_replica = on` -> 22023.
   EXPECT_EQ(BindSql("CREATE TABLE t_bad2 (a INT) USING pax "
                     "WITH (columnar_replica = on)")
                 .status()
@@ -182,7 +219,7 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
   {
     auto res = BindSql(
         "CREATE TABLE t_2a (ts INT) "
-        "WITH (columnar_replica = on, columnar_order_by = 'ts')");
+        "WITH (columnar_mode = 'replica', columnar_order_by = 'ts')");
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
     ASSERT_TRUE(ct.request.columnar_options.has_value());
@@ -209,7 +246,7 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
   {
     auto res = BindSql(
         "CREATE TABLE t_ob (id INT, \"DeviceId\" TEXT, ts BIGINT, val DOUBLE "
-        "PRECISION) WITH (columnar_replica = on, "
+        "PRECISION) WITH (columnar_mode = 'replica', "
         "columnar_order_by = '\"DeviceId\" ASC, TS desc, id')");
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
@@ -231,14 +268,14 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
 
   // Unknown column -> 42703 (`UNDEFINED_COLUMN`).
   EXPECT_EQ(BindSql("CREATE TABLE t_unk (a INT) "
-                    "WITH (columnar_replica = on, columnar_order_by = 'nope')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = 'nope')")
                 .status()
                 .sql_state(),
             SqlState::UNDEFINED_COLUMN);
 
   // Duplicate column -> 22023.
   EXPECT_EQ(BindSql("CREATE TABLE t_dup (a INT, b INT) "
-                    "WITH (columnar_replica = on, "
+                    "WITH (columnar_mode = 'replica', "
                     "columnar_order_by = 'a, A DESC')")
                 .status()
                 .sql_state(),
@@ -246,22 +283,22 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
 
   // Empty / whitespace / trailing comma / NULLS FIRST -> 22023.
   EXPECT_EQ(BindSql("CREATE TABLE t_e1 (a INT) "
-                    "WITH (columnar_replica = on, columnar_order_by = '')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = '')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_e2 (a INT) "
-                    "WITH (columnar_replica = on, columnar_order_by = '   ')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = '   ')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_e3 (a INT) "
-                    "WITH (columnar_replica = on, columnar_order_by = 'a, ')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = 'a, ')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_e4 (a INT) "
-                    "WITH (columnar_replica = on, "
+                    "WITH (columnar_mode = 'replica', "
                     "columnar_order_by = 'a DESC NULLS FIRST')")
                 .status()
                 .sql_state(),
@@ -269,22 +306,22 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
 
   // Non-orderable types (`JSONB`, `GEOMETRY`, `VECTOR`, `INT[]`) -> 22023.
   EXPECT_EQ(BindSql("CREATE TABLE t_j (j JSONB) "
-                    "WITH (columnar_replica = on, columnar_order_by = 'j')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = 'j')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_g (g GEOMETRY) "
-                    "WITH (columnar_replica = on, columnar_order_by = 'g')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = 'g')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_v (v VECTOR(4)) "
-                    "WITH (columnar_replica = on, columnar_order_by = 'v')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = 'v')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(BindSql("CREATE TABLE t_a (a INT[]) "
-                    "WITH (columnar_replica = on, columnar_order_by = 'a')")
+                    "WITH (columnar_mode = 'replica', columnar_order_by = 'a')")
                 .status()
                 .sql_state(),
             SqlState::INVALID_PARAMETER_VALUE);
@@ -302,7 +339,7 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
       ob_sql += "c" + std::to_string(i);
     }
     EXPECT_EQ(BindSql("CREATE TABLE t_33 (" + cols_sql +
-                      ") WITH (columnar_replica = on, columnar_order_by = '" +
+                      ") WITH (columnar_mode = 'replica', columnar_order_by = '" +
                       ob_sql + "')")
                   .status()
                   .sql_state(),

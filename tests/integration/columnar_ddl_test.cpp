@@ -5,15 +5,15 @@
 // End-to-end integration tests covering PostgreSQL-native manual columnar
 // replica DDL (`CREATE TABLE ... WITH (...)`, `ALTER TABLE ... SET/RESET (...)`)
 // and full DDL lifecycle integration:
-//   1. `CREATE TABLE ... WITH (columnar_replica = on, ...)` across autocommit,
+//   1. `CREATE TABLE ... WITH (columnar_mode = 'replica', ...)` across autocommit,
 //      multi-statement `BEGIN ... INSERT ... COMMIT`, `ROLLBACK` zero-orphan
 //      guarantees, savepoints, and same-txn create-then-drop.
-//   2. Online non-blocking `ALTER TABLE ... SET (columnar_replica = on)`
+//   2. Online non-blocking `ALTER TABLE ... SET (columnar_mode = 'replica')`
 //      backfill under concurrent `REPEATABLE READ` OLTP `INSERT`/`UPDATE`
 //      writers (asserting zero `40001` aborts, zero `schema_epoch` bumps, and
 //      100% row parity) plus online reconfiguration (`compression` /
 //      `row_group_rows`).
-//   3. `ALTER TABLE ... SET (columnar_replica = off)` & `RESET (...)`,
+//   3. `ALTER TABLE ... SET (columnar_mode = 'none')` & `RESET (...)`,
 //      `PlanCacheManager` invalidation via `replica_epoch`, idempotent no-ops,
 //      and `VACUUM` directory reclamation through `DeferredDropQueue`.
 //   4. Strict option validation (`22023`), explicit-transaction rejection
@@ -185,7 +185,7 @@ std::vector<std::vector<Value>> ScanAllViaColumnar(
 }  // namespace
 
 // =============================================================================
-// 1. CREATE TABLE ... WITH (columnar_replica = on, ...): Autocommit, Multi-Stmt
+// 1. CREATE TABLE ... WITH (columnar_mode = 'replica', ...): Autocommit, Multi-Stmt
 //    Transaction, Savepoints, Create-Then-Drop, and Rollback Zero-Orphan Check
 // =============================================================================
 
@@ -200,7 +200,7 @@ TEST(ColumnarDdlTest,
   // 1a. Autocommit `CREATE TABLE ... WITH (...)`.
   MustExec(sess.get(),
            "CREATE TABLE t_auto (id INT PRIMARY KEY, v TEXT) "
-           "WITH (columnar_replica = on, columnar_compression = 'lz4', "
+           "WITH (columnar_mode = 'replica', columnar_compression = 'lz4', "
            "columnar_row_group_rows = 4096)");
 
   auto t_auto_res = db->catalog()->GetTable("public", "t_auto");
@@ -219,7 +219,7 @@ TEST(ColumnarDdlTest,
   // and preserve the existing replica ID and options untouched.
   MustExec(sess.get(),
            "CREATE TABLE IF NOT EXISTS t_auto (id INT PRIMARY KEY, v TEXT) "
-           "WITH (columnar_replica = on, columnar_compression = 'none')");
+           "WITH (columnar_mode = 'replica', columnar_compression = 'none')");
   auto t_auto_after = db->catalog()->GetTable("public", "t_auto");
   ASSERT_TRUE(t_auto_after.ok());
   EXPECT_EQ(t_auto_after.value()->columnar_replica->replica_id, auto_rid);
@@ -252,7 +252,7 @@ TEST(ColumnarDdlTest,
   EXPECT_EQ(view_qr.rows[0][3].GetText(), "lz4");
   EXPECT_EQ(view_qr.rows[0][4].GetInt4(), 4096);
 
-  // 1b. Multi-statement `BEGIN; CREATE TABLE ... WITH (columnar_replica = on);
+  // 1b. Multi-statement `BEGIN; CREATE TABLE ... WITH (columnar_mode = 'replica');
   //     INSERT ...; COMMIT;` captures 100% of same-txn inserts strictly on
   //     commit (and creates zero replica before commit).
   const size_t replicas_before_tx =
@@ -262,7 +262,7 @@ TEST(ColumnarDdlTest,
   MustExec(sess.get(), "BEGIN");
   MustExec(sess.get(),
            "CREATE TABLE t_txn (id INT PRIMARY KEY, v TEXT) "
-           "WITH (columnar_replica = on)");
+           "WITH (columnar_mode = 'replica')");
   MustExec(
       sess.get(),
       "INSERT INTO t_txn VALUES (10, 'alpha'), (20, 'beta'), (30, 'gamma')");
@@ -293,7 +293,7 @@ TEST(ColumnarDdlTest,
   MustExec(sess.get(), "BEGIN");
   MustExec(sess.get(),
            "CREATE TABLE t_rb (id INT PRIMARY KEY, v TEXT) "
-           "WITH (columnar_replica = on)");
+           "WITH (columnar_mode = 'replica')");
   MustExec(sess.get(), "INSERT INTO t_rb VALUES (1, 'ghost')");
   MustExec(sess.get(), "ROLLBACK");
 
@@ -306,7 +306,7 @@ TEST(ColumnarDdlTest,
   MustExec(sess.get(), "BEGIN");
   MustExec(sess.get(),
            "CREATE TABLE t_sp (id INT PRIMARY KEY) "
-           "WITH (columnar_replica = on)");
+           "WITH (columnar_mode = 'replica')");
   MustExec(sess.get(), "SAVEPOINT sp1");
   MustExec(sess.get(), "DROP TABLE t_sp");
   MustExec(sess.get(), "ROLLBACK TO SAVEPOINT sp1");
@@ -325,7 +325,7 @@ TEST(ColumnarDdlTest,
   MustExec(sess.get(), "BEGIN");
   MustExec(sess.get(),
            "CREATE TABLE t_ctd (id INT PRIMARY KEY) "
-           "WITH (columnar_replica = on)");
+           "WITH (columnar_mode = 'replica')");
   MustExec(sess.get(), "DROP TABLE t_ctd");
   MustExec(sess.get(), "COMMIT");
 
@@ -334,7 +334,7 @@ TEST(ColumnarDdlTest,
 }
 
 // =============================================================================
-// 2. Online Non-Blocking `ALTER TABLE SET (columnar_replica = on)` Backfill
+// 2. Online Non-Blocking `ALTER TABLE SET (columnar_mode = 'replica')` Backfill
 //    Under Concurrent `REPEATABLE READ` OLTP Writers (Zero `40001` Aborts)
 // =============================================================================
 
@@ -378,7 +378,7 @@ TEST(ColumnarDdlTest,
   MustExec(span_rr_sess.get(), "UPDATE orders SET amount = 99999 WHERE id = 1");
 
   // Concurrently hammer `orders` with `REPEATABLE READ` `INSERT`/`UPDATE`
-  // transactions while `ALTER TABLE orders SET (columnar_replica = on, ...)`
+  // transactions while `ALTER TABLE orders SET (columnar_mode = 'replica', ...)`
   // runs online backfill under `SHARE_UPDATE_EXCLUSIVE` MDL!
   std::atomic<bool> stop_writers{false};
   std::atomic<int> serialization_errors{0};
@@ -433,7 +433,7 @@ TEST(ColumnarDdlTest,
 
   // Run online non-blocking backfill while concurrent OLTP writes are active!
   MustExec(ddl_sess.get(),
-           "ALTER TABLE orders SET (columnar_replica = on, "
+           "ALTER TABLE orders SET (columnar_mode = 'replica', "
            "columnar_compression = 'zstd', columnar_row_group_rows = 2048)");
 
   stop_writers.store(true, std::memory_order_release);
@@ -512,7 +512,7 @@ TEST(ColumnarDdlTest,
 }
 
 // =============================================================================
-// 3. Disable (`SET (columnar_replica = off)` / `RESET (columnar_replica)`),
+// 3. Disable (`SET (columnar_mode = 'none')` / `RESET (columnar_mode)`),
 //    `PlanCacheManager` Invalidation, and `VACUUM` Reclamation
 // =============================================================================
 
@@ -526,7 +526,7 @@ TEST(ColumnarDdlTest,
 
   MustExec(sess.get(),
            "CREATE TABLE items (id INT PRIMARY KEY, price INT) "
-           "WITH (columnar_replica = on)");
+           "WITH (columnar_mode = 'replica')");
   MustExec(sess.get(), "INSERT INTO items VALUES (1, 100), (2, 200)");
 
   auto tbl_res = db->catalog()->GetTable("public", "items");
@@ -550,8 +550,8 @@ TEST(ColumnarDdlTest,
 
   const uint64_t schema_epoch_before = db->catalog()->GetTableSchemaEpoch(tid);
 
-  // Disable via `ALTER TABLE ... SET (columnar_replica = off)`.
-  MustExec(sess.get(), "ALTER TABLE items SET (columnar_replica = off)");
+  // Disable via `ALTER TABLE ... SET (columnar_mode = 'none')`.
+  MustExec(sess.get(), "ALTER TABLE items SET (columnar_mode = 'none')");
 
   EXPECT_EQ(db->catalog()->GetTableSchemaEpoch(tid), schema_epoch_before);
   EXPECT_FALSE(PlanCacheManager::ValidateDependencies(cat_view, &dep_set));
@@ -562,15 +562,15 @@ TEST(ColumnarDdlTest,
   EXPECT_TRUE(view_qr.rows.empty());
 
   // Idempotent no-op when already disabled.
-  MustExec(sess.get(), "ALTER TABLE items SET (columnar_replica = off)");
-  MustExec(sess.get(), "ALTER TABLE items RESET (columnar_replica)");
+  MustExec(sess.get(), "ALTER TABLE items SET (columnar_mode = 'none')");
+  MustExec(sess.get(), "ALTER TABLE items RESET (columnar_mode)");
 
   // `VACUUM` physically reclaims `<data_dir>/columnar/r_<rid1>/`.
   ASSERT_TRUE(db->RunVacuum().ok());
   EXPECT_FALSE(fs::exists(rid1_dir));
 
-  // Re-enable and disable via `ALTER TABLE ... RESET (columnar_replica)`.
-  MustExec(sess.get(), "ALTER TABLE items SET (columnar_replica = on)");
+  // Re-enable and disable via `ALTER TABLE ... RESET (columnar_mode)`.
+  MustExec(sess.get(), "ALTER TABLE items SET (columnar_mode = 'replica')");
   auto tbl_re = db->catalog()->GetTableById(tid);
   ASSERT_TRUE(tbl_re.ok());
   ASSERT_TRUE(tbl_re.value()->HasReadyColumnarReplica());
@@ -578,7 +578,7 @@ TEST(ColumnarDdlTest,
   const std::string rid2_dir = db->columnar_manager()->ReplicaDirPath(rid2);
   ASSERT_TRUE(fs::exists(rid2_dir));
 
-  MustExec(sess.get(), "ALTER TABLE items RESET (columnar_replica)");
+  MustExec(sess.get(), "ALTER TABLE items RESET (columnar_mode)");
   EXPECT_EQ(db->columnar_manager()->GetReplica(tid), nullptr);
   ASSERT_TRUE(db->RunVacuum().ok());
   EXPECT_FALSE(fs::exists(rid2_dir));
@@ -604,49 +604,49 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
   // Duplicate/conflicting keys (`22023`).
   ExpectSqlError(sess.get(),
                  "CREATE TABLE bad2 (id INT) "
-                 "WITH (columnar_replica = on, columnar_replica = off)",
+                 "WITH (columnar_mode = 'replica', columnar_mode = 'none')",
                  SqlState::INVALID_PARAMETER_VALUE);
 
-  // Invalid boolean values (`22023`).
+  // Invalid `columnar_mode` values (`22023`).
   ExpectSqlError(sess.get(),
-                 "CREATE TABLE bad3 (id INT) WITH (columnar_replica = 'maybe')",
+                 "CREATE TABLE bad3 (id INT) WITH (columnar_mode = 'maybe')",
                  SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(),
-                 "CREATE TABLE bad4 (id INT) WITH (columnar_replica = 2)",
+                 "CREATE TABLE bad4 (id INT) WITH (columnar_mode = 2)",
                  SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(),
-                 "CREATE TABLE bad5 (id INT) WITH (columnar_replica = 1.5)",
+                 "CREATE TABLE bad5 (id INT) WITH (columnar_mode = 1.5)",
                  SqlState::INVALID_PARAMETER_VALUE);
 
   // Invalid compression codec & wrong type (`22023`).
   ExpectSqlError(sess.get(),
                  "CREATE TABLE bad6 (id INT) "
-                 "WITH (columnar_replica = on, columnar_compression = 'gzip')",
+                 "WITH (columnar_mode = 'replica', columnar_compression = 'gzip')",
                  SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(),
                  "CREATE TABLE bad7 (id INT) "
-                 "WITH (columnar_replica = on, columnar_compression = 123)",
+                 "WITH (columnar_mode = 'replica', columnar_compression = 123)",
                  SqlState::INVALID_PARAMETER_VALUE);
 
   // Out-of-range and wrong-type `columnar_row_group_rows` (`22023`).
   ExpectSqlError(sess.get(),
                  "CREATE TABLE bad8 (id INT) "
-                 "WITH (columnar_replica = on, columnar_row_group_rows = 512)",
+                 "WITH (columnar_mode = 'replica', columnar_row_group_rows = 512)",
                  SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(
       sess.get(),
       "CREATE TABLE bad9 (id INT) "
-      "WITH (columnar_replica = on, columnar_row_group_rows = 2000000)",
+      "WITH (columnar_mode = 'replica', columnar_row_group_rows = 2000000)",
       SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(
       sess.get(),
       "CREATE TABLE bad10 (id INT) "
-      "WITH (columnar_replica = on, columnar_row_group_rows = '4096')",
+      "WITH (columnar_mode = 'replica', columnar_row_group_rows = '4096')",
       SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(
       sess.get(),
       "CREATE TABLE bad11 (id INT) "
-      "WITH (columnar_replica = on, columnar_row_group_rows = 4096.5)",
+      "WITH (columnar_mode = 'replica', columnar_row_group_rows = 4096.5)",
       SqlState::INVALID_PARAMETER_VALUE);
 
   // Configuring compression without enabling replica (`22023`).
@@ -655,22 +655,27 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
       "CREATE TABLE bad12 (id INT) WITH (columnar_compression = 'lz4')",
       SqlState::INVALID_PARAMETER_VALUE);
 
-  // All valid boolean forms (`on`, `off`, `true`, `false`, `1`, `0`).
+  // Removed legacy SQL `columnar_replica` option is rejected (`22023`).
+  ExpectSqlError(
+      sess.get(),
+      "CREATE TABLE bad_legacy (id INT) WITH (columnar_replica = on)",
+      SqlState::INVALID_PARAMETER_VALUE);
+
+  // Canonical `columnar_mode` forms (`'replica'` vs `'none'`, case-insensitive).
   MustExec(sess.get(),
            "CREATE TABLE b_true (id INT PRIMARY KEY) "
-           "WITH (columnar_replica = true)");
+           "WITH (columnar_mode = 'replica')");
   MustExec(sess.get(),
            "CREATE TABLE b_one (id INT PRIMARY KEY) "
-           "WITH (columnar_replica = 1)");
+           "WITH (columnar_mode = 'REPLICA')");
   MustExec(sess.get(),
            "CREATE TABLE b_off (id INT PRIMARY KEY) "
-           "WITH (columnar_replica = off)");
+           "WITH (columnar_mode = 'none')");
   MustExec(sess.get(),
            "CREATE TABLE b_false (id INT PRIMARY KEY) "
-           "WITH (columnar_replica = false)");
+           "WITH (columnar_mode = 'NONE')");
   MustExec(sess.get(),
-           "CREATE TABLE b_zero (id INT PRIMARY KEY) "
-           "WITH (columnar_replica = 0)");
+           "CREATE TABLE b_zero (id INT PRIMARY KEY)");
 
   EXPECT_TRUE(db->catalog()
                   ->GetTable("public", "b_true")
@@ -698,26 +703,30 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
                  SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(), "ALTER TABLE b_off RESET (bogus)",
                  SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(sess.get(), "ALTER TABLE b_off SET (columnar_replica = on)",
+                 SqlState::INVALID_PARAMETER_VALUE);
+  ExpectSqlError(sess.get(), "ALTER TABLE b_true RESET (columnar_replica)",
+                 SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(),
-                 "ALTER TABLE b_off RESET (columnar_replica, columnar_replica)",
+                 "ALTER TABLE b_off RESET (columnar_mode, columnar_mode)",
                  SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(),
                  "ALTER TABLE b_off SET (columnar_compression = 'lz4')",
                  SqlState::INVALID_PARAMETER_VALUE);
   ExpectSqlError(sess.get(),
-                 "ALTER TABLE b_true SET (columnar_replica = off, "
+                 "ALTER TABLE b_true SET (columnar_mode = 'none', "
                  "columnar_compression = 'lz4')",
                  SqlState::INVALID_PARAMETER_VALUE);
 
-  // `ALTER TABLE SET/RESET (columnar_replica ...)` inside explicit `BEGIN`
+  // `ALTER TABLE SET/RESET (columnar_mode ...)` inside explicit `BEGIN`
   // MUST fail with `25001 ACTIVE_SQL_TRANSACTION`.
   MustExec(sess.get(), "BEGIN");
-  ExpectSqlError(sess.get(), "ALTER TABLE b_off SET (columnar_replica = on)",
+  ExpectSqlError(sess.get(), "ALTER TABLE b_off SET (columnar_mode = 'replica')",
                  SqlState::ACTIVE_SQL_TRANSACTION);
   MustExec(sess.get(), "ROLLBACK");
 
   MustExec(sess.get(), "BEGIN");
-  ExpectSqlError(sess.get(), "ALTER TABLE b_true RESET (columnar_replica)",
+  ExpectSqlError(sess.get(), "ALTER TABLE b_true RESET (columnar_mode)",
                  SqlState::ACTIVE_SQL_TRANSACTION);
   MustExec(sess.get(), "ROLLBACK");
 
@@ -726,7 +735,7 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
   const CatalogView cat_view(db->catalog(), nullptr);
   {
     auto parsed =
-        Parser::Parse("ALTER TABLE b_off SET (columnar_replica = on)");
+        Parser::Parse("ALTER TABLE b_off SET (columnar_mode = 'replica')");
     ASSERT_TRUE(parsed.ok());
     const auto targets = ExtractMdlTargets(*parsed.value()[0], cat_view);
     bool found_table = false;
@@ -739,7 +748,7 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
     EXPECT_TRUE(found_table);
   }
   {
-    auto parsed = Parser::Parse("ALTER TABLE b_true RESET (columnar_replica)");
+    auto parsed = Parser::Parse("ALTER TABLE b_true RESET (columnar_mode)");
     ASSERT_TRUE(parsed.ok());
     const auto targets = ExtractMdlTargets(*parsed.value()[0], cat_view);
     bool found_table = false;
@@ -754,7 +763,7 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
   {
     auto parsed = Parser::Parse(
         "ALTER TABLE b_off ADD COLUMN extra INT DEFAULT 5, "
-        "SET (columnar_replica = on)");
+        "SET (columnar_mode = 'replica')");
     ASSERT_TRUE(parsed.ok());
     const auto targets = ExtractMdlTargets(*parsed.value()[0], cat_view);
     bool found_table = false;
@@ -767,12 +776,12 @@ TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {
     EXPECT_TRUE(found_table);
   }
 
-  // Execute mixed `ALTER TABLE` (`ADD COLUMN` + `SET (columnar_replica = on)`)
+  // Execute mixed `ALTER TABLE` (`ADD COLUMN` + `SET (columnar_mode = 'replica')`)
   // and verify the post-commit replica includes the new column with default!
   MustExec(sess.get(), "INSERT INTO b_off VALUES (1), (2)");
   MustExec(sess.get(),
            "ALTER TABLE b_off ADD COLUMN extra INT DEFAULT 5, "
-           "SET (columnar_replica = on)");
+           "SET (columnar_mode = 'replica')");
   auto mixed_rows = ScanAllViaColumnar(db.get(), "b_off");
   ASSERT_EQ(mixed_rows.size(), 2u);
   for (const auto& r : mixed_rows) {
@@ -796,7 +805,7 @@ TEST(ColumnarDdlTest,
 
   MustExec(sess.get(),
            "CREATE TABLE evo (id INT PRIMARY KEY, a INT, b TEXT) "
-           "WITH (columnar_replica = on, columnar_compression = 'none', "
+           "WITH (columnar_mode = 'replica', columnar_compression = 'none', "
            "columnar_row_group_rows = 1024)");
   MustExec(sess.get(),
            "INSERT INTO evo VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')");
@@ -984,7 +993,7 @@ TEST(ColumnarDdlTest,
   std::unique_ptr<Database> db = std::move(db_res).value();
   auto sess = db->CreateSession();
 
-  // 6a. Mixed `ALTER TABLE t ADD COLUMN ..., SET (columnar_replica = on)`
+  // 6a. Mixed `ALTER TABLE t ADD COLUMN ..., SET (columnar_mode = 'replica')`
   //     inside an explicit transaction MUST fail with `25001` AND cleanly roll
   //     back the preceding `ADD COLUMN` action!
   MustExec(sess.get(), "CREATE TABLE mixed_tx (id INT PRIMARY KEY, v INT)");
@@ -994,7 +1003,7 @@ TEST(ColumnarDdlTest,
   MustExec(sess.get(), "SAVEPOINT before_mixed");
   ExpectSqlError(sess.get(),
                  "ALTER TABLE mixed_tx ADD COLUMN ghost INT DEFAULT 7, "
-                 "SET (columnar_replica = on)",
+                 "SET (columnar_mode = 'replica')",
                  SqlState::ACTIVE_SQL_TRANSACTION);
   MustExec(sess.get(), "ROLLBACK TO SAVEPOINT before_mixed");
   MustExec(sess.get(), "COMMIT");
@@ -1010,7 +1019,7 @@ TEST(ColumnarDdlTest,
   //     table MUST preserve the original live replica intact on `COMMIT`!
   MustExec(sess.get(),
            "CREATE TABLE sp_tbl (id INT PRIMARY KEY, v INT) "
-           "WITH (columnar_replica = on)");
+           "WITH (columnar_mode = 'replica')");
   MustExec(sess.get(), "INSERT INTO sp_tbl VALUES (1, 100), (2, 200)");
   ASSERT_TRUE(db->FlushColumnarReplicas().ok());
 
@@ -1095,7 +1104,7 @@ TEST(ColumnarDdlTest,
            "  idx_k INT NOT NULL,"
            "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT,"
            "  p5 TEXT, p6 TEXT, p7 TEXT, p8 TEXT"
-           ") WITH (columnar_replica = on, columnar_row_group_rows = 1024)");
+           ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
   MustExec(sess.get(), "CREATE INDEX idx_ap_wide_k ON ap_wide (idx_k)");
   MustExec(sess.get(),
            "CREATE TABLE dim_grp (grp INT PRIMARY KEY, label TEXT NOT NULL)");
@@ -1332,7 +1341,7 @@ TEST(ColumnarDdlTest,
              "  a INT,"
              "  b INT NOT NULL,"
              "  p1 TEXT, p2 TEXT, p3 TEXT, p4 TEXT, p5 TEXT, p6 TEXT"
-             ") WITH (columnar_replica = on, columnar_row_group_rows = 1024)");
+             ") WITH (columnar_mode = 'replica', columnar_row_group_rows = 1024)");
     MustExec(sess.get(),
              "INSERT INTO fault_3vl "
              "SELECT g, CASE WHEN g = 1 THEN NULL ELSE g END, "

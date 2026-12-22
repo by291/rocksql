@@ -580,7 +580,7 @@ TEST_F(VectorSearchIntegrationTest, PaxColumnarAndHnswThreeWayCoexistence) {
          "  tenant_id INT NOT NULL,"
          "  category INT NOT NULL,"
          "  emb VECTOR(16) NOT NULL"
-         ") WITH (columnar_replica = on)");
+         ") WITH (columnar_mode = 'replica')");
 
   std::mt19937 rng(888);
   constexpr int kRows = 600;

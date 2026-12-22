@@ -41,7 +41,7 @@ namespace ddl {
 inline constexpr uint64_t kDdlCancelCheckStride = 256;
 
 // Prebuilt online sidecar staging state shared by autocommit
-// `ALTER TABLE ... SET (columnar_replica = on)` and autocommit
+// `ALTER TABLE ... SET (columnar_mode = 'replica')` and autocommit
 // `CREATE INDEX ... USING hnsw | bm25 | trigram`. Owns the pre-backfill
 // `ChangeStream::Subscription` and the staging artifact directory:
 //   - If the DDL transaction fails or aborts prior to commit, the RAII

@@ -5,7 +5,7 @@
 // Executes external `.sql` analytical workloads discovered dynamically from
 // `opts.sql_dir / {tpch, wide_table, spill}` without recompilation:
 //   - `olap/tpch_*` (`row` & `columnar`): 9 TPC-H-style queries over 7 tables
-//     created `WITH (columnar_replica = on, columnar_compression = 'zstd')`,
+//     created `WITH (columnar_mode = 'replica', columnar_compression = 'zstd')`,
 //     covering full scans, multi-way DPhyp joins, correlated `EXISTS` and
 //     scalar subquery decorrelation, ZoneMap range pruning, `HAVING`, and
 //     `PartitionedTopN`.
@@ -211,7 +211,7 @@ std::string BuildCreateWideEventsSql() {
   for (int c = 1; c <= 46; ++c) {
     oss << ", pad" << (c < 10 ? "0" : "") << c << " TEXT NOT NULL";
   }
-  oss << ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+  oss << ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       << "columnar_row_group_rows = 4096)";
   return oss.str();
 }
@@ -271,7 +271,7 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "  r_regionkey INT PRIMARY KEY,"
       "  r_name      TEXT NOT NULL,"
       "  r_comment   TEXT NOT NULL"
-      ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+      ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       "        columnar_row_group_rows = 1024)",
       "OLAP CREATE TABLE region");
 
@@ -291,7 +291,7 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "  n_name      TEXT NOT NULL,"
       "  n_regionkey INT NOT NULL,"
       "  n_comment   TEXT NOT NULL"
-      ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+      ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       "        columnar_row_group_rows = 1024)",
       "OLAP CREATE TABLE nation");
 
@@ -314,7 +314,7 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "  s_phone     TEXT NOT NULL,"
       "  s_acctbal   NUMERIC(12, 2) NOT NULL,"
       "  s_comment   TEXT NOT NULL"
-      ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+      ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       "        columnar_row_group_rows = 4096)",
       "OLAP CREATE TABLE supplier");
 
@@ -351,7 +351,7 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "  c_acctbal    NUMERIC(12, 2) NOT NULL,"
       "  c_mktsegment TEXT NOT NULL,"
       "  c_comment    TEXT NOT NULL"
-      ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+      ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       "        columnar_row_group_rows = 4096)",
       "OLAP CREATE TABLE customer");
 
@@ -395,7 +395,7 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "  p_container   TEXT NOT NULL,"
       "  p_retailprice NUMERIC(12, 2) NOT NULL,"
       "  p_comment     TEXT NOT NULL"
-      ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+      ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       "        columnar_row_group_rows = 4096)",
       "OLAP CREATE TABLE part");
 
@@ -444,7 +444,7 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "  o_clerk         TEXT NOT NULL,"
       "  o_shippriority  INT NOT NULL,"
       "  o_comment       TEXT NOT NULL"
-      ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+      ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       "        columnar_row_group_rows = 8192)",
       "OLAP CREATE TABLE orders");
 
@@ -501,7 +501,7 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
       "  l_shipmode      TEXT NOT NULL,"
       "  l_comment       TEXT NOT NULL,"
       "  PRIMARY KEY (l_orderkey, l_linenumber)"
-      ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+      ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
       "        columnar_row_group_rows = 8192)",
       "OLAP CREATE TABLE lineitem");
 

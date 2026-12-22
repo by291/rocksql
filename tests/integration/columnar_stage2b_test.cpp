@@ -1401,8 +1401,9 @@ TEST(ColumnarStage2BTest,
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
 
-  // 1. Verify direct partition-child `columnar_mode` / `columnar_replica` /
-  //    `columnar_hot_replica` / `columnar_tier_after` mutations are rejected.
+  // 1. Verify direct partition-child `columnar_mode` / `columnar_hot_replica` /
+  //    `columnar_tier_after` mutations and removed legacy `columnar_replica`
+  //    option are rejected.
   MustExec(s1.get(),
            "CREATE TABLE plain_p (part_k INT NOT NULL, id INT NOT NULL, "
            "PRIMARY KEY (part_k, id)) PARTITION BY RANGE (part_k)");
@@ -1436,7 +1437,7 @@ TEST(ColumnarStage2BTest,
   EXPECT_EQ(
       ExecStatus(s1.get(), "ALTER TABLE tail_p1 SET (columnar_replica = true)")
           .sql_state(),
-      SqlState::FEATURE_NOT_SUPPORTED);
+      SqlState::INVALID_PARAMETER_VALUE);
   EXPECT_EQ(
       ExecStatus(s1.get(),
                  "ALTER TABLE tail_p1 SET (columnar_hot_replica = true)")

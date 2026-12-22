@@ -29,7 +29,7 @@ CREATE TABLE kb_chunks (
     topic      TEXT NOT NULL,
     title      TEXT NOT NULL,
     embedding  VECTOR(8) NOT NULL
-) WITH (columnar_replica = on);
+) WITH (columnar_mode = 'replica');
 
 -- 2. Seed 400 synthetic document embeddings across 200 tenants and 4 topics,
 --    plus 4 clearly labeled anchor documents for readable nearest-neighbor hits.

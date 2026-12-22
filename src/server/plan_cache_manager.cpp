@@ -71,7 +71,7 @@ inline void HashMix(uint64_t& h, uint64_t v) noexcept {
 // Expands any partitioned parent table in `tables` to also include every
 // concrete child partition `TableCatalogEntry` from `cat`. Used across
 // `PlanCacheManager` so child-local DDL (`CREATE INDEX ON child`,
-// `SET (columnar_replica = on)`, `TRUNCATE child`), `ANALYZE child`, and
+// `SET (columnar_mode = 'replica')`, `TRUNCATE child`), `ANALYZE child`, and
 // snapshot visibility checks (`AnyMetadataHiddenBySnapshot`,
 // `CollectTablesMaxMetaCommitTs`) stay strictly consistent with cached plans
 // targeting a partitioned parent.

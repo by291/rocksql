@@ -334,6 +334,8 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
     }
   } else if (mode == ColumnarStorageMode::APPEND_ONLY) {
     elems.push_back(Value::MakeText("columnar_mode=append_only"));
+  } else if (mode == ColumnarStorageMode::REPLICA) {
+    elems.push_back(Value::MakeText("columnar_mode=replica"));
   }
 
   if (tbl.columnar_options.has_value()) {
@@ -349,9 +351,6 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
       case ColumnarCompression::NONE:
         comp_name = "none";
         break;
-    }
-    if (mode == ColumnarStorageMode::REPLICA) {
-      elems.push_back(Value::MakeText("columnar_replica=on"));
     }
     elems.push_back(
         Value::MakeText(std::string("columnar_compression=") + comp_name));

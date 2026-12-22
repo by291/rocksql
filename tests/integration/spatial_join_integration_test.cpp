@@ -6,7 +6,7 @@
 //   1. `DifferentialParityAllPredicatesJoinTypesToastAndPax`:
 //      Runs all 12 spatial predicates across all 6 relational join types
 //      (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`) on PAX tables
-//      (`columnar_replica = on`) containing `NULL`s, `EMPTY` geometries
+//      (`columnar_mode = 'replica'`) containing `NULL`s, `EMPTY` geometries
 //      (`ST_Equals(EMPTY, EMPTY)`), and >4 KiB `TOAST`ed polygons, asserting
 //      100% sorted multiset parity between `spatial.enable_join = on`
 //      (`SpatialJoin`) and `spatial.enable_join = off` (`NestedLoopJoin`).
@@ -443,14 +443,14 @@ TEST_F(SpatialJoinIntegrationTest,
          "  id INT PRIMARY KEY,"
          "  geom GEOMETRY,"
          "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-         ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+         ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
          "        toast_threshold = 2048, toast_compression = 'zstd')");
   ExecOk(*sess,
          "CREATE TABLE sj_right ("
          "  id INT PRIMARY KEY,"
          "  geom GEOMETRY,"
          "  pad1 TEXT, pad2 TEXT, pad3 TEXT, pad4 TEXT"
-         ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+         ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
          "        toast_threshold = 2048, toast_compression = 'zstd')");
 
   // Populate 48 left rows and 44 right rows covering points, linestrings,

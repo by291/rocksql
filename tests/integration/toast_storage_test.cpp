@@ -24,7 +24,7 @@
 //   4. O(1) `ALTER TABLE DROP COLUMN`, `TRUNCATE TABLE`, and `DROP TABLE`
 //      reclamation via `DeferredDropQueue` + `VACUUM`, plus `ADD COLUMN`
 //      schema evolution and `ALTER COLUMN TYPE` rewrite.
-//   5. Coexistence with PAX `columnar_replica = on`, inline `USING gin`, and
+//   5. Coexistence with PAX `columnar_mode = 'replica'`, inline `USING gin`, and
 //      async `USING bm25` / `USING trigram` sidecars.
 // =============================================================================
 
@@ -585,7 +585,7 @@ TEST_F(ToastStorageIntegrationTest,
          "  category TEXT NOT NULL,"
          "  doc JSONB NOT NULL,"
          "  body TEXT NOT NULL"
-         ") WITH (columnar_replica = on, toast_threshold = 2048)");
+         ") WITH (columnar_mode = 'replica', toast_threshold = 2048)");
   ExecOk(s, "CREATE INDEX idx_art_gin ON articles USING gin (doc)");
   ExecOk(s, "CREATE INDEX idx_art_bm25 ON articles USING bm25 (body)");
   ExecOk(s, "CREATE INDEX idx_art_tri ON articles USING trigram (body)");

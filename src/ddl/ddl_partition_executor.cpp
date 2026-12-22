@@ -1654,25 +1654,9 @@ Status ExecuteAlterParentRelOptionsInTxn(
   const BoundTableStorageOptions& opts = opts_res.value();
 
   const ColumnarStorageMode current_mode = parent.columnar_mode;
-  if (current_mode == ColumnarStorageMode::APPEND_ONLY &&
-      opts.columnar_replica.has_value()) {
-    return Status::Error(
-        SqlState::INVALID_PARAMETER_VALUE,
-        "columnar_replica cannot be used on an append_only (USING pax) table");
-  }
-
   ColumnarStorageMode target_mode = current_mode;
   if (opts.columnar_mode.has_value()) {
     target_mode = *opts.columnar_mode;
-  } else if (opts.columnar_replica.has_value()) {
-    if (current_mode == ColumnarStorageMode::TIERED && !is_reset) {
-      return Status::Error(
-          SqlState::INVALID_PARAMETER_VALUE,
-          "columnar_replica cannot be used on a columnar_mode = 'tiered' "
-          "table; use columnar_hot_replica or columnar_mode instead");
-    }
-    target_mode = *opts.columnar_replica ? ColumnarStorageMode::REPLICA
-                                         : ColumnarStorageMode::NONE;
   }
 
   // Reject cross-family `columnar_mode` transitions to/from `APPEND_ONLY`.
@@ -1734,8 +1718,7 @@ Status ExecuteAlterParentRelOptionsInTxn(
   }
 
   const bool touches_heavy_columnar =
-      opts.columnar_replica.has_value() || opts.columnar_mode.has_value() ||
-      opts.columnar_compression.has_value() ||
+      opts.columnar_mode.has_value() || opts.columnar_compression.has_value() ||
       opts.columnar_row_group_rows.has_value() ||
       opts.columnar_hot_replica.has_value();
   const bool touches_order_by = opts.columnar_order_by.has_value();
@@ -1747,7 +1730,7 @@ Status ExecuteAlterParentRelOptionsInTxn(
       ctx.in_explicit_txn) {
     return Status::Error(
         SqlState::ACTIVE_SQL_TRANSACTION,
-        "ALTER TABLE SET/RESET (columnar_replica ...) cannot run inside a "
+        "ALTER TABLE SET/RESET (columnar_mode ...) cannot run inside a "
         "transaction block");
   }
 
@@ -1790,13 +1773,20 @@ Status ExecuteAlterParentRelOptionsInTxn(
       if (touches_order_by) {
         return Status::Error(
             SqlState::INVALID_PARAMETER_VALUE,
-            "columnar_order_by requires columnar_mode != 'none' (or "
-            "columnar_replica = on)");
+            "columnar_order_by requires columnar_mode != 'none'");
+      }
+      if (opts.columnar_mode.has_value() &&
+          *opts.columnar_mode == ColumnarStorageMode::NONE) {
+        return Status::Error(
+            SqlState::INVALID_PARAMETER_VALUE,
+            "cannot set columnar_compression or columnar_row_group_rows with "
+            "columnar_mode = 'none'");
       }
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "cannot configure columnar_compression or columnar_row_group_rows "
-          "when columnar_replica is disabled; specify columnar_replica = on");
+          "when columnar_mode is 'none'; specify columnar_mode = 'replica' or "
+          "'tiered'");
     }
 
     updated.columnar_replica.reset();  // Parent template never hosts a replica.

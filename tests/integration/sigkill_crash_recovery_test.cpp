@@ -1750,7 +1750,7 @@ TEST(SigkillCrashRecoveryTest,
           "  val BIGINT NOT NULL,"
           "  p1 TEXT NOT NULL, p2 TEXT NOT NULL, p3 TEXT NOT NULL,"
           "  p4 TEXT NOT NULL, p5 TEXT NOT NULL, p6 TEXT NOT NULL"
-          ") WITH (columnar_replica = on, columnar_compression = 'zstd', "
+          ") WITH (columnar_mode = 'replica', columnar_compression = 'zstd', "
           "        columnar_row_group_rows = 1024)");
 
       // Seed Batch 1 (`id = 1..1200`, `val = id * 10`) and flush to immutable

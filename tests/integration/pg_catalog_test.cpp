@@ -927,7 +927,7 @@ TEST(PgCatalogTest, PsqlVerboseMetaCommandCatalogSupport) {
       s->Execute(
            "CREATE TABLE plain_t (id INT PRIMARY KEY, name TEXT NOT NULL);"
            "CREATE TABLE col_t (id BIGINT PRIMARY KEY, v DOUBLE PRECISION) "
-           "  WITH (columnar_replica = on, columnar_compression = 'lz4', "
+           "  WITH (columnar_mode = 'replica', columnar_compression = 'lz4', "
            "        columnar_row_group_rows = 16384);"
            "CREATE SEQUENCE standalone_seq START 10 INCREMENT 2;"
            "CREATE TABLE serial_t (id SERIAL PRIMARY KEY, label TEXT);")
@@ -949,7 +949,7 @@ TEST(PgCatalogTest, PsqlVerboseMetaCommandCatalogSupport) {
   ASSERT_EQ(relopts.rows.size(), 2u);
   EXPECT_EQ(relopts.rows[0][0].GetText(), "col_t");
   EXPECT_EQ(relopts.rows[0][1].GetText(),
-            "columnar_replica=on, columnar_compression=lz4, "
+            "columnar_mode=replica, columnar_compression=lz4, "
             "columnar_row_group_rows=16384");
   EXPECT_EQ(relopts.rows[1][0].GetText(), "plain_t");
   EXPECT_TRUE(relopts.rows[1][1].IsNull() ||

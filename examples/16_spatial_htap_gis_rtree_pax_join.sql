@@ -14,7 +14,7 @@
 --      `ST_DWithinSphere` pushdown, Best-First Iterative Filtered Exact KNN
 --      (`WHERE ... ORDER BY geom <-> pt LIMIT k`), and MVCC RYOW + `SAVEPOINT`.
 --   3. 2D Spatial Grid Histograms (`ANALYZE`) & PAX Two-Level Spatial ZoneMaps:
---      Index-free RowGroup + Mini-Block spatial pruning on `columnar_replica`
+--      Index-free RowGroup + Mini-Block spatial pruning on `columnar_mode = 'replica'`
 --      tables, with side-by-side `enable_columnar_scan = on/off` comparison.
 --   4. Index-Free Native Parallel `SPATIAL_JOIN` & Typmod-Safe DPhyp Reordering:
 --      Point-in-Polygon aggregations (`INNER` / `LEFT`), `EXISTS` / `NOT EXISTS`
@@ -222,7 +222,7 @@ CREATE TABLE fleet_telemetry (
   payload  TEXT NOT NULL,
   geom     GEOMETRY(Point, 4326) NOT NULL
 ) WITH (
-  columnar_replica = on,
+  columnar_mode = 'replica',
   columnar_compression = 'zstd',
   columnar_row_group_rows = 8192
 );

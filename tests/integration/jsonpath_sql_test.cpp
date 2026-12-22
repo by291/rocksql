@@ -201,7 +201,7 @@ TEST_F(JsonPathSqlTest, JsonPathTypeDdlAnalyzeCastsAndNonOrderableGuards) {
   // 4. Columnar PAX replica with JSONPATH column works without ZoneMap crash.
   ExecOk(s,
          "CREATE TABLE jp_col (id int PRIMARY KEY, p jsonpath) "
-         "WITH (columnar_replica = on);");
+         "WITH (columnar_mode = 'replica');");
   ExecOk(s, "INSERT INTO jp_col VALUES (1, '$.a'), (2, 'strict $.b');");
   {
     auto tbl = db_->catalog()->GetTable("public", "jp_col");

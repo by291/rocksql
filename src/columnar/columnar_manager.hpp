@@ -243,7 +243,7 @@ class ColumnarManager final : public SidecarEngine {
   // Pre-builds immutable `.pax` segments and atomic `manifest.pb` (`applied_ts
   // = snapshot_ts`) into `<data_dir>/columnar/r_<replica_id>/` from a
   // committed RocksDB snapshot at `snapshot_ts` for online non-blocking
-  // `ALTER TABLE SET (columnar_replica = on)` backfill. Uses
+  // `ALTER TABLE SET (columnar_mode = 'replica')` backfill. Uses
   // `kOlapScanReadOptions`, tracks `COLUMNAR_CACHE` memory, yields
   // cooperatively on `scheduler_`, honors `cancel_check`, and removes the
   // partial staging directory on any error or cancellation.
@@ -254,7 +254,7 @@ class ColumnarManager final : public SidecarEngine {
 
   // Activates a replica whose initial `.pax` segments and `manifest.pb`
   // (`applied_ts = backfill_read_ts`) were already written by online non-
-  // blocking `ALTER TABLE SET (columnar_replica = on)` backfill, draining
+  // blocking `ALTER TABLE SET (columnar_mode = 'replica')` backfill, draining
   // `(backfill_read_ts, commit_ts]` from `pre_backfill_sub` (falling back to
   // `ForEachRawDataDeltaInRange` if `pre_backfill_sub` hit `RESYNC_REQUIRED`).
   [[nodiscard]] Status ActivatePrebuiltReplica(

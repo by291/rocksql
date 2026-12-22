@@ -300,7 +300,7 @@ TEST_F(VectorSqlTest, PaxColumnarReplicaSupportsVectorColumnsAndTopKParity) {
          "  id INT PRIMARY KEY,"
          "  cat INT NOT NULL,"
          "  emb VECTOR(4)"
-         ") WITH (columnar_replica = on)");
+         ") WITH (columnar_mode = 'replica')");
 
   // Insert 64 rows across 4 categories (including NULL vectors) so PAX
   // segments + ZoneMaps on `cat` are materialized.

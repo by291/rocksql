@@ -66,7 +66,7 @@ class Binder {
 
   // Strictly validates parsed PostgreSQL table storage options (`WITH (...)`,
   // `SET (...)`, or `RESET (...)`), enforcing supported keys
-  // (`columnar_replica`, `columnar_compression`, `columnar_row_group_rows`),
+  // (`columnar_mode`, `columnar_compression`, `columnar_row_group_rows`),
   // value types, bounds `[1024, 1048576]`, and duplicate-key rejection with
   // `SqlState::INVALID_PARAMETER_VALUE` (`22023`).
   [[nodiscard]] static Result<BoundTableStorageOptions> BindTableStorageOptions(
