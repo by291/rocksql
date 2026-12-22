@@ -210,6 +210,9 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       normalized.partition_maintenance_interval_ms, kMaxMaintenanceIntervalMs);
   normalized.append_only_maintenance_interval_ms = std::min(
       normalized.append_only_maintenance_interval_ms, kMaxMaintenanceIntervalMs);
+  normalized.cagg_refresh_interval_ms =
+      std::clamp<int64_t>(normalized.cagg_refresh_interval_ms, 0,
+                          kMaxCaggRefreshIntervalMs);
   // Clamp `APPEND_ONLY` (`USING pax`) dual-path write, staging flush, and L2
   // compaction knobs so embedded C++ callers cannot pass degenerate bounds.
   normalized.pax_direct_write_min_rows = std::clamp<uint64_t>(

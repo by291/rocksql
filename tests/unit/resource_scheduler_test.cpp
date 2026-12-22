@@ -69,6 +69,28 @@ bool WaitUntil(Pred&& pred,
   return pred();
 }
 
+// Releases `gate_cv` and stops `scheduler` before `gate_mu`/`gate_cv` are
+// destroyed if an early `ASSERT_TRUE` exits a test.
+struct GateReleaseGuard {
+  ResourceScheduler* scheduler;
+  std::mutex* mu;
+  std::condition_variable* cv;
+  bool* released;
+
+  void Release() {
+    {
+      std::lock_guard<std::mutex> lk(*mu);
+      *released = true;
+    }
+    cv->notify_all();
+  }
+
+  ~GateReleaseGuard() {
+    Release();
+    scheduler->Stop();
+  }
+};
+
 TEST(ResourceSchedulerTest,
      ConcurrencyPolicyResolveOlapMaxCoresAndInteractiveBudget) {
   DbConfig cfg;
@@ -369,6 +391,7 @@ TEST(ResourceSchedulerTest,
   std::mutex gate_mu;
   std::condition_variable gate_cv;
   bool release_gate = false;
+  GateReleaseGuard gate_guard{&scheduler, &gate_mu, &gate_cv, &release_gate};
 
   std::atomic<int> aa_entries{0};
   std::atomic<int> aa_active{0};
@@ -415,11 +438,7 @@ TEST(ResourceSchedulerTest,
   EXPECT_EQ(aa_max_active.load(std::memory_order_acquire), 1);
   EXPECT_EQ(aa_active.load(std::memory_order_acquire), 1);
 
-  {
-    std::lock_guard<std::mutex> lk(gate_mu);
-    release_gate = true;
-  }
-  gate_cv.notify_all();
+  gate_guard.Release();
 
   // Verify the unified `MaintenanceTaskId` manual triggers serialize cleanly.
   const int health_before = health_ticks.load(std::memory_order_acquire);
@@ -453,6 +472,7 @@ TEST(ResourceSchedulerTest,
   std::mutex gate_mu;
   std::condition_variable gate_cv;
   bool release_gate = false;
+  GateReleaseGuard gate_guard{&scheduler, &gate_mu, &gate_cv, &release_gate};
 
   std::atomic<int> aa_entries{0};
   std::atomic<bool> task_completed{false};
@@ -480,11 +500,7 @@ TEST(ResourceSchedulerTest,
   EXPECT_FALSE(scheduler.scheduler()->IsStopping());
   EXPECT_FALSE(task_completed.load(std::memory_order_acquire));
 
-  {
-    std::lock_guard<std::mutex> lk(gate_mu);
-    release_gate = true;
-  }
-  gate_cv.notify_all();
+  gate_guard.Release();
 
   stop_thread.join();
   EXPECT_TRUE(task_completed.load(std::memory_order_acquire));
@@ -545,6 +561,13 @@ TEST(ResourceSchedulerTest,
   const int ticks_after_pause = cagg_ticks.load(std::memory_order_acquire);
   std::this_thread::sleep_for(std::chrono::milliseconds(80));
   EXPECT_EQ(cagg_ticks.load(std::memory_order_acquire), ticks_after_pause);
+
+  // Re-enabling CAGG refresh wakes the parked coordinator and fires more ticks.
+  scheduler.SetCaggRefreshIntervalMs(20);
+  EXPECT_TRUE(scheduler.GetSnapshot().cagg_refresh_thread_running);
+  ASSERT_TRUE(WaitUntil([&]() {
+    return cagg_ticks.load(std::memory_order_acquire) >= ticks_after_pause + 2;
+  }));
 
   scheduler.Stop();
   EXPECT_FALSE(scheduler.GetSnapshot().cagg_refresh_thread_running);

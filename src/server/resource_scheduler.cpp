@@ -38,6 +38,13 @@ constexpr std::array<TaskDescriptor,
         {"cagg_refresh", true},
     }};
 
+static_assert(static_cast<size_t>(MaintenanceTaskId::AUTO_ANALYZE) == 0);
+static_assert(static_cast<size_t>(MaintenanceTaskId::HEALTH_SUMMARY) == 1);
+static_assert(static_cast<size_t>(MaintenanceTaskId::PARTITION_MAINT) == 2);
+static_assert(static_cast<size_t>(MaintenanceTaskId::APPEND_ONLY_MAINT) == 3);
+static_assert(static_cast<size_t>(MaintenanceTaskId::CAGG_REFRESH) == 4);
+static_assert(static_cast<size_t>(MaintenanceTaskId::kCount) == 5);
+
 std::chrono::milliseconds ClampMaintenanceInterval(
     uint64_t interval_ms) noexcept {
   return std::chrono::milliseconds(

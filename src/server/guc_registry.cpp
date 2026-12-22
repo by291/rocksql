@@ -24,6 +24,7 @@
 #include <ankerl/unordered_dense.h>
 #include <fmt/format.h>
 
+#include <cassert>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -709,6 +710,7 @@ GucDescriptor MakeGlobalAdminInt64Guc(
                           ? ctx.db_config->*db_field
                           : ctx.config->reset_baseline().*session_field;
         if (!stmt.is_default && !stmt.is_reset) {
+          assert(min_val >= 0 && max_val >= min_val);
           auto parsed = ParseBoundedUint64Guc(
               name, stmt.value_text, static_cast<uint64_t>(min_val),
               static_cast<uint64_t>(max_val));

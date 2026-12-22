@@ -647,8 +647,13 @@ std::vector<DataChunk> BuildSingleRowChunks(
 
   DataChunk chunk;
   chunk.Initialize(col_types, /*capacity=*/1);
-  WriteRowValuesToChunk(row.first(std::min(col_types.size(), row.size())),
-                        &chunk, /*dst_row=*/0, /*dst_col_offset=*/0);
+  const size_t written = std::min(col_types.size(), row.size());
+  WriteRowValuesToChunk(row.first(written), &chunk, /*dst_row=*/0,
+                        /*dst_col_offset=*/0);
+  if (written < col_types.size()) {
+    NullPadChunkCols(&chunk, /*dst_row=*/0, /*dst_col_offset=*/written,
+                     col_types.size() - written);
+  }
   chunk.SetCardinality(1);
 
   std::vector<DataChunk> chunks;
