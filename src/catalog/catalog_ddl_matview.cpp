@@ -242,27 +242,26 @@ CatalogStore::CreateMaterializedViewInTxn(
   // Skip non-orderable group-key types (e.g., JSONB, ARRAY, STRUCT, GEOMETRY,
   // VECTOR) and cap at `kMaxColumnarOrderByColumns` so cold PAX sealing never
   // fails in `PaxClusteringSorter::Init`.
-  ColumnarReplicaSpec order_spec;
-  order_spec.replica_id = 0;
-  order_spec.hot_replica = false;
+  ColumnarStorageOptions order_opts;
+  order_opts.hot_replica = false;
   if (req.bucket_spec.bucket_col_idx < req.columns.size() &&
       IsColumnarOrderByType(
           req.columns[req.bucket_spec.bucket_col_idx].type)) {
-    order_spec.order_by_col_ids.push_back(req.bucket_spec.bucket_col_idx);
-    order_spec.order_by_desc.push_back(false);
+    order_opts.order_by_col_ids.push_back(req.bucket_spec.bucket_col_idx);
+    order_opts.order_by_desc.push_back(false);
   }
   for (uint32_t gk_idx : req.group_key_col_indices) {
-    if (order_spec.order_by_col_ids.size() >= kMaxColumnarOrderByColumns) {
+    if (order_opts.order_by_col_ids.size() >= kMaxColumnarOrderByColumns) {
       break;
     }
     if (gk_idx < req.columns.size() &&
         gk_idx != req.bucket_spec.bucket_col_idx &&
         IsColumnarOrderByType(req.columns[gk_idx].type)) {
-      order_spec.order_by_col_ids.push_back(gk_idx);
-      order_spec.order_by_desc.push_back(false);
+      order_opts.order_by_col_ids.push_back(gk_idx);
+      order_opts.order_by_desc.push_back(false);
     }
   }
-  backing_req.columnar_replica = std::move(order_spec);
+  backing_req.columnar_options = std::move(order_opts);
 
   auto backing_res = CreateTableInTxn(backing_req, txn);
   if (!backing_res.ok()) {

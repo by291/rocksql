@@ -64,13 +64,13 @@ Result<std::unique_ptr<BoundStatement>> BindCreateIndex(
     return table_res.status();
   }
   const std::shared_ptr<const TableCatalogEntry>& table = table_res.value();
-  if (table->EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+  if (table->columnar_mode == ColumnarStorageMode::TIERED) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "secondary indexes and non-PRIMARY KEY UNIQUE constraints are not "
         "supported on columnar_mode = 'tiered' tables");
   }
-  if (table->EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+  if (table->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "indexes are not supported on append_only (USING pax) tables");

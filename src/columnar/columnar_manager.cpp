@@ -340,8 +340,10 @@ Status ColumnarManager::RecoverOnOpen() {
 
   // Step 2: Recover every table with a `READY` columnar replica.
   for (const auto& table : ready_tables) {
-    const ColumnarReplicaSpec& spec = *table->columnar_replica;
-    const std::string replica_dir = ReplicaDirPath(spec.replica_id);
+    const ColumnarReplicaRuntime& runtime = *table->columnar_replica;
+    const ColumnarStorageOptions col_opts =
+        table->columnar_options.value_or(ColumnarStorageOptions{});
+    const std::string replica_dir = ReplicaDirPath(runtime.replica_id);
     const uint32_t sid = table->effective_storage_id();
 
     // Dekker fence: subscribe `ChangeStream` strictly BEFORE sampling
@@ -362,7 +364,7 @@ Status ColumnarManager::RecoverOnOpen() {
       // corruption is never masked by automatic self-healing.
       RSQL_LOG(COLUMNAR, ERROR, "columnar_recovery_corrupt_replica_dir",
                KV("table_id", table->table_id),
-               KV("replica_id", spec.replica_id), KV("dir", replica_dir),
+               KV("replica_id", runtime.replica_id), KV("dir", replica_dir),
                KV("sqlstate", loaded_res.status().sql_state()),
                KV("msg", loaded_res.status().message()));
       logged_rebuild_cause = true;
@@ -373,7 +375,7 @@ Status ColumnarManager::RecoverOnOpen() {
             (m.storage_id != sid) ? "storage_id_mismatch" : "applied_ts_ahead";
         RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_rebuild_required",
                  KV("table_id", table->table_id),
-                 KV("replica_id", spec.replica_id), KV("reason", reason),
+                 KV("replica_id", runtime.replica_id), KV("reason", reason),
                  KV("manifest_storage_id", m.storage_id),
                  KV("expected_storage_id", sid), KV("applied_ts", m.applied_ts),
                  KV("recovered_ts", recovered_ts));
@@ -387,8 +389,8 @@ Status ColumnarManager::RecoverOnOpen() {
       // Branch 1: Manifest is completely up to date — zero replay needed!
       OpenedReplicaState state = std::move(loaded_res).value();
       auto replica = std::make_shared<ColumnarReplica>(
-          spec.replica_id, table->table_id, sid, table->schema_name,
-          table->table_name, replica_dir, spec, std::move(state.segments),
+          runtime, table->table_id, sid, table->schema_name, table->table_name,
+          replica_dir, col_opts, std::move(state.segments),
           std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
           recovered_ts, state.manifest.next_segment_id,
           state.manifest.generation, std::move(sub), memory_pool_,
@@ -408,8 +410,8 @@ Status ColumnarManager::RecoverOnOpen() {
       const uint64_t old_applied_ts = state.manifest.applied_ts;
 
       auto replica = std::make_shared<ColumnarReplica>(
-          spec.replica_id, table->table_id, sid, table->schema_name,
-          table->table_name, replica_dir, spec, std::move(state.segments),
+          runtime, table->table_id, sid, table->schema_name, table->table_name,
+          replica_dir, col_opts, std::move(state.segments),
           std::make_shared<DeltaStore>(memory_pool_), old_applied_ts,
           old_applied_ts, state.manifest.next_segment_id,
           state.manifest.generation, std::move(sub), memory_pool_,
@@ -426,17 +428,18 @@ Status ColumnarManager::RecoverOnOpen() {
         RegisterReplica(std::move(replica));
         RSQL_LOG(COLUMNAR, INFO, "columnar_recovery_tail_replay",
                  KV("table_id", table->table_id),
-                 KV("replica_id", spec.replica_id),
+                 KV("replica_id", runtime.replica_id),
                  KV("from_ts", old_applied_ts), KV("to_ts", recovered_ts));
         continue;
       }
 
       // If incremental replay encountered any error, fall through to a clean
       // full snapshot rebuild rather than leaving a partial replica.
-      RSQL_LOG(
-          COLUMNAR, WARN, "columnar_recovery_tail_replay_failed",
-          KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
-          KV("reason", tail_st.message()), KV("falling_back_to_rebuild", true));
+      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_tail_replay_failed",
+               KV("table_id", table->table_id),
+               KV("replica_id", runtime.replica_id),
+               KV("reason", tail_st.message()),
+               KV("falling_back_to_rebuild", true));
       logged_rebuild_cause = true;
       // Re-subscribe cleanly since `sub` was moved into `replica`.
       replica->StopAndDetach();
@@ -451,12 +454,13 @@ Status ColumnarManager::RecoverOnOpen() {
     // versions past `applied_ts + 1`, record the GC-gap cause at WARN before
     // running a full snapshot rebuild.
     if (!logged_rebuild_cause && valid_manifest) {
-      RSQL_LOG(
-          COLUMNAR, WARN, "columnar_recovery_rebuild_required",
-          KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
-          KV("reason", "gc_history_gap"), KV("applied_ts", loaded_applied_ts),
-          KV("full_history_ts_low", full_history_ts_low),
-          KV("recovered_ts", recovered_ts));
+      RSQL_LOG(COLUMNAR, WARN, "columnar_recovery_rebuild_required",
+               KV("table_id", table->table_id),
+               KV("replica_id", runtime.replica_id),
+               KV("reason", "gc_history_gap"),
+               KV("applied_ts", loaded_applied_ts),
+               KV("full_history_ts_low", full_history_ts_low),
+               KV("recovered_ts", recovered_ts));
     }
 
     // Branch 3: Missing/corrupt manifest, segment checksum failure, storage_id
@@ -466,27 +470,30 @@ Status ColumnarManager::RecoverOnOpen() {
     RemoveDirectoryContents(replica_dir);
     uint64_t next_seg_id = 1;
     auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
-        table, storage_, replica_dir, spec.replica_id, rebuild_ts, &next_seg_id,
-        /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag(),
+        table, storage_, replica_dir, runtime.replica_id, rebuild_ts,
+        &next_seg_id, /*generation=*/1, memory_pool_,
+        &sync_driver_.stopped_flag(),
         /*scheduler=*/nullptr, /*cancel_check=*/nullptr, enable_ts_codecs());
     if (!segs_res.ok()) {
       RSQL_LOG(COLUMNAR, ERROR, "columnar_recovery_rebuild_failed",
                KV("table_id", table->table_id),
-               KV("replica_id", spec.replica_id), KV("rebuild_ts", rebuild_ts),
+               KV("replica_id", runtime.replica_id),
+               KV("rebuild_ts", rebuild_ts),
                KV("sqlstate", segs_res.status().sql_state()),
                KV("msg", segs_res.status().message()));
       return segs_res.status();
     }
 
     auto replica = std::make_shared<ColumnarReplica>(
-        spec.replica_id, table->table_id, sid, table->schema_name,
-        table->table_name, replica_dir, spec, std::move(segs_res).value(),
+        runtime, table->table_id, sid, table->schema_name, table->table_name,
+        replica_dir, col_opts, std::move(segs_res).value(),
         std::make_shared<DeltaStore>(memory_pool_), rebuild_ts, rebuild_ts,
         next_seg_id, /*generation=*/1, std::move(sub), memory_pool_,
         &enable_ts_codecs_);
     RegisterReplica(std::move(replica));
     RSQL_LOG(COLUMNAR, INFO, "columnar_recovery_full_rebuild",
-             KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
+             KV("table_id", table->table_id),
+             KV("replica_id", runtime.replica_id),
              KV("recovered_ts", rebuild_ts));
   }
 
@@ -522,8 +529,10 @@ Status ColumnarManager::OnReplicaCommitted(
     return Status::Ok();
   }
 
-  const ColumnarReplicaSpec& spec = *table->columnar_replica;
-  const std::string replica_dir = ReplicaDirPath(spec.replica_id);
+  const ColumnarReplicaRuntime& runtime = *table->columnar_replica;
+  const ColumnarStorageOptions col_opts =
+      table->columnar_options.value_or(ColumnarStorageOptions{});
+  const std::string replica_dir = ReplicaDirPath(runtime.replica_id);
   const uint32_t sid = table->effective_storage_id();
 
   // Dekker fence: subscribe to `ChangeStream` strictly BEFORE snapshotting
@@ -542,7 +551,7 @@ Status ColumnarManager::OnReplicaCommitted(
 
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
-      table, storage_, replica_dir, spec.replica_id, build_ts, &next_seg_id,
+      table, storage_, replica_dir, runtime.replica_id, build_ts, &next_seg_id,
       /*generation=*/1, memory_pool_, &sync_driver_.stopped_flag(),
       /*scheduler=*/nullptr, /*cancel_check=*/nullptr, enable_ts_codecs());
   if (!segs_res.ok()) {
@@ -553,8 +562,8 @@ Status ColumnarManager::OnReplicaCommitted(
 
   const size_t seg_count = segs_res.value().size();
   auto replica = std::make_shared<ColumnarReplica>(
-      spec.replica_id, table->table_id, sid, table->schema_name,
-      table->table_name, replica_dir, spec, std::move(segs_res).value(),
+      runtime, table->table_id, sid, table->schema_name, table->table_name,
+      replica_dir, col_opts, std::move(segs_res).value(),
       std::make_shared<DeltaStore>(memory_pool_), build_ts, build_ts,
       next_seg_id,
       /*generation=*/1, std::move(sub), memory_pool_, &enable_ts_codecs_);
@@ -563,9 +572,9 @@ Status ColumnarManager::OnReplicaCommitted(
   WakeSync();
 
   RSQL_LOG(COLUMNAR, INFO, "columnar_replica_activated",
-           KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
-           KV("prebuilt", false), KV("visible_ts", build_ts),
-           KV("segments", seg_count));
+           KV("table_id", table->table_id),
+           KV("replica_id", runtime.replica_id), KV("prebuilt", false),
+           KV("visible_ts", build_ts), KV("segments", seg_count));
   return Status::Ok();
 }
 
@@ -651,8 +660,10 @@ Status ColumnarManager::ActivatePrebuiltReplica(
         "ColumnarManager::ActivatePrebuiltReplica: missing dependency");
   }
 
-  const ColumnarReplicaSpec& spec = *table->columnar_replica;
-  const std::string replica_dir = ReplicaDirPath(spec.replica_id);
+  const ColumnarReplicaRuntime& runtime = *table->columnar_replica;
+  const ColumnarStorageOptions col_opts =
+      table->columnar_options.value_or(ColumnarStorageOptions{});
+  const std::string replica_dir = ReplicaDirPath(runtime.replica_id);
   const uint32_t sid = table->effective_storage_id();
 
   auto loaded_res = TryLoadAndValidateReplicaDir(replica_dir, table);
@@ -667,8 +678,8 @@ Status ColumnarManager::ActivatePrebuiltReplica(
   // backfill by replaying `(backfill_read_ts, resync_ts]` via
   // `ForEachRawDataDeltaInRange`!
   auto replica = std::make_shared<ColumnarReplica>(
-      spec.replica_id, table->table_id, sid, table->schema_name,
-      table->table_name, replica_dir, spec, std::move(state.segments),
+      runtime, table->table_id, sid, table->schema_name, table->table_name,
+      replica_dir, col_opts, std::move(state.segments),
       std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
       backfill_read_ts, state.manifest.next_segment_id,
       state.manifest.generation, ChangeStream::Subscription{}, memory_pool_,
@@ -702,7 +713,7 @@ Status ColumnarManager::ActivatePrebuiltReplica(
             // a full storage snapshot rebuild at `ceiling_ts`.
             RSQL_LOG(COLUMNAR, WARN, "columnar_prebuilt_tail_replay_failed",
                      KV("table_id", table->table_id),
-                     KV("replica_id", spec.replica_id),
+                     KV("replica_id", runtime.replica_id),
                      KV("reason", tail_st.message()),
                      KV("falling_back_to_rebuild", true));
           }
@@ -765,9 +776,9 @@ Status ColumnarManager::ActivatePrebuiltReplica(
   WakeSync();
 
   RSQL_LOG(COLUMNAR, INFO, "columnar_replica_activated",
-           KV("table_id", table->table_id), KV("replica_id", spec.replica_id),
-           KV("prebuilt", true), KV("visible_ts", activated_vis),
-           KV("segments", activated_segs));
+           KV("table_id", table->table_id),
+           KV("replica_id", runtime.replica_id), KV("prebuilt", true),
+           KV("visible_ts", activated_vis), KV("segments", activated_segs));
   return Status::Ok();
 }
 
@@ -1123,19 +1134,19 @@ bool ColumnarManager::HasCompactionEligibleReplicas(uint64_t safe_gc_ts) const {
     if (rep == nullptr) {
       continue;
     }
-    const ColumnarReplicaSpec* live_spec = nullptr;
+    const ColumnarStorageOptions* live_options = nullptr;
     std::shared_ptr<const TableCatalogEntry> tbl;
     if (catalog_ != nullptr) {
       auto tbl_res = catalog_->GetTableById(rep->table_id());
       if (tbl_res.ok() && tbl_res.value() != nullptr &&
-          tbl_res.value()->columnar_replica.has_value()) {
+          tbl_res.value()->columnar_options.has_value()) {
         tbl = std::move(tbl_res).value();
-        live_spec = &(*tbl->columnar_replica);
+        live_options = &(*tbl->columnar_options);
       }
     }
     if (rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
                                   config_.compaction_delete_ratio_threshold,
-                                  live_spec)) {
+                                  live_options)) {
       return true;
     }
   }
@@ -1180,9 +1191,12 @@ Status ColumnarManager::CompactEligible(uint64_t safe_gc_ts,
       continue;
     }
 
+    const ColumnarStorageOptions* live_options =
+        table->columnar_options.has_value() ? &(*table->columnar_options)
+                                            : nullptr;
     if (!rep->IsCompactionEligible(safe_gc_ts, config_.compaction_min_segments,
                                    config_.compaction_delete_ratio_threshold,
-                                   &(*table->columnar_replica))) {
+                                   live_options)) {
       continue;
     }
 
@@ -1535,7 +1549,7 @@ void ColumnarManager::CollectPaxEncodingStats(
     return;
   }
 
-  const ColumnarStorageMode mode = table.EffectiveColumnarMode();
+  const ColumnarStorageMode mode = table.columnar_mode;
   if (mode == ColumnarStorageMode::NONE) {
     return;
   }
@@ -1776,14 +1790,14 @@ ColumnarManager::TryLoadAndValidateReplicaDir(
     return st;
   }
 
-  const ColumnarReplicaSpec& spec = *table->columnar_replica;
-  if (manifest.replica_id != spec.replica_id ||
+  const ColumnarReplicaRuntime& runtime = *table->columnar_replica;
+  if (manifest.replica_id != runtime.replica_id ||
       manifest.table_id != table->table_id) {
     return Status::Errorf(
         SqlState::INTERNAL_ERROR,
         "ColumnarManifest identity mismatch: expected (rid={}, tid={}), got "
         "(rid={}, tid={})",
-        spec.replica_id, table->table_id, manifest.replica_id,
+        runtime.replica_id, table->table_id, manifest.replica_id,
         manifest.table_id);
   }
 

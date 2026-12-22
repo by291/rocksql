@@ -225,6 +225,7 @@ TEST_F(CatalogPartitionEpochTest,
   tbl.columns = {ColumnDef(0, "msg", LogicalType{TypeId::TEXT}, true)};
   tbl.pk_col_indices = {0};
   tbl.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
+  tbl.columnar_options = ColumnarStorageOptions{};
   tbl.storage_id = 20;
 
   {

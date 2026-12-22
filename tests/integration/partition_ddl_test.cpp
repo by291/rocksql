@@ -356,11 +356,12 @@ TEST(PartitionDdlTest, PartitionedParentZeroPhysicalStorageAndReplica) {
   auto parent = t.db->catalog()->GetTable("public", "docs").value();
   auto child = t.db->catalog()->GetTable("public", "docs_p1").value();
 
-  // Logical parent invariants: zero replica_id, HasReadyColumnarReplica()==false,
-  // zero sidecar_artifact_id on parent indexes!
+  // Logical parent invariants: holds template `columnar_options` only, zero
+  // `columnar_replica`, `HasReadyColumnarReplica()==false`, zero
+  // `sidecar_artifact_id` on parent indexes!
   EXPECT_TRUE(parent->IsPartitionedParent());
-  ASSERT_TRUE(parent->columnar_replica.has_value());
-  EXPECT_EQ(parent->columnar_replica->replica_id, 0u);
+  ASSERT_TRUE(parent->columnar_options.has_value());
+  EXPECT_FALSE(parent->columnar_replica.has_value());
   EXPECT_FALSE(parent->HasReadyColumnarReplica());
   ASSERT_EQ(parent->indexes.size(), 2u);
   EXPECT_EQ(parent->indexes[0].sidecar_artifact_id, 0u);
@@ -838,8 +839,8 @@ TEST(PartitionDdlTest,
 
   auto parent_tbl = t.db->catalog()->GetTable("public", "metrics").value();
   auto child_tbl = t.db->catalog()->GetTable("public", "metrics_p1").value();
-  ASSERT_TRUE(parent_tbl->columnar_replica.has_value());
-  EXPECT_EQ(parent_tbl->columnar_replica->replica_id, 0u);
+  ASSERT_TRUE(parent_tbl->columnar_options.has_value());
+  EXPECT_FALSE(parent_tbl->columnar_replica.has_value());
   EXPECT_EQ(t.db->columnar_manager()->GetReplica(parent_tbl->table_id),
             nullptr);
   ASSERT_TRUE(child_tbl->columnar_replica.has_value());

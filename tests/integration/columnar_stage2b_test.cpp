@@ -429,7 +429,7 @@ TEST(ColumnarStage2BTest,
   MustExec(sess.get(), "ALTER TABLE metrics DETACH PARTITION stage_idx");
   {
     auto stbl = db->catalog()->GetTable("public", "stage_idx").value();
-    EXPECT_EQ(stbl->EffectiveColumnarMode(), ColumnarStorageMode::NONE);
+    EXPECT_EQ(stbl->columnar_mode, ColumnarStorageMode::NONE);
     EXPECT_EQ(stbl->pax_ledger_artifact_id, 0u);
   }
 
@@ -439,7 +439,7 @@ TEST(ColumnarStage2BTest,
   MustExec(sess.get(), "ALTER TABLE metrics SET (columnar_mode = 'none')");
   {
     auto p = db->catalog()->GetTable("public", "metrics").value();
-    EXPECT_EQ(p->EffectiveColumnarMode(), ColumnarStorageMode::NONE);
+    EXPECT_EQ(p->columnar_mode, ColumnarStorageMode::NONE);
   }
   MustExec(sess.get(),
            "ALTER TABLE metrics SET (columnar_mode = 'tiered', "

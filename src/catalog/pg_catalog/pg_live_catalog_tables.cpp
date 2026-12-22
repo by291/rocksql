@@ -321,25 +321,25 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
   const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
   std::vector<Value> elems;
 
-  const ColumnarStorageMode eff_mode = tbl.EffectiveColumnarMode();
-  if (eff_mode == ColumnarStorageMode::TIERED) {
+  const ColumnarStorageMode mode = tbl.columnar_mode;
+  if (mode == ColumnarStorageMode::TIERED) {
     elems.push_back(Value::MakeText("columnar_mode=tiered"));
     if (!tbl.is_partitioned) {
       elems.push_back(Value::MakeText(
           std::string("columnar_tier=") +
           std::string(PartitionStorageTierName(tbl.storage_tier))));
     }
-    if (tbl.columnar_replica.has_value() && tbl.columnar_replica->hot_replica) {
+    if (tbl.columnar_options.has_value() && tbl.columnar_options->hot_replica) {
       elems.push_back(Value::MakeText("columnar_hot_replica=on"));
     }
-  } else if (eff_mode == ColumnarStorageMode::APPEND_ONLY) {
+  } else if (mode == ColumnarStorageMode::APPEND_ONLY) {
     elems.push_back(Value::MakeText("columnar_mode=append_only"));
   }
 
-  if (tbl.columnar_replica.has_value()) {
-    const ColumnarReplicaSpec& spec = *tbl.columnar_replica;
+  if (tbl.columnar_options.has_value()) {
+    const ColumnarStorageOptions& opts = *tbl.columnar_options;
     const char* comp_name = "zstd";
-    switch (spec.compression) {
+    switch (opts.compression) {
       case ColumnarCompression::ZSTD:
         comp_name = "zstd";
         break;
@@ -350,22 +350,22 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
         comp_name = "none";
         break;
     }
-    if (eff_mode == ColumnarStorageMode::REPLICA) {
+    if (mode == ColumnarStorageMode::REPLICA) {
       elems.push_back(Value::MakeText("columnar_replica=on"));
     }
     elems.push_back(
         Value::MakeText(std::string("columnar_compression=") + comp_name));
     elems.push_back(Value::MakeText(
         "columnar_row_group_rows=" +
-        std::to_string(spec.row_group_target_rows)));
-    if (!spec.order_by_col_ids.empty() &&
-        spec.order_by_col_ids.size() == spec.order_by_desc.size()) {
+        std::to_string(opts.row_group_target_rows)));
+    if (!opts.order_by_col_ids.empty() &&
+        opts.order_by_col_ids.size() == opts.order_by_desc.size()) {
       std::string ob = "columnar_order_by=";
-      for (size_t i = 0; i < spec.order_by_col_ids.size(); ++i) {
+      for (size_t i = 0; i < opts.order_by_col_ids.size(); ++i) {
         if (i > 0) {
           ob += ", ";
         }
-        const uint32_t cid = spec.order_by_col_ids[i];
+        const uint32_t cid = opts.order_by_col_ids[i];
         std::string col_name = "col#" + std::to_string(cid);
         for (const ColumnDef& col : tbl.columns) {
           if (col.col_id == cid) {
@@ -395,7 +395,7 @@ Value MakeTableRelOptionsArray(const TableCatalogEntry& tbl) {
           }
         }
         ob += col_name;
-        if (spec.order_by_desc[i]) {
+        if (opts.order_by_desc[i]) {
           ob += " DESC";
         }
       }
@@ -614,7 +614,7 @@ std::vector<std::vector<Value>> MaterializePgClass(
     const int64_t tbl_relam =
         is_part_parent
             ? 0
-            : (tbl->EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY
+            : (tbl->columnar_mode == ColumnarStorageMode::APPEND_ONLY
                    ? kPgPaxTableAmOid
                    : kPgHeapTableAmOid);
     const bool has_subclass =

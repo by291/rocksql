@@ -38,26 +38,37 @@ enum class ColumnarCompression : uint8_t {
   NONE = 2,
 };
 
-// Persisted configuration and lifecycle state for a table's optional native
-// PAX columnar replica. When absent (`std::nullopt`), the table uses its
-// primary transactional RocksDB row store (`cf_data` / `cf_index`) exclusively.
-struct ColumnarReplicaSpec {
-  uint64_t replica_id = 0;
-  ColumnarReplicaState state = ColumnarReplicaState::BACKFILLING;
+// Static columnar storage configuration persisted on
+// `TableCatalogEntry::columnar_options` iff `columnar_mode != NONE` (including
+// logical partitioned parents as their child template, concrete `REPLICA`
+// tables, `TIERED` hot/cold partitions, and `APPEND_ONLY` tables).
+struct ColumnarStorageOptions {
   uint32_t row_group_target_rows = 65536;
   ColumnarCompression compression = ColumnarCompression::ZSTD;
-  bool auto_managed = false;
 
-  // Optional clustering sort key (`columnar_order_by`, Stage 2A) expressed as
-  // persistent `ColumnDef::col_id`s with parallel `DESC` flags.
+  // Optional clustering sort key (`columnar_order_by`) expressed as persistent
+  // `ColumnDef::col_id`s with parallel `DESC` flags.
   std::vector<uint32_t> order_by_col_ids;
   std::vector<bool> order_by_desc;
 
-  // For `TIERED` tables (Stage 2B): when true, `HOT` partitions also maintain
-  // a live asynchronous PAX replica alongside RocksDB `cf_data`.
+  // For `TIERED` tables: when true, `HOT` partitions also maintain a live
+  // asynchronous PAX replica alongside RocksDB `cf_data`. Always false for
+  // non-`TIERED` modes.
   bool hot_replica = false;
 
-  bool operator==(const ColumnarReplicaSpec&) const = default;
+  bool operator==(const ColumnarStorageOptions&) const = default;
+};
+
+// Live asynchronous PAX replica runtime handle attached ONLY to concrete
+// non-partitioned tables hosting an active async replica (`columnar_mode ==
+// REPLICA`, or `columnar_mode == TIERED && storage_tier == HOT &&
+// columnar_options->hot_replica`). Persisted entries always enforce
+// `replica_id != 0`.
+struct ColumnarReplicaRuntime {
+  uint64_t replica_id = 0;
+  ColumnarReplicaState state = ColumnarReplicaState::BACKFILLING;
+
+  bool operator==(const ColumnarReplicaRuntime&) const = default;
 };
 
 // Maximum number of columns permitted in a `columnar_order_by` clustering key.

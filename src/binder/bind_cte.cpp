@@ -937,7 +937,7 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
               "outer join");
         }
         if (leaf.base_ref != nullptr && leaf.base_ref->table != nullptr &&
-            leaf.base_ref->table->EffectiveColumnarMode() ==
+            leaf.base_ref->table->columnar_mode ==
                 ColumnarStorageMode::APPEND_ONLY) {
           return Status::Error(
               SqlState::FEATURE_NOT_SUPPORTED,
@@ -985,7 +985,7 @@ Status BindLockingClauses(const std::vector<ast::LockingClause>& clauses,
             "outer join");
       }
       if (leaf.base_ref != nullptr && leaf.base_ref->table != nullptr &&
-          leaf.base_ref->table->EffectiveColumnarMode() ==
+          leaf.base_ref->table->columnar_mode ==
               ColumnarStorageMode::APPEND_ONLY) {
         return Status::Error(
             SqlState::FEATURE_NOT_SUPPORTED,

@@ -314,7 +314,7 @@ Status ReencodeTailRowForTargetStorage(
 bool PreconditionsUnchangedBetweenPhases(const TableCatalogEntry& v1,
                                          const TableCatalogEntry& v2) noexcept {
   if (v2.parent_table_id != v1.parent_table_id ||
-      v2.EffectiveColumnarMode() != v1.EffectiveColumnarMode() ||
+      v2.columnar_mode != v1.columnar_mode ||
       v2.storage_tier != v1.storage_tier ||
       v2.effective_storage_id() != v1.effective_storage_id() ||
       v2.schema_version != v1.schema_version ||
@@ -323,18 +323,18 @@ bool PreconditionsUnchangedBetweenPhases(const TableCatalogEntry& v1,
     return false;
   }
 
-  const bool has_spec1 = v1.columnar_replica.has_value();
-  const bool has_spec2 = v2.columnar_replica.has_value();
-  if (has_spec1 != has_spec2) {
+  const bool has_opts1 = v1.columnar_options.has_value();
+  const bool has_opts2 = v2.columnar_options.has_value();
+  if (has_opts1 != has_opts2) {
     return false;
   }
-  if (has_spec1) {
-    const ColumnarReplicaSpec& s1 = *v1.columnar_replica;
-    const ColumnarReplicaSpec& s2 = *v2.columnar_replica;
-    if (s1.compression != s2.compression ||
-        s1.row_group_target_rows != s2.row_group_target_rows ||
-        s1.order_by_col_ids != s2.order_by_col_ids ||
-        s1.order_by_desc != s2.order_by_desc) {
+  if (has_opts1) {
+    const ColumnarStorageOptions& o1 = *v1.columnar_options;
+    const ColumnarStorageOptions& o2 = *v2.columnar_options;
+    if (o1.compression != o2.compression ||
+        o1.row_group_target_rows != o2.row_group_target_rows ||
+        o1.order_by_col_ids != o2.order_by_col_ids ||
+        o1.order_by_desc != o2.order_by_desc) {
       return false;
     }
   }
@@ -347,11 +347,11 @@ bool PreconditionsUnchangedBetweenPhases(const TableCatalogEntry& v1,
 bool ColdSegmentsHaveStaleOrderBy(
     const TableCatalogEntry& table,
     std::span<const PaxLedgerEntry> active_segments) noexcept {
-  if (active_segments.empty() || !table.columnar_replica.has_value() ||
-      table.columnar_replica->order_by_col_ids.empty()) {
+  if (active_segments.empty() || !table.columnar_options.has_value() ||
+      table.columnar_options->order_by_col_ids.empty()) {
     return false;
   }
-  const uint32_t want_col_id = table.columnar_replica->order_by_col_ids[0];
+  const uint32_t want_col_id = table.columnar_options->order_by_col_ids[0];
   for (const PaxLedgerEntry& seg : active_segments) {
     if (!seg.is_sorted || seg.order_by_col_id != want_col_id) {
       return true;
@@ -489,7 +489,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
     }
     const std::shared_ptr<const TableCatalogEntry>& peek = peek_res.value();
     if (!peek->IsPartitionChild() ||
-        peek->EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+        peek->columnar_mode != ColumnarStorageMode::TIERED) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "columnar_tier can only be set on a child partition of a tiered "
@@ -549,7 +549,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
         continue;  // Renamed concurrently before MDL; retry.
       }
       if (!child_v1->IsPartitionChild() ||
-          child_v1->EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+          child_v1->columnar_mode != ColumnarStorageMode::TIERED) {
         return Status::Error(
             SqlState::INVALID_PARAMETER_VALUE,
             "columnar_tier can only be set on a child partition of a tiered "
@@ -756,9 +756,8 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
       const uint64_t old_hot_rid = updated.columnar_replica->replica_id;
       mut_flags.retired_sidecars.push_back(
           RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, old_hot_rid});
-      updated.columnar_replica->replica_id = 0;
-      updated.columnar_replica->state = ColumnarReplicaState::BACKFILLING;
     }
+    updated.columnar_replica.reset();
 
     if (Status st = catalog->StageTableMutationInTxn(
             switch_guard.txn.get(),
@@ -1260,7 +1259,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     }
     const std::shared_ptr<const TableCatalogEntry>& peek = peek_res.value();
     if (!peek->IsPartitionChild() ||
-        peek->EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+        peek->columnar_mode != ColumnarStorageMode::TIERED) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "columnar_tier can only be set on a child partition of a tiered "
@@ -1315,7 +1314,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
         continue;
       }
       if (!child_v1->IsPartitionChild() ||
-          child_v1->EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+          child_v1->columnar_mode != ColumnarStorageMode::TIERED) {
         return Status::Error(
             SqlState::INVALID_PARAMETER_VALUE,
             "columnar_tier can only be set on a child partition of a tiered "
@@ -1631,16 +1630,20 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
 
     TableOverlayMutationFlags mut_flags;
     mut_flags.replica_only = false;  // Bump `schema_epoch` to fence writers.
-    if (updated.columnar_replica.has_value() &&
-        updated.columnar_replica->hot_replica) {
+    if (updated.columnar_options.has_value() &&
+        updated.columnar_options->hot_replica) {
       auto new_hot_rid_res = catalog->AllocateSidecarArtifactId();
       if (!new_hot_rid_res.ok()) {
         CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                   db_->config().sync_wal);
         return new_hot_rid_res.status();
       }
-      updated.columnar_replica->replica_id = new_hot_rid_res.value();
-      updated.columnar_replica->state = ColumnarReplicaState::READY;
+      updated.columnar_replica = ColumnarReplicaRuntime{
+          .replica_id = new_hot_rid_res.value(),
+          .state = ColumnarReplicaState::READY,
+      };
+    } else {
+      updated.columnar_replica.reset();
     }
 
     if (Status st = catalog->StageTableMutationInTxn(

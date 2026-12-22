@@ -479,12 +479,13 @@ TEST(ColumnarStage2CTest,
   {
     auto attached = db->catalog()->GetTable("public", "ao_attach_src").value();
     EXPECT_EQ(attached->pax_ledger_artifact_id, src_aid);
-    ASSERT_TRUE(attached->columnar_replica.has_value());
+    ASSERT_TRUE(attached->columnar_options.has_value());
+    EXPECT_FALSE(attached->columnar_replica.has_value());
     // Parent `order_by` (`dev, ts`) remapped onto child's shifted `col_id`s!
-    ASSERT_EQ(attached->columnar_replica->order_by_col_ids.size(), 2u);
-    EXPECT_EQ(attached->columnar_replica->order_by_col_ids[0],
+    ASSERT_EQ(attached->columnar_options->order_by_col_ids.size(), 2u);
+    EXPECT_EQ(attached->columnar_options->order_by_col_ids[0],
               attached->columns[1].col_id);  // dev
-    EXPECT_EQ(attached->columnar_replica->order_by_col_ids[1],
+    EXPECT_EQ(attached->columnar_options->order_by_col_ids[1],
               attached->columns[0].col_id);  // ts
   }
   {

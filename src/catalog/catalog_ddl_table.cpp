@@ -294,81 +294,64 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
   new_entry.storage_id = new_entry.table_id;
 
   // Logical partitioned parents (`is_partitioned == true`) never own physical
-  // row-store or columnar-replica storage: retain `columnar_replica` as a pure
-  // template (`replica_id = 0`) without allocating a replica ID or emitting a
-  // `SidecarDdlOp`.
+  // row-store or columnar-replica storage: retain `columnar_options` as a pure
+  // child template and keep `columnar_replica == std::nullopt`.
   //
-  // Concrete `TIERED` child partitions ALWAYS allocate a dedicated
-  // `pax_ledger_artifact_id` once at creation, and allocate a strictly distinct
-  // `columnar_replica->replica_id` ONLY when `hot_replica == true`.
+  // Concrete `APPEND_ONLY` tables allocate `pax_ledger_artifact_id` once and
+  // keep `columnar_replica == std::nullopt`.
+  // Concrete `TIERED` child partitions allocate `pax_ledger_artifact_id` once
+  // and allocate a distinct `columnar_replica->replica_id` ONLY when
+  // `columnar_options->hot_replica == true`.
+  // Concrete `REPLICA` tables allocate `columnar_replica->replica_id`.
   uint64_t allocated_columnar_rid = 0;
-  if (!req.is_partitioned &&
-      new_entry.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
-    // Concrete `APPEND_ONLY` (`USING pax`) tables — both standalone and
-    // partition children — allocate a dedicated `pax_ledger_artifact_id` once
-    // at creation and NEVER allocate an async `ChangeStream` `replica_id`.
-    auto ledger_aid_res = AllocateSidecarArtifactId();
-    if (!ledger_aid_res.ok()) {
-      return ledger_aid_res.status();
+  if (new_entry.columnar_mode == ColumnarStorageMode::NONE) {
+    new_entry.columnar_options.reset();
+    new_entry.columnar_replica.reset();
+  } else {
+    ColumnarStorageOptions opts =
+        req.columnar_options.value_or(ColumnarStorageOptions{});
+    if (new_entry.columnar_mode != ColumnarStorageMode::TIERED) {
+      opts.hot_replica = false;
     }
-    new_entry.pax_ledger_artifact_id = ledger_aid_res.value();
+    new_entry.columnar_options = std::move(opts);
+    new_entry.columnar_replica.reset();
 
-    ColumnarReplicaSpec spec =
-        req.columnar_replica.value_or(ColumnarReplicaSpec{});
-    spec.replica_id = 0;
-    spec.hot_replica = false;
-    spec.auto_managed = false;
-    spec.state = ColumnarReplicaState::READY;
-    new_entry.columnar_replica = spec;
-  } else if (!req.is_partitioned &&
-             new_entry.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
-    auto ledger_aid_res = AllocateSidecarArtifactId();
-    if (!ledger_aid_res.ok()) {
-      return ledger_aid_res.status();
-    }
-    new_entry.pax_ledger_artifact_id = ledger_aid_res.value();
-    new_entry.storage_tier = PartitionStorageTier::HOT;
-
-    ColumnarReplicaSpec spec =
-        req.columnar_replica.value_or(ColumnarReplicaSpec{});
-    spec.auto_managed = false;
-    if (spec.hot_replica) {
-      auto rid_res = AllocateSidecarArtifactId();
-      if (!rid_res.ok()) {
-        return rid_res.status();
+    if (!req.is_partitioned) {
+      if (new_entry.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
+        auto ledger_aid_res = AllocateSidecarArtifactId();
+        if (!ledger_aid_res.ok()) {
+          return ledger_aid_res.status();
+        }
+        new_entry.pax_ledger_artifact_id = ledger_aid_res.value();
+      } else if (new_entry.columnar_mode == ColumnarStorageMode::TIERED) {
+        auto ledger_aid_res = AllocateSidecarArtifactId();
+        if (!ledger_aid_res.ok()) {
+          return ledger_aid_res.status();
+        }
+        new_entry.pax_ledger_artifact_id = ledger_aid_res.value();
+        new_entry.storage_tier = PartitionStorageTier::HOT;
+        if (new_entry.columnar_options->hot_replica) {
+          auto rid_res = AllocateSidecarArtifactId();
+          if (!rid_res.ok()) {
+            return rid_res.status();
+          }
+          allocated_columnar_rid = rid_res.value();
+          new_entry.columnar_replica = ColumnarReplicaRuntime{
+              .replica_id = allocated_columnar_rid,
+              .state = ColumnarReplicaState::READY,
+          };
+        }
+      } else if (new_entry.columnar_mode == ColumnarStorageMode::REPLICA) {
+        auto rid_res = AllocateSidecarArtifactId();
+        if (!rid_res.ok()) {
+          return rid_res.status();
+        }
+        allocated_columnar_rid = rid_res.value();
+        new_entry.columnar_replica = ColumnarReplicaRuntime{
+            .replica_id = allocated_columnar_rid,
+            .state = ColumnarReplicaState::READY,
+        };
       }
-      allocated_columnar_rid = rid_res.value();
-      spec.replica_id = allocated_columnar_rid;
-      spec.state = ColumnarReplicaState::READY;
-    } else {
-      spec.replica_id = 0;
-      spec.state = ColumnarReplicaState::BACKFILLING;
-    }
-    new_entry.columnar_replica = spec;
-  } else if (req.columnar_replica.has_value()) {
-    ColumnarReplicaSpec spec = *req.columnar_replica;
-    if (req.is_partitioned) {
-      spec.replica_id = 0;
-      spec.state =
-          (new_entry.EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
-           !spec.hot_replica)
-              ? ColumnarReplicaState::BACKFILLING
-              : ColumnarReplicaState::READY;
-      spec.auto_managed = false;
-      new_entry.columnar_replica = spec;
-    } else {
-      auto rid_res = AllocateSidecarArtifactId();
-      if (!rid_res.ok()) {
-        return rid_res.status();
-      }
-      allocated_columnar_rid = rid_res.value();
-      spec.replica_id = allocated_columnar_rid;
-      spec.state = ColumnarReplicaState::READY;
-      spec.auto_managed = false;
-      new_entry.columnar_replica = spec;
-    }
-    if (new_entry.columnar_mode == ColumnarStorageMode::NONE) {
-      new_entry.columnar_mode = ColumnarStorageMode::REPLICA;
     }
   }
 
@@ -902,7 +885,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
   // `hot_replica == true`). For `TIERED` and `APPEND_ONLY` tables, `TRUNCATE`
   // also retires all active ledger segments (and resets `TIERED` `storage_tier`
   // back to `HOT` so post-truncate writes resume cleanly in the hot tier).
-  const ColumnarStorageMode trunc_mode = old_table->EffectiveColumnarMode();
+  const ColumnarStorageMode trunc_mode = old_table->columnar_mode;
   if (trunc_mode == ColumnarStorageMode::TIERED ||
       trunc_mode == ColumnarStorageMode::APPEND_ONLY) {
     if (trunc_mode == ColumnarStorageMode::TIERED) {
@@ -917,30 +900,28 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
     }
   }
 
-  uint64_t old_replica_id = 0;
+  uint64_t old_replica_id = old_table->columnar_replica.has_value()
+                                ? old_table->columnar_replica->replica_id
+                                : 0u;
   uint64_t new_replica_id = 0;
-  if (old_table->columnar_replica.has_value()) {
-    old_replica_id = old_table->columnar_replica->replica_id;
-    const bool needs_hot_replica =
-        (old_table->EffectiveColumnarMode() == ColumnarStorageMode::REPLICA) ||
-        (old_table->EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
-         old_table->columnar_replica->hot_replica);
-    if (needs_hot_replica) {
-      auto new_rid_res = AllocateSidecarArtifactId();
-      if (!new_rid_res.ok()) {
-        return new_rid_res.status();
-      }
-      new_replica_id = new_rid_res.value();
-      updated.columnar_replica->replica_id = new_replica_id;
-      updated.columnar_replica->state = ColumnarReplicaState::READY;
-    } else {
-      updated.columnar_replica->replica_id = 0;
-      updated.columnar_replica->state =
-          (old_table->EffectiveColumnarMode() ==
-           ColumnarStorageMode::APPEND_ONLY)
-              ? ColumnarReplicaState::READY
-              : ColumnarReplicaState::BACKFILLING;
+  const bool needs_hot_replica =
+      !old_table->is_partitioned &&
+      ((trunc_mode == ColumnarStorageMode::REPLICA) ||
+       (trunc_mode == ColumnarStorageMode::TIERED &&
+        old_table->columnar_options.has_value() &&
+        old_table->columnar_options->hot_replica));
+  if (needs_hot_replica) {
+    auto new_rid_res = AllocateSidecarArtifactId();
+    if (!new_rid_res.ok()) {
+      return new_rid_res.status();
     }
+    new_replica_id = new_rid_res.value();
+    updated.columnar_replica = ColumnarReplicaRuntime{
+        .replica_id = new_replica_id,
+        .state = ColumnarReplicaState::READY,
+    };
+  } else {
+    updated.columnar_replica.reset();
   }
 
   // When `old_storage_id` is the committed physical generation on disk:
@@ -1382,7 +1363,8 @@ Status CatalogStore::StageTableMutationInTxn(
         /*topology_mutated=*/false, /*storage_gen_mutated=*/true);
   } else {
     const bool replica_changed =
-        (cur->columnar_replica != updated->columnar_replica);
+        (cur->columnar_options != updated->columnar_options ||
+         cur->columnar_replica != updated->columnar_replica);
     txn->ddl_journal().RecordTableEpochMutation(
         tid, /*schema_mutated=*/!flags.replica_only,
         /*replica_mutated=*/flags.replica_only || replica_changed);

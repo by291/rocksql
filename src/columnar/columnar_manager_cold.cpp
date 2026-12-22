@@ -115,19 +115,19 @@ constexpr size_t kTableKeyPrefixBytes = 6;
   opts.uses_ledger_commit_ts = true;
   opts.enable_ts_codecs = enable_ts_codecs;
 
-  if (table.columnar_replica.has_value()) {
-    const ColumnarReplicaSpec& spec = *table.columnar_replica;
-    if (spec.row_group_target_rows > 0) {
-      opts.row_group_target_rows = spec.row_group_target_rows;
+  if (table.columnar_options.has_value()) {
+    const ColumnarStorageOptions& col_opts = *table.columnar_options;
+    if (col_opts.row_group_target_rows > 0) {
+      opts.row_group_target_rows = col_opts.row_group_target_rows;
     }
-    opts.compression = spec.compression;
+    opts.compression = col_opts.compression;
 
     // Validate `order_by_col_ids` against surviving columns; when unset,
     // stream directly in native `cf_data` PK ascending order (zero sort cost).
-    if (!spec.order_by_col_ids.empty() &&
-        spec.order_by_col_ids.size() == spec.order_by_desc.size()) {
+    if (!col_opts.order_by_col_ids.empty() &&
+        col_opts.order_by_col_ids.size() == col_opts.order_by_desc.size()) {
       bool all_present = true;
-      for (uint32_t cid : spec.order_by_col_ids) {
+      for (uint32_t cid : col_opts.order_by_col_ids) {
         bool found = false;
         for (const ColumnDef& col : table.columns) {
           if (col.col_id == cid) {
@@ -141,8 +141,8 @@ constexpr size_t kTableKeyPrefixBytes = 6;
         }
       }
       if (all_present) {
-        opts.order_by_col_ids = spec.order_by_col_ids;
-        opts.order_by_desc = spec.order_by_desc;
+        opts.order_by_col_ids = col_opts.order_by_col_ids;
+        opts.order_by_desc = col_opts.order_by_desc;
         opts.is_sorted = true;
       }
     }

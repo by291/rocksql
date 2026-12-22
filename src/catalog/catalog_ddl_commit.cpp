@@ -103,6 +103,7 @@ namespace {
          old_tbl.foreign_keys == new_tbl.foreign_keys &&
          old_tbl.extended_stats == new_tbl.extended_stats &&
          old_tbl.schema_history == new_tbl.schema_history &&
+         old_tbl.columnar_options == new_tbl.columnar_options &&
          old_tbl.columnar_replica == new_tbl.columnar_replica &&
          old_tbl.toast_options == new_tbl.toast_options &&
          old_tbl.is_partitioned == new_tbl.is_partitioned &&
@@ -396,7 +397,9 @@ Status CatalogStore::ValidateStageAndCommitDdl(
                old_tbl_it->second != nullptr && delta.table != nullptr);
           const bool replica_spec_changed =
               has_old_and_new &&
-              (old_tbl_it->second->columnar_replica !=
+              (old_tbl_it->second->columnar_options !=
+                   delta.table->columnar_options ||
+               old_tbl_it->second->columnar_replica !=
                    delta.table->columnar_replica ||
                old_tbl_it->second->partition_policy !=
                    delta.table->partition_policy);

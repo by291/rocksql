@@ -317,18 +317,18 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
   });
 }
 
-[[nodiscard]] bool ColumnarReplicaOptionsEqual(
+[[nodiscard]] bool ColumnarStorageOptionsEqual(
     const TableCatalogEntry& v1, const TableCatalogEntry& v2) noexcept {
-  const bool h1 = v1.columnar_replica.has_value();
-  const bool h2 = v2.columnar_replica.has_value();
+  const bool h1 = v1.columnar_options.has_value();
+  const bool h2 = v2.columnar_options.has_value();
   if (h1 != h2) {
     return false;
   }
   if (!h1) {
     return true;
   }
-  const ColumnarReplicaSpec& s1 = *v1.columnar_replica;
-  const ColumnarReplicaSpec& s2 = *v2.columnar_replica;
+  const ColumnarStorageOptions& s1 = *v1.columnar_options;
+  const ColumnarStorageOptions& s2 = *v2.columnar_options;
   return s1.compression == s2.compression &&
          s1.row_group_target_rows == s2.row_group_target_rows &&
          s1.order_by_col_ids == s2.order_by_col_ids &&
@@ -343,7 +343,7 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
       v1.parent_table_id != v2.parent_table_id) {
     return false;
   }
-  return ColumnarReplicaOptionsEqual(v1, v2);
+  return ColumnarStorageOptionsEqual(v1, v2);
 }
 
 [[nodiscard]] bool IsSmallCompactionCandidate(
@@ -377,11 +377,11 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
 [[nodiscard]] bool IsAnySegmentOrderStale(
     const TableCatalogEntry& tbl,
     std::span<const PaxLedgerEntry> active_segs) noexcept {
-  if (!tbl.columnar_replica.has_value() ||
-      tbl.columnar_replica->order_by_col_ids.empty()) {
+  if (!tbl.columnar_options.has_value() ||
+      tbl.columnar_options->order_by_col_ids.empty()) {
     return false;
   }
-  const uint32_t desired_col_id = tbl.columnar_replica->order_by_col_ids[0];
+  const uint32_t desired_col_id = tbl.columnar_options->order_by_col_ids[0];
   for (const PaxLedgerEntry& seg : active_segs) {
     if (!seg.is_sorted || seg.order_by_col_id != desired_col_id) {
       return true;
@@ -433,8 +433,8 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
   // whose primary `order_by` key range has an improvable overlap with another
   // sorted segment (excluding pairs of already-full segments that contain only
   // the exact same single key value, which compaction cannot separate).
-  const bool has_order = tbl.columnar_replica.has_value() &&
-                         !tbl.columnar_replica->order_by_col_ids.empty();
+  const bool has_order = tbl.columnar_options.has_value() &&
+                         !tbl.columnar_options->order_by_col_ids.empty();
   std::vector<bool> is_small(active_segs.size(), false);
   std::vector<bool> eligible(active_segs.size(), false);
   for (size_t i = 0; i < active_segs.size(); ++i) {
@@ -1084,8 +1084,8 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
         return AppendOnlyCompactionResult{.compacted = false};
       }
 
-      const bool has_order = tbl_v1->columnar_replica.has_value() &&
-                             !tbl_v1->columnar_replica->order_by_col_ids.empty();
+      const bool has_order = tbl_v1->columnar_options.has_value() &&
+                             !tbl_v1->columnar_options->order_by_col_ids.empty();
       size_t source_overlap_pairs = 0;
       if (has_order && !force && !is_stale_order) {
         ankerl::unordered_dense::set<uint64_t> src_id_set(
@@ -1186,7 +1186,7 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
         tbl_v2->table_name != tbl_v1->table_name ||
         tbl_v2->schema_version != tbl_v1->schema_version ||
         tbl_v2->parent_table_id != tbl_v1->parent_table_id ||
-        !ColumnarReplicaOptionsEqual(*tbl_v1, *tbl_v2)) {
+        !ColumnarStorageOptionsEqual(*tbl_v1, *tbl_v2)) {
       UnlinkBuiltSegments(built_segments);
       continue;
     }

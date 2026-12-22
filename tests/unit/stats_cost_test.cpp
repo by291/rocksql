@@ -834,7 +834,9 @@ TEST(StatsCostUnitTest, StorageAccessPathParityColumnarScalingAndExplain) {
     tbl->table_name = "fact";
     tbl->schema_version = 1;
     if (with_ready_replica) {
-      tbl->columnar_replica = ColumnarReplicaSpec{
+      tbl->columnar_mode = ColumnarStorageMode::REPLICA;
+      tbl->columnar_options = ColumnarStorageOptions{};
+      tbl->columnar_replica = ColumnarReplicaRuntime{
           .replica_id = 1,
           .state = ColumnarReplicaState::READY,
       };
@@ -1084,7 +1086,9 @@ TEST(StatsCostUnitTest,
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 42;
   tbl->table_name = "metrics";
-  tbl->columnar_replica = ColumnarReplicaSpec{
+  tbl->columnar_mode = ColumnarStorageMode::REPLICA;
+  tbl->columnar_options = ColumnarStorageOptions{};
+  tbl->columnar_replica = ColumnarReplicaRuntime{
       .replica_id = 7,
       .state = ColumnarReplicaState::READY,
   };

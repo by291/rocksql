@@ -590,8 +590,8 @@ Result<PartitionBoundSpec> Binder::ValidateAttachPartition(
   //     child has zero secondary/sidecar indexes and zero non-PK UNIQUE
   //     constraints (rejecting `APPEND_ONLY` or indexed children with `0A000`).
   //   - `{NONE, REPLICA}` parent requires a `{NONE, REPLICA}` child.
-  const ColumnarStorageMode parent_mode = parent.EffectiveColumnarMode();
-  const ColumnarStorageMode child_mode = child.EffectiveColumnarMode();
+  const ColumnarStorageMode parent_mode = parent.columnar_mode;
+  const ColumnarStorageMode child_mode = child.columnar_mode;
   if (parent_mode == ColumnarStorageMode::APPEND_ONLY) {
     if (child_mode != ColumnarStorageMode::APPEND_ONLY) {
       return Status::Error(
@@ -717,7 +717,7 @@ Status Binder::ValidateAlterPartitionedTableAction(
        action.kind == ast::AlterTableActionKind::RESET_RELOPTIONS) &&
       HasColumnarTierOption(action.storage_options)) {
     if (!table.IsPartitionChild() ||
-        table.EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+        table.columnar_mode != ColumnarStorageMode::TIERED) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "columnar_tier can only be set on a child partition of a tiered "
@@ -733,7 +733,7 @@ Status Binder::ValidateAlterPartitionedTableAction(
 
   // Secondary indexes and non-PRIMARY KEY UNIQUE constraints are disallowed on
   // all `TIERED` tables (both parent and child partitions).
-  if (table.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+  if (table.columnar_mode == ColumnarStorageMode::TIERED) {
     if (action.kind == ast::AlterTableActionKind::ADD_UNIQUE ||
         (action.kind == ast::AlterTableActionKind::ADD_COLUMN &&
          action.column_spec.is_unique)) {
@@ -746,7 +746,7 @@ Status Binder::ValidateAlterPartitionedTableAction(
 
   // `APPEND_ONLY` (`USING pax`) tables disallow PRIMARY KEY, UNIQUE, and
   // FOREIGN KEY constraints (both outgoing and incoming).
-  if (table.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+  if (table.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
     if (action.kind == ast::AlterTableActionKind::ADD_PRIMARY_KEY ||
         action.kind == ast::AlterTableActionKind::ADD_UNIQUE ||
         action.kind == ast::AlterTableActionKind::ADD_FOREIGN_KEY ||
@@ -766,8 +766,7 @@ Status Binder::ValidateAlterPartitionedTableAction(
     auto ref_res = catalog.ResolveTable(action.fk_spec.ref_schema,
                                         action.fk_spec.ref_table);
     if (ref_res.ok() && ref_res.value() != nullptr &&
-        ref_res.value()->EffectiveColumnarMode() ==
-            ColumnarStorageMode::APPEND_ONLY) {
+        ref_res.value()->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
       return Status::Errorf(
           SqlState::FEATURE_NOT_SUPPORTED,
           "foreign key referencing append_only (USING pax) table \"{}\" is not "
@@ -779,8 +778,7 @@ Status Binder::ValidateAlterPartitionedTableAction(
     for (const ast::ForeignKeySpec& fk : action.column_spec.foreign_keys) {
       auto ref_res = catalog.ResolveTable(fk.ref_schema, fk.ref_table);
       if (ref_res.ok() && ref_res.value() != nullptr &&
-          ref_res.value()->EffectiveColumnarMode() ==
-              ColumnarStorageMode::APPEND_ONLY) {
+          ref_res.value()->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
         return Status::Errorf(
             SqlState::FEATURE_NOT_SUPPORTED,
             "foreign key referencing append_only (USING pax) table \"{}\" is "
@@ -955,7 +953,7 @@ Status Binder::ValidateAlterPartitionedTableAction(
                 table.table_name);
           }
           if (lower == "columnar_replica" &&
-              table.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+              table.columnar_mode == ColumnarStorageMode::TIERED) {
             return Status::Errorf(
                 SqlState::FEATURE_NOT_SUPPORTED,
                 "cannot set or reset columnar_replica on tiered partition "
@@ -1160,14 +1158,10 @@ Status ValidateCreateTableAccessMethodAndOptions(
   // Inherit parent template storage defaults for `PARTITION OF` children
   // before applying any child-specific `WITH (...)` overrides.
   if (parent_defaults != nullptr) {
-    req->columnar_mode = parent_defaults->EffectiveColumnarMode();
+    req->columnar_mode = parent_defaults->columnar_mode;
     req->toast_options = parent_defaults->toast_options;
-    if (parent_defaults->columnar_replica.has_value()) {
-      ColumnarReplicaSpec child_spec = *parent_defaults->columnar_replica;
-      child_spec.replica_id = 0;  // Fresh replica_id allocated in CreateTableInTxn.
-      child_spec.state = ColumnarReplicaState::READY;
-      req->columnar_replica = std::move(child_spec);
-    }
+    req->columnar_options = parent_defaults->columnar_options;
+    req->columnar_replica.reset();
   }
 
   BoundTableStorageOptions opts;
@@ -1234,16 +1228,14 @@ Status ValidateCreateTableAccessMethodAndOptions(
     target_mode = *opts.columnar_mode;
   } else if (opts.columnar_replica.has_value()) {
     if (parent_defaults != nullptr &&
-        parent_defaults->EffectiveColumnarMode() ==
-            ColumnarStorageMode::TIERED) {
+        parent_defaults->columnar_mode == ColumnarStorageMode::TIERED) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "columnar_replica cannot be set on a partition of a tiered table; "
           "use columnar_hot_replica instead");
     }
     if (parent_defaults != nullptr &&
-        parent_defaults->EffectiveColumnarMode() ==
-            ColumnarStorageMode::APPEND_ONLY) {
+        parent_defaults->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
       return Status::Error(
           SqlState::INVALID_PARAMETER_VALUE,
           "columnar_replica cannot be set on a partition of an append_only "
@@ -1260,8 +1252,7 @@ Status ValidateCreateTableAccessMethodAndOptions(
         "columnar_mode = 'tiered' is only supported on partitioned tables");
   }
   if (parent_defaults != nullptr) {
-    const ColumnarStorageMode parent_mode =
-        parent_defaults->EffectiveColumnarMode();
+    const ColumnarStorageMode parent_mode = parent_defaults->columnar_mode;
     if (am_lower == "heap" && parent_mode == ColumnarStorageMode::APPEND_ONLY) {
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
@@ -1313,6 +1304,7 @@ Status ValidateCreateTableAccessMethodAndOptions(
           "columnar_replica = on or columnar_mode = 'replica'/'tiered'");
     }
     req->columnar_mode = ColumnarStorageMode::NONE;
+    req->columnar_options.reset();
     req->columnar_replica.reset();
   } else {
     if (target_mode == ColumnarStorageMode::TIERED &&
@@ -1325,28 +1317,24 @@ Status ValidateCreateTableAccessMethodAndOptions(
 
     req->columnar_mode = target_mode;
     req->storage_tier = PartitionStorageTier::HOT;
-    ColumnarReplicaSpec spec =
-        req->columnar_replica.value_or(ColumnarReplicaSpec{});
-    spec.replica_id = 0;  // Allocated in CreateTableInTxn (0 on parent).
+    ColumnarStorageOptions col_opts =
+        req->columnar_options.value_or(ColumnarStorageOptions{});
     if (target_mode == ColumnarStorageMode::TIERED) {
-      spec.hot_replica = opts.columnar_hot_replica.value_or(
-          req->columnar_replica.has_value() ? req->columnar_replica->hot_replica
+      col_opts.hot_replica = opts.columnar_hot_replica.value_or(
+          req->columnar_options.has_value() ? req->columnar_options->hot_replica
                                             : false);
-      spec.state = spec.hot_replica ? ColumnarReplicaState::READY
-                                    : ColumnarReplicaState::BACKFILLING;
     } else {
-      spec.hot_replica = false;
-      spec.state = ColumnarReplicaState::READY;
+      col_opts.hot_replica = false;
     }
     if (opts.columnar_row_group_rows.has_value()) {
-      spec.row_group_target_rows = *opts.columnar_row_group_rows;
-    } else if (!req->columnar_replica.has_value()) {
-      spec.row_group_target_rows = 65536u;
+      col_opts.row_group_target_rows = *opts.columnar_row_group_rows;
+    } else if (!req->columnar_options.has_value()) {
+      col_opts.row_group_target_rows = 65536u;
     }
     if (opts.columnar_compression.has_value()) {
-      spec.compression = *opts.columnar_compression;
-    } else if (!req->columnar_replica.has_value()) {
-      spec.compression = ColumnarCompression::ZSTD;
+      col_opts.compression = *opts.columnar_compression;
+    } else if (!req->columnar_options.has_value()) {
+      col_opts.compression = ColumnarCompression::ZSTD;
     }
     if (opts.columnar_order_by.has_value()) {
       auto order_res = Binder::ResolveColumnarOrderBySpec(
@@ -1354,11 +1342,11 @@ Status ValidateCreateTableAccessMethodAndOptions(
       if (!order_res.ok()) {
         return order_res.status();
       }
-      spec.order_by_col_ids = std::move(order_res.value().first);
-      spec.order_by_desc = std::move(order_res.value().second);
+      col_opts.order_by_col_ids = std::move(order_res.value().first);
+      col_opts.order_by_desc = std::move(order_res.value().second);
     }
-    spec.auto_managed = false;
-    req->columnar_replica = std::move(spec);
+    req->columnar_options = std::move(col_opts);
+    req->columnar_replica.reset();
   }
 
   if (opts.toast_threshold.has_value()) {

@@ -2028,7 +2028,7 @@ TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(CatalogTest, ColumnarReplicaSpecProtobufRoundTripAndValidation) {
+TEST(CatalogTest, ColumnarOptionsAndReplicaProtobufRoundTripAndValidation) {
   TableCatalogEntry row_tbl;
   row_tbl.table_id = 42;
   row_tbl.storage_id = 42;
@@ -2043,59 +2043,85 @@ TEST(CatalogTest, ColumnarReplicaSpecProtobufRoundTripAndValidation) {
   };
   row_tbl.pk_col_indices = {0};
 
-  // 1. Default table has no columnar replica (`std::nullopt`) and round-trips
-  //    cleanly.
+  // 1. Default table has no columnar options or replica (`std::nullopt`) and
+  //    round-trips cleanly.
+  EXPECT_FALSE(row_tbl.columnar_options.has_value());
   EXPECT_FALSE(row_tbl.columnar_replica.has_value());
   EXPECT_FALSE(row_tbl.HasReadyColumnarReplica());
   auto row_bytes = catalog_detail::SerializeTableProto(row_tbl);
   ASSERT_TRUE(row_bytes.ok()) << row_bytes.status().message();
   auto row_dec = catalog_detail::DeserializeTableProto(row_bytes.value(), 42);
   ASSERT_TRUE(row_dec.ok()) << row_dec.status().message();
+  EXPECT_FALSE(row_dec.value().columnar_options.has_value());
   EXPECT_FALSE(row_dec.value().columnar_replica.has_value());
   EXPECT_FALSE(row_dec.value().HasReadyColumnarReplica());
   EXPECT_EQ(row_dec.value(), row_tbl);
 
-  // 2. `ColumnarReplicaSpec` persists via tag 21 across all lifecycle states
-  //    and compression modes, and `HasReadyColumnarReplica()` returns true
-  //    strictly for `READY`.
-  const std::vector<ColumnarReplicaSpec> specs = {
-      ColumnarReplicaSpec{
-          .replica_id = 7,
-          .state = ColumnarReplicaState::BACKFILLING,
-          .row_group_target_rows = 65536,
-          .compression = ColumnarCompression::ZSTD,
-          .auto_managed = false,
+  // 2. `ColumnarStorageOptions` (tag 33) and `ColumnarReplicaRuntime` (tag 21)
+  //    persist across all lifecycle states and compression modes, and
+  //    `HasReadyColumnarReplica()` returns true strictly for `READY`.
+  struct Case {
+    ColumnarStorageOptions opts;
+    ColumnarReplicaRuntime runtime;
+  };
+  const std::vector<Case> cases = {
+      Case{
+          .opts =
+              ColumnarStorageOptions{
+                  .row_group_target_rows = 65536,
+                  .compression = ColumnarCompression::ZSTD,
+              },
+          .runtime =
+              ColumnarReplicaRuntime{
+                  .replica_id = 7,
+                  .state = ColumnarReplicaState::BACKFILLING,
+              },
       },
-      ColumnarReplicaSpec{
-          .replica_id = 19,
-          .state = ColumnarReplicaState::READY,
-          .row_group_target_rows = 16384,
-          .compression = ColumnarCompression::LZ4,
-          .auto_managed = true,
+      Case{
+          .opts =
+              ColumnarStorageOptions{
+                  .row_group_target_rows = 16384,
+                  .compression = ColumnarCompression::LZ4,
+                  .order_by_col_ids = {0},
+                  .order_by_desc = {false},
+              },
+          .runtime =
+              ColumnarReplicaRuntime{
+                  .replica_id = 19,
+                  .state = ColumnarReplicaState::READY,
+              },
       },
-      ColumnarReplicaSpec{
-          .replica_id = 99,
-          .state = ColumnarReplicaState::DROPPING,
-          .row_group_target_rows = 4096,
-          .compression = ColumnarCompression::NONE,
-          .auto_managed = false,
+      Case{
+          .opts =
+              ColumnarStorageOptions{
+                  .row_group_target_rows = 4096,
+                  .compression = ColumnarCompression::NONE,
+              },
+          .runtime =
+              ColumnarReplicaRuntime{
+                  .replica_id = 99,
+                  .state = ColumnarReplicaState::DROPPING,
+              },
       },
   };
 
-  for (const ColumnarReplicaSpec& spec : specs) {
+  for (const Case& tc : cases) {
     TableCatalogEntry col_tbl = row_tbl;
     col_tbl.columnar_mode = ColumnarStorageMode::REPLICA;
-    col_tbl.columnar_replica = spec;
+    col_tbl.columnar_options = tc.opts;
+    col_tbl.columnar_replica = tc.runtime;
     EXPECT_FALSE(col_tbl == row_tbl);
     EXPECT_EQ(col_tbl.HasReadyColumnarReplica(),
-              spec.state == ColumnarReplicaState::READY);
+              tc.runtime.state == ColumnarReplicaState::READY);
 
     auto col_bytes = catalog_detail::SerializeTableProto(col_tbl);
     ASSERT_TRUE(col_bytes.ok()) << col_bytes.status().message();
     auto col_dec = catalog_detail::DeserializeTableProto(col_bytes.value(), 42);
     ASSERT_TRUE(col_dec.ok()) << col_dec.status().message();
+    ASSERT_TRUE(col_dec.value().columnar_options.has_value());
     ASSERT_TRUE(col_dec.value().columnar_replica.has_value());
-    EXPECT_EQ(*col_dec.value().columnar_replica, spec);
+    EXPECT_EQ(*col_dec.value().columnar_options, tc.opts);
+    EXPECT_EQ(*col_dec.value().columnar_replica, tc.runtime);
     EXPECT_EQ(col_dec.value(), col_tbl);
   }
 
@@ -2193,42 +2219,59 @@ TEST(CatalogTest, ColumnarReplicaSpecProtobufRoundTripAndValidation) {
     EXPECT_EQ(no_toast.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
 
-  // 4. Invalid `ColumnarReplicaSpec` values (`replica_id == 0`,
-  //    `row_group_target_rows == 0`, or unknown enum values) are rejected.
+  // 4. Invalid `ColumnarStorageOptions` / `ColumnarReplicaRuntime` values
+  //    (`replica_id == 0`, `row_group_target_rows == 0`, or unknown enum
+  //    values) are rejected.
   {
     TableCatalogEntry bad_id = row_tbl;
-    bad_id.columnar_replica = ColumnarReplicaSpec{
+    bad_id.columnar_mode = ColumnarStorageMode::REPLICA;
+    bad_id.columnar_options = ColumnarStorageOptions{};
+    bad_id.columnar_replica = ColumnarReplicaRuntime{
         .replica_id = 0,
         .state = ColumnarReplicaState::READY,
-        .row_group_target_rows = 65536,
     };
     EXPECT_FALSE(catalog_detail::SerializeTableProto(bad_id).ok());
 
     TableCatalogEntry bad_rg = row_tbl;
-    bad_rg.columnar_replica = ColumnarReplicaSpec{
+    bad_rg.columnar_mode = ColumnarStorageMode::REPLICA;
+    bad_rg.columnar_options = ColumnarStorageOptions{
+        .row_group_target_rows = 0,
+    };
+    bad_rg.columnar_replica = ColumnarReplicaRuntime{
         .replica_id = 5,
         .state = ColumnarReplicaState::READY,
-        .row_group_target_rows = 0,
     };
     EXPECT_FALSE(catalog_detail::SerializeTableProto(bad_rg).ok());
 
-    // Hand-craft tag 21 (`(21 << 3) | 2 = 170` -> varint `0xAA 0x01`) carrying
-    // `replica_id = 3` (field 1) and invalid `state = 9` (field 2),
-    // `row_group_target_rows = 1024` (field 3).
-    std::string submsg;
-    submsg.push_back(static_cast<char>((1u << 3) | 0u));
-    submsg.push_back(static_cast<char>(3u));
-    submsg.push_back(static_cast<char>((2u << 3) | 0u));
-    submsg.push_back(static_cast<char>(9u));
-    submsg.push_back(static_cast<char>((3u << 3) | 0u));
-    submsg.push_back(static_cast<char>(0x80));
-    submsg.push_back(static_cast<char>(0x08));
+    // Hand-craft tag 28 (`columnar_mode = REPLICA`), tag 33 (`columnar_options`
+    // with `row_group_target_rows = 1024`), and tag 21 (`columnar_replica` with
+    // `replica_id = 3` and invalid `state = 9`).
+    std::string opts_msg;
+    opts_msg.push_back(static_cast<char>((1u << 3) | 0u));
+    opts_msg.push_back(static_cast<char>(0x80));
+    opts_msg.push_back(static_cast<char>(0x08));
+
+    std::string rep_msg;
+    rep_msg.push_back(static_cast<char>((1u << 3) | 0u));
+    rep_msg.push_back(static_cast<char>(3u));
+    rep_msg.push_back(static_cast<char>((2u << 3) | 0u));
+    rep_msg.push_back(static_cast<char>(9u));
 
     std::string corrupt_bytes = row_bytes.value();
+    // tag 28 varint = 1 (COLUMNAR_MODE_REPLICA): (28 << 3) | 0 = 224 -> 0xE0 0x01
+    corrupt_bytes.push_back(static_cast<char>(0xE0));
+    corrupt_bytes.push_back(static_cast<char>(0x01));
+    corrupt_bytes.push_back(static_cast<char>(1u));
+    // tag 33 bytes: (33 << 3) | 2 = 266 -> 0x8A 0x02
+    corrupt_bytes.push_back(static_cast<char>(0x8A));
+    corrupt_bytes.push_back(static_cast<char>(0x02));
+    corrupt_bytes.push_back(static_cast<char>(opts_msg.size()));
+    corrupt_bytes.append(opts_msg);
+    // tag 21 bytes: (21 << 3) | 2 = 170 -> 0xAA 0x01
     corrupt_bytes.push_back(static_cast<char>(0xAA));
     corrupt_bytes.push_back(static_cast<char>(0x01));
-    corrupt_bytes.push_back(static_cast<char>(submsg.size()));
-    corrupt_bytes.append(submsg);
+    corrupt_bytes.push_back(static_cast<char>(rep_msg.size()));
+    corrupt_bytes.append(rep_msg);
 
     auto bad_dec = catalog_detail::DeserializeTableProto(corrupt_bytes, 42);
     EXPECT_FALSE(bad_dec.ok());
@@ -3251,11 +3294,14 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
       auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
       auto updated = std::make_shared<TableCatalogEntry>(*cur);
-      updated->columnar_replica = ColumnarReplicaSpec{
-          .replica_id = rid1,
-          .state = ColumnarReplicaState::READY,
+      updated->columnar_mode = ColumnarStorageMode::REPLICA;
+      updated->columnar_options = ColumnarStorageOptions{
           .row_group_target_rows = 65536,
           .compression = ColumnarCompression::ZSTD,
+      };
+      updated->columnar_replica = ColumnarReplicaRuntime{
+          .replica_id = rid1,
+          .state = ColumnarReplicaState::READY,
       };
       TableOverlayMutationFlags flags;
       flags.replica_only = true;
@@ -3292,11 +3338,14 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
 
       auto cur2 = cat->GetTableById(tid, {ddl_txn.get()}).value();
       auto rep_upd = std::make_shared<TableCatalogEntry>(*cur2);
-      rep_upd->columnar_replica = ColumnarReplicaSpec{
-          .replica_id = rid2,
-          .state = ColumnarReplicaState::READY,
+      rep_upd->columnar_mode = ColumnarStorageMode::REPLICA;
+      rep_upd->columnar_options = ColumnarStorageOptions{
           .row_group_target_rows = 32768,
           .compression = ColumnarCompression::LZ4,
+      };
+      rep_upd->columnar_replica = ColumnarReplicaRuntime{
+          .replica_id = rid2,
+          .state = ColumnarReplicaState::READY,
       };
       TableOverlayMutationFlags rep_flags;
       rep_flags.replica_only = true;
@@ -3329,11 +3378,14 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
       auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
       auto rep_upd = std::make_shared<TableCatalogEntry>(*cur);
-      rep_upd->columnar_replica = ColumnarReplicaSpec{
-          .replica_id = rid3,
-          .state = ColumnarReplicaState::READY,
+      rep_upd->columnar_mode = ColumnarStorageMode::REPLICA;
+      rep_upd->columnar_options = ColumnarStorageOptions{
           .row_group_target_rows = 16384,
           .compression = ColumnarCompression::NONE,
+      };
+      rep_upd->columnar_replica = ColumnarReplicaRuntime{
+          .replica_id = rid3,
+          .state = ColumnarReplicaState::READY,
       };
       TableOverlayMutationFlags rep_flags;
       rep_flags.replica_only = true;
@@ -3399,7 +3451,9 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
       auto txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tbl->table_id, {txn.get()}).value();
       auto upd = std::make_shared<TableCatalogEntry>(*cur);
-      upd->columnar_replica = ColumnarReplicaSpec{
+      upd->columnar_mode = ColumnarStorageMode::REPLICA;
+      upd->columnar_options = ColumnarStorageOptions{};
+      upd->columnar_replica = ColumnarReplicaRuntime{
           .replica_id = retired_rid,
           .state = ColumnarReplicaState::READY,
       };
@@ -3414,6 +3468,8 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
       auto txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tbl->table_id, {txn.get()}).value();
       auto upd = std::make_shared<TableCatalogEntry>(*cur);
+      upd->columnar_mode = ColumnarStorageMode::NONE;
+      upd->columnar_options.reset();
       upd->columnar_replica.reset();
       TableOverlayMutationFlags flags;
       flags.replica_only = true;

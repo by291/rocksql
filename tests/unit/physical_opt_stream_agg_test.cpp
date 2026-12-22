@@ -1299,7 +1299,9 @@ TEST(PhysicalOptUnifiedTest, PureLogicalIrAndUnifiedLeafLowering) {
     // Clone catalog metadata with a `READY` columnar replica (same table_id so
     // `CatalogView::GetTableStats` resolves ANALYZE statistics).
     auto pax_tbl = std::make_shared<TableCatalogEntry>(*orig_tbl);
-    pax_tbl->columnar_replica = ColumnarReplicaSpec{
+    pax_tbl->columnar_mode = ColumnarStorageMode::REPLICA;
+    pax_tbl->columnar_options = ColumnarStorageOptions{};
+    pax_tbl->columnar_replica = ColumnarReplicaRuntime{
         .replica_id = 1,
         .state = ColumnarReplicaState::READY,
     };

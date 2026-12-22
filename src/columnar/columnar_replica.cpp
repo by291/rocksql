@@ -61,27 +61,27 @@ namespace fs = std::filesystem;
 }
 
 [[nodiscard]] PaxWriterOptions MakeWriterOptions(
-    const ColumnarReplicaSpec& spec,
+    const ColumnarStorageOptions& col_opts,
     const std::shared_ptr<const TableCatalogEntry>& live_table = nullptr,
     bool enable_ts_codecs = true) noexcept {
   PaxWriterOptions opts;
-  opts.row_group_target_rows = spec.row_group_target_rows > 0
-                                   ? spec.row_group_target_rows
+  opts.row_group_target_rows = col_opts.row_group_target_rows > 0
+                                   ? col_opts.row_group_target_rows
                                    : kDefaultRowGroupRows;
   opts.mini_block_rows = kMiniBlockRows;
-  opts.compression = spec.compression;
+  opts.compression = col_opts.compression;
   opts.fsync_on_finish = true;
   opts.atomic_rename = true;
   opts.enable_ts_codecs = enable_ts_codecs;
 
-  const ColumnarReplicaSpec& active_spec =
-      (live_table != nullptr && live_table->columnar_replica.has_value())
-          ? *live_table->columnar_replica
-          : spec;
-  if (!active_spec.order_by_col_ids.empty() &&
-      active_spec.order_by_col_ids.size() == active_spec.order_by_desc.size()) {
-    opts.order_by_col_ids = active_spec.order_by_col_ids;
-    opts.order_by_desc = active_spec.order_by_desc;
+  const ColumnarStorageOptions& active_opts =
+      (live_table != nullptr && live_table->columnar_options.has_value())
+          ? *live_table->columnar_options
+          : col_opts;
+  if (!active_opts.order_by_col_ids.empty() &&
+      active_opts.order_by_col_ids.size() == active_opts.order_by_desc.size()) {
+    opts.order_by_col_ids = active_opts.order_by_col_ids;
+    opts.order_by_desc = active_opts.order_by_desc;
     opts.is_sorted = true;
   }
   return opts;
@@ -139,19 +139,19 @@ namespace fs = std::filesystem;
 }
 
 [[nodiscard]] std::string FormatColumnarOrderBy(
-    const ColumnarReplicaSpec& spec,
+    const ColumnarStorageOptions& opts,
     const std::shared_ptr<const TableCatalogEntry>& table) {
-  if (spec.order_by_col_ids.empty() ||
-      spec.order_by_col_ids.size() != spec.order_by_desc.size()) {
+  if (opts.order_by_col_ids.empty() ||
+      opts.order_by_col_ids.size() != opts.order_by_desc.size()) {
     return {};
   }
 
   std::string out;
-  for (size_t i = 0; i < spec.order_by_col_ids.size(); ++i) {
+  for (size_t i = 0; i < opts.order_by_col_ids.size(); ++i) {
     if (i > 0) {
       out += ", ";
     }
-    const uint32_t cid = spec.order_by_col_ids[i];
+    const uint32_t cid = opts.order_by_col_ids[i];
     std::string col_name = "col#" + std::to_string(cid);
     if (table != nullptr) {
       for (const ColumnDef& col : table->columns) {
@@ -162,7 +162,7 @@ namespace fs = std::filesystem;
       }
     }
     out += col_name;
-    if (spec.order_by_desc[i]) {
+    if (opts.order_by_desc[i]) {
       out += " DESC";
     }
   }
@@ -236,24 +236,24 @@ std::string FormatDelFilename(uint64_t segment_id) {
 // =============================================================================
 
 ColumnarReplica::ColumnarReplica(
-    uint64_t replica_id, uint32_t table_id, uint32_t storage_id,
+    ColumnarReplicaRuntime runtime, uint32_t table_id, uint32_t storage_id,
     std::string schema_name, std::string table_name, std::string replica_dir,
-    ColumnarReplicaSpec spec,
+    ColumnarStorageOptions options,
     std::vector<std::shared_ptr<LiveSegment>> initial_segments,
     std::shared_ptr<DeltaStore> initial_delta, uint64_t applied_ts,
     uint64_t visible_ts, uint64_t next_segment_id, uint64_t generation,
     ChangeStream::Subscription sub, RootMemoryPool* memory_pool,
     const std::atomic<bool>* enable_ts_codecs)
-    : replica_id_(replica_id),
+    : replica_id_(runtime.replica_id),
       table_id_(table_id),
       storage_id_(storage_id),
       schema_name_(std::move(schema_name)),
       table_name_(std::move(table_name)),
       replica_dir_(std::move(replica_dir)),
-      spec_(spec),
+      options_(std::move(options)),
       memory_pool_(memory_pool),
       enable_ts_codecs_(enable_ts_codecs),
-      state_(spec.state),
+      state_(runtime.state),
       visible_ts_(visible_ts),
       applied_ts_(applied_ts),
       sub_(std::move(sub)),
@@ -263,7 +263,7 @@ ColumnarReplica::ColumnarReplica(
   snap->replica_id = replica_id_;
   snap->table_id = table_id_;
   snap->storage_id = storage_id_;
-  snap->spec = spec_;
+  snap->options = options_;
   snap->segments = std::move(initial_segments);
   snap->delta_store = initial_delta != nullptr
                           ? std::move(initial_delta)
@@ -495,8 +495,8 @@ Status ColumnarReplica::SyncFromChangeStream(
   if (table != nullptr && current_snapshot_ != nullptr &&
       current_snapshot_->delta_store != nullptr) {
     const DeltaStore& delta = *current_snapshot_->delta_store;
-    const uint32_t row_limit = spec_.row_group_target_rows > 0
-                                   ? spec_.row_group_target_rows
+    const uint32_t row_limit = options_.row_group_target_rows > 0
+                                   ? options_.row_group_target_rows
                                    : kDefaultRowGroupRows;
     const bool hit_rows = delta.RowCount() >= row_limit;
     const bool hit_bytes =
@@ -508,7 +508,7 @@ Status ColumnarReplica::SyncFromChangeStream(
         if (ToastCodec::IsMissingBlobError(flush_st) &&
             change_stream != nullptr && storage != nullptr) {
           RSQL_LOG(COLUMNAR, WARN, "columnar_flush_blob_gc_rebuild",
-                   KV("table_id", table_id_), KV("replica_id", spec_.replica_id),
+                   KV("table_id", table_id_), KV("replica_id", replica_id_),
                    KV("err", flush_st.message()));
           const uint64_t resync_ts = change_stream->ResetCursorToLatest(&sub_);
           return RebuildFromStorageLocked(table, storage, resync_ts, stop_flag);
@@ -566,7 +566,7 @@ Status ColumnarReplica::RebuildFromStorage(
 
 bool ColumnarReplica::IsCompactionEligible(
     uint64_t safe_gc_ts, uint32_t min_segments, double delete_ratio_threshold,
-    const ColumnarReplicaSpec* live_spec) const {
+    const ColumnarStorageOptions* live_options) const {
   const std::shared_ptr<const ReplicaSnapshot> snap = PinSnapshot();
   if (snap == nullptr || snap->segments.empty()) {
     return false;
@@ -574,10 +574,10 @@ bool ColumnarReplica::IsCompactionEligible(
 
   // Re-cluster automatically whenever any active segment is unsorted or sorted
   // by a stale `columnar_order_by` specification after online `ALTER TABLE`.
-  const ColumnarReplicaSpec& active_spec =
-      (live_spec != nullptr) ? *live_spec : snap->spec;
-  if (HasStaleOrderBySegment(snap->segments, active_spec.order_by_col_ids,
-                             active_spec.order_by_desc)) {
+  const ColumnarStorageOptions& active_opts =
+      (live_options != nullptr) ? *live_options : snap->options;
+  if (HasStaleOrderBySegment(snap->segments, active_opts.order_by_col_ids,
+                             active_opts.order_by_desc)) {
     return true;
   }
 
@@ -629,7 +629,7 @@ Status ColumnarReplica::Compact(
   uint64_t new_seg_id = 0;
   const uint16_t base_schema_version = table->schema_version;
   const PaxWriterOptions writer_opts =
-      MakeWriterOptions(spec_, table, IsTsCodecsEnabled());
+      MakeWriterOptions(options_, table, IsTsCodecsEnabled());
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
@@ -985,11 +985,12 @@ Status ColumnarReplica::Compact(
     const std::shared_ptr<const TableCatalogEntry> latest_table =
         fetch_latest_table();
     if (latest_table == nullptr || !latest_table->HasReadyColumnarReplica() ||
+        !latest_table->columnar_options.has_value() ||
         latest_table->columnar_replica->replica_id != replica_id_ ||
         latest_table->schema_version != base_schema_version ||
-        latest_table->columnar_replica->order_by_col_ids !=
+        latest_table->columnar_options->order_by_col_ids !=
             writer_opts.order_by_col_ids ||
-        latest_table->columnar_replica->order_by_desc !=
+        latest_table->columnar_options->order_by_desc !=
             writer_opts.order_by_desc) {
       abort_compacted();
       lock.unlock();
@@ -1128,18 +1129,18 @@ ColumnarReplicaTelemetryRow ColumnarReplica::BuildTelemetryRow(
   row.replica_id = replica_id_;
   row.state = ReplicaStateName(state_.load(std::memory_order_acquire),
                                resyncing_.load(std::memory_order_acquire));
-  row.compression = CompressionName(spec_.compression);
-  row.row_group_target_rows = spec_.row_group_target_rows;
+  row.compression = CompressionName(options_.compression);
+  row.row_group_target_rows = options_.row_group_target_rows;
   row.applied_ts = applied_ts_.load(std::memory_order_acquire);
   row.visible_ts = visible_ts_.load(std::memory_order_acquire);
   row.lag_ts =
       (current_db_ts > row.visible_ts) ? (current_db_ts - row.visible_ts) : 0u;
   row.compaction_count = compaction_count_.load(std::memory_order_acquire);
-  const ColumnarReplicaSpec& live_spec =
-      (latest_table != nullptr && latest_table->columnar_replica.has_value())
-          ? *latest_table->columnar_replica
-          : spec_;
-  row.order_by = FormatColumnarOrderBy(live_spec, latest_table);
+  const ColumnarStorageOptions& live_opts =
+      (latest_table != nullptr && latest_table->columnar_options.has_value())
+          ? *latest_table->columnar_options
+          : options_;
+  row.order_by = FormatColumnarOrderBy(live_opts, latest_table);
 
   if (snap != nullptr) {
     row.segment_count = snap->segments.size();
@@ -1208,13 +1209,10 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
                          "BuildSnapshotSegmentsToDir: null storage iterator");
   }
 
-  const ColumnarReplicaSpec spec =
-      table->columnar_replica.value_or(ColumnarReplicaSpec{
-          .replica_id = replica_id,
-          .state = ColumnarReplicaState::READY,
+  const ColumnarStorageOptions col_opts =
+      table->columnar_options.value_or(ColumnarStorageOptions{
           .row_group_target_rows = kDefaultRowGroupRows,
           .compression = ColumnarCompression::ZSTD,
-          .auto_managed = false,
       });
 
   const size_t ncols = table->columns.size();
@@ -1228,7 +1226,7 @@ ColumnarReplica::BuildSnapshotSegmentsToDir(
   }
 
   const PaxWriterOptions writer_opts =
-      MakeWriterOptions(spec, table, enable_ts_codecs);
+      MakeWriterOptions(col_opts, table, enable_ts_codecs);
   const bool do_sort =
       writer_opts.is_sorted && !writer_opts.order_by_col_ids.empty();
 
@@ -1521,7 +1519,7 @@ Status ColumnarReplica::FlushDeltaLocked(
 
     auto flush_res = delta->FlushToPaxSegment(
         table, new_seg_id, pax_path,
-        MakeWriterOptions(spec_, table, IsTsCodecsEnabled()), memory_pool_,
+        MakeWriterOptions(options_, table, IsTsCodecsEnabled()), memory_pool_,
         new_del_map.get(), storage);
     if (!flush_res.ok()) {
       return flush_res.status();
@@ -1735,7 +1733,7 @@ void ColumnarReplica::PublishSnapshotLocked(
   next->replica_id = replica_id_;
   next->table_id = table_id_;
   next->storage_id = storage_id_;
-  next->spec = spec_;
+  next->options = options_;
   next->segments = std::move(segments);
   next->delta_store = std::move(delta_store);
   next->visible_ts = new_visible_ts;

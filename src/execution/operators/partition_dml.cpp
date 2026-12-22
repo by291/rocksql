@@ -459,8 +459,7 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
     if (!consume_res.ok()) {
       return consume_res.status();
     }
-    if (parent_table_->EffectiveColumnarMode() ==
-        ColumnarStorageMode::APPEND_ONLY) {
+    if (parent_table_->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
       if (Status cap_st =
               EnforceAppendOnlyChildMemoryCap(child_inserts_, exec_ctx_);
           !cap_st.ok()) {
@@ -510,8 +509,7 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
       }
       run_start = run_end;
     }
-    if (parent_table_->EffectiveColumnarMode() ==
-        ColumnarStorageMode::APPEND_ONLY) {
+    if (parent_table_->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
       if (Status cap_st =
               EnforceAppendOnlyChildMemoryCap(child_inserts_, exec_ctx_);
           !cap_st.ok()) {
@@ -556,8 +554,7 @@ Result<SinkResult> PhysicalPartitionInsert::Consume(const DataChunk& chunk) {
     }
   }
 
-  if (parent_table_->EffectiveColumnarMode() ==
-      ColumnarStorageMode::APPEND_ONLY) {
+  if (parent_table_->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
     if (Status cap_st =
             EnforceAppendOnlyChildMemoryCap(child_inserts_, exec_ctx_);
         !cap_st.ok()) {

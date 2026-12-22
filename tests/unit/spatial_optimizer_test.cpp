@@ -1151,10 +1151,13 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
     auto ddl_txn = env.txn_mgr->Begin(IsolationLevel::READ_COMMITTED);
     auto cur = env.catalog->GetTableById(table_id, {ddl_txn.get()}).value();
     auto updated = std::make_shared<TableCatalogEntry>(*cur);
-    updated->columnar_replica = ColumnarReplicaSpec{
+    updated->columnar_mode = ColumnarStorageMode::REPLICA;
+    updated->columnar_options = ColumnarStorageOptions{
+        .row_group_target_rows = rg_rows,
+    };
+    updated->columnar_replica = ColumnarReplicaRuntime{
         .replica_id = rid,
         .state = ColumnarReplicaState::READY,
-        .row_group_target_rows = rg_rows,
     };
     TableOverlayMutationFlags flags;
     flags.replica_only = true;

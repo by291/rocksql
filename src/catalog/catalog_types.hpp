@@ -616,10 +616,16 @@ struct TableCatalogEntry {
   // `cf_data`. Cleared on any full-table rewrite.
   std::vector<SchemaVersionEntry> schema_history;
 
-  // Optional per-table native PAX columnar replica coexisting alongside this
-  // table's authoritative RocksDB row store (`cf_data` / `cf_index`). When
-  // `std::nullopt`, the table has no columnar replica.
-  std::optional<ColumnarReplicaSpec> columnar_replica = std::nullopt;
+  // Static columnar storage configuration populated iff
+  // `columnar_mode != ColumnarStorageMode::NONE` (including logical partitioned
+  // parents as their child template, `REPLICA`, `TIERED`, and `APPEND_ONLY`).
+  std::optional<ColumnarStorageOptions> columnar_options = std::nullopt;
+
+  // Live asynchronous PAX columnar replica runtime handle populated ONLY on
+  // concrete non-partitioned tables hosting an active async replica (`REPLICA`,
+  // or `TIERED` `HOT` with `columnar_options->hot_replica == true`). Always
+  // carries `replica_id != 0` when present on persisted entries.
+  std::optional<ColumnarReplicaRuntime> columnar_replica = std::nullopt;
 
   // Per-table TOAST storage options controlling inline compression and
   // out-of-line `cf_blob` externalization for `JSONB`, `TEXT`, and `BYTEA`.
@@ -701,17 +707,6 @@ struct TableCatalogEntry {
     return parent_table_id != 0;
   }
 
-  // Returns the effective columnar storage mode, normalizing legacy tables
-  // persisted before `columnar_mode` existed (`columnar_replica` set ->
-  // `REPLICA`).
-  [[nodiscard]] ColumnarStorageMode EffectiveColumnarMode() const noexcept {
-    if (columnar_mode != ColumnarStorageMode::NONE) {
-      return columnar_mode;
-    }
-    return columnar_replica.has_value() ? ColumnarStorageMode::REPLICA
-                                        : ColumnarStorageMode::NONE;
-  }
-
   // Returns true iff this table has an active, query-eligible native PAX
   // columnar replica (`state == ColumnarReplicaState::READY`). Logical
   // partitioned parents never host a physical replica.
@@ -724,16 +719,14 @@ struct TableCatalogEntry {
   // Returns true iff this concrete partition is currently sealed in the
   // authoritative `TIERED` `COLD` tier (cold `.pax` segments + `S_patch`).
   [[nodiscard]] bool IsTieredCold() const noexcept {
-    return !is_partitioned &&
-           EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
+    return !is_partitioned && columnar_mode == ColumnarStorageMode::TIERED &&
            storage_tier == PartitionStorageTier::COLD;
   }
 
   // Returns true iff this concrete table/partition uses pure authoritative
   // `APPEND_ONLY` (`USING pax`) storage.
   [[nodiscard]] bool IsAppendOnly() const noexcept {
-    return !is_partitioned &&
-           EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY;
+    return !is_partitioned && columnar_mode == ColumnarStorageMode::APPEND_ONLY;
   }
 
   // Returns true iff this concrete table/partition stores its authoritative
@@ -770,6 +763,7 @@ struct TableCatalogEntry {
            foreign_keys == o.foreign_keys &&
            extended_stats == o.extended_stats &&
            schema_history == o.schema_history &&
+           columnar_options == o.columnar_options &&
            columnar_replica == o.columnar_replica &&
            toast_options == o.toast_options && storage_id == o.storage_id &&
            storage_history == o.storage_history &&
@@ -947,10 +941,15 @@ struct CreateTableRequest {
   std::string pk_constraint_name;
   std::vector<CreateTableForeignKeySpec> foreign_keys;
 
-  // Optional native PAX columnar replica specification requested via
-  // `CREATE TABLE ... WITH (columnar_replica = on [, ...])`. `replica_id` is
-  // allocated monotonically inside `CatalogStore::CreateTableInTxn`.
-  std::optional<ColumnarReplicaSpec> columnar_replica;
+  // Static columnar storage options requested when `columnar_mode != NONE`
+  // (populated for standalone tables, partitioned parents, and child
+  // partitions).
+  std::optional<ColumnarStorageOptions> columnar_options;
+
+  // Optional live async replica runtime handle; for concrete `REPLICA` or
+  // `TIERED` (`hot_replica = true`) tables, `CatalogStore::CreateTableInTxn`
+  // allocates the monotonic `replica_id` and populates this handle.
+  std::optional<ColumnarReplicaRuntime> columnar_replica;
 
   // Per-table TOAST storage options configured via `WITH (toast_threshold = ...,
   // toast_compression = ...)`.

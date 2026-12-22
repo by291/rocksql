@@ -932,8 +932,8 @@ Result<LoweredPlan> LowerGetLeaf(const LogicalGet& get,
       const double base_rows =
           (get_lp != nullptr) ? get_lp->estimated_rows : 0.0;
       const uint32_t spec_rg_rows =
-          get.table->columnar_replica.has_value()
-              ? get.table->columnar_replica->row_group_target_rows
+          get.table->columnar_options.has_value()
+              ? get.table->columnar_options->row_group_target_rows
               : 65536u;
       const double rg_target =
           static_cast<double>(std::max<uint32_t>(1024u, spec_rg_rows));

@@ -346,22 +346,28 @@ enum ColumnarCompressionPb {
   COLUMNAR_COMPRESSION_NONE = 2;
 }
 
-// Persisted configuration and lifecycle state for a table's optional native
-// PAX columnar replica (coexisting alongside its authoritative RocksDB row
-// store in `cf_data` / `cf_index`).
-message ColumnarReplicaSpecPb {
-  uint64 replica_id = 1;
-  ColumnarReplicaStatePb state = 2;
-  uint32 row_group_target_rows = 3;
-  ColumnarCompressionPb compression = 4;
-  bool auto_managed = 5;
-  repeated uint32 order_by_col_ids = 6;
-  repeated bool order_by_desc = 7;
-  bool hot_replica = 8;
+// Static storage configuration for any table or partitioned parent with
+// `columnar_mode != COLUMNAR_MODE_NONE` (`REPLICA`, `TIERED`, `APPEND_ONLY`).
+// Persisted on `TableCatalogEntryPb::columnar_options` (tag 33) strictly when
+// `columnar_mode != COLUMNAR_MODE_NONE`.
+message ColumnarStorageOptionsPb {
+  uint32 row_group_target_rows = 1;
+  ColumnarCompressionPb compression = 2;
+  repeated uint32 order_by_col_ids = 3;
+  repeated bool order_by_desc = 4;
+  bool hot_replica = 5;
 }
 
-// Per-table columnar storage mode (proto3 default 0 = NONE; legacy tables with
-// `columnar_replica` set and `columnar_mode == 0` normalize to REPLICA).
+// Live asynchronous PAX columnar replica runtime handle. Persisted on
+// `TableCatalogEntryPb::columnar_replica` (tag 21) ONLY on concrete
+// non-partitioned tables hosting an active async replica (`REPLICA` or
+// `TIERED` `HOT` with `hot_replica = true`), always with `replica_id != 0`.
+message ColumnarReplicaRuntimePb {
+  uint64 replica_id = 1;
+  ColumnarReplicaStatePb state = 2;
+}
+
+// Authoritative per-table columnar storage mode (proto3 default 0 = NONE).
 enum ColumnarStorageModePb {
   COLUMNAR_MODE_NONE = 0;
   COLUMNAR_MODE_REPLICA = 1;
@@ -474,7 +480,7 @@ message TableCatalogEntryPb {
   repeated SchemaVersionEntryPb schema_history = 17;
   uint32 storage_id = 19;
   repeated StorageGenerationEntryPb storage_history = 20;
-  ColumnarReplicaSpecPb columnar_replica = 21;
+  ColumnarReplicaRuntimePb columnar_replica = 21;
   ToastStorageOptionsPb toast_options = 22;
   bool is_partitioned = 23;
   uint32 parent_table_id = 24;
@@ -486,6 +492,7 @@ message TableCatalogEntryPb {
   uint64 pax_ledger_artifact_id = 30;
   bool auto_created_partition = 31;
   bool is_internal_backing = 32;
+  ColumnarStorageOptionsPb columnar_options = 33;
 }
 
 // =============================================================================

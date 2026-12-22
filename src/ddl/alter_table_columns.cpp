@@ -904,10 +904,10 @@ Status HandleDropColumn(const TableCatalogEntry& cur,
   // referenced by `order_by_col_ids` on this table (or on any child partition
   // when dropping from a partitioned parent) with `2BP01`.
   auto check_order_by_dep = [&](const TableCatalogEntry& tbl) -> Status {
-    if (!tbl.columnar_replica.has_value()) {
+    if (!tbl.columnar_options.has_value()) {
       return Status::Ok();
     }
-    const auto& ob_cols = tbl.columnar_replica->order_by_col_ids;
+    const auto& ob_cols = tbl.columnar_options->order_by_col_ids;
     if (std::find(ob_cols.begin(), ob_cols.end(), drop_col_id) !=
         ob_cols.end()) {
       return Status::Errorf(
@@ -1392,10 +1392,10 @@ Status HandleAlterColumnType(const TableCatalogEntry& cur,
   // and startup recovery can never fail on an invalid catalog sort key.
   if (!IsColumnarOrderByType(new_type)) {
     auto check_order_by_type_dep = [&](const TableCatalogEntry& tbl) -> Status {
-      if (!tbl.columnar_replica.has_value()) {
+      if (!tbl.columnar_options.has_value()) {
         return Status::Ok();
       }
-      const auto& ob_cols = tbl.columnar_replica->order_by_col_ids;
+      const auto& ob_cols = tbl.columnar_options->order_by_col_ids;
       if (std::find(ob_cols.begin(), ob_cols.end(), col_id) != ob_cols.end()) {
         return Status::Errorf(
             SqlState::DEPENDENT_OBJECTS_STILL_EXIST,

@@ -254,7 +254,7 @@ Result<QueryResult> Session::ExecuteAlterColumnarTier(
 
   const TableCatalogEntry& tbl = *rel.table;
   if (!tbl.IsPartitionChild() ||
-      tbl.EffectiveColumnarMode() != ColumnarStorageMode::TIERED) {
+      tbl.columnar_mode != ColumnarStorageMode::TIERED) {
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
         "columnar_tier can only be set on a child partition of a tiered "

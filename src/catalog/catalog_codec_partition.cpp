@@ -1,17 +1,14 @@
 // =============================================================================
-// catalog/catalog_codec_partition.cpp — Partitioning & 3-Mode Storage Codec
+// catalog/catalog_codec_partition.cpp — Partitioning & PAX Ledger Codec
 // =============================================================================
 //
 // Isolated sibling translation unit of `catalog_codec.cpp` handling Protobuf
 // serialization, deserialization, and structural validation for:
-//   - `ColumnarReplicaSpecPb` tags 6..8 (`order_by_col_ids`, `order_by_desc`,
-//     `hot_replica`)
-//   - `TableCatalogEntryPb` tags 23..31 (`is_partitioned`, `parent_table_id`,
-//     `partition_spec`, `partition_bound`, `partition_policy`,
-//     `columnar_mode`, `storage_tier`, `pax_ledger_artifact_id`,
-//     `auto_created_partition`)
-//   - Legacy upgrade normalization (`columnar_mode == NONE` +
-//     `has_columnar_replica()` -> `ColumnarStorageMode::REPLICA`)
+//   - `TableCatalogEntryPb` tags 23..27 and 29..32 (`is_partitioned`,
+//     `parent_table_id`, `partition_spec`, `partition_bound`,
+//     `partition_policy`, `storage_tier`, `pax_ledger_artifact_id`,
+//     `auto_created_partition`, `is_internal_backing`)
+//   - `PaxLedgerEntryPb` (`cf_sys` PAX segment ledger entries)
 //
 // Layer Boundary Invariant:
 //   Allowlisted alongside `catalog_codec.cpp` in Rule 2g (`PROTOBUF_CPP_ALLOWLIST`)
@@ -136,29 +133,7 @@ PartitionIntervalValue ReadIntervalValuePb(
 
 Status WritePartitionMetadataToPb(const TableCatalogEntry& entry,
                                   pb::TableCatalogEntryPb* doc) {
-  // 1. Extended `ColumnarReplicaSpecPb` fields (tags 6..8).
-  if (entry.columnar_replica.has_value()) {
-    const ColumnarReplicaSpec& spec = *entry.columnar_replica;
-    if (spec.order_by_col_ids.size() != spec.order_by_desc.size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: mismatched columnar order_by_col_ids / order_by_desc "
-          "lengths");
-    }
-
-    pb::ColumnarReplicaSpecPb* r_pb = doc->mutable_columnar_replica();
-    for (uint32_t cid : spec.order_by_col_ids) {
-      r_pb->add_order_by_col_ids(cid);
-    }
-    for (bool desc : spec.order_by_desc) {
-      r_pb->add_order_by_desc(desc);
-    }
-    if (spec.hot_replica) {
-      r_pb->set_hot_replica(true);
-    }
-  }
-
-  // 2. Partition topology & storage mode invariants (tags 23..31).
+  // Partition topology & storage tier invariants (tags 23..27, 29..32).
   if (entry.is_partitioned && entry.parent_table_id != 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -228,10 +203,6 @@ Status WritePartitionMetadataToPb(const TableCatalogEntry& entry,
     p_pb->set_auto_create_lookahead(pol.auto_create_lookahead);
   }
 
-  if (entry.columnar_mode != ColumnarStorageMode::NONE) {
-    doc->set_columnar_mode(
-        static_cast<pb::ColumnarStorageModePb>(entry.columnar_mode));
-  }
   if (entry.storage_tier != PartitionStorageTier::HOT) {
     doc->set_storage_tier(
         static_cast<pb::PartitionStorageTierPb>(entry.storage_tier));
@@ -251,40 +222,7 @@ Status WritePartitionMetadataToPb(const TableCatalogEntry& entry,
 
 Status ReadPartitionMetadataFromPb(const pb::TableCatalogEntryPb& doc,
                                    TableCatalogEntry* entry) {
-  // 1. Extended `ColumnarReplicaSpecPb` fields (tags 6..8).
-  if (doc.has_columnar_replica() && entry->columnar_replica.has_value()) {
-    const pb::ColumnarReplicaSpecPb& r_pb = doc.columnar_replica();
-    if (r_pb.order_by_col_ids_size() != r_pb.order_by_desc_size()) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: mismatched columnar order_by arrays in Protobuf metadata");
-    }
-
-    ColumnarReplicaSpec& spec = *entry->columnar_replica;
-    spec.order_by_col_ids.reserve(
-        static_cast<size_t>(r_pb.order_by_col_ids_size()));
-    spec.order_by_desc.reserve(static_cast<size_t>(r_pb.order_by_desc_size()));
-
-    for (uint32_t cid : r_pb.order_by_col_ids()) {
-      if (!entry->FindColumnIndexById(cid).has_value()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: columnar order_by references unknown col_id");
-      }
-      spec.order_by_col_ids.push_back(cid);
-    }
-    for (bool desc : r_pb.order_by_desc()) {
-      spec.order_by_desc.push_back(desc);
-    }
-    spec.hot_replica = r_pb.hot_replica();
-  }
-
-  // 2. Validate enums for storage mode & tier.
-  if (!pb::ColumnarStorageModePb_IsValid(doc.columnar_mode())) {
-    return Status::Error(
-        SqlState::INTERNAL_ERROR,
-        "Catalog: unknown columnar_mode enum in Protobuf table metadata");
-  }
+  // 1. Validate storage tier enum and topology scalars.
   if (!pb::PartitionStorageTierPb_IsValid(doc.storage_tier())) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
@@ -293,20 +231,12 @@ Status ReadPartitionMetadataFromPb(const pb::TableCatalogEntryPb& doc,
 
   entry->is_partitioned = doc.is_partitioned();
   entry->parent_table_id = doc.parent_table_id();
-  entry->columnar_mode = static_cast<ColumnarStorageMode>(doc.columnar_mode());
   entry->storage_tier = static_cast<PartitionStorageTier>(doc.storage_tier());
   entry->pax_ledger_artifact_id = doc.pax_ledger_artifact_id();
   entry->auto_created_partition = doc.auto_created_partition();
   entry->is_internal_backing = doc.is_internal_backing();
 
-  // Backward-compatibility normalization: pre-Stage-1A tables persisted
-  // `columnar_replica` with proto3 default `columnar_mode == NONE`.
-  if (entry->columnar_mode == ColumnarStorageMode::NONE &&
-      entry->columnar_replica.has_value()) {
-    entry->columnar_mode = ColumnarStorageMode::REPLICA;
-  }
-
-  // 3. Partition strategy & key columns (required on partitioned parents).
+  // 2. Partition strategy & key columns (required on partitioned parents).
   if (doc.has_partition_spec()) {
     const pb::PartitionSpecPb& ps_pb = doc.partition_spec();
     if (!pb::PartitionStrategyPb_IsValid(ps_pb.strategy()) ||

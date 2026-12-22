@@ -541,7 +541,7 @@ Result<std::unique_ptr<BoundStatement>> BindCreateTable(
             "in Stage 1A",
             parent.table_name);
       }
-      if (parent.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+      if (parent.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
         return Status::Errorf(
             SqlState::FEATURE_NOT_SUPPORTED,
             "foreign key referencing append_only (USING pax) table \"{}\" is "

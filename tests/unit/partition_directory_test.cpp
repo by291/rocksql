@@ -116,15 +116,13 @@ TEST(PartitionCodecTest, RoundTripsAllPartitionAndStorageModeFields) {
   parent.partition_spec = PartitionSpec{PartitionStrategy::RANGE, {1}};
   parent.columnar_mode = ColumnarStorageMode::TIERED;
 
-  ColumnarReplicaSpec tmpl;
-  tmpl.replica_id = 0;  // Allowed on logical partitioned parent!
-  tmpl.state = ColumnarReplicaState::READY;
+  ColumnarStorageOptions tmpl;
   tmpl.row_group_target_rows = 32768;
   tmpl.compression = ColumnarCompression::LZ4;
   tmpl.order_by_col_ids = {0, 1};
   tmpl.order_by_desc = {false, true};
   tmpl.hot_replica = true;
-  parent.columnar_replica = tmpl;
+  parent.columnar_options = tmpl;
 
   PartitionLifecyclePolicy policy;
   policy.partition_interval.is_set = true;
@@ -166,9 +164,9 @@ TEST(PartitionCodecTest, RoundTripsAllPartitionAndStorageModeFields) {
   auto decoded = catalog_detail::DeserializeTableProto(raw.value(), 42);
   ASSERT_TRUE(decoded.ok()) << decoded.status().message();
   EXPECT_EQ(decoded.value(), parent);
+  EXPECT_FALSE(decoded.value().columnar_replica.has_value());
   EXPECT_FALSE(decoded.value().HasReadyColumnarReplica());
-  EXPECT_EQ(decoded.value().EffectiveColumnarMode(),
-            ColumnarStorageMode::TIERED);
+  EXPECT_EQ(decoded.value().columnar_mode, ColumnarStorageMode::TIERED);
 }
 
 TEST(PartitionCodecTest, RoundTripsChildPartitionBoundsAndColdTier) {
@@ -187,6 +185,11 @@ TEST(PartitionCodecTest, RoundTripsChildPartitionBoundsAndColdTier) {
   child.pk_col_indices = {0};
   child.parent_table_id = 42;
   child.columnar_mode = ColumnarStorageMode::TIERED;
+  child.columnar_options = ColumnarStorageOptions{
+      .row_group_target_rows = 65536,
+      .compression = ColumnarCompression::ZSTD,
+      .hot_replica = true,
+  };
   child.storage_tier = PartitionStorageTier::COLD;
   child.pax_ledger_artifact_id = 777;
   child.auto_created_partition = true;
@@ -204,38 +207,255 @@ TEST(PartitionCodecTest, RoundTripsChildPartitionBoundsAndColdTier) {
   EXPECT_EQ(decoded.value(), child);
   EXPECT_TRUE(decoded.value().IsPartitionChild());
   EXPECT_FALSE(decoded.value().IsPartitionedParent());
+  EXPECT_FALSE(decoded.value().columnar_replica.has_value());
 }
 
-TEST(PartitionCodecTest, LegacyColumnarReplicaNormalizesToReplicaMode) {
-  TableCatalogEntry legacy;
-  legacy.table_id = 15;
-  legacy.storage_id = 15;
-  legacy.schema_name = "public";
-  legacy.table_name = "legacy_tbl";
-  legacy.pk_constraint_name = "legacy_tbl_pkey";
-  legacy.schema_version = 1;
-  legacy.next_col_id = 1;
-  legacy.columns = {ColumnDef(0, "id", LogicalType{TypeId::INT4}, false)};
-  legacy.pk_col_indices = {0};
-  // Simulate pre-Stage-1A table where `columnar_mode` defaulted to NONE while
-  // `columnar_replica` is set.
-  legacy.columnar_mode = ColumnarStorageMode::NONE;
-  ColumnarReplicaSpec spec;
-  spec.replica_id = 5;
-  spec.state = ColumnarReplicaState::READY;
-  spec.row_group_target_rows = 65536;
-  spec.compression = ColumnarCompression::ZSTD;
-  legacy.columnar_replica = spec;
+TEST(PartitionCodecTest, EnforcesColumnarOptionsAndReplicaRuntimeInvariants) {
+  auto make_base = []() {
+    TableCatalogEntry tbl;
+    tbl.table_id = 15;
+    tbl.storage_id = 15;
+    tbl.schema_name = "public";
+    tbl.table_name = "t_col_inv";
+    tbl.pk_constraint_name = "t_col_inv_pkey";
+    tbl.schema_version = 1;
+    tbl.next_col_id = 1;
+    tbl.columns = {ColumnDef(0, "id", LogicalType{TypeId::INT4}, false)};
+    tbl.pk_col_indices = {0};
+    return tbl;
+  };
 
-  auto raw = catalog_detail::SerializeTableProto(legacy);
-  ASSERT_TRUE(raw.ok()) << raw.status().message();
+  // Valid cases: REPLICA concrete, TIERED HOT with hot_replica, TIERED HOT
+  // without hot_replica, TIERED COLD with hot_replica=true, APPEND_ONLY.
+  {
+    TableCatalogEntry rep = make_base();
+    rep.columnar_mode = ColumnarStorageMode::REPLICA;
+    rep.columnar_options = ColumnarStorageOptions{};
+    rep.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    auto raw = catalog_detail::SerializeTableProto(rep);
+    ASSERT_TRUE(raw.ok()) << raw.status().message();
+    auto dec = catalog_detail::DeserializeTableProto(raw.value(), 15);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value(), rep);
+    EXPECT_TRUE(dec.value().HasReadyColumnarReplica());
+  }
+  {
+    TableCatalogEntry tiered_hot = make_base();
+    tiered_hot.columnar_mode = ColumnarStorageMode::TIERED;
+    tiered_hot.storage_tier = PartitionStorageTier::HOT;
+    tiered_hot.columnar_options = ColumnarStorageOptions{.hot_replica = true};
+    tiered_hot.columnar_replica =
+        ColumnarReplicaRuntime{9, ColumnarReplicaState::READY};
+    auto raw = catalog_detail::SerializeTableProto(tiered_hot);
+    ASSERT_TRUE(raw.ok()) << raw.status().message();
+    auto dec = catalog_detail::DeserializeTableProto(raw.value(), 15);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value(), tiered_hot);
+  }
+  {
+    TableCatalogEntry tiered_no_hot = make_base();
+    tiered_no_hot.columnar_mode = ColumnarStorageMode::TIERED;
+    tiered_no_hot.storage_tier = PartitionStorageTier::HOT;
+    tiered_no_hot.columnar_options = ColumnarStorageOptions{.hot_replica = false};
+    auto raw = catalog_detail::SerializeTableProto(tiered_no_hot);
+    ASSERT_TRUE(raw.ok()) << raw.status().message();
+    auto dec = catalog_detail::DeserializeTableProto(raw.value(), 15);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value(), tiered_no_hot);
+  }
+  {
+    TableCatalogEntry ao = make_base();
+    ao.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
+    ao.columnar_options = ColumnarStorageOptions{
+        .row_group_target_rows = 16384,
+        .compression = ColumnarCompression::LZ4,
+    };
+    auto raw = catalog_detail::SerializeTableProto(ao);
+    ASSERT_TRUE(raw.ok()) << raw.status().message();
+    auto dec = catalog_detail::DeserializeTableProto(raw.value(), 15);
+    ASSERT_TRUE(dec.ok()) << dec.status().message();
+    EXPECT_EQ(dec.value(), ao);
+    EXPECT_FALSE(dec.value().columnar_replica.has_value());
+  }
 
-  auto decoded = catalog_detail::DeserializeTableProto(raw.value(), 15);
-  ASSERT_TRUE(decoded.ok()) << decoded.status().message();
-  EXPECT_EQ(decoded.value().columnar_mode, ColumnarStorageMode::REPLICA);
-  EXPECT_EQ(decoded.value().EffectiveColumnarMode(),
-            ColumnarStorageMode::REPLICA);
-  EXPECT_TRUE(decoded.value().HasReadyColumnarReplica());
+  // Invalid 1: `replica_id == 0` is ALWAYS rejected.
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::REPLICA;
+    t.columnar_options = ColumnarStorageOptions{};
+    t.columnar_replica = ColumnarReplicaRuntime{0, ColumnarReplicaState::READY};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 2: `columnar_replica` on `NONE` mode is rejected (no legacy
+  // normalization).
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::NONE;
+    t.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 3: `columnar_options` present when `columnar_mode == NONE`.
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::NONE;
+    t.columnar_options = ColumnarStorageOptions{};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 4: `columnar_options` missing when `columnar_mode != NONE`.
+  for (ColumnarStorageMode mode : {ColumnarStorageMode::REPLICA,
+                                   ColumnarStorageMode::TIERED,
+                                   ColumnarStorageMode::APPEND_ONLY}) {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = mode;
+    if (mode == ColumnarStorageMode::REPLICA) {
+      t.columnar_replica =
+          ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    }
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 5: `columnar_replica` on `APPEND_ONLY`.
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
+    t.columnar_options = ColumnarStorageOptions{};
+    t.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 6: `columnar_replica` on a partitioned parent (`is_partitioned`).
+  {
+    TableCatalogEntry t = make_base();
+    t.is_partitioned = true;
+    t.partition_spec = PartitionSpec{PartitionStrategy::RANGE, {0}};
+    t.columnar_mode = ColumnarStorageMode::REPLICA;
+    t.columnar_options = ColumnarStorageOptions{};
+    t.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 7: `columnar_replica` on `TIERED` `COLD` tier (even with
+  // `hot_replica == true`).
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::TIERED;
+    t.storage_tier = PartitionStorageTier::COLD;
+    t.columnar_options = ColumnarStorageOptions{.hot_replica = true};
+    t.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 8: `columnar_replica` on `TIERED` `HOT` when `hot_replica == false`.
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::TIERED;
+    t.storage_tier = PartitionStorageTier::HOT;
+    t.columnar_options = ColumnarStorageOptions{.hot_replica = false};
+    t.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 9: `hot_replica == true` on non-`TIERED` mode (`REPLICA`).
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::REPLICA;
+    t.columnar_options = ColumnarStorageOptions{.hot_replica = true};
+    t.columnar_replica = ColumnarReplicaRuntime{5, ColumnarReplicaState::READY};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Invalid 10: Concrete `REPLICA` or `TIERED HOT` (`hot_replica=true`)
+  // missing `columnar_replica`.
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::REPLICA;
+    t.columnar_options = ColumnarStorageOptions{};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+  {
+    TableCatalogEntry t = make_base();
+    t.columnar_mode = ColumnarStorageMode::TIERED;
+    t.storage_tier = PartitionStorageTier::HOT;
+    t.columnar_options = ColumnarStorageOptions{.hot_replica = true};
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(t).ok());
+  }
+
+  // Wire-level deserialize rejections: append invalid columnar tags onto a
+  // valid `NONE` table payload to verify `DeserializeTableProto` enforces the
+  // same invariants independently of `SerializeTableProto`.
+  {
+    const std::string base_wire =
+        catalog_detail::SerializeTableProto(make_base()).value();
+
+    auto append_varint = [](std::string* out, uint64_t v) {
+      while (v >= 0x80u) {
+        out->push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+        v >>= 7;
+      }
+      out->push_back(static_cast<char>(v));
+    };
+    auto append_varint_field = [&](std::string* out, uint32_t field_num,
+                                   uint64_t v) {
+      append_varint(out, (static_cast<uint64_t>(field_num) << 3) | 0u);
+      append_varint(out, v);
+    };
+    auto append_bytes_field = [&](std::string* out, uint32_t field_num,
+                                  std::string_view payload) {
+      append_varint(out, (static_cast<uint64_t>(field_num) << 3) | 2u);
+      append_varint(out, payload.size());
+      out->append(payload);
+    };
+
+    std::string valid_opts_pb;
+    append_varint_field(&valid_opts_pb, 1u, 65536u);
+
+    std::string valid_rep_pb;
+    append_varint_field(&valid_rep_pb, 1u, 5u);
+    append_varint_field(&valid_rep_pb, 2u, 1u);
+
+    std::string zero_rep_pb;
+    append_varint_field(&zero_rep_pb, 1u, 0u);
+    append_varint_field(&zero_rep_pb, 2u, 1u);
+
+    // Wire A: `NONE` + `columnar_replica` (no legacy normalization).
+    {
+      std::string w = base_wire;
+      append_bytes_field(&w, 21u, valid_rep_pb);
+      EXPECT_FALSE(catalog_detail::DeserializeTableProto(w, 15).ok());
+    }
+    // Wire B: `NONE` + `columnar_options`.
+    {
+      std::string w = base_wire;
+      append_bytes_field(&w, 33u, valid_opts_pb);
+      EXPECT_FALSE(catalog_detail::DeserializeTableProto(w, 15).ok());
+    }
+    // Wire C: `REPLICA` missing `columnar_options`.
+    {
+      std::string w = base_wire;
+      append_varint_field(&w, 28u, 1u);  // REPLICA
+      append_bytes_field(&w, 21u, valid_rep_pb);
+      EXPECT_FALSE(catalog_detail::DeserializeTableProto(w, 15).ok());
+    }
+    // Wire D: `REPLICA` with `replica_id == 0`.
+    {
+      std::string w = base_wire;
+      append_varint_field(&w, 28u, 1u);  // REPLICA
+      append_bytes_field(&w, 33u, valid_opts_pb);
+      append_bytes_field(&w, 21u, zero_rep_pb);
+      EXPECT_FALSE(catalog_detail::DeserializeTableProto(w, 15).ok());
+    }
+    // Wire E: `APPEND_ONLY` with `columnar_replica`.
+    {
+      std::string w = base_wire;
+      append_varint_field(&w, 28u, 3u);  // APPEND_ONLY
+      append_bytes_field(&w, 33u, valid_opts_pb);
+      append_bytes_field(&w, 21u, valid_rep_pb);
+      EXPECT_FALSE(catalog_detail::DeserializeTableProto(w, 15).ok());
+    }
+  }
 }
 
 // -----------------------------------------------------------------------------

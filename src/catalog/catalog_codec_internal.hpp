@@ -92,16 +92,13 @@ void WriteStatValuePbShared(const Value& val, catalog::pb::StatValuePb* out);
     const ColumnDef& col, std::string_view field_name,
     std::optional<Value>* val);
 
-// Serializes declarative partitioning, lifecycle policy, and three-mode
-// columnar storage fields (TableCatalogEntryPb tags 23..31 and
-// ColumnarReplicaSpecPb tags 6..8) onto `doc`.
+// Serializes declarative partitioning, lifecycle policy, and storage-tier
+// fields (`TableCatalogEntryPb` tags 23..27 and 29..32) onto `doc`.
 [[nodiscard]] Status WritePartitionMetadataToPb(
     const TableCatalogEntry& entry, catalog::pb::TableCatalogEntryPb* doc);
 
 // Deserializes and structurally validates declarative partitioning, lifecycle
-// policy, and three-mode columnar storage fields from `doc` onto `entry`
-// (including legacy `columnar_replica` -> `ColumnarStorageMode::REPLICA`
-// normalization).
+// policy, and storage-tier fields from `doc` onto `entry`.
 [[nodiscard]] Status ReadPartitionMetadataFromPb(
     const catalog::pb::TableCatalogEntryPb& doc, TableCatalogEntry* entry);
 

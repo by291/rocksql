@@ -126,12 +126,10 @@ class PartitionBinderTest : public ::testing::Test {
         CheckConstraintDef{"chk_pos", "ts >= 0", /*is_inherited=*/false});
     if (with_replica) {
       parent.columnar_mode = ColumnarStorageMode::REPLICA;
-      ColumnarReplicaSpec rep;
-      rep.replica_id = 0;
-      rep.state = ColumnarReplicaState::READY;
-      rep.compression = ColumnarCompression::LZ4;
-      rep.row_group_target_rows = 32768;
-      parent.columnar_replica = rep;
+      ColumnarStorageOptions opts;
+      opts.compression = ColumnarCompression::LZ4;
+      opts.row_group_target_rows = 32768;
+      parent.columnar_options = opts;
     }
     CommitTableOverlay(std::move(parent));
     return catalog_->GetTable("public", name).value();
@@ -152,9 +150,10 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
     EXPECT_EQ(ct.request.columnar_mode, ColumnarStorageMode::REPLICA);
-    ASSERT_TRUE(ct.request.columnar_replica.has_value());
-    EXPECT_EQ(ct.request.columnar_replica->compression,
+    ASSERT_TRUE(ct.request.columnar_options.has_value());
+    EXPECT_EQ(ct.request.columnar_options->compression,
               ColumnarCompression::LZ4);
+    EXPECT_FALSE(ct.request.columnar_replica.has_value());
   }
 
   // Conflicting `columnar_replica` and `columnar_mode` -> 22023.
@@ -186,10 +185,10 @@ TEST_F(PartitionBinderTest, ValidatesStorageModesConflictsAndStage1AGates) {
         "WITH (columnar_replica = on, columnar_order_by = 'ts')");
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
-    ASSERT_TRUE(ct.request.columnar_replica.has_value());
-    EXPECT_EQ(ct.request.columnar_replica->order_by_col_ids,
+    ASSERT_TRUE(ct.request.columnar_options.has_value());
+    EXPECT_EQ(ct.request.columnar_options->order_by_col_ids,
               (std::vector<uint32_t>{ct.request.columns[0].col_id}));
-    EXPECT_EQ(ct.request.columnar_replica->order_by_desc,
+    EXPECT_EQ(ct.request.columnar_options->order_by_desc,
               (std::vector<bool>{false}));
   }
   EXPECT_EQ(BindSql("CREATE TABLE t_2b (ts INT) "
@@ -214,13 +213,13 @@ TEST_F(PartitionBinderTest, ValidatesColumnarOrderBySpecAndErrorMatrix) {
         "columnar_order_by = '\"DeviceId\" ASC, TS desc, id')");
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
-    ASSERT_TRUE(ct.request.columnar_replica.has_value());
-    const auto& spec = *ct.request.columnar_replica;
-    ASSERT_EQ(spec.order_by_col_ids.size(), 3u);
-    EXPECT_EQ(spec.order_by_col_ids[0], ct.request.columns[1].col_id);
-    EXPECT_EQ(spec.order_by_col_ids[1], ct.request.columns[2].col_id);
-    EXPECT_EQ(spec.order_by_col_ids[2], ct.request.columns[0].col_id);
-    EXPECT_EQ(spec.order_by_desc, (std::vector<bool>{false, true, false}));
+    ASSERT_TRUE(ct.request.columnar_options.has_value());
+    const auto& opts = *ct.request.columnar_options;
+    ASSERT_EQ(opts.order_by_col_ids.size(), 3u);
+    EXPECT_EQ(opts.order_by_col_ids[0], ct.request.columns[1].col_id);
+    EXPECT_EQ(opts.order_by_col_ids[1], ct.request.columns[2].col_id);
+    EXPECT_EQ(opts.order_by_col_ids[2], ct.request.columns[0].col_id);
+    EXPECT_EQ(opts.order_by_desc, (std::vector<bool>{false, true, false}));
   }
 
   // `columnar_order_by` without columnar mode -> 22023.
@@ -387,9 +386,10 @@ TEST_F(PartitionBinderTest,
     EXPECT_EQ(ct.request.columns[0].identity_seq_id, 0u);
     EXPECT_FALSE(ct.request.columns[2].nullable);
     EXPECT_EQ(ct.request.columnar_mode, ColumnarStorageMode::REPLICA);
-    ASSERT_TRUE(ct.request.columnar_replica.has_value());
-    EXPECT_EQ(ct.request.columnar_replica->compression,
+    ASSERT_TRUE(ct.request.columnar_options.has_value());
+    EXPECT_EQ(ct.request.columnar_options->compression,
               ColumnarCompression::LZ4);
+    EXPECT_FALSE(ct.request.columnar_replica.has_value());
     ASSERT_EQ(ct.request.check_constraints.size(), 1u);
     EXPECT_TRUE(ct.request.check_constraints[0].is_inherited);
     ASSERT_TRUE(ct.request.partition_bound.has_value());
@@ -404,6 +404,7 @@ TEST_F(PartitionBinderTest,
     ASSERT_TRUE(res.ok()) << res.status().message();
     const auto& ct = static_cast<const BoundCreateTable&>(*res.value());
     EXPECT_EQ(ct.request.columnar_mode, ColumnarStorageMode::NONE);
+    EXPECT_FALSE(ct.request.columnar_options.has_value());
     EXPECT_FALSE(ct.request.columnar_replica.has_value());
   }
 
@@ -687,10 +688,11 @@ TEST_F(PartitionBinderTest, ValidatesTieredStorageModeOptionsAndErrorMatrix) {
   const auto& parent_ct =
       static_cast<const BoundCreateTable&>(*valid_res.value());
   EXPECT_EQ(parent_ct.request.columnar_mode, ColumnarStorageMode::TIERED);
-  ASSERT_TRUE(parent_ct.request.columnar_replica.has_value());
-  EXPECT_TRUE(parent_ct.request.columnar_replica->hot_replica);
-  EXPECT_EQ(parent_ct.request.columnar_replica->compression,
+  ASSERT_TRUE(parent_ct.request.columnar_options.has_value());
+  EXPECT_TRUE(parent_ct.request.columnar_options->hot_replica);
+  EXPECT_EQ(parent_ct.request.columnar_options->compression,
             ColumnarCompression::LZ4);
+  EXPECT_FALSE(parent_ct.request.columnar_replica.has_value());
   ASSERT_TRUE(parent_ct.request.partition_policy.has_value());
   EXPECT_TRUE(parent_ct.request.partition_policy->tier_after.is_set);
   EXPECT_TRUE(parent_ct.request.partition_policy->retention.is_set);
@@ -708,7 +710,7 @@ TEST_F(PartitionBinderTest, ValidatesTieredStorageModeOptionsAndErrorMatrix) {
   auto child = CreatePersistedTable(
       static_cast<const BoundCreateTable&>(*child_bind.value()).request);
   ASSERT_NE(child, nullptr);
-  EXPECT_EQ(child->EffectiveColumnarMode(), ColumnarStorageMode::TIERED);
+  EXPECT_EQ(child->columnar_mode, ColumnarStorageMode::TIERED);
   EXPECT_EQ(child->storage_tier, PartitionStorageTier::HOT);
   EXPECT_NE(child->pax_ledger_artifact_id, 0u);
   ASSERT_TRUE(child->columnar_replica.has_value());
@@ -875,17 +877,16 @@ TEST_F(PartitionBinderTest, AppendOnlyValidationMatrixAndAttachDetach) {
   EXPECT_TRUE(ao_tbl->IsAppendOnly());
   EXPECT_TRUE(ao_tbl->has_hidden_rowid);
   EXPECT_NE(ao_tbl->pax_ledger_artifact_id, 0u);
-  ASSERT_TRUE(ao_tbl->columnar_replica.has_value());
-  EXPECT_EQ(ao_tbl->columnar_replica->replica_id, 0u);
-  EXPECT_EQ(ao_tbl->columnar_replica->compression, ColumnarCompression::LZ4);
-  EXPECT_EQ(ao_tbl->columnar_replica->order_by_col_ids.size(), 2u);
+  ASSERT_TRUE(ao_tbl->columnar_options.has_value());
+  EXPECT_FALSE(ao_tbl->columnar_replica.has_value());
+  EXPECT_EQ(ao_tbl->columnar_options->compression, ColumnarCompression::LZ4);
+  EXPECT_EQ(ao_tbl->columnar_options->order_by_col_ids.size(), 2u);
 
   auto ao_parent = CreateTableFromSql(
       "CREATE TABLE ao_part (ts TIMESTAMPTZ NOT NULL, val INT) "
       "PARTITION BY RANGE (ts) USING pax "
       "WITH (partition_interval = '1 day', retention = '30 days')");
-  EXPECT_EQ(ao_parent->EffectiveColumnarMode(),
-            ColumnarStorageMode::APPEND_ONLY);
+  EXPECT_EQ(ao_parent->columnar_mode, ColumnarStorageMode::APPEND_ONLY);
   EXPECT_TRUE(ao_parent->IsPartitionedParent());
   EXPECT_EQ(ao_parent->pax_ledger_artifact_id, 0u);
 

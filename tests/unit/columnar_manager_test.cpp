@@ -110,7 +110,7 @@ ColumnDef MakeCol(uint32_t col_id, std::string name, LogicalType type,
   return c;
 }
 
-// Helper creating a table in `Catalog` with a `READY` `ColumnarReplicaSpec`
+// Helper creating a table in `Catalog` with a `READY` columnar replica
 // committed through `TxnManager::Commit`.
 std::shared_ptr<const TableCatalogEntry> CreateTableWithReplicaInCatalog(
     Catalog* catalog, TxnManager* txn_mgr, const std::string& table_name,
@@ -131,12 +131,14 @@ std::shared_ptr<const TableCatalogEntry> CreateTableWithReplicaInCatalog(
   EXPECT_TRUE(rid_res.ok()) << rid_res.status().message();
 
   auto updated = std::make_shared<TableCatalogEntry>(*tbl_res.value());
-  updated->columnar_replica = ColumnarReplicaSpec{
-      .replica_id = rid_res.value(),
-      .state = ColumnarReplicaState::READY,
+  updated->columnar_mode = ColumnarStorageMode::REPLICA;
+  updated->columnar_options = ColumnarStorageOptions{
       .row_group_target_rows = rg_rows,
       .compression = compression,
-      .auto_managed = false,
+  };
+  updated->columnar_replica = ColumnarReplicaRuntime{
+      .replica_id = rid_res.value(),
+      .state = ColumnarReplicaState::READY,
   };
   TableOverlayMutationFlags flags;
   flags.replica_only = true;
@@ -2916,10 +2918,10 @@ TEST(ColumnarManagerTest,
       MakeCol(1, "val", LogicalType{TypeId::TEXT}, /*nullable=*/true),
   };
   creq.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
-  ColumnarReplicaSpec spec;
-  spec.order_by_col_ids = {0u};
-  spec.order_by_desc = {false};
-  creq.columnar_replica = spec;
+  ColumnarStorageOptions opts;
+  opts.order_by_col_ids = {0u};
+  opts.order_by_desc = {false};
+  creq.columnar_options = opts;
 
   {
     auto txn = db->txn_manager()->Begin();

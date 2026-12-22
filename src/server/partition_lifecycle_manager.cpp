@@ -240,13 +240,8 @@ Result<CreateTableRequest> BuildAutoPartitionCreateRequest(
   req.toast_options = parent.toast_options;
   req.columnar_mode = parent.columnar_mode;
   req.storage_tier = PartitionStorageTier::HOT;
-
-  if (parent.columnar_replica.has_value()) {
-    ColumnarReplicaSpec child_rep = *parent.columnar_replica;
-    child_rep.replica_id = 0;  // Allocated monotonically by `CreateTableInTxn`.
-    child_rep.state = ColumnarReplicaState::READY;
-    req.columnar_replica = std::move(child_rep);
-  }
+  req.columnar_options = parent.columnar_options;
+  req.columnar_replica.reset();
 
   // 1. Copy user columns preserving exact `col_id`s and clearing parent-only
   //    `IDENTITY` ownership.
@@ -1307,7 +1302,7 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
     // Phase 3: Stage 2B `TIERED` Hot-to-Cold Auto-Tiering (`columnar_tier_after`)
     // -------------------------------------------------------------------------
     if (!is_stopped() &&
-        parent_peek->EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
+        parent_peek->columnar_mode == ColumnarStorageMode::TIERED &&
         policy_peek.tier_after.is_set && db_->tiered_storage() != nullptr) {
       std::vector<uint32_t> hot_aged_child_ids;
       if (auto dir = catalog->GetPartitionDirectory(parent_tid);

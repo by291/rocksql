@@ -892,8 +892,7 @@ double EstimateRocksqlColumnarTablesRows(const CatalogView& catalog) noexcept {
   }
   size_t count = 0;
   for (const auto& tbl : catalog.ListTables()) {
-    if (tbl != nullptr &&
-        tbl->EffectiveColumnarMode() != ColumnarStorageMode::NONE) {
+    if (tbl != nullptr && tbl->columnar_mode != ColumnarStorageMode::NONE) {
       ++count;
     }
   }
@@ -966,7 +965,7 @@ double EstimateRocksqlPaxEncodingStatsRows(
   size_t est = 0;
   for (const auto& tbl : catalog.ListTables()) {
     if (tbl != nullptr && !tbl->is_partitioned &&
-        tbl->EffectiveColumnarMode() != ColumnarStorageMode::NONE) {
+        tbl->columnar_mode != ColumnarStorageMode::NONE) {
       est += tbl->columns.size() + 2u;
     }
   }

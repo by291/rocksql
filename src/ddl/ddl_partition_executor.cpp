@@ -962,10 +962,10 @@ Status ExecuteAttachPartitionInTxn(
   // the child does not yet have a `READY` replica, online hot replica backfill
   // is required and therefore cannot run inside an explicit transaction block.
   const bool parent_is_tiered =
-      (parent.EffectiveColumnarMode() == ColumnarStorageMode::TIERED);
+      (parent.columnar_mode == ColumnarStorageMode::TIERED);
   const bool parent_hot_replica = parent_is_tiered &&
-                                  parent.columnar_replica.has_value() &&
-                                  parent.columnar_replica->hot_replica;
+                                  parent.columnar_options.has_value() &&
+                                  parent.columnar_options->hot_replica;
   if (parent_hot_replica && !child->HasReadyColumnarReplica() &&
       ctx.in_explicit_txn) {
     return Status::Error(
@@ -1305,47 +1305,50 @@ Status ExecuteAttachPartitionInTxn(
   }
 
   // Zero-copy `APPEND_ONLY` attach: keep the child's existing
-  // `pax_ledger_artifact_id` and explicit `columnar_replica` options intact;
-  // when the child has no explicit `order_by_col_ids` and the parent defines
+  // `pax_ledger_artifact_id` and explicit `columnar_options` intact; when the
+  // child has no explicit `order_by_col_ids` and the parent defines
   // `columnar_order_by`, remap parent's `order_by_col_ids` by column name onto
   // `updated_child.columns` (handling shifted physical `col_id`s cleanly).
-  TableOverlayMutationFlags attach_flags;
-  if (parent.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
-    ColumnarReplicaSpec child_spec =
-        updated_child.columnar_replica.value_or(ColumnarReplicaSpec{});
-    child_spec.replica_id = 0;
-    child_spec.hot_replica = false;
-    child_spec.auto_managed = false;
-    child_spec.state = ColumnarReplicaState::READY;
-    if (parent.columnar_replica.has_value() &&
-        child_spec.order_by_col_ids.empty() &&
-        !parent.columnar_replica->order_by_col_ids.empty()) {
-      std::vector<uint32_t> remapped_ids;
-      std::vector<bool> remapped_desc;
-      remapped_ids.reserve(parent.columnar_replica->order_by_col_ids.size());
-      remapped_desc.reserve(parent.columnar_replica->order_by_desc.size());
-      for (size_t i = 0; i < parent.columnar_replica->order_by_col_ids.size();
-           ++i) {
-        const auto pidx = parent.FindColumnIndexById(
-            parent.columnar_replica->order_by_col_ids[i]);
-        if (!pidx.has_value()) {
-          continue;
-        }
-        const auto cidx =
-            updated_child.FindColumnIndex(parent.columns[*pidx].name);
-        if (!cidx.has_value()) {
-          continue;
-        }
-        remapped_ids.push_back(updated_child.columns[*cidx].col_id);
-        remapped_desc.push_back(
-            i < parent.columnar_replica->order_by_desc.size()
-                ? parent.columnar_replica->order_by_desc[i]
-                : false);
-      }
-      child_spec.order_by_col_ids = std::move(remapped_ids);
-      child_spec.order_by_desc = std::move(remapped_desc);
+  auto remap_parent_order_by = [&](ColumnarStorageOptions* dst) {
+    if (!parent.columnar_options.has_value() ||
+        parent.columnar_options->order_by_col_ids.empty()) {
+      return;
     }
-    updated_child.columnar_replica = std::move(child_spec);
+    std::vector<uint32_t> remapped_ids;
+    std::vector<bool> remapped_desc;
+    remapped_ids.reserve(parent.columnar_options->order_by_col_ids.size());
+    remapped_desc.reserve(parent.columnar_options->order_by_desc.size());
+    for (size_t i = 0; i < parent.columnar_options->order_by_col_ids.size();
+         ++i) {
+      const auto pidx = parent.FindColumnIndexById(
+          parent.columnar_options->order_by_col_ids[i]);
+      if (!pidx.has_value()) {
+        continue;
+      }
+      const auto cidx =
+          updated_child.FindColumnIndex(parent.columns[*pidx].name);
+      if (!cidx.has_value()) {
+        continue;
+      }
+      remapped_ids.push_back(updated_child.columns[*cidx].col_id);
+      remapped_desc.push_back(i < parent.columnar_options->order_by_desc.size()
+                                  ? parent.columnar_options->order_by_desc[i]
+                                  : false);
+    }
+    dst->order_by_col_ids = std::move(remapped_ids);
+    dst->order_by_desc = std::move(remapped_desc);
+  };
+
+  TableOverlayMutationFlags attach_flags;
+  if (parent.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
+    ColumnarStorageOptions child_opts =
+        updated_child.columnar_options.value_or(ColumnarStorageOptions{});
+    child_opts.hot_replica = false;
+    if (child_opts.order_by_col_ids.empty()) {
+      remap_parent_order_by(&child_opts);
+    }
+    updated_child.columnar_options = std::move(child_opts);
+    updated_child.columnar_replica.reset();
   } else if (parent_is_tiered) {
     auto ledger_aid_res = catalog->AllocateSidecarArtifactId();
     if (!ledger_aid_res.ok()) {
@@ -1355,32 +1358,35 @@ Status ExecuteAttachPartitionInTxn(
     updated_child.storage_tier = PartitionStorageTier::HOT;
     updated_child.pax_ledger_artifact_id = ledger_aid_res.value();
 
-    ColumnarReplicaSpec parent_tmpl =
-        parent.columnar_replica.value_or(ColumnarReplicaSpec{});
+    ColumnarStorageOptions parent_tmpl =
+        parent.columnar_options.value_or(ColumnarStorageOptions{});
+    remap_parent_order_by(&parent_tmpl);
     if (!parent_hot_replica) {
       if (updated_child.HasReadyColumnarReplica()) {
         attach_flags.retired_sidecars.push_back(RetiredSidecarArtifact{
             SidecarKind::COLUMNAR_REPLICA,
             updated_child.columnar_replica->replica_id});
       }
-      parent_tmpl.replica_id = 0;
-      parent_tmpl.state = ColumnarReplicaState::BACKFILLING;
       parent_tmpl.hot_replica = false;
-      parent_tmpl.auto_managed = false;
-      updated_child.columnar_replica = std::move(parent_tmpl);
+      updated_child.columnar_options = std::move(parent_tmpl);
+      updated_child.columnar_replica.reset();
     } else if (updated_child.HasReadyColumnarReplica()) {
-      updated_child.columnar_replica->hot_replica = true;
+      if (!updated_child.columnar_options.has_value()) {
+        updated_child.columnar_options = std::move(parent_tmpl);
+      }
+      updated_child.columnar_options->hot_replica = true;
     } else {
       auto new_rid_res = catalog->AllocateSidecarArtifactId();
       if (!new_rid_res.ok()) {
         return new_rid_res.status();
       }
       const uint64_t new_rid = new_rid_res.value();
-      parent_tmpl.replica_id = new_rid;
-      parent_tmpl.state = ColumnarReplicaState::READY;
       parent_tmpl.hot_replica = true;
-      parent_tmpl.auto_managed = false;
-      updated_child.columnar_replica = parent_tmpl;
+      updated_child.columnar_options = std::move(parent_tmpl);
+      updated_child.columnar_replica = ColumnarReplicaRuntime{
+          .replica_id = new_rid,
+          .state = ColumnarReplicaState::READY,
+      };
 
       if (ctx.services.columnar_manager != nullptr && ctx.txn_mgr != nullptr &&
           out_prebuilts != nullptr && !txn->HasMetaWrites() &&
@@ -1488,7 +1494,7 @@ Status ExecuteDetachPartitionInTxn(const TableCatalogEntry& parent,
   // `REPLICA` (if it carries an active hot replica) or `NONE`, and retire the
   // unused cold ledger artifact directory.
   TableOverlayMutationFlags detach_flags;
-  if (detached.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+  if (detached.columnar_mode == ColumnarStorageMode::TIERED) {
     if (detached.pax_ledger_artifact_id != 0) {
       detach_flags.retired_sidecars.push_back(RetiredSidecarArtifact{
           SidecarKind::COLUMNAR_REPLICA, detached.pax_ledger_artifact_id});
@@ -1497,9 +1503,13 @@ Status ExecuteDetachPartitionInTxn(const TableCatalogEntry& parent,
     detached.storage_tier = PartitionStorageTier::HOT;
     if (detached.HasReadyColumnarReplica()) {
       detached.columnar_mode = ColumnarStorageMode::REPLICA;
-      detached.columnar_replica->hot_replica = false;
+      if (!detached.columnar_options.has_value()) {
+        detached.columnar_options = ColumnarStorageOptions{};
+      }
+      detached.columnar_options->hot_replica = false;
     } else {
       detached.columnar_mode = ColumnarStorageMode::NONE;
+      detached.columnar_options.reset();
       detached.columnar_replica.reset();
     }
   }
@@ -1643,7 +1653,7 @@ Status ExecuteAlterParentRelOptionsInTxn(
   }
   const BoundTableStorageOptions& opts = opts_res.value();
 
-  const ColumnarStorageMode current_mode = parent.EffectiveColumnarMode();
+  const ColumnarStorageMode current_mode = parent.columnar_mode;
   if (current_mode == ColumnarStorageMode::APPEND_ONLY &&
       opts.columnar_replica.has_value()) {
     return Status::Error(
@@ -1771,10 +1781,10 @@ Status ExecuteAlterParentRelOptionsInTxn(
   }
 
   if (touches_heavy_columnar || touches_order_by) {
-    const bool currently_has_spec = parent.columnar_replica.has_value();
-    const bool target_has_spec = (target_mode != ColumnarStorageMode::NONE);
+    const bool currently_has_opts = parent.columnar_options.has_value();
+    const bool target_has_opts = (target_mode != ColumnarStorageMode::NONE);
 
-    if (!is_reset && !target_has_spec &&
+    if (!is_reset && !target_has_opts &&
         (opts.columnar_compression.has_value() ||
          opts.columnar_row_group_rows.has_value() || touches_order_by)) {
       if (touches_order_by) {
@@ -1789,52 +1799,48 @@ Status ExecuteAlterParentRelOptionsInTxn(
           "when columnar_replica is disabled; specify columnar_replica = on");
     }
 
-    if (!target_has_spec) {
+    updated.columnar_replica.reset();  // Parent template never hosts a replica.
+    if (!target_has_opts) {
       updated.columnar_mode = ColumnarStorageMode::NONE;
-      updated.columnar_replica.reset();
+      updated.columnar_options.reset();
     } else {
       updated.columnar_mode = target_mode;
-      ColumnarReplicaSpec spec =
-          updated.columnar_replica.value_or(ColumnarReplicaSpec{});
-      spec.replica_id = 0;  // Parent template NEVER allocates a replica_id.
+      ColumnarStorageOptions col_opts =
+          updated.columnar_options.value_or(ColumnarStorageOptions{});
       if (target_mode == ColumnarStorageMode::TIERED) {
         if (opts.columnar_hot_replica.has_value()) {
-          spec.hot_replica = *opts.columnar_hot_replica;
+          col_opts.hot_replica = *opts.columnar_hot_replica;
         } else if (current_mode != ColumnarStorageMode::TIERED) {
-          spec.hot_replica = false;
+          col_opts.hot_replica = false;
         }
-        spec.state = spec.hot_replica ? ColumnarReplicaState::READY
-                                      : ColumnarReplicaState::BACKFILLING;
       } else {
-        spec.hot_replica = false;
-        spec.state = ColumnarReplicaState::READY;
+        col_opts.hot_replica = false;
       }
       if (opts.columnar_compression.has_value()) {
-        spec.compression = *opts.columnar_compression;
-      } else if (!currently_has_spec) {
-        spec.compression = ColumnarCompression::ZSTD;
+        col_opts.compression = *opts.columnar_compression;
+      } else if (!currently_has_opts) {
+        col_opts.compression = ColumnarCompression::ZSTD;
       }
       if (opts.columnar_row_group_rows.has_value()) {
-        spec.row_group_target_rows = *opts.columnar_row_group_rows;
-      } else if (!currently_has_spec) {
-        spec.row_group_target_rows = 65536u;
+        col_opts.row_group_target_rows = *opts.columnar_row_group_rows;
+      } else if (!currently_has_opts) {
+        col_opts.row_group_target_rows = 65536u;
       }
       if (touches_order_by) {
         if (is_reset) {
-          spec.order_by_col_ids.clear();
-          spec.order_by_desc.clear();
+          col_opts.order_by_col_ids.clear();
+          col_opts.order_by_desc.clear();
         } else {
           auto ob_res = Binder::ResolveColumnarOrderBySpec(
               *opts.columnar_order_by, parent.columns);
           if (!ob_res.ok()) {
             return ob_res.status();
           }
-          spec.order_by_col_ids = std::move(ob_res.value().first);
-          spec.order_by_desc = std::move(ob_res.value().second);
+          col_opts.order_by_col_ids = std::move(ob_res.value().first);
+          col_opts.order_by_desc = std::move(ob_res.value().second);
         }
       }
-      spec.auto_managed = false;
-      updated.columnar_replica = std::move(spec);
+      updated.columnar_options = std::move(col_opts);
     }
   }
 
@@ -1880,7 +1886,7 @@ Status ExecuteAlterParentRelOptionsInTxn(
       const ast::AlterTableAction* act_for_child = &child_act;
       ast::AlterTableAction filtered_child_act;
       if (!touches_heavy_columnar && touches_order_by &&
-          child.EffectiveColumnarMode() == ColumnarStorageMode::NONE) {
+          child.columnar_mode == ColumnarStorageMode::NONE) {
         filtered_child_act.kind = child_act.kind;
         for (const ast::TableStorageOption& opt : child_act.storage_options) {
           std::string key;

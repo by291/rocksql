@@ -965,7 +965,7 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
     if (tbl == nullptr || tbl->is_internal_backing) {
       continue;
     }
-    const ColumnarStorageMode mode = tbl->EffectiveColumnarMode();
+    const ColumnarStorageMode mode = tbl->columnar_mode;
     if (mode == ColumnarStorageMode::NONE) {
       continue;
     }
@@ -987,22 +987,22 @@ std::vector<ColumnarTableTelemetryRow> Database::GetColumnarTableStats() const {
           std::string(PartitionStorageTierName(tbl->storage_tier));
     }
 
-    if (tbl->columnar_replica.has_value() &&
-        !tbl->columnar_replica->order_by_col_ids.empty() &&
-        tbl->columnar_replica->order_by_col_ids.size() ==
-            tbl->columnar_replica->order_by_desc.size()) {
-      const ColumnarReplicaSpec& spec = *tbl->columnar_replica;
-      for (size_t i = 0; i < spec.order_by_col_ids.size(); ++i) {
+    if (tbl->columnar_options.has_value() &&
+        !tbl->columnar_options->order_by_col_ids.empty() &&
+        tbl->columnar_options->order_by_col_ids.size() ==
+            tbl->columnar_options->order_by_desc.size()) {
+      const ColumnarStorageOptions& opts = *tbl->columnar_options;
+      for (size_t i = 0; i < opts.order_by_col_ids.size(); ++i) {
         if (i > 0) {
           row.order_by += ", ";
         }
-        if (auto idx = tbl->FindColumnIndexById(spec.order_by_col_ids[i]);
+        if (auto idx = tbl->FindColumnIndexById(opts.order_by_col_ids[i]);
             idx.has_value()) {
           row.order_by += tbl->columns[*idx].name;
         } else {
-          row.order_by += "col#" + std::to_string(spec.order_by_col_ids[i]);
+          row.order_by += "col#" + std::to_string(opts.order_by_col_ids[i]);
         }
-        if (spec.order_by_desc[i]) {
+        if (opts.order_by_desc[i]) {
           row.order_by += " DESC";
         }
       }

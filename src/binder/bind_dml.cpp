@@ -952,7 +952,7 @@ Result<std::unique_ptr<BoundStatement>> BindInsert(
   // Bind optional `ON CONFLICT` clause before `RETURNING` (`EXCLUDED` is only
   // visible inside `DO UPDATE`, never inside `RETURNING`).
   if (stmt.on_conflict.has_value()) {
-    if (table->EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+    if (table->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
       return Status::Error(
           SqlState::FEATURE_NOT_SUPPORTED,
           "INSERT ... ON CONFLICT is not supported on append_only (USING pax) "
@@ -1032,7 +1032,7 @@ Result<std::unique_ptr<BoundStatement>> BindUpdate(
     return table_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
-  if (table->EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+  if (table->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "UPDATE is not supported on append_only (USING pax) tables");
@@ -1162,7 +1162,7 @@ Result<std::unique_ptr<BoundStatement>> BindDelete(
     return table_res.status();
   }
   std::shared_ptr<const TableCatalogEntry> table = std::move(table_res.value());
-  if (table->EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+  if (table->columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
     return Status::Error(
         SqlState::FEATURE_NOT_SUPPORTED,
         "DELETE is not supported on append_only (USING pax) tables");

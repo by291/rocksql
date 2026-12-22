@@ -805,7 +805,7 @@ Status AuditOrCascadeIncomingFks(
 Status CheckNoAuthoritativePaxForRowRewrite(const TableCatalogEntry& cur,
                                             const CatalogView& cat_view,
                                             std::string_view action_desc) {
-  if (cur.EffectiveColumnarMode() == ColumnarStorageMode::APPEND_ONLY) {
+  if (cur.columnar_mode == ColumnarStorageMode::APPEND_ONLY) {
     return Status::Errorf(
         SqlState::FEATURE_NOT_SUPPORTED,
         "cannot execute {} on append_only (USING pax) table \"{}\"; "
@@ -820,7 +820,7 @@ Status CheckNoAuthoritativePaxForRowRewrite(const TableCatalogEntry& cur,
         action_desc, cur.table_name);
   }
   if (cur.IsPartitionedParent() &&
-      cur.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
+      cur.columnar_mode == ColumnarStorageMode::TIERED) {
     for (uint32_t cid : cat_view.GetChildPartitionIds(cur.table_id)) {
       auto child_res = cat_view.GetTableById(cid);
       if (!child_res.ok()) {

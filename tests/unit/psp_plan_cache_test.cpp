@@ -1079,7 +1079,9 @@ TEST(PspPlanCacheTest, ReplicaEpochInvalidatesPlanCacheWithoutSchemaEpochBump) {
     auto ddl_txn = txn_mgr->Begin(IsolationLevel::READ_COMMITTED);
     auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
     auto updated = std::make_shared<TableCatalogEntry>(*cur);
-    updated->columnar_replica = ColumnarReplicaSpec{
+    updated->columnar_mode = ColumnarStorageMode::REPLICA;
+    updated->columnar_options = ColumnarStorageOptions{};
+    updated->columnar_replica = ColumnarReplicaRuntime{
         .replica_id = rid,
         .state = ColumnarReplicaState::READY,
     };

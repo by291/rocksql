@@ -207,10 +207,10 @@ TEST(ColumnarDdlTest,
   ASSERT_TRUE(t_auto_res.ok());
   const auto& t_auto = *t_auto_res.value();
   ASSERT_TRUE(t_auto.HasReadyColumnarReplica());
+  ASSERT_TRUE(t_auto.columnar_options.has_value());
   EXPECT_GT(t_auto.columnar_replica->replica_id, 0u);
-  EXPECT_EQ(t_auto.columnar_replica->compression, ColumnarCompression::LZ4);
-  EXPECT_EQ(t_auto.columnar_replica->row_group_target_rows, 4096u);
-  EXPECT_FALSE(t_auto.columnar_replica->auto_managed);
+  EXPECT_EQ(t_auto.columnar_options->compression, ColumnarCompression::LZ4);
+  EXPECT_EQ(t_auto.columnar_options->row_group_target_rows, 4096u);
 
   const uint64_t auto_rid = t_auto.columnar_replica->replica_id;
   ASSERT_NE(db->columnar_manager()->GetReplica(t_auto.table_id), nullptr);
@@ -223,7 +223,8 @@ TEST(ColumnarDdlTest,
   auto t_auto_after = db->catalog()->GetTable("public", "t_auto");
   ASSERT_TRUE(t_auto_after.ok());
   EXPECT_EQ(t_auto_after.value()->columnar_replica->replica_id, auto_rid);
-  EXPECT_EQ(t_auto_after.value()->columnar_replica->compression,
+  ASSERT_TRUE(t_auto_after.value()->columnar_options.has_value());
+  EXPECT_EQ(t_auto_after.value()->columnar_options->compression,
             ColumnarCompression::LZ4);
 
   // Insert rows and verify live ChangeStream sync + ColumnarScanSession parity.
@@ -486,9 +487,10 @@ TEST(ColumnarDdlTest,
   ASSERT_TRUE(tbl_reconf.value()->HasReadyColumnarReplica());
   const uint64_t rid2 = tbl_reconf.value()->columnar_replica->replica_id;
   EXPECT_GT(rid2, rid1);
-  EXPECT_EQ(tbl_reconf.value()->columnar_replica->compression,
+  ASSERT_TRUE(tbl_reconf.value()->columnar_options.has_value());
+  EXPECT_EQ(tbl_reconf.value()->columnar_options->compression,
             ColumnarCompression::LZ4);
-  EXPECT_EQ(tbl_reconf.value()->columnar_replica->row_group_target_rows, 4096u);
+  EXPECT_EQ(tbl_reconf.value()->columnar_options->row_group_target_rows, 4096u);
   EXPECT_EQ(db->catalog()->GetTableSchemaEpoch(tid), schema_epoch_before);
 
   auto col_rows_reconf = ScanAllViaColumnar(db.get(), "orders");
@@ -503,7 +505,8 @@ TEST(ColumnarDdlTest,
   MustExec(ddl_sess.get(), "ALTER TABLE orders RESET (columnar_compression)");
   auto tbl_reset_comp = db->catalog()->GetTableById(tid);
   ASSERT_TRUE(tbl_reset_comp.ok());
-  EXPECT_EQ(tbl_reset_comp.value()->columnar_replica->compression,
+  ASSERT_TRUE(tbl_reset_comp.value()->columnar_options.has_value());
+  EXPECT_EQ(tbl_reset_comp.value()->columnar_options->compression,
             ColumnarCompression::ZSTD);
   EXPECT_GT(tbl_reset_comp.value()->columnar_replica->replica_id, rid2);
 }

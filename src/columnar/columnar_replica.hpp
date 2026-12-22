@@ -80,7 +80,7 @@ struct ReplicaSnapshot {
   uint64_t replica_id = 0;
   uint32_t table_id = 0;
   uint32_t storage_id = 0;
-  ColumnarReplicaSpec spec;
+  ColumnarStorageOptions options;
   std::vector<std::shared_ptr<LiveSegment>> segments;
   std::shared_ptr<DeltaStore> delta_store;
   uint64_t visible_ts = 0;
@@ -105,9 +105,10 @@ struct ReplicaSnapshot {
 
 class ColumnarReplica {
  public:
-  ColumnarReplica(uint64_t replica_id, uint32_t table_id, uint32_t storage_id,
-                  std::string schema_name, std::string table_name,
-                  std::string replica_dir, ColumnarReplicaSpec spec,
+  ColumnarReplica(ColumnarReplicaRuntime runtime, uint32_t table_id,
+                  uint32_t storage_id, std::string schema_name,
+                  std::string table_name, std::string replica_dir,
+                  ColumnarStorageOptions options,
                   std::vector<std::shared_ptr<LiveSegment>> initial_segments,
                   std::shared_ptr<DeltaStore> initial_delta,
                   uint64_t applied_ts, uint64_t visible_ts,
@@ -130,8 +131,8 @@ class ColumnarReplica {
   [[nodiscard]] const std::string& replica_dir() const noexcept {
     return replica_dir_;
   }
-  [[nodiscard]] const ColumnarReplicaSpec& spec() const noexcept {
-    return spec_;
+  [[nodiscard]] const ColumnarStorageOptions& options() const noexcept {
+    return options_;
   }
   [[nodiscard]] ColumnarReplicaState state() const noexcept {
     return state_.load(std::memory_order_acquire);
@@ -227,10 +228,10 @@ class ColumnarReplica {
   // Returns true iff this replica meets compaction thresholds (`segment_count >=
   // min_segments`, reclaimable deleted rows at `<= safe_gc_ts` reach
   // `delete_ratio_threshold`, or any active segment is unsorted / sorted by a
-  // stale `columnar_order_by` relative to `live_spec`).
+  // stale `columnar_order_by` relative to `live_options`).
   [[nodiscard]] bool IsCompactionEligible(
       uint64_t safe_gc_ts, uint32_t min_segments, double delete_ratio_threshold,
-      const ColumnarReplicaSpec* live_spec = nullptr) const;
+      const ColumnarStorageOptions* live_options = nullptr) const;
 
   // Cooperatively merges current `.pax` segments into one clean segment
   // (physically purging deleted rows strictly where `delete_ts <= safe_gc_ts`
@@ -303,7 +304,7 @@ class ColumnarReplica {
   const std::string schema_name_;
   const std::string table_name_;
   const std::string replica_dir_;
-  const ColumnarReplicaSpec spec_;
+  const ColumnarStorageOptions options_;
   RootMemoryPool* memory_pool_ = nullptr;
   const std::atomic<bool>* enable_ts_codecs_ = nullptr;
 

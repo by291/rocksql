@@ -187,6 +187,247 @@ Result<LogicalType> ReadLogicalTypePb(const pb::LogicalTypePb& in,
   return LogicalType{id};
 }
 
+// Returns true iff `entry` is a concrete non-partitioned table that hosts an
+// active asynchronous PAX columnar replica (`REPLICA`, or `TIERED` `HOT` with
+// `columnar_options->hot_replica == true`).
+bool TableCanHostColumnarReplica(const TableCatalogEntry& entry) noexcept {
+  if (entry.is_partitioned) {
+    return false;
+  }
+  if (entry.columnar_mode == ColumnarStorageMode::REPLICA) {
+    return true;
+  }
+  return entry.columnar_mode == ColumnarStorageMode::TIERED &&
+         entry.storage_tier == PartitionStorageTier::HOT &&
+         entry.columnar_options.has_value() &&
+         entry.columnar_options->hot_replica;
+}
+
+// Validates and serializes all columnar storage metadata (`columnar_mode`,
+// `columnar_options`, `columnar_replica`) onto `doc`.
+Status WriteColumnarMetadataToPb(const TableCatalogEntry& entry,
+                                 pb::TableCatalogEntryPb* doc) {
+  if (entry.columnar_mode == ColumnarStorageMode::NONE) {
+    if (entry.columnar_options.has_value()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_options must not be set when columnar_mode is "
+          "NONE");
+    }
+    if (entry.columnar_replica.has_value()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica must not be set when columnar_mode is "
+          "NONE");
+    }
+    return Status::Ok();
+  }
+
+  doc->set_columnar_mode(
+      static_cast<pb::ColumnarStorageModePb>(entry.columnar_mode));
+
+  if (!entry.columnar_options.has_value()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: columnar_options is required when columnar_mode != NONE");
+  }
+
+  const ColumnarStorageOptions& opts = *entry.columnar_options;
+  if (opts.row_group_target_rows == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: columnar_options requires non-zero row_group_target_rows");
+  }
+  if (!pb::ColumnarCompressionPb_IsValid(static_cast<int>(opts.compression))) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unsupported columnar_options compression for Protobuf "
+        "serialization");
+  }
+  if (opts.order_by_col_ids.size() != opts.order_by_desc.size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: mismatched columnar order_by_col_ids / order_by_desc "
+        "lengths");
+  }
+  for (uint32_t cid : opts.order_by_col_ids) {
+    if (!entry.FindColumnIndexById(cid).has_value()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar order_by references unknown col_id");
+    }
+  }
+  if (opts.hot_replica && entry.columnar_mode != ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: columnar_options.hot_replica is only valid when "
+        "columnar_mode is TIERED");
+  }
+
+  pb::ColumnarStorageOptionsPb* o_pb = doc->mutable_columnar_options();
+  o_pb->set_row_group_target_rows(opts.row_group_target_rows);
+  o_pb->set_compression(static_cast<pb::ColumnarCompressionPb>(opts.compression));
+  for (uint32_t cid : opts.order_by_col_ids) {
+    o_pb->add_order_by_col_ids(cid);
+  }
+  for (bool desc : opts.order_by_desc) {
+    o_pb->add_order_by_desc(desc);
+  }
+  if (opts.hot_replica) {
+    o_pb->set_hot_replica(true);
+  }
+
+  const bool can_host_replica = TableCanHostColumnarReplica(entry);
+  if (entry.columnar_replica.has_value()) {
+    if (!can_host_replica) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica is only valid on concrete REPLICA or "
+          "TIERED HOT (hot_replica=true) tables");
+    }
+    const ColumnarReplicaRuntime& rep = *entry.columnar_replica;
+    if (rep.replica_id == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica requires non-zero replica_id");
+    }
+    if (!pb::ColumnarReplicaStatePb_IsValid(static_cast<int>(rep.state))) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: unsupported columnar_replica state for Protobuf "
+          "serialization");
+    }
+
+    pb::ColumnarReplicaRuntimePb* r_pb = doc->mutable_columnar_replica();
+    r_pb->set_replica_id(rep.replica_id);
+    r_pb->set_state(static_cast<pb::ColumnarReplicaStatePb>(rep.state));
+  } else if (can_host_replica) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: concrete REPLICA or TIERED HOT (hot_replica=true) table "
+        "requires columnar_replica");
+  }
+
+  return Status::Ok();
+}
+
+// Deserializes and validates all columnar storage metadata (`columnar_mode`,
+// `columnar_options`, `columnar_replica`) from `doc` onto `entry`. Requires
+// `entry->columns`, `entry->is_partitioned`, and `entry->storage_tier` to be
+// populated first.
+Status ReadColumnarMetadataFromPb(const pb::TableCatalogEntryPb& doc,
+                                  TableCatalogEntry* entry) {
+  if (!pb::ColumnarStorageModePb_IsValid(doc.columnar_mode())) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unknown columnar_mode enum in Protobuf table metadata");
+  }
+
+  entry->columnar_mode = static_cast<ColumnarStorageMode>(doc.columnar_mode());
+
+  if (entry->columnar_mode == ColumnarStorageMode::NONE) {
+    if (doc.has_columnar_options()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_options must not be set when columnar_mode is "
+          "NONE");
+    }
+    if (doc.has_columnar_replica()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica must not be set when columnar_mode is "
+          "NONE");
+    }
+    return Status::Ok();
+  }
+
+  if (!doc.has_columnar_options()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: columnar_options is required when columnar_mode != NONE");
+  }
+
+  const pb::ColumnarStorageOptionsPb& o_pb = doc.columnar_options();
+  if (o_pb.row_group_target_rows() == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: columnar_options has zero row_group_target_rows in Protobuf "
+        "table metadata");
+  }
+  if (!pb::ColumnarCompressionPb_IsValid(o_pb.compression())) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unsupported columnar_options compression in Protobuf table "
+        "metadata");
+  }
+  if (o_pb.order_by_col_ids_size() != o_pb.order_by_desc_size()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: mismatched columnar order_by arrays in Protobuf metadata");
+  }
+  if (o_pb.hot_replica() &&
+      entry->columnar_mode != ColumnarStorageMode::TIERED) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: columnar_options.hot_replica is only valid when "
+        "columnar_mode is TIERED");
+  }
+
+  ColumnarStorageOptions opts;
+  opts.row_group_target_rows = o_pb.row_group_target_rows();
+  opts.compression = static_cast<ColumnarCompression>(o_pb.compression());
+  opts.hot_replica = o_pb.hot_replica();
+  opts.order_by_col_ids.reserve(
+      static_cast<size_t>(o_pb.order_by_col_ids_size()));
+  opts.order_by_desc.reserve(static_cast<size_t>(o_pb.order_by_desc_size()));
+  for (uint32_t cid : o_pb.order_by_col_ids()) {
+    if (!entry->FindColumnIndexById(cid).has_value()) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar order_by references unknown col_id");
+    }
+    opts.order_by_col_ids.push_back(cid);
+  }
+  for (bool desc : o_pb.order_by_desc()) {
+    opts.order_by_desc.push_back(desc);
+  }
+  entry->columnar_options = std::move(opts);
+
+  const bool can_host_replica = TableCanHostColumnarReplica(*entry);
+  if (doc.has_columnar_replica()) {
+    if (!can_host_replica) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica is only valid on concrete REPLICA or "
+          "TIERED HOT (hot_replica=true) tables");
+    }
+    const pb::ColumnarReplicaRuntimePb& r_pb = doc.columnar_replica();
+    if (r_pb.replica_id() == 0) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: columnar_replica has zero replica_id in Protobuf table "
+          "metadata");
+    }
+    if (!pb::ColumnarReplicaStatePb_IsValid(r_pb.state())) {
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Catalog: unsupported columnar_replica state in Protobuf table "
+          "metadata");
+    }
+    entry->columnar_replica = ColumnarReplicaRuntime{
+        .replica_id = r_pb.replica_id(),
+        .state = static_cast<ColumnarReplicaState>(r_pb.state()),
+    };
+  } else if (can_host_replica) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: concrete REPLICA or TIERED HOT (hot_replica=true) table "
+        "requires columnar_replica");
+  }
+
+  return Status::Ok();
+}
+
 }  // namespace
 
 // =============================================================================
@@ -683,31 +924,10 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     g_pb->set_pending_commit_ts_stamp(gen.pending_commit_ts_stamp);
   }
 
-  // Persist optional native PAX columnar replica configuration (tag 21).
-  // Partitioned parents, `TIERED` concrete partitions without an active hot
-  // async replica, and `APPEND_ONLY` (`USING pax`) tables carry config-only
-  // options (`order_by`, `compression`, `row_group_target_rows`,
-  // `hot_replica`) with `replica_id == 0`; concrete `REPLICA` tables require a
-  // non-zero monotonic `replica_id`.
-  if (entry.columnar_replica.has_value()) {
-    const ColumnarReplicaSpec& spec = *entry.columnar_replica;
-    const bool allow_zero_replica_id =
-        entry.is_partitioned ||
-        entry.columnar_mode == ColumnarStorageMode::TIERED ||
-        entry.columnar_mode == ColumnarStorageMode::APPEND_ONLY;
-    if ((!allow_zero_replica_id && spec.replica_id == 0) ||
-        spec.row_group_target_rows == 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: invalid columnar_replica spec for Protobuf serialization");
-    }
-    pb::ColumnarReplicaSpecPb* r_pb = doc.mutable_columnar_replica();
-    r_pb->set_replica_id(spec.replica_id);
-    r_pb->set_state(static_cast<pb::ColumnarReplicaStatePb>(spec.state));
-    r_pb->set_row_group_target_rows(spec.row_group_target_rows);
-    r_pb->set_compression(
-        static_cast<pb::ColumnarCompressionPb>(spec.compression));
-    r_pb->set_auto_managed(spec.auto_managed);
+  // Validate and persist columnar storage mode, static options, and live
+  // replica runtime (tags 21, 28, 33).
+  if (Status st = WriteColumnarMetadataToPb(entry, &doc); !st.ok()) {
+    return st;
   }
 
   // Always persist per-table TOAST storage options (tag 22) so decoded
@@ -717,8 +937,8 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
   t_pb->set_compression(
       static_cast<pb::ToastCompressionPb>(entry.toast_options.compression));
 
-  // Persist declarative partitioning, lifecycle policy, and 3-mode columnar
-  // storage metadata (tags 23..31 and ColumnarReplicaSpecPb tags 6..8).
+  // Persist declarative partitioning, lifecycle policy, and storage-tier
+  // metadata (tags 23..27, 29..32).
   if (Status st = WritePartitionMetadataToPb(entry, &doc); !st.ok()) {
     return st;
   }
@@ -788,46 +1008,6 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
   entry.pk_constraint_name = doc.pk_constraint_name();
   entry.has_hidden_rowid = doc.has_hidden_rowid();
   entry.storage_id = doc.storage_id();
-
-  if (doc.has_columnar_replica()) {
-    const pb::ColumnarReplicaSpecPb& r_pb = doc.columnar_replica();
-    const bool allow_zero_replica_id =
-        doc.is_partitioned() ||
-        doc.columnar_mode() == pb::COLUMNAR_MODE_TIERED ||
-        doc.columnar_mode() == pb::COLUMNAR_MODE_APPEND_ONLY;
-    if (!allow_zero_replica_id && r_pb.replica_id() == 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: columnar_replica has zero replica_id in Protobuf table "
-          "metadata");
-    }
-    if (!pb::ColumnarReplicaStatePb_IsValid(r_pb.state())) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: unsupported columnar_replica state in Protobuf table "
-          "metadata");
-    }
-    if (!pb::ColumnarCompressionPb_IsValid(r_pb.compression())) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: unsupported columnar_replica compression in Protobuf table "
-          "metadata");
-    }
-    if (r_pb.row_group_target_rows() == 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: columnar_replica has zero row_group_target_rows in "
-          "Protobuf table metadata");
-    }
-
-    ColumnarReplicaSpec spec;
-    spec.replica_id = r_pb.replica_id();
-    spec.state = static_cast<ColumnarReplicaState>(r_pb.state());
-    spec.row_group_target_rows = r_pb.row_group_target_rows();
-    spec.compression = static_cast<ColumnarCompression>(r_pb.compression());
-    spec.auto_managed = r_pb.auto_managed();
-    entry.columnar_replica = spec;
-  }
 
   {
     const pb::ToastStorageOptionsPb& t_pb = doc.toast_options();
@@ -1513,9 +1693,14 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     entry.storage_history.push_back(gen);
   }
 
-  // Deserialize declarative partitioning, lifecycle policy, and 3-mode
-  // columnar storage metadata (tags 23..31 and ColumnarReplicaSpecPb 6..8).
+  // Deserialize declarative partitioning, lifecycle policy, and storage-tier
+  // metadata (tags 23..27, 29..32), then validate and load columnar storage
+  // metadata (tags 21, 28, 33) against populated columns, `is_partitioned`,
+  // and `storage_tier`.
   if (Status st = ReadPartitionMetadataFromPb(doc, &entry); !st.ok()) {
+    return st;
+  }
+  if (Status st = ReadColumnarMetadataFromPb(doc, &entry); !st.ok()) {
     return st;
   }
 
