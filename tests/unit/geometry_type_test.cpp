@@ -55,33 +55,12 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/toast_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
-
-class ScopedTestDir {
- public:
-  explicit ScopedTestDir(std::string_view prefix) {
-    static std::atomic<uint64_t> seq{0};
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" +
-             std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + "_" +
-             std::to_string(std::random_device{}()));
-    std::filesystem::create_directories(path_);
-  }
-
-  ~ScopedTestDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string str() const { return path_.string(); }
-
- private:
-  std::filesystem::path path_;
-};
 
 // Builds a valid closed polygon (>16 KB canonical `RSG1` at 1,100 vertices)
 // with an irregular radius so it exceeds `ToastStorageOptions::toast_threshold`.
@@ -568,10 +547,11 @@ TEST(GeometryTypeTest, ToastExternalizesLargePolygonToCfBlobBitIdentically) {
   const Value large_poly = std::move(parsed).value();
   ASSERT_GT(large_poly.GetGeometryBytes().size(), 16u * 1024u);
 
-  ScopedTestDir dir("rocksql_geom_toast_test");
+  test::ScopedTempDir dir("rocksql_geom_toast_test");
+  ASSERT_TRUE(dir.CreateDir());
   RocksEngineOptions opts;
   opts.sync_wal = false;
-  auto engine_res = RocksEngine::Open(dir.str(), opts);
+  auto engine_res = RocksEngine::Open(dir.string(), opts);
   ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
   auto engine = std::move(engine_res).value();
 

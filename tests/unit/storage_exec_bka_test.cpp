@@ -41,6 +41,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
@@ -49,26 +50,6 @@ namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-class ScopedTestTempDir {
- public:
-  explicit ScopedTestTempDir(const std::string& suffix) {
-    path_ = fs::temp_directory_path() / ("rocksql_p5_1b_unit_" + suffix);
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_, ec);
-  }
-
-  ~ScopedTestTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string path() const { return path_.string(); }
-
- private:
-  fs::path path_;
-};
 
 std::string MakeLiveRow(int32_t id, const std::string& payload) {
   std::vector<Value> row{Value::MakeInt4(id), Value::MakeText(payload)};
@@ -80,13 +61,14 @@ std::string MakeLiveRow(int32_t id, const std::string& payload) {
 // =============================================================================
 
 TEST(StorageExecBkaTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
-  ScopedTestTempDir tmp("prefix_bloom_ssts");
+  test::ScopedTempDir tmp("rocksql_storage_bka_prefix_bloom_ssts");
+  ASSERT_TRUE(tmp.CreateDir());
   constexpr uint32_t kTableId = 42;
 
   // Populate two flushed SST batches so `cf_data` exercises prefix Bloom
   // filters across multiple physical SSTs and across a full DB reopen.
   {
-    auto eng_res = RocksEngine::Open(tmp.path());
+    auto eng_res = RocksEngine::Open(tmp.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     auto engine = std::move(eng_res).value();
     TxnManager txn_mgr(engine.get());
@@ -118,7 +100,7 @@ TEST(StorageExecBkaTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
   // Reopen the DB from disk and verify BOTH `NewPointDataIterator()` (prefix
   // Bloom fast path) and `NewDataIterator()` (`total_order_seek = true`,
   // forward & backward `SeekToLast()` range scans).
-  auto eng_res = RocksEngine::Open(tmp.path());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());
@@ -181,15 +163,16 @@ TEST(StorageExecBkaTest, PrefixBloomPointAndRangeIteratorsAcrossFlushedSsts) {
 }
 
 TEST(StorageExecBkaTest, TransactionMultiGetMvccRyowTombstoneDuplicateAndSsi) {
-  ScopedTestTempDir tmp("multiget_mvcc_ryow_ssi");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_multiget_mvcc_ryow_ssi");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
 
   // Configure a tiny `spill_bytes` threshold so we also verify RYOW shadowing
   // when `TxnWriteBuffer` has spilled local writes to `SortedSpillFile`.
   TxnBufferConfig spill_cfg;
-  spill_cfg.spill_dir = tmp.path() + "/tmp";
+  spill_cfg.spill_dir = tmp.string() + "/tmp";
   spill_cfg.spill_bytes = 256;
   TxnManager txn_mgr(engine.get(), /*sync_wal=*/false, GroupCommitConfig{},
                      spill_cfg);
@@ -438,8 +421,9 @@ std::vector<std::vector<Value>> DrainSource(PhysicalSource* src) {
 
 TEST(StorageExecBkaTest,
      BatchedIndexScanAndMultiIndexScanPreserveOrderAndErrors) {
-  ScopedTestTempDir tmp("batched_index_multi_index");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_batched_index_multi_index");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());
@@ -609,8 +593,9 @@ TEST(StorageExecBkaTest,
 
 TEST(StorageExecBkaTest,
      BkaInljAllJoinTypesDuplicatesNullsResidualsAndSmallOutputCap) {
-  ScopedTestTempDir tmp("bka_inlj_unit");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_bka_inlj_unit");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());
@@ -1028,8 +1013,9 @@ TEST(StorageExecBkaTest,
 
 TEST(StorageExecBkaTest,
      SeqScanPkPrefixRangeNarrowingAndDisjointEmptyShortCircuit) {
-  ScopedTestTempDir tmp("seq_scan_pk_rf_narrowing");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_seq_scan_pk_rf_narrowing");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());
@@ -1162,8 +1148,9 @@ TEST(StorageExecBkaTest,
 
 TEST(StorageExecBkaTest,
      SeqScanTwoStageLateMaterializationRfFilterAndFallback) {
-  ScopedTestTempDir tmp("seq_scan_two_stage_late_mat");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_seq_scan_two_stage_late_mat");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());
@@ -1326,8 +1313,9 @@ TEST(StorageExecBkaTest,
 }
 
 TEST(StorageExecBkaTest, IndexScanRangeScanCancellationCleansUpIterator) {
-  ScopedTestTempDir tmp("index_scan_range_cancel");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_index_scan_range_cancel");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());
@@ -1403,8 +1391,9 @@ TEST(StorageExecBkaTest, IndexScanRangeScanCancellationCleansUpIterator) {
 
 TEST(StorageExecBkaTest,
      BatchPointLookupAndAdaptiveInljRuntimeFilterPropagation) {
-  ScopedTestTempDir tmp("bka_inlj_rf_prop");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_bka_inlj_rf_prop");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());
@@ -1713,8 +1702,9 @@ TEST(StorageExecBkaTest,
 
 TEST(StorageExecBkaTest,
      NonBkaInljResetForResolvedRangesAppliesRuntimeFilters) {
-  ScopedTestTempDir tmp("non_bka_inlj_rf");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_storage_bka_non_bka_inlj_rf");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto engine = std::move(eng_res).value();
   TxnManager txn_mgr(engine.get());

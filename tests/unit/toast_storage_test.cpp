@@ -26,6 +26,7 @@
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/toast_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_ddl_journal.hpp"
 #include "txn/txn_manager.hpp"
@@ -34,50 +35,6 @@ namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-class TempDir {
- public:
-  explicit TempDir(std::string_view prefix) {
-    static std::atomic<uint64_t> seq{0};
-    path_ = fs::temp_directory_path() /
-            (std::string(prefix) + "_" +
-             std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + "_" +
-             std::to_string(std::random_device{}()));
-    fs::create_directories(path_);
-  }
-
-  ~TempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::string& str() const { return path_str_; }
-  [[nodiscard]] const fs::path& path() const { return path_; }
-
- private:
-  fs::path path_;
-  std::string path_str_{path_.string()};
-};
-
-std::string MakeTempDirPath(std::string_view prefix) {
-  static std::atomic<uint64_t> seq{0};
-  const fs::path p =
-      fs::temp_directory_path() /
-      (std::string(prefix) + "_" +
-       std::to_string(seq.fetch_add(1, std::memory_order_relaxed)) + "_" +
-       std::to_string(std::random_device{}()));
-  fs::create_directories(p);
-  return p.string();
-}
-
-struct ScopedDir {
-  std::string dir;
-  explicit ScopedDir(std::string_view prefix) : dir(MakeTempDirPath(prefix)) {}
-  ~ScopedDir() {
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
-};
 
 std::string MakeIncompressibleBytes(size_t len, uint64_t seed) {
   std::mt19937_64 rng(seed);
@@ -471,10 +428,10 @@ TEST(ToastStorageTest, RowCodecToastBitmapAutoCompactAndEvolution) {
 // =============================================================================
 
 TEST(ToastStorageTest, RocksEngineCfBlobUdtMultiGetAndAppendFrom) {
-  ScopedDir tmp("rocksql_toast_cfblob");
+  test::ScopedTempDir tmp("rocksql_toast_cfblob");
   RocksEngineOptions opts;
   opts.sync_wal = false;
-  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  auto engine_res = RocksEngine::Open(tmp.string(), opts);
   ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
   auto engine = std::move(engine_res).value();
 
@@ -552,13 +509,13 @@ TEST(ToastStorageTest, RocksEngineCfBlobUdtMultiGetAndAppendFrom) {
 }
 
 TEST(ToastStorageTest, AllocateBlobIdConcurrentAndCrashRestartMonotonic) {
-  ScopedDir tmp("rocksql_toast_lease");
+  test::ScopedTempDir tmp("rocksql_toast_lease");
   RocksEngineOptions opts;
   opts.sync_wal = false;
 
   uint64_t max_before_restart = 0;
   {
-    auto engine_res = RocksEngine::Open(tmp.dir, opts);
+    auto engine_res = RocksEngine::Open(tmp.string(), opts);
     ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
     auto engine = std::move(engine_res).value();
 
@@ -599,7 +556,7 @@ TEST(ToastStorageTest, AllocateBlobIdConcurrentAndCrashRestartMonotonic) {
   // Reopen simulating crash recovery: new IDs MUST be strictly greater than
   // every pre-restart ID (jumping to the persisted lease ceiling).
   {
-    auto engine_res = RocksEngine::Open(tmp.dir, opts);
+    auto engine_res = RocksEngine::Open(tmp.string(), opts);
     ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
     auto engine = std::move(engine_res).value();
 
@@ -610,7 +567,7 @@ TEST(ToastStorageTest, AllocateBlobIdConcurrentAndCrashRestartMonotonic) {
 }
 
 TEST(ToastStorageTest, Pre020DatabaseMissingCfBlobIsRejected) {
-  ScopedDir tmp("rocksql_toast_pre020_missing_cf_blob");
+  test::ScopedTempDir tmp("rocksql_toast_pre020_missing_cf_blob");
 
   // Create a pre-0.2.0 5-CF directory containing ONLY default, cf_meta,
   // cf_data, cf_index, and cf_sys (no `cf_blob` or `cf_kv`).
@@ -635,7 +592,7 @@ TEST(ToastStorageTest, Pre020DatabaseMissingCfBlobIsRejected) {
     std::vector<rocksdb::ColumnFamilyHandle*> handles;
     std::unique_ptr<rocksdb::DB> db;
     ASSERT_TRUE(
-        rocksdb::DB::Open(db_opts, tmp.dir, old_cfs, &handles, &db).ok());
+        rocksdb::DB::Open(db_opts, tmp.string(), old_cfs, &handles, &db).ok());
 
     std::string ts_buf;
     rocksdb::EncodeU64Ts(500u, &ts_buf);
@@ -654,14 +611,14 @@ TEST(ToastStorageTest, Pre020DatabaseMissingCfBlobIsRejected) {
   // `cf_blob` or `cf_kv`.
   RocksEngineOptions opts;
   opts.sync_wal = false;
-  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  auto engine_res = RocksEngine::Open(tmp.string(), opts);
   ASSERT_FALSE(engine_res.ok());
   EXPECT_EQ(engine_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 
   std::vector<std::string> cf_names;
-  ASSERT_TRUE(
-      rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(), tmp.dir, &cf_names)
-          .ok());
+  ASSERT_TRUE(rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(),
+                                              tmp.string(), &cf_names)
+                  .ok());
   EXPECT_EQ(
       std::find(cf_names.begin(), cf_names.end(), RocksEngine::kCfBlobName),
       cf_names.end());
@@ -670,12 +627,12 @@ TEST(ToastStorageTest, Pre020DatabaseMissingCfBlobIsRejected) {
 }
 
 TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
-  ScopedDir tmp("rocksql_toast_blob_gc");
+  test::ScopedTempDir tmp("rocksql_toast_blob_gc");
   RocksEngineOptions opts;
   opts.sync_wal = false;
   opts.blob_file_size_bytes = 256u * 1024u;  // 256 KiB blob files for test GC
 
-  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  auto engine_res = RocksEngine::Open(tmp.string(), opts);
   ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
   auto engine = std::move(engine_res).value();
 
@@ -708,7 +665,7 @@ TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
                   ->Flush(rocksdb::FlushOptions(),
                           RocksEngineTestAccess::CfBlob(engine.get()))
                   .ok());
-  const size_t blob_files_before = CountBlobFiles(tmp.dir);
+  const size_t blob_files_before = CountBlobFiles(tmp.string());
   EXPECT_GT(blob_files_before, 0u);
 
   // Tombstone col 2 blobs via DeleteRangeUdt at ts=20, advance ts_low to 30,
@@ -753,7 +710,7 @@ TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
   ASSERT_TRUE(reclaimed.ok());
   EXPECT_EQ(reclaimed.value(), live_keys.size());
   ASSERT_TRUE(engine->CompactData().ok());
-  EXPECT_EQ(CountBlobFiles(tmp.dir), 0u);
+  EXPECT_EQ(CountBlobFiles(tmp.string()), 0u);
 }
 
 // =============================================================================
@@ -761,10 +718,10 @@ TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {
 // =============================================================================
 
 TEST(ToastStorageTest, TxnBlobRyowStatementVisibilitySavepointAndMvcc) {
-  ScopedDir tmp("rocksql_toast_txn_ryow");
+  test::ScopedTempDir tmp("rocksql_toast_txn_ryow");
   RocksEngineOptions opts;
   opts.sync_wal = false;
-  auto engine = RocksEngine::Open(tmp.dir, opts).value();
+  auto engine = RocksEngine::Open(tmp.string(), opts).value();
 
   TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
 
@@ -912,10 +869,10 @@ TEST(ToastStorageTest, TxnDdlJournalDropsBlobTableAndColumnWithSavepoints) {
 
 TEST(ToastStorageTest,
      SerializableDisjointBlobTxnsDoNotFalseConflictAndChunkCommitWorks) {
-  ScopedDir tmp("rocksql_toast_txn_ssi_chunk");
+  test::ScopedTempDir tmp("rocksql_toast_txn_ssi_chunk");
   RocksEngineOptions opts;
   opts.sync_wal = false;
-  auto engine = RocksEngine::Open(tmp.dir, opts).value();
+  auto engine = RocksEngine::Open(tmp.string(), opts).value();
 
   TxnBufferConfig buf_cfg;
   buf_cfg.spill_bytes = 64u * 1024u;
@@ -975,10 +932,10 @@ TEST(ToastStorageTest,
 
 TEST(ToastStorageTest,
      LargeTxnDoubleCrashRollbackPreservesLiveBlobsAndCleansOrphans) {
-  ScopedDir tmp("rocksql_toast_double_crash");
+  test::ScopedTempDir tmp("rocksql_toast_double_crash");
   RocksEngineOptions opts;
   opts.sync_wal = false;
-  auto engine_res = RocksEngine::Open(tmp.dir, opts);
+  auto engine_res = RocksEngine::Open(tmp.string(), opts);
   ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
   auto engine = std::move(engine_res).value();
 

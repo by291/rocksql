@@ -25,6 +25,7 @@
 #include "runtime/spill_engine.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/scan_predicate.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -33,18 +34,7 @@ namespace fs = std::filesystem;
 
 class PaxClusteringSorterTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    static std::atomic<uint64_t> seq{0};
-    temp_dir_ = fs::temp_directory_path() /
-                ("rocksql_pax_sorter_test_" + std::to_string(::getpid()) + "_" +
-                 std::to_string(seq.fetch_add(1)));
-    fs::create_directories(temp_dir_);
-  }
-
-  void TearDown() override {
-    std::error_code ec;
-    fs::remove_all(temp_dir_, ec);
-  }
+  void SetUp() override { ASSERT_TRUE(temp_dir_.CreateDir()); }
 
   std::shared_ptr<TableCatalogEntry> MakeMetricsTable() {
     auto tbl = std::make_shared<TableCatalogEntry>();
@@ -84,7 +74,7 @@ class PaxClusteringSorterTest : public ::testing::Test {
     return pred;
   }
 
-  fs::path temp_dir_;
+  test::ScopedTempDir temp_dir_{"rocksql_pax_sorter_test"};
 };
 
 TEST_F(PaxClusteringSorterTest, MultiColumnAscDescAndNullOrdering) {
@@ -135,7 +125,7 @@ TEST_F(PaxClusteringSorterTest, MultiColumnAscDescAndNullOrdering) {
   writer_opts.order_by_desc = sort_opts.order_by_desc;
   writer_opts.is_sorted = true;
 
-  const std::string seg_path = (temp_dir_ / "sorted_multi.pax").string();
+  const std::string seg_path = (temp_dir_.path() / "sorted_multi.pax").string();
   PaxSegmentWriter writer(tbl, /*segment_id=*/7, seg_path, writer_opts, &pool);
   ASSERT_TRUE(writer.Open().ok());
   ASSERT_TRUE(sorter.DrainTo(&writer).ok());
@@ -306,7 +296,7 @@ TEST_F(PaxClusteringSorterTest,
     wopts.order_by_desc = order_desc;
     wopts.is_sorted = true;
 
-    const std::string path = (temp_dir_ / out_name).string();
+    const std::string path = (temp_dir_.path() / out_name).string();
     PaxSegmentWriter writer(tbl, /*segment_id=*/99, path, wopts, &pool);
     ASSERT_TRUE(writer.Open().ok());
 
@@ -373,7 +363,7 @@ TEST_F(PaxClusteringSorterTest,
   std::vector<int64_t> spill_ids;
   std::unordered_map<uint64_t, uint64_t> spill_origins;
   bool did_spill = false;
-  run_sort(/*budget_bytes=*/4096ULL, (temp_dir_ / "spill").string(),
+  run_sort(/*budget_bytes=*/4096ULL, (temp_dir_.path() / "spill").string(),
            "spill.pax", /*use_batch=*/true, &spill_ids, &spill_origins,
            &did_spill);
   EXPECT_TRUE(did_spill);
@@ -400,7 +390,7 @@ TEST_F(PaxClusteringSorterTest, UsesLedgerCommitTsZeroDiskOverheadAndZeroIo) {
   wopts.mini_block_rows = 16;
   wopts.uses_ledger_commit_ts = true;
 
-  const std::string path = (temp_dir_ / "ledger_seg.pax").string();
+  const std::string path = (temp_dir_.path() / "ledger_seg.pax").string();
   PaxSegmentWriter writer(tbl, /*segment_id=*/55, path, wopts, &pool);
   ASSERT_TRUE(writer.Open().ok());
 
@@ -481,7 +471,7 @@ TEST_F(PaxClusteringSorterTest, SegmentAndPreOpenLedgerPruningWithNullSafety) {
   wopts.order_by_desc = {true};
   wopts.is_sorted = true;
 
-  const std::string path = (temp_dir_ / "prune_seg.pax").string();
+  const std::string path = (temp_dir_.path() / "prune_seg.pax").string();
   PaxSegmentWriter writer(tbl, /*segment_id=*/11, path, wopts, &pool);
   ASSERT_TRUE(writer.Open().ok());
   ASSERT_TRUE(sorter.DrainTo(&writer).ok());

@@ -36,6 +36,7 @@
 #include "runtime/memory_pool.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/scan_predicate.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -44,25 +45,16 @@ namespace fs = std::filesystem;
 
 class TempDirGuard {
  public:
-  explicit TempDirGuard(const std::string& prefix) {
-    static std::atomic<uint64_t> counter{0};
-    path_ = fs::temp_directory_path() /
-            (prefix + "_" + std::to_string(++counter) + "_" +
-             std::to_string(static_cast<uint64_t>(::getpid())));
-    fs::create_directories(path_);
-  }
-
-  ~TempDirGuard() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
+  explicit TempDirGuard(const std::string& prefix) : dir_(prefix) {
+    EXPECT_TRUE(dir_.CreateDir());
   }
 
   [[nodiscard]] std::string File(const std::string& name) const {
-    return (path_ / name).string();
+    return (dir_.path() / name).string();
   }
 
  private:
-  fs::path path_;
+  test::ScopedTempDir dir_;
 };
 
 // Helper creating a `PushedColumnPredicate` and populating its MemComparable

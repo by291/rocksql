@@ -65,20 +65,19 @@
 #include "plan/physical_plan.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
 struct GeomOpsTestEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<TxnManager> txn_mgr;
   std::unique_ptr<Catalog> catalog;
 
-  explicit GeomOpsTestEnv(const std::string& name)
-      : dir(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(dir);
+  explicit GeomOpsTestEnv(const std::string& name) : dir(name) {
     engine = RocksEngine::Open(dir.string()).value();
     txn_mgr = std::make_unique<TxnManager>(engine.get(), /*sync_wal=*/false);
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
@@ -88,8 +87,6 @@ struct GeomOpsTestEnv {
     catalog.reset();
     txn_mgr.reset();
     engine.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   Result<std::vector<std::vector<Value>>> RunSql(

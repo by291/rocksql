@@ -35,6 +35,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/mvcc_gc.hpp"
 #include "txn/txn_iterator.hpp"
@@ -42,18 +43,8 @@
 
 using namespace rocksql;
 
-namespace {
-
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
-}  // namespace
-
 TEST(CatalogTest, CreatePersistReloadAndDropTable) {
-  auto tmp = FreshTestDir("rocksql_catalog_test");
+  test::ScopedTempDir tmp("rocksql_catalog_test");
   uint32_t tid = 0;
   int64_t last_rowid = 0;
 
@@ -111,12 +102,10 @@ TEST(CatalogTest, CreatePersistReloadAndDropTable) {
     EXPECT_FALSE(missing.ok());
     EXPECT_EQ(missing.status().sql_state(), SqlState::UNDEFINED_TABLE);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, ExplicitPrimaryKeyForcesNotNullAndPreservesKeyOrder) {
-  auto tmp = FreshTestDir("rocksql_catalog_pk_test");
+  test::ScopedTempDir tmp("rocksql_catalog_pk_test");
   uint32_t tid = 0;
 
   {
@@ -163,12 +152,10 @@ TEST(CatalogTest, ExplicitPrimaryKeyForcesNotNullAndPreservesKeyOrder) {
     EXPECT_FALSE(reloaded.columns[1].nullable);
     EXPECT_TRUE(reloaded.columns[2].nullable);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, ValidationErrorsAndIfNotExistsIfExists) {
-  auto tmp = FreshTestDir("rocksql_catalog_validation_test");
+  test::ScopedTempDir tmp("rocksql_catalog_validation_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -278,12 +265,10 @@ TEST(CatalogTest, ValidationErrorsAndIfNotExistsIfExists) {
             SqlState::UNDEFINED_TABLE);
   EXPECT_EQ(cat->AllocateRowId(999999u).status().sql_state(),
             SqlState::UNDEFINED_TABLE);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, RowIdSequenceAdvancesAcrossChunkBoundaryAndRestarts) {
-  auto tmp = FreshTestDir("rocksql_catalog_seq_test");
+  test::ScopedTempDir tmp("rocksql_catalog_seq_test");
   uint32_t tid = 0;
   int64_t last_id = 0;
 
@@ -321,12 +306,10 @@ TEST(CatalogTest, RowIdSequenceAdvancesAcrossChunkBoundaryAndRestarts) {
     EXPECT_EQ(next_id.value(), expected_next);
     EXPECT_EQ(cat->AllocateRowId(tid).value(), expected_next + 1);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
-  auto tmp = FreshTestDir("rocksql_catalog_drop_test");
+  test::ScopedTempDir tmp("rocksql_catalog_drop_test");
   uint32_t t1_id = 0;
   uint32_t t2_id = 0;
 
@@ -436,12 +419,10 @@ TEST(CatalogTest, DropTableAtomicallyPurgesDataRangeAndMetaKeys) {
     EXPECT_GT(t3_id, t2_id);
     EXPECT_GT(t3_id, t1_id);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, ConcurrentTableMdlAndRowIdAllocation) {
-  auto tmp = FreshTestDir("rocksql_catalog_conc_test");
+  test::ScopedTempDir tmp("rocksql_catalog_conc_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
   LockManager lm;
@@ -500,12 +481,10 @@ TEST(CatalogTest, ConcurrentTableMdlAndRowIdAllocation) {
     }
   }
   EXPECT_EQ(unique_ids.size(), static_cast<size_t>(kThreads * kPerThread));
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
-  auto tmp = FreshTestDir("rocksql_catalog_corrupt_test");
+  test::ScopedTempDir tmp("rocksql_catalog_corrupt_test");
 
   // Truncated/corrupt Protobuf wire bytes must return INTERNAL_ERROR without
   // throwing.
@@ -544,8 +523,6 @@ TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
     EXPECT_FALSE(cat.ok());
     EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 namespace {
@@ -565,7 +542,7 @@ int CountDataKeysInPrefix(const RocksEngine* eng, std::string_view prefix) {
 }  // namespace
 
 TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
-  auto tmp = FreshTestDir("rocksql_catalog_txn_overlay_test");
+  test::ScopedTempDir tmp("rocksql_catalog_txn_overlay_test");
   uint32_t aborted_tid = 0;
   uint32_t committed_tid = 0;
   uint32_t committed_iid = 0;
@@ -688,12 +665,10 @@ TEST(CatalogTest, TransactionalOverlayVisibilityAbortAndAtomicCommit) {
                                              committed_tid, committed_iid)),
         1);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
-  auto tmp = FreshTestDir("rocksql_catalog_sp_rowid_test");
+  test::ScopedTempDir tmp("rocksql_catalog_sp_rowid_test");
   uint32_t committed_keyless_tid = 0;
   uint32_t old_tbl_id = 0;
   uint32_t old_idx_id = 0;
@@ -862,12 +837,10 @@ TEST(CatalogTest, SavepointsSameNameRecreateAndKeylessRowIdStaging) {
               new_idx_id);
     EXPECT_FALSE(cat->GetTableById(old_tbl_id).ok());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
-  auto tmp = FreshTestDir("rocksql_catalog_idx_conc_dml_test");
+  test::ScopedTempDir tmp("rocksql_catalog_idx_conc_dml_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -961,12 +934,10 @@ TEST(CatalogTest, CreateIndexInTxnRejectsConcurrentDmlUnderRepeatableRead) {
         CountDataKeysInPrefix(eng.get(), KeyCodec::EncodeIndexPrefix(tid, iid)),
         2);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
-  auto tmp = FreshTestDir("rocksql_catalog_drop_filter_test");
+  test::ScopedTempDir tmp("rocksql_catalog_drop_filter_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -1120,13 +1091,11 @@ TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
   EXPECT_EQ(CountDataKeysInPrefix(
                 eng.get(), KeyCodec::EncodeIndexPrefix(keep_tid, keep_iid)),
             1);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest,
      ConcurrentPerTxnOverlaysIsolateViewsAndPersistMonotonicIdsOutOfOrder) {
-  auto tmp = FreshTestDir("rocksql_catalog_multi_overlay_test");
+  test::ScopedTempDir tmp("rocksql_catalog_multi_overlay_test");
   uint32_t tid1 = 0;
   uint32_t tid2 = 0;
   uint32_t iid1 = 0;
@@ -1267,12 +1236,10 @@ TEST(CatalogTest,
     ASSERT_TRUE(idx3.ok()) << idx3.status().message();
     EXPECT_GT(idx3.value().index_id, iid2);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
-  auto tmp = FreshTestDir("rocksql_catalog_created_commit_ts_test");
+  test::ScopedTempDir tmp("rocksql_catalog_created_commit_ts_test");
   uint64_t stamped_ts = 0;
 
   // 1. Default `created_commit_ts == 0` round-trips cleanly via Protobuf, along
@@ -1398,12 +1365,10 @@ TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
     EXPECT_NE(visible_plan.find("idx_items_v"), std::string::npos)
         << visible_plan;
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
-  auto tmp = FreshTestDir("rocksql_catalog_deferred_drop_gc_test");
+  test::ScopedTempDir tmp("rocksql_catalog_deferred_drop_gc_test");
   uint32_t drop_tid = 0;
   uint32_t drop_iid = 0;
   uint64_t older_read_ts = 0;
@@ -1506,8 +1471,6 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
                   eng.get(), KeyCodec::EncodeIndexPrefix(drop_tid, drop_iid)),
               0);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, ProtobufBinaryDeferredDropStatsAndCompositeTypeRoundTrip) {
@@ -1662,7 +1625,7 @@ TEST(CatalogTest, ProtobufBinaryDeferredDropStatsAndCompositeTypeRoundTrip) {
 // =============================================================================
 
 TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
-  auto tmp = FreshTestDir("rocksql_catalog_optionb_udt_gc_test");
+  test::ScopedTempDir tmp("rocksql_catalog_optionb_udt_gc_test");
   uint32_t drop_tid = 0;
   uint32_t keep_tid = 0;
   uint64_t drop_commit_ts = 0;
@@ -1784,19 +1747,17 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
     EXPECT_FALSE(cat->GetSequence("public", "ephemeral_seq").ok());
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, CreateIndexInTxnBoundedSpillUniqueDetectionAndCancellation) {
-  auto tmp = FreshTestDir("rocksql_catalog_spill_cancel_idx_test");
+  test::ScopedTempDir tmp("rocksql_catalog_spill_cancel_idx_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   // Force `TxnWriteBuffer` to spill `stmt_mem_` to `stmt_spill_` after 512 B
   // so `CreateIndexInTxn` UNIQUE duplicate detection exercises spilled SSTs.
   TxnBufferConfig buf_cfg;
   buf_cfg.spill_bytes = 512;
-  buf_cfg.spill_dir = (tmp / "spill").string();
+  buf_cfg.spill_dir = (tmp.path() / "spill").string();
 
   TxnManager mgr(eng.get(), /*sync_wal=*/false, GroupCommitConfig{}, buf_cfg);
   auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
@@ -1884,12 +1845,10 @@ TEST(CatalogTest, CreateIndexInTxnBoundedSpillUniqueDetectionAndCancellation) {
     EXPECT_FALSE(txn->HasMetaWrites());
     mgr.Abort(txn.get());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, SequenceManager64ChunkRolloverSurvivesAbortAndRestart) {
-  auto tmp = FreshTestDir("rocksql_catalog_chunk_rollover_test");
+  test::ScopedTempDir tmp("rocksql_catalog_chunk_rollover_test");
   uint32_t max_seen_tid = 0;
 
   {
@@ -1937,12 +1896,10 @@ TEST(CatalogTest, SequenceManager64ChunkRolloverSurvivesAbortAndRestart) {
     ASSERT_TRUE(res.ok()) << res.status().message();
     EXPECT_EQ(res.value()->table_id, 129u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
-  auto tmp = FreshTestDir("rocksql_catalog_schema_history_test");
+  test::ScopedTempDir tmp("rocksql_catalog_schema_history_test");
 
   // Build an evolved table across 3 versions:
   //   v1: [col_id=0 id INT4, col_id=1 dropped_col TEXT]
@@ -2075,8 +2032,6 @@ TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
               Value::MakeArray(arr_text, {Value::MakeText("z")}));
     EXPECT_EQ(dec_v3.value()[3], Value::MakeInt8(555));
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, ColumnarOptionsAndReplicaProtobufRoundTripAndValidation) {
@@ -2393,7 +2348,7 @@ TEST(CatalogTest,
 
 TEST(CatalogTest,
      CreateUniqueIndexStreamingSpilledMergeDedupSuccessAndCleanup) {
-  auto tmp = FreshTestDir("rocksql_catalog_unique_merge_dedup_test");
+  test::ScopedTempDir tmp("rocksql_catalog_unique_merge_dedup_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   // Configure a tiny `spill_bytes` (512 B) so 200 non-NULL unique rows + 15
@@ -2401,7 +2356,7 @@ TEST(CatalogTest,
   // merge via `SpillMergeCursor` without random per-row `pread()` probes.
   TxnBufferConfig buf_cfg;
   buf_cfg.spill_bytes = 512;
-  buf_cfg.spill_dir = (tmp / "spill").string();
+  buf_cfg.spill_dir = (tmp.path() / "spill").string();
 
   TxnManager mgr(eng.get(), /*sync_wal=*/false, GroupCommitConfig{}, buf_cfg);
   auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
@@ -2484,8 +2439,6 @@ TEST(CatalogTest,
     }
     EXPECT_EQ(leftover_files, 0u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 namespace {
@@ -2539,7 +2492,7 @@ void ExpectDerivedIndexesMatchRebuild(const CatalogSnapshot& snap) {
 }  // namespace
 
 TEST(CatalogTest, IncrementalDerivedIndexDeltaMatchesFullRebuildParity) {
-  auto tmp = FreshTestDir("rocksql_catalog_incremental_delta_parity_test");
+  test::ScopedTempDir tmp("rocksql_catalog_incremental_delta_parity_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), /*sync_wal=*/false);
@@ -2791,11 +2744,10 @@ TEST(CatalogTest, IncrementalDerivedIndexDeltaMatchesFullRebuildParity) {
     ExpectDerivedIndexesMatchRebuild(*cat->store()->CommittedSnapshot());
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, RyowCacheAbortEvictionHistoryRingGcAndTruncateSchemaHistory) {
-  auto tmp = FreshTestDir("rocksql_catalog_mvcc_ring_hygiene_test");
+  test::ScopedTempDir tmp("rocksql_catalog_mvcc_ring_hygiene_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), /*sync_wal=*/false);
@@ -2911,11 +2863,10 @@ TEST(CatalogTest, RyowCacheAbortEvictionHistoryRingGcAndTruncateSchemaHistory) {
     mgr.SetPostAbortCallback(nullptr);
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, RepeatableReadCrossObjectAndSchemaReferentialGuards) {
-  auto tmp = FreshTestDir("rocksql_catalog_rr_referential_guards_test");
+  test::ScopedTempDir tmp("rocksql_catalog_rr_referential_guards_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), /*sync_wal=*/false);
@@ -3166,11 +3117,10 @@ TEST(CatalogTest, RepeatableReadCrossObjectAndSchemaReferentialGuards) {
 
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, HistoricalSnapshotIsolatesPostDdlTableStats) {
-  auto tmp = FreshTestDir("rocksql_catalog_hist_stats_isolation_test");
+  test::ScopedTempDir tmp("rocksql_catalog_hist_stats_isolation_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false).value();
@@ -3270,11 +3220,10 @@ TEST(CatalogTest, HistoricalSnapshotIsolatesPostDdlTableStats) {
     mgr.Abort(rr_txn.get());
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, AllocateSidecarArtifactIdPersistsAcrossRestart) {
-  const auto tmp = FreshTestDir("catalog_alloc_sidecar_id");
+  const test::ScopedTempDir tmp("catalog_alloc_sidecar_id");
   uint64_t r1 = 0;
   uint64_t r2 = 0;
 
@@ -3310,12 +3259,10 @@ TEST(CatalogTest, AllocateSidecarArtifactIdPersistsAcrossRestart) {
     ASSERT_TRUE(res3.ok()) << res3.status().message();
     EXPECT_GT(res3.value(), r2);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
-  const auto tmp = FreshTestDir("catalog_table_epoch_pair");
+  const test::ScopedTempDir tmp("catalog_table_epoch_pair");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get());
@@ -3497,11 +3444,10 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
     mgr.Abort(rr_writer2.get());
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
-  const auto tmp = FreshTestDir("catalog_deferred_drop_columnar_only");
+  const test::ScopedTempDir tmp("catalog_deferred_drop_columnar_only");
   uint64_t retired_rid = 0;
   uint64_t disable_commit_ts = 0;
   uint64_t dropped_drop_id = 0;
@@ -3629,8 +3575,6 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
     EXPECT_EQ(eng->ddl_delete_gen(), 0u);
     EXPECT_EQ(cat->PendingDeferredDropCount(), 0u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, DeferredDropMultiKindSidecarProtoRoundTripAndReclaim) {
@@ -3656,7 +3600,7 @@ TEST(CatalogTest, DeferredDropMultiKindSidecarProtoRoundTripAndReclaim) {
   EXPECT_EQ(decoded.value().drop_ts, 100u);
   EXPECT_EQ(decoded.value().retired_sidecars, entry.retired_sidecars);
 
-  const auto tmp = FreshTestDir("catalog_deferred_drop_multikind");
+  const test::ScopedTempDir tmp("catalog_deferred_drop_multikind");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     DeferredDropQueue queue(eng.get());
@@ -3687,8 +3631,6 @@ TEST(CatalogTest, DeferredDropMultiKindSidecarProtoRoundTripAndReclaim) {
     EXPECT_EQ(reclaimed.value().retired_sidecars, entry.retired_sidecars);
     EXPECT_EQ(dispatched, entry.retired_sidecars);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, StripedSnapshotLockConcurrentReadersAndDdlWriters) {
@@ -3696,7 +3638,7 @@ TEST(CatalogTest, StripedSnapshotLockConcurrentReadersAndDdlWriters) {
   static_assert(sizeof(CatalogStore::StripedSnapshotLock) ==
                 CatalogStore::StripedSnapshotLock::kNumStripes * 128);
 
-  const auto tmp = FreshTestDir("catalog_striped_snapshot_lock");
+  const test::ScopedTempDir tmp("catalog_striped_snapshot_lock");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), false);
@@ -3865,7 +3807,6 @@ TEST(CatalogTest, StripedSnapshotLockConcurrentReadersAndDdlWriters) {
     EXPECT_EQ(cat->SnapshotHistorySize(), 1u);
     cat->SetOldestActiveReadTsCallback(nullptr);
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogTest, GraphIndexSpecDescriptorCodecAndExtraColHooks) {
@@ -4178,7 +4119,7 @@ TEST(CatalogTest, SpatialColumnStatsProtoRoundTripAndValidation) {
 }
 
 TEST(CatalogTest, SpatialStatsMaterialChangeDetection) {
-  auto tmp = FreshTestDir("rocksql_catalog_spatial_mat_diff_test");
+  test::ScopedTempDir tmp("rocksql_catalog_spatial_mat_diff_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), true).value();
@@ -4303,5 +4244,4 @@ TEST(CatalogTest, SpatialStatsMaterialChangeDetection) {
     ASSERT_TRUE(cat->UpdateTableStats(make_stats(all_empty), 0, false).ok());
     EXPECT_GT(cat->GetTableStatsVersion(tid), ver);
   }
-  std::filesystem::remove_all(tmp);
 }

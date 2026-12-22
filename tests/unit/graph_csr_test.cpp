@@ -51,6 +51,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -457,11 +458,9 @@ TEST(GraphCsrTest, SegmentBuilderUndirectedSymmetryAndSingleSelfLoop) {
 
 TEST(GraphCsrTest, FormatRoundTripAllKeyKindsAndManifest) {
   namespace fs = std::filesystem;
-  const fs::path tmp_dir =
-      fs::temp_directory_path() / "rocksql_graph_format_roundtrip_test";
-  std::error_code ec;
-  fs::remove_all(tmp_dir, ec);
-  fs::create_directories(tmp_dir, ec);
+  test::ScopedTempDir tmp_dir_guard("rocksql_graph_format_roundtrip_test");
+  ASSERT_TRUE(tmp_dir_guard.CreateDir());
+  const fs::path& tmp_dir = tmp_dir_guard.path();
 
   // 1. INT64 directed weighted + labeled segment.
   {
@@ -576,17 +575,13 @@ TEST(GraphCsrTest, FormatRoundTripAllKeyKindsAndManifest) {
   auto loaded_mf = graph_format::LoadManifest(tmp_dir);
   ASSERT_TRUE(loaded_mf.ok()) << loaded_mf.status().message();
   EXPECT_EQ(loaded_mf.value(), mf);
-
-  fs::remove_all(tmp_dir, ec);
 }
 
 TEST(GraphCsrTest, FormatRejectsCorruptionTruncationAndTamperedCounts) {
   namespace fs = std::filesystem;
-  const fs::path tmp_dir =
-      fs::temp_directory_path() / "rocksql_graph_format_corrupt_test";
-  std::error_code ec;
-  fs::remove_all(tmp_dir, ec);
-  fs::create_directories(tmp_dir, ec);
+  test::ScopedTempDir tmp_dir_guard("rocksql_graph_format_corrupt_test");
+  ASSERT_TRUE(tmp_dir_guard.CreateDir());
+  const fs::path& tmp_dir = tmp_dir_guard.path();
 
   GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, true, false};
   GraphSegmentBuilder b(schema);
@@ -673,8 +668,6 @@ TEST(GraphCsrTest, FormatRejectsCorruptionTruncationAndTamperedCounts) {
     ASSERT_FALSE(r.ok());
     EXPECT_EQ(r.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
-
-  fs::remove_all(tmp_dir, ec);
 }
 
 TEST(GraphCsrTest, DeltaStoreMultiVersionPutUpdateDeleteAndIdempotency) {
@@ -1055,11 +1048,9 @@ TEST(GraphCsrTest, FromRawPartsAndFormatRejectStrictInvariants) {
   // 3. Non-zero reserved header byte [17..23] rejected in LoadSegmentFromFile.
   {
     namespace fs = std::filesystem;
-    const fs::path tmp_dir =
-        fs::temp_directory_path() / "rocksql_graph_reserved_hdr_test";
-    std::error_code ec;
-    fs::remove_all(tmp_dir, ec);
-    fs::create_directories(tmp_dir, ec);
+    test::ScopedTempDir tmp_dir_guard("rocksql_graph_reserved_hdr_test");
+    ASSERT_TRUE(tmp_dir_guard.CreateDir());
+    const fs::path& tmp_dir = tmp_dir_guard.path();
 
     GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, false, false};
     GraphSegmentBuilder b(schema);
@@ -1085,17 +1076,14 @@ TEST(GraphCsrTest, FromRawPartsAndFormatRejectStrictInvariants) {
     auto loaded = graph_format::LoadSegmentFromFile(p);
     ASSERT_FALSE(loaded.ok());
     EXPECT_EQ(loaded.status().sql_state(), SqlState::INTERNAL_ERROR);
-    fs::remove_all(tmp_dir, ec);
   }
 }
 
 TEST(GraphCsrTest, FormatV2CompactMvccSortedPkAndVersionRejection) {
   namespace fs = std::filesystem;
-  const fs::path tmp_dir =
-      fs::temp_directory_path() / "rocksql_graph_format_v2_compact_test";
-  std::error_code ec;
-  fs::remove_all(tmp_dir, ec);
-  fs::create_directories(tmp_dir, ec);
+  test::ScopedTempDir tmp_dir_guard("rocksql_graph_format_v2_compact_test");
+  ASSERT_TRUE(tmp_dir_guard.CreateDir());
+  const fs::path& tmp_dir = tmp_dir_guard.path();
 
   const GraphSchemaConfig schema{GraphNodeKeyKind::INT64, true, false, false};
 
@@ -1321,17 +1309,13 @@ TEST(GraphCsrTest, FormatV2CompactMvccSortedPkAndVersionRejection) {
     EXPECT_LT(c_clean.value().EstimatedMemoryBytes(),
               c_hist.value().EstimatedMemoryBytes());
   }
-
-  fs::remove_all(tmp_dir, ec);
 }
 
 TEST(GraphCsrTest, GraphIndexLifecycleEvictionCompactionAndRowDecoder) {
   namespace fs = std::filesystem;
-  const fs::path tmp_dir =
-      fs::temp_directory_path() / "rocksql_graph_index_runtime_unit_test";
-  std::error_code ec;
-  fs::remove_all(tmp_dir, ec);
-  fs::create_directories(tmp_dir, ec);
+  test::ScopedTempDir tmp_dir_guard("rocksql_graph_index_runtime_unit_test");
+  ASSERT_TRUE(tmp_dir_guard.CreateDir());
+  const fs::path& tmp_dir = tmp_dir_guard.path();
 
   // 1. Build a table schema with INT4 src, INT8 dst, NUMERIC weight, TEXT label.
   TableCatalogEntry tbl;
@@ -1510,7 +1494,6 @@ TEST(GraphCsrTest, GraphIndexLifecycleEvictionCompactionAndRowDecoder) {
   gidx.MarkDroppingAndClose();
   EXPECT_TRUE(gidx.is_dropping());
   EXPECT_EQ(pool.GraphIndexBytes(), 0u);
-  fs::remove_all(tmp_dir, ec);
 }
 
 TEST(GraphCsrTest, GraphIndexManagerPathConfigAndEmptyLifecycle) {
@@ -1626,10 +1609,8 @@ TEST(GraphCsrTest, GraphEdgeRowDecoderProjectedValuesAndProviderHeaderSeam) {
 
 TEST(GraphCsrTest, ExecGraphQueryAdapterCachingRyowFallbackErrorsAndTelemetry) {
   namespace fs = std::filesystem;
-  const fs::path dir =
-      fs::temp_directory_path() / "rocksql_graph_query_adapter_unit_test";
-  std::error_code ec;
-  fs::remove_all(dir, ec);
+  test::ScopedTempDir dir_guard("rocksql_graph_query_adapter_unit_test");
+  const fs::path& dir = dir_guard.path();
 
   auto eng_res = RocksEngine::Open(dir.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -2200,7 +2181,6 @@ TEST(GraphCsrTest, ExecGraphQueryAdapterCachingRyowFallbackErrorsAndTelemetry) {
   catalog.reset();
   txn_mgr.reset();
   engine.reset();
-  fs::remove_all(dir, ec);
 }
 
 }  // namespace

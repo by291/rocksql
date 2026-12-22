@@ -36,6 +36,7 @@
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
 #include "runtime/tuple_data_collection.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -1534,11 +1535,8 @@ TEST(HashJoinSwissTableTest,
     //     1500 shared keys + RF): Phase 2 deduplicates cross-worker duplicates
     //     down to exact 1500 rows across `in_mem_partitions` without spilling.
     {
-      const auto spill_dir = std::filesystem::temp_directory_path() /
-                             "rocksql_ut_hj_dedup_parallel";
-      std::error_code ec;
-      std::filesystem::remove_all(spill_dir, ec);
-      std::filesystem::create_directories(spill_dir, ec);
+      test::ScopedTempDir spill_dir("rocksql_ut_hj_dedup_parallel");
+      ASSERT_TRUE(spill_dir.CreateDir());
 
       auto rf_reg = std::make_shared<RuntimeFilterRegistry>();
       ExecContext ctx;
@@ -1597,7 +1595,6 @@ TEST(HashJoinSwissTableTest,
                 (std::vector<int32_t>{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13,
                                       14, 15}));
       workers.clear();
-      std::filesystem::remove_all(spill_dir, ec);
     }
     EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
   }
@@ -1606,11 +1603,8 @@ TEST(HashJoinSwissTableTest,
   //    rows, then feed heavy duplicate batches while spilled and verify exact
   //    `SEMI` output and zero leaks.
   {
-    const auto spill_dir =
-        std::filesystem::temp_directory_path() / "rocksql_ut_hj_dedup_spill";
-    std::error_code ec;
-    std::filesystem::remove_all(spill_dir, ec);
-    std::filesystem::create_directories(spill_dir, ec);
+    test::ScopedTempDir spill_dir("rocksql_ut_hj_dedup_spill");
+    ASSERT_TRUE(spill_dir.CreateDir());
 
     SpillEngine spill_engine(spill_dir.string());
     RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
@@ -1653,7 +1647,6 @@ TEST(HashJoinSwissTableTest,
                                               12, 13, 14, 15}));
     state.reset();
     EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
-    std::filesystem::remove_all(spill_dir, ec);
   }
 }
 
@@ -1982,11 +1975,8 @@ TEST(HashJoinSwissTableTest,
   // 4. Spilled Grace-Hash `RIGHT_SEMI` and `RIGHT_ANTI` (`work_mem = 64KB`),
   //    including NULL outer keys + residual predicate + wide rows.
   {
-    const auto spill_dir =
-        std::filesystem::temp_directory_path() / "rocksql_ut_right_semi_spill";
-    std::error_code ec;
-    std::filesystem::remove_all(spill_dir, ec);
-    std::filesystem::create_directories(spill_dir, ec);
+    test::ScopedTempDir spill_dir("rocksql_ut_right_semi_spill");
+    ASSERT_TRUE(spill_dir.CreateDir());
 
     SpillEngine spill_engine(spill_dir.string());
     RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
@@ -2110,7 +2100,6 @@ TEST(HashJoinSwissTableTest,
       }
     }
     EXPECT_EQ(mgr.QueryCurrentBytes(), 0U);
-    std::filesystem::remove_all(spill_dir, ec);
   }
 
   // 5. Skewed duplicate hot-key short-circuit (`RIGHT_SEMI` / `RIGHT_ANTI`,

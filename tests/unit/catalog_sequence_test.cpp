@@ -37,22 +37,20 @@
 #include "common/types/type.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
 struct TempCatalogEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<Catalog> catalog;
   std::unique_ptr<TxnManager> txn_mgr;
 
-  explicit TempCatalogEnv(std::string_view suffix) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_p2_2a_cat_" + std::string(suffix));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+  explicit TempCatalogEnv(std::string_view suffix)
+      : dir("rocksql_catalog_seq_" + std::string(suffix)) {
     Reopen();
   }
 
@@ -69,8 +67,6 @@ struct TempCatalogEnv {
     txn_mgr.reset();
     catalog.reset();
     engine.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 

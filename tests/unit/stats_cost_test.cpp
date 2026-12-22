@@ -26,15 +26,10 @@
 #include "plan/explain.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshUnitDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
 
 // Helper creating a `BoundColumnRefExpr` at a given slot index and type.
 std::unique_ptr<BoundExpr> MakeColRef(uint32_t col_idx, LogicalType type,
@@ -62,7 +57,7 @@ std::unique_ptr<BoundExpr> MakeColConstCmp(uint32_t col_idx, LogicalType type,
 
 TEST(StatsCostUnitTest,
      ColumnStatsCodecRoundTripAllTypesBinaryTextExtendedDateAndLegacy) {
-  const auto dir = FreshUnitDir("rocksql_p3_2a_stats_codec_unit");
+  test::ScopedTempDir dir("rocksql_stats_codec_unit");
 
   // Prepare an all-types table spanning RockSQL's 13 ordered scalar types.
   std::vector<ColumnDef> cols = {
@@ -361,8 +356,6 @@ TEST(StatsCostUnitTest,
     EXPECT_EQ(sorted->column_stats[0].mcv[0].value, Value::MakeInt4(2));
     EXPECT_DOUBLE_EQ(sorted->column_stats[0].mcv[0].freq, 0.5);
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================

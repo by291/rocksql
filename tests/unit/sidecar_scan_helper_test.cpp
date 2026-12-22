@@ -43,6 +43,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -52,12 +53,6 @@ namespace {
 class SidecarScanHelperTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_sidecar_scan_helper_" + std::string(info->name()));
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
-
     auto eng_res = RocksEngine::Open(dir_.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     engine_ = std::move(eng_res).value();
@@ -86,8 +81,6 @@ class SidecarScanHelperTest : public ::testing::Test {
   void TearDown() override {
     txn_mgr_.reset();
     engine_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   // Encodes the logical PK suffix (table prefix stripped) for `id`.
@@ -125,7 +118,7 @@ class SidecarScanHelperTest : public ::testing::Test {
         std::make_unique<PhysicalConstantExpr>(Value::MakeInt4(min_id)));
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_sidecar_scan_helper"};
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<TxnManager> txn_mgr_;
   TableCatalogEntry table_;

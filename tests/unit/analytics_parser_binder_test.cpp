@@ -33,19 +33,18 @@
 #include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 using namespace rocksql;
 
 namespace {
 
 struct TempCatalogEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<Catalog> catalog;
 
-  explicit TempCatalogEnv(const std::string& name)
-      : dir(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(dir);
+  explicit TempCatalogEnv(const std::string& name) : dir(name) {
     engine = RocksEngine::Open(dir.string()).value();
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
   }
@@ -53,8 +52,6 @@ struct TempCatalogEnv {
   ~TempCatalogEnv() {
     catalog.reset();
     engine.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 
@@ -62,8 +59,7 @@ struct TempCatalogEnv {
 
 TEST(AnalyticsParserBinderTest,
      BindsJoinsGroupByHavingOrderLimitDistinctAnalyzeExplainAnalyze) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_m3_pb_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_analytics_pb_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -180,7 +176,6 @@ TEST(AnalyticsParserBinderTest,
 
   cat.reset();
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(AnalyticsParserBinderTest, MultiTableJoinsUsingCommaSelfJoinAndScoping) {

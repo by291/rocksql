@@ -21,6 +21,7 @@
 #include "runtime/tuple_data_collection.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -258,10 +259,8 @@ TEST(VectorTypeTest, SimdMatchesScalarAcrossAllDimensionsAndEdgeCases) {
 
 TEST(VectorTypeTest, AtomicFileWriteReadAndOverwriteLeavesNoTempFiles) {
   namespace fs = std::filesystem;
-  const fs::path dir =
-      fs::temp_directory_path() / "rocksql_atomic_file_unit_test";
-  std::error_code ec;
-  fs::remove_all(dir, ec);
+  test::ScopedTempDir dir_guard("rocksql_atomic_file_unit_test");
+  const fs::path& dir = dir_guard.path();
 
   const fs::path target = dir / "manifest.bin";
   ASSERT_TRUE(atomic_file::WriteFileAtomically(target, "v1-payload").ok());
@@ -280,8 +279,6 @@ TEST(VectorTypeTest, AtomicFileWriteReadAndOverwriteLeavesNoTempFiles) {
     EXPECT_EQ(entry.path().filename(), "manifest.bin");
   }
   EXPECT_EQ(file_count, 1u);
-
-  fs::remove_all(dir, ec);
 }
 
 }  // namespace

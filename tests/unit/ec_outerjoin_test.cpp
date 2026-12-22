@@ -23,15 +23,10 @@
 #include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshEcDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
 
 // Walks a logical plan looking for the top-level `LogicalFilter` above a join
 // and returns `(predicate_ptr, right_table_bindings)`.
@@ -83,7 +78,7 @@ BoundWhereContext BindWhereOverLeftJoin(const Catalog& catalog,
 // =============================================================================
 
 TEST(EcOuterJoinUnitTest, NullRejectionExact3vlTruthTable) {
-  const auto dir = FreshEcDir("rocksql_p3_2a_null_reject_unit");
+  test::ScopedTempDir dir("rocksql_ec_null_reject_unit");
   auto engine = RocksEngine::Open(dir.string()).value();
   auto catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
@@ -178,7 +173,6 @@ TEST(EcOuterJoinUnitTest, NullRejectionExact3vlTruthTable) {
 
   catalog.reset();
   engine.reset();
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================

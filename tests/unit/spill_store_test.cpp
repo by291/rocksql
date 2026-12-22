@@ -19,31 +19,14 @@
 #include <vector>
 
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
 
-class ScopedTempDir {
- public:
-  explicit ScopedTempDir(const std::string& name) {
-    path_ = fs::temp_directory_path() / ("rocksql_spill_test_" + name);
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  const fs::path& path() const { return path_; }
-
- private:
-  fs::path path_;
-};
+using test::ScopedTempDir;
 
 Status AppendMapRun(SortedSpillFile* store,
                     const std::map<std::string, std::string>& entries) {
@@ -67,7 +50,8 @@ std::string MakeKey(int idx) {
 }
 
 TEST(SpillStoreTest, SortedStoreMultiRunLookupRangeAndFencePruning) {
-  ScopedTempDir tmp("multi_run");
+  ScopedTempDir tmp("rocksql_spill_test_multi_run");
+  ASSERT_TRUE(tmp.CreateDir());
   SortedSpillFile store(tmp.path().string(), "txn_1_committed");
 
   // Run 0 (oldest): keys k10..k30
@@ -179,7 +163,8 @@ TEST(SpillStoreTest, SortedStoreMultiRunLookupRangeAndFencePruning) {
 }
 
 TEST(SpillStoreTest, OversizedRecordExceedingIoBufferAndSparseStride) {
-  ScopedTempDir tmp("oversized");
+  ScopedTempDir tmp("rocksql_spill_test_oversized");
+  ASSERT_TRUE(tmp.CreateDir());
   SortedSpillFile store(tmp.path().string(), "txn_2_stmt");
 
   const std::string big_val(160 * 1024, 'X');
@@ -242,7 +227,8 @@ TEST(SpillStoreTest, OversizedRecordExceedingIoBufferAndSparseStride) {
 }
 
 TEST(SpillStoreTest, ConcurrentRunCursorsUseIndependentPreadOffsets) {
-  ScopedTempDir tmp("concurrent_cursors");
+  ScopedTempDir tmp("rocksql_spill_test_concurrent_cursors");
+  ASSERT_TRUE(tmp.CreateDir());
   SortedSpillFile store(tmp.path().string(), "txn_3_committed");
 
   // Populate enough records (~256 KiB) to span multiple 64 KiB sparse blocks
@@ -295,7 +281,8 @@ TEST(SpillStoreTest, ConcurrentRunCursorsUseIndependentPreadOffsets) {
 }
 
 TEST(SpillStoreTest, AutoCompactionBoundsRunCountAndDropsMatchingEntries) {
-  ScopedTempDir tmp("compact");
+  ScopedTempDir tmp("rocksql_spill_test_compact");
+  ASSERT_TRUE(tmp.CreateDir());
   SortedSpillFile store(tmp.path().string(), "txn_4_committed");
 
   constexpr int kRunCount = 20;
@@ -379,7 +366,8 @@ TEST(SpillStoreTest, AutoCompactionBoundsRunCountAndDropsMatchingEntries) {
 }
 
 TEST(SpillStoreTest, UndoSpillLogChunkLifoAndFtruncate) {
-  ScopedTempDir tmp("undo_log");
+  ScopedTempDir tmp("rocksql_spill_test_undo_log");
+  ASSERT_TRUE(tmp.CreateDir());
   UndoSpillLog log(tmp.path().string(), "txn_5_undo");
 
   EXPECT_TRUE(log.Empty());
@@ -446,7 +434,8 @@ TEST(SpillStoreTest, UndoSpillLogChunkLifoAndFtruncate) {
 }
 
 TEST(SpillStoreTest, SpillStreamAppendAndMultiPassRead) {
-  ScopedTempDir tmp("seq_file");
+  ScopedTempDir tmp("rocksql_spill_test_seq_file");
+  ASSERT_TRUE(tmp.CreateDir());
   std::string saved_path;
 
   {
@@ -496,7 +485,8 @@ TEST(SpillStoreTest, SpillStreamAppendAndMultiPassRead) {
 }
 
 TEST(SpillStoreTest, CleanupStaleSpillFilesRemovesOnlySpillSuffix) {
-  ScopedTempDir tmp("cleanup");
+  ScopedTempDir tmp("rocksql_spill_test_cleanup");
+  ASSERT_TRUE(tmp.CreateDir());
   const fs::path missing_dir = tmp.path() / "does_not_exist";
   auto missing_res = CleanupStaleSpillFiles(missing_dir.string());
   ASSERT_TRUE(missing_res.ok()) << missing_res.status().message();
@@ -525,7 +515,8 @@ TEST(SpillStoreTest, CleanupStaleSpillFilesRemovesOnlySpillSuffix) {
 }
 
 TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
-  ScopedTempDir tmp("move_and_engine");
+  ScopedTempDir tmp("rocksql_spill_test_move_and_engine");
+  ASSERT_TRUE(tmp.CreateDir());
 
   // 1. Move construction and move assignment must transfer fd & path ownership
   //    without premature unlink or double-close.
@@ -629,7 +620,8 @@ TEST(SpillStoreTest, MoveOwnershipAndRocksEngineDataDir) {
 }
 
 TEST(SpillStoreTest, SpillMergeCursorOldestAndNewestWithBoundsAndMemSource) {
-  ScopedTempDir tmp("merge_cursor");
+  ScopedTempDir tmp("rocksql_spill_test_merge_cursor");
+  ASSERT_TRUE(tmp.CreateDir());
   SortedSpillFile store(tmp.path().string(), "merge_runs");
 
   ASSERT_TRUE(AppendMapRun(&store,
@@ -803,7 +795,8 @@ TEST(SpillStoreTest, SpillMergeCursorOldestAndNewestWithBoundsAndMemSource) {
 }
 
 TEST(SpillStoreTest, SpillMergeCursorLatchesRunCursorErrors) {
-  ScopedTempDir tmp("merge_cursor_err");
+  ScopedTempDir tmp("rocksql_spill_test_merge_cursor_err");
+  ASSERT_TRUE(tmp.CreateDir());
   SortedSpillFile store(tmp.path().string(), "corrupt_runs");
 
   // Write a multi-block run (> 64 KiB) so initial construction succeeds on the
@@ -862,7 +855,8 @@ std::string MakeIncompressiblePayload(size_t len, uint32_t seed) {
 }  // namespace
 
 TEST(SpillStoreTest, SpillStreamLz4CompressionSavesDiskBytes) {
-  ScopedTempDir tmp("seq_lz4_compress");
+  ScopedTempDir tmp("rocksql_spill_test_seq_lz4_compress");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillStream seq(tmp.path().string(), "lz4_rep",
                   /*enable_compression=*/true);
   EXPECT_TRUE(seq.compression_enabled());
@@ -896,7 +890,8 @@ TEST(SpillStoreTest, SpillStreamLz4CompressionSavesDiskBytes) {
 }
 
 TEST(SpillStoreTest, SpillStreamIncompressibleFallbackToRaw) {
-  ScopedTempDir tmp("seq_lz4_incomp");
+  ScopedTempDir tmp("rocksql_spill_test_seq_lz4_incomp");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillStream seq(tmp.path().string(), "lz4_rand",
                   /*enable_compression=*/true);
 
@@ -927,7 +922,8 @@ TEST(SpillStoreTest, SpillStreamIncompressibleFallbackToRaw) {
 }
 
 TEST(SpillStoreTest, SpillStreamCompressionDisabledMode) {
-  ScopedTempDir tmp("seq_lz4_disabled");
+  ScopedTempDir tmp("rocksql_spill_test_seq_lz4_disabled");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillStream seq;
   seq.Configure(tmp.path().string(), "lz4_off", /*enable_compression=*/false);
   EXPECT_FALSE(seq.compression_enabled());
@@ -958,7 +954,8 @@ TEST(SpillStoreTest, SpillStreamCompressionDisabledMode) {
 }
 
 TEST(SpillStoreTest, SpillStreamOversizedCompressedAndIncompressibleRecords) {
-  ScopedTempDir tmp("seq_lz4_oversized");
+  ScopedTempDir tmp("rocksql_spill_test_seq_lz4_oversized");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillStream seq(tmp.path().string(), "lz4_big",
                   /*enable_compression=*/true);
 
@@ -993,7 +990,8 @@ TEST(SpillStoreTest, SpillStreamOversizedCompressedAndIncompressibleRecords) {
 }
 
 TEST(SpillStoreTest, SpillStreamCompressedMultiRunRangeReader) {
-  ScopedTempDir tmp("seq_lz4_multirun");
+  ScopedTempDir tmp("rocksql_spill_test_seq_lz4_multirun");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillStream seq(tmp.path().string(), "sort_runs",
                   /*enable_compression=*/true);
 
@@ -1055,7 +1053,8 @@ TEST(SpillStoreTest, SpillStreamCompressedMultiRunRangeReader) {
 }
 
 TEST(SpillStoreTest, SpillStreamCorruptFrameRejectedBeforeAllocation) {
-  ScopedTempDir tmp("seq_lz4_corrupt");
+  ScopedTempDir tmp("rocksql_spill_test_seq_lz4_corrupt");
+  ASSERT_TRUE(tmp.CreateDir());
 
   // Helper that writes a valid compressed file, patches bytes at `offset`,
   // and verifies `NewReader()` cleanly latches `INTERNAL_ERROR`.
@@ -1118,7 +1117,8 @@ TEST(SpillStoreTest, SpillStreamCorruptFrameRejectedBeforeAllocation) {
 }
 
 TEST(SpillStoreTest, SpillStreamRejectsPayloadAboveMaxFrameMinus4) {
-  ScopedTempDir tmp("seq_lz4_limit");
+  ScopedTempDir tmp("rocksql_spill_test_seq_lz4_limit");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillStream seq(tmp.path().string(), "limit",
                   /*enable_compression=*/true);
 
@@ -1138,7 +1138,8 @@ TEST(SpillStoreTest, SpillStreamRejectsPayloadAboveMaxFrameMinus4) {
 }
 
 TEST(SpillStoreTest, OpenUniqueSpillFileAutoCreatesDirAndNormalizesSlashes) {
-  ScopedTempDir tmp("open_unique_fastpath");
+  ScopedTempDir tmp("rocksql_spill_test_open_unique_fastpath");
+  ASSERT_TRUE(tmp.CreateDir());
 
   // 1. Nested non-existent directory triggers ENOENT fallback creation once.
   const fs::path nested_dir = tmp.path() / "nested" / "sub" / "spill_dir";
@@ -1168,7 +1169,8 @@ TEST(SpillStoreTest, OpenUniqueSpillFileAutoCreatesDirAndNormalizesSlashes) {
 }
 
 TEST(SpillStoreTest, SpillStreamOversizedCompBufShrinksAndReleasesCleanly) {
-  ScopedTempDir tmp("seq_comp_shrink");
+  ScopedTempDir tmp("rocksql_spill_test_seq_comp_shrink");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillEngine engine(tmp.path().string());
   RootMemoryPool root(0, 0);
   OperatorMemoryPool pool(&root, 0, /*is_spillable=*/false,
@@ -1243,7 +1245,8 @@ TEST(SpillStoreTest, SpillStreamOversizedCompBufShrinksAndReleasesCleanly) {
 }
 
 TEST(SpillStoreTest, SpillStreamFailedFlushPreservesBufferedPayload) {
-  ScopedTempDir tmp("seq_flush_preserve");
+  ScopedTempDir tmp("rocksql_spill_test_seq_flush_preserve");
+  ASSERT_TRUE(tmp.CreateDir());
   SpillEngine engine(SpillEngineConfig{
       .spill_dir = tmp.path().string(),
       .max_disk_bytes = 512,

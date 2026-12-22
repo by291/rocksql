@@ -65,6 +65,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "storage/toast_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/change_stream.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -72,30 +73,7 @@
 namespace rocksql {
 namespace {
 
-class ScopedTempDir {
- public:
-  explicit ScopedTempDir(std::string_view prefix) {
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + std::to_string(nonce));
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
- private:
-  std::filesystem::path path_;
-};
+using test::ScopedTempDir;
 
 void FlipFileBit(const std::filesystem::path& path, size_t byte_offset,
                  uint8_t mask = 0x01u) {
@@ -195,6 +173,7 @@ TEST(SpatialIndexTest, CombineSridSummaryTransitions) {
 
 TEST(SpatialIndexTest, SegmentRoundTripAndCorruptionDetection) {
   ScopedTempDir dir("rocksql_spatial_seg_test");
+  ASSERT_TRUE(dir.CreateDir());
 
   // 1. Empty segment (0 items, 0 empties, srid=0).
   {
@@ -546,6 +525,7 @@ TEST(SpatialIndexTest, DeltaStoreMultiVersionChainsAndPruning) {
 
 TEST(SpatialIndexTest, MvccCompactionPreservesActiveSnapshotAndNewerDeltas) {
   ScopedTempDir dir("rocksql_spatial_mvcc_compact");
+  ASSERT_TRUE(dir.CreateDir());
   RootMemoryPool pool(/*max_query_memory_bytes=*/0);
   auto tbl = MakeSpatialTable();
   auto idx_entry = MakeSpatialIndexEntry();
@@ -663,6 +643,7 @@ TEST(SpatialIndexTest, MvccCompactionPreservesActiveSnapshotAndNewerDeltas) {
 
 TEST(SpatialIndexTest, ExactRocksRebuildTriggerRestoresEmptyAndSrid) {
   ScopedTempDir dir("rocksql_spatial_exact_rebuild");
+  ASSERT_TRUE(dir.CreateDir());
   RootMemoryPool pool(/*max_query_memory_bytes=*/0);
   auto tbl = MakeSpatialTable();
   auto idx_entry = MakeSpatialIndexEntry();
@@ -722,7 +703,9 @@ TEST(SpatialIndexTest, ExactRocksRebuildTriggerRestoresEmptyAndSrid) {
 
 TEST(SpatialIndexTest, ApplySingleEventInlineAndToastedPolygons) {
   ScopedTempDir db_dir("rocksql_spatial_toast_db");
+  ASSERT_TRUE(db_dir.CreateDir());
   ScopedTempDir art_dir("rocksql_spatial_toast_art");
+  ASSERT_TRUE(art_dir.CreateDir());
 
   RocksEngineOptions opts;
   opts.sync_wal = false;
@@ -883,6 +866,7 @@ TEST(SpatialIndexTest, ApplySingleEventInlineAndToastedPolygons) {
 
 TEST(SpatialIndexTest, ResidencyMemoryPoolWaitAndTelemetry) {
   ScopedTempDir dir("rocksql_spatial_residency");
+  ASSERT_TRUE(dir.CreateDir());
   RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
                       /*oltp_shield_bytes=*/4ULL << 20);
   auto tbl = MakeSpatialTable();
@@ -1003,6 +987,7 @@ TEST(SpatialIndexTest, ResidencyMemoryPoolWaitAndTelemetry) {
 
 TEST(SpatialIndexTest, ResyncContractUnderCallerSyncMutex) {
   ScopedTempDir dir("rocksql_spatial_resync_contract");
+  ASSERT_TRUE(dir.CreateDir());
   RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
                       /*oltp_shield_bytes=*/4ULL << 20);
   auto tbl = MakeSpatialTable();
@@ -1170,6 +1155,7 @@ TEST(SpatialIndexTest, ResyncContractUnderCallerSyncMutex) {
 
 TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
   ScopedTempDir db_dir("rocksql_spatial_mgr_fixes");
+  ASSERT_TRUE(db_dir.CreateDir());
   RocksEngineOptions opts;
   opts.sync_wal = false;
   auto engine_res = RocksEngine::Open(db_dir.path().string(), opts);
@@ -1355,6 +1341,7 @@ TEST(SpatialIndexTest, ManagerReviewFixesIoGateTailReplayAndResyncBudget) {
 TEST(SpatialIndexTest,
      ManifestPersistsMinVisibleWatermarkAcrossRebuildEvictAndReload) {
   ScopedTempDir db_dir("rocksql_spatial_wm_persist");
+  ASSERT_TRUE(db_dir.CreateDir());
   RocksEngineOptions opts;
   opts.sync_wal = false;
   auto engine_res = RocksEngine::Open(db_dir.path().string(), opts);

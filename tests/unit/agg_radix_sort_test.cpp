@@ -49,6 +49,7 @@
 #include "runtime/cooperative_scheduler.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/tuple_data_collection.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -724,18 +725,8 @@ TEST(AggRadixSortTest,
   ASSERT_NE(bool_or_fn, nullptr);
   ASSERT_NE(str_agg_fn, nullptr);
 
-  const std::filesystem::path spill_root =
-      std::filesystem::temp_directory_path() / "rocksql_phase5_3b_task2_test";
-  std::error_code ec;
-  std::filesystem::remove_all(spill_root, ec);
-  std::filesystem::create_directories(spill_root, ec);
-  struct SpillDirGuard {
-    std::filesystem::path dir;
-    ~SpillDirGuard() noexcept {
-      std::error_code rm_ec;
-      std::filesystem::remove_all(dir, rm_ec);
-    }
-  } spill_guard{spill_root};
+  test::ScopedTempDir spill_root("rocksql_batch_hash_agg_spill_test");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   // Helper: create a `DataChunk` with `(INT4 k, INT8 v, BOOLEAN flt, TEXT s)`.
   const std::vector<LogicalType> kInputTypes = {
@@ -2310,23 +2301,13 @@ TEST(AggRadixSortTest, HashAggBoundedPerGroupMixedSpillAndMemoryReclamation) {
   ASSERT_NE(min_fn, nullptr);
   ASSERT_NE(max_fn, nullptr);
 
-  const std::filesystem::path spill_root =
-      std::filesystem::temp_directory_path() /
-      "rocksql_bounded_per_group_spill_test";
-  std::error_code ec;
-  std::filesystem::remove_all(spill_root, ec);
-  std::filesystem::create_directories(spill_root, ec);
-  struct SpillDirGuard {
-    std::filesystem::path dir;
-    ~SpillDirGuard() noexcept {
-      std::error_code rm_ec;
-      std::filesystem::remove_all(dir, rm_ec);
-    }
-  } spill_guard{spill_root};
+  test::ScopedTempDir spill_root("rocksql_bounded_per_group_spill_test");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   auto count_spill_files = [&]() -> size_t {
     size_t count = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(spill_root)) {
+    for (const auto& entry :
+         std::filesystem::directory_iterator(spill_root.path())) {
       if (entry.is_regular_file()) {
         ++count;
       }
@@ -3720,12 +3701,8 @@ TEST(AggRadixSortTest, HashAggAndHashJoinBoundedPreSizingUnderTightWorkMem) {
   const AggregateFunction* sum_fn = reg.LookupAggregate("sum");
   ASSERT_NE(sum_fn, nullptr);
 
-  const std::filesystem::path spill_root =
-      std::filesystem::temp_directory_path() /
-      "rocksql_task4_presize_tight_wm_test";
-  std::error_code ec;
-  std::filesystem::remove_all(spill_root, ec);
-  std::filesystem::create_directories(spill_root, ec);
+  test::ScopedTempDir spill_root("rocksql_presize_tight_wm_test");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   const LogicalType int4_t{TypeId::INT4};
   const LogicalType int8_t{TypeId::INT8};
@@ -3961,8 +3938,6 @@ TEST(AggRadixSortTest, HashAggAndHashJoinBoundedPreSizingUnderTightWorkMem) {
     global_state->Cleanup();
     EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
-
-  std::filesystem::remove_all(spill_root, ec);
 }
 
 TEST(AggRadixSortTest, HashAggSingleFdPartitionedSpillAndZeroCopyCombine) {
@@ -3973,18 +3948,14 @@ TEST(AggRadixSortTest, HashAggSingleFdPartitionedSpillAndZeroCopyCombine) {
   ASSERT_NE(sum_fn, nullptr);
   ASSERT_NE(count_fn, nullptr);
 
-  const std::filesystem::path spill_root =
-      std::filesystem::temp_directory_path() /
-      "rocksql_hashagg_single_fd_zero_copy_test";
-  std::error_code ec;
-  std::filesystem::remove_all(spill_root, ec);
-  std::filesystem::create_directories(spill_root, ec);
+  test::ScopedTempDir spill_root("rocksql_hashagg_single_fd_zero_copy_test");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   auto count_spill_files = [&]() -> size_t {
     size_t n = 0;
     std::error_code it_ec;
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             spill_root.path(), it_ec)) {
       if (entry.is_regular_file() &&
           entry.path().filename().string().ends_with(".spill")) {
         ++n;
@@ -4221,23 +4192,17 @@ TEST(AggRadixSortTest, HashAggSingleFdPartitionedSpillAndZeroCopyCombine) {
     EXPECT_EQ(count_spill_files(), 0u);
     EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
-
-  std::filesystem::remove_all(spill_root, ec);
 }
 
 TEST(AggRadixSortTest, DistinctSingleFdPartitionedSpillAndZeroCopyCombine) {
-  const std::filesystem::path spill_root =
-      std::filesystem::temp_directory_path() /
-      "rocksql_distinct_single_fd_zero_copy_test";
-  std::error_code ec;
-  std::filesystem::remove_all(spill_root, ec);
-  std::filesystem::create_directories(spill_root, ec);
+  test::ScopedTempDir spill_root("rocksql_distinct_single_fd_zero_copy_test");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   auto count_spill_files = [&]() -> size_t {
     size_t n = 0;
     std::error_code it_ec;
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             spill_root.path(), it_ec)) {
       if (entry.is_regular_file() &&
           entry.path().filename().string().ends_with(".spill")) {
         ++n;
@@ -4403,23 +4368,17 @@ TEST(AggRadixSortTest, DistinctSingleFdPartitionedSpillAndZeroCopyCombine) {
     EXPECT_EQ(count_spill_files(), 0u);
     EXPECT_EQ(mm.QueryCurrentBytes(), 0u);
   }
-
-  std::filesystem::remove_all(spill_root, ec);
 }
 
 TEST(AggRadixSortTest, SetOpAndStreamAggSingleFdPartitionedSpill) {
-  const std::filesystem::path spill_root =
-      std::filesystem::temp_directory_path() /
-      "rocksql_setop_streamagg_single_fd_test";
-  std::error_code ec;
-  std::filesystem::remove_all(spill_root, ec);
-  std::filesystem::create_directories(spill_root, ec);
+  test::ScopedTempDir spill_root("rocksql_setop_streamagg_single_fd_test");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   auto count_spill_files = [&]() -> size_t {
     size_t n = 0;
     std::error_code it_ec;
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             spill_root.path(), it_ec)) {
       if (entry.is_regular_file() &&
           entry.path().filename().string().ends_with(".spill")) {
         ++n;
@@ -4610,24 +4569,18 @@ TEST(AggRadixSortTest, SetOpAndStreamAggSingleFdPartitionedSpill) {
     EXPECT_EQ(spilled[1], 1000);
     EXPECT_EQ(spilled[2], 1100);
   }
-
-  std::filesystem::remove_all(spill_root, ec);
 }
 
 TEST(AggRadixSortTest,
      RecursiveUnionSingleFdMultiIterationCandUnlinkAndParity) {
-  const std::filesystem::path spill_root =
-      std::filesystem::temp_directory_path() /
-      "rocksql_recursive_union_single_fd_test";
-  std::error_code ec;
-  std::filesystem::remove_all(spill_root, ec);
-  std::filesystem::create_directories(spill_root, ec);
+  test::ScopedTempDir spill_root("rocksql_recursive_union_single_fd_test");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   auto count_spill_files = [&]() -> size_t {
     size_t n = 0;
     std::error_code it_ec;
-    for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(spill_root, it_ec)) {
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(
+             spill_root.path(), it_ec)) {
       if (entry.is_regular_file() &&
           entry.path().filename().string().ends_with(".spill")) {
         ++n;
@@ -4730,8 +4683,6 @@ TEST(AggRadixSortTest,
   // strictly bounded (`<= 2` active stream files, vs 32+ previously).
   EXPECT_GE(spilled_peak_files, 1u);
   EXPECT_LE(spilled_peak_files, 2u);
-
-  std::filesystem::remove_all(spill_root, ec);
 }
 
 }  // namespace

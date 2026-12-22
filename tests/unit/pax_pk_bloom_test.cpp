@@ -25,21 +25,13 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-std::string MakeTempDir(std::string_view tag) {
-  const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
-  fs::path p =
-      fs::temp_directory_path() /
-      ("rocksql_pax_pk_bloom_" + std::string(tag) + "_" + std::to_string(now));
-  fs::create_directories(p);
-  return p.string();
-}
 
 std::string EncodeIntPk(int64_t id) {
   std::string pk;
@@ -113,7 +105,9 @@ TEST(PaxPkBloomTest, ZeroFalseNegativesAndLowFalsePositiveRateOn100KKeys) {
 }
 
 TEST(PaxPkBloomTest, LazyBuildMemoryAccountingBudgetDenialAndSchemaEvolution) {
-  const std::string dir = MakeTempDir("reader_lookup");
+  test::ScopedTempDir dir_guard("rocksql_pax_pk_bloom_reader_lookup");
+  ASSERT_TRUE(dir_guard.CreateDir());
+  const std::string dir = dir_guard.string();
   const std::string pax_path = (fs::path(dir) / "seg_1.pax").string();
 
   auto tbl = MakeTestTable(/*table_id=*/10, /*storage_id=*/10,
@@ -208,14 +202,13 @@ TEST(PaxPkBloomTest, LazyBuildMemoryAccountingBudgetDenialAndSchemaEvolution) {
     EXPECT_EQ(hit.value().values[1].GetText(), "row_250");
   }
   EXPECT_EQ(tight_pool.ColumnarCacheBytes(), 0u);
-
-  std::error_code ec;
-  fs::remove_all(dir, ec);
 }
 
 TEST(PaxPkBloomTest,
      LookupColdRowByPkAndColdSegmentBuildersParityWithPatchAndFallback) {
-  const std::string dir = MakeTempDir("manager_lookup");
+  test::ScopedTempDir dir_guard("rocksql_pax_pk_bloom_manager_lookup");
+  ASSERT_TRUE(dir_guard.CreateDir());
+  const std::string dir = dir_guard.string();
   auto engine_res = RocksEngine::Open(dir);
   ASSERT_TRUE(engine_res.ok());
   auto engine = std::move(engine_res).value();
@@ -419,9 +412,6 @@ TEST(PaxPkBloomTest,
   txn_mgr.reset();
   catalog.reset();
   engine.reset();
-
-  std::error_code ec;
-  fs::remove_all(dir, ec);
 }
 
 }  // namespace

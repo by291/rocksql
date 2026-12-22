@@ -67,6 +67,7 @@
 #include "runtime/cooperative_scheduler.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -165,45 +166,19 @@ namespace {
   return out;
 }
 
-// Unique temporary directory RAII helper for spill tests.
-class TempSpillDir {
- public:
-  explicit TempSpillDir(std::string_view prefix) {
-    const auto now =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + std::to_string(now));
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
+[[nodiscard]] size_t CountSpillFiles(const std::filesystem::path& dir) {
+  size_t count = 0;
+  std::error_code ec;
+  if (!std::filesystem::exists(dir, ec)) {
+    return 0;
   }
-
-  ~TempSpillDir() noexcept {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
-  [[nodiscard]] size_t CountSpillFiles() const {
-    size_t count = 0;
-    std::error_code ec;
-    if (!std::filesystem::exists(path_, ec)) {
-      return 0;
+  for (const auto& entry : std::filesystem::directory_iterator(dir, ec)) {
+    if (entry.is_regular_file() && entry.path().extension() == ".spill") {
+      ++count;
     }
-    for (const auto& entry : std::filesystem::directory_iterator(path_, ec)) {
-      if (entry.path().extension() == ".spill") {
-        ++count;
-      }
-    }
-    return count;
   }
-
- private:
-  std::filesystem::path path_;
-};
+  return count;
+}
 
 // Direct reference spatial predicate evaluator (zero STR-Tree) for parity
 // oracle checks in unit tests.
@@ -758,7 +733,8 @@ TEST(SpatialJoinOperatorTest, ParallelProbeAndPreparedGeometryCacheHits) {
 // =============================================================================
 
 TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
-  TempSpillDir spill_dir("rocksql_ut_spatial_join_spill");
+  test::ScopedTempDir spill_dir("rocksql_ut_spatial_join_spill");
+  ASSERT_TRUE(spill_dir.CreateDir());
   RootMemoryPool root_pool(/*max_query_memory_bytes=*/64ULL << 20);
   SpillEngine spill_engine(spill_dir.path().string());
 
@@ -909,7 +885,7 @@ TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
     }
 
     EXPECT_EQ(spill_engine.GetStats().active_stream_files, 0u);
-    EXPECT_EQ(spill_dir.CountSpillFiles(), 0u);
+    EXPECT_EQ(CountSpillFiles(spill_dir.path()), 0u);
     EXPECT_EQ(root_pool.TotalTrackedBytes(), 0u);
   }
 }
@@ -920,7 +896,8 @@ TEST(SpatialJoinOperatorTest, OutOfCoreBlockSpillAllSixJoinTypesAndZeroLeak) {
 
 TEST(SpatialJoinOperatorTest,
      FaultParitySridGeoEmptySpecialRadiiAndMultiTenantResidual) {
-  TempSpillDir spill_dir("rocksql_ut_spatial_join_faults");
+  test::ScopedTempDir spill_dir("rocksql_ut_spatial_join_faults");
+  ASSERT_TRUE(spill_dir.CreateDir());
   RootMemoryPool root_pool(/*max_query_memory_bytes=*/64ULL << 20);
   SpillEngine spill_engine(spill_dir.path().string());
 
@@ -1405,7 +1382,7 @@ TEST(SpatialJoinOperatorTest,
   }
 
   EXPECT_EQ(spill_engine.GetStats().active_stream_files, 0u);
-  EXPECT_EQ(spill_dir.CountSpillFiles(), 0u);
+  EXPECT_EQ(CountSpillFiles(spill_dir.path()), 0u);
   EXPECT_EQ(root_pool.TotalTrackedBytes(), 0u);
 }
 
@@ -1416,7 +1393,8 @@ TEST(SpatialJoinOperatorTest,
 
 TEST(SpatialJoinOperatorTest,
      SpilledRadiusResidualOrientationMultiBatchAndPostBuildGuard) {
-  TempSpillDir spill_dir("rocksql_ut_spatial_join_edges");
+  test::ScopedTempDir spill_dir("rocksql_ut_spatial_join_edges");
+  ASSERT_TRUE(spill_dir.CreateDir());
   RootMemoryPool root_pool(/*max_query_memory_bytes=*/64ULL << 20);
   SpillEngine spill_engine(spill_dir.path().string());
 
@@ -1887,7 +1865,7 @@ TEST(SpatialJoinOperatorTest,
   }
 
   EXPECT_EQ(spill_engine.GetStats().active_stream_files, 0u);
-  EXPECT_EQ(spill_dir.CountSpillFiles(), 0u);
+  EXPECT_EQ(CountSpillFiles(spill_dir.path()), 0u);
   EXPECT_EQ(root_pool.TotalTrackedBytes(), 0u);
 }
 

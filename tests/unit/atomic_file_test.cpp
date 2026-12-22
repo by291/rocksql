@@ -5,39 +5,18 @@
 #include "common/base/atomic_file.hpp"
 
 #include <gtest/gtest.h>
-#include <unistd.h>
 
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <string>
 
+#include "tests/common/test_temp_dir.hpp"
+
 namespace rocksql::atomic_file {
 namespace {
 
 namespace fs = std::filesystem;
-
-class ScopedTempDir {
- public:
-  explicit ScopedTempDir(const std::string& tag) {
-    path_ = fs::temp_directory_path() /
-            ("rocksql_atomic_file_test_" + tag + "_" +
-             std::to_string(static_cast<uint64_t>(::getpid())));
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const fs::path& path() const noexcept { return path_; }
-
- private:
-  fs::path path_;
-};
 
 void WriteRawFile(const fs::path& p, const std::string& content) {
   std::ofstream out(p, std::ios::binary | std::ios::trunc);
@@ -45,7 +24,8 @@ void WriteRawFile(const fs::path& p, const std::string& content) {
 }
 
 TEST(AtomicFileTest, WriteReadAndSweepTempFiles) {
-  ScopedTempDir tmp("sweep_tmp");
+  test::ScopedTempDir tmp("rocksql_atomic_file_sweep_tmp");
+  ASSERT_TRUE(tmp.CreateDir());
   const fs::path manifest = tmp.path() / "manifest.bin";
   ASSERT_TRUE(WriteFileAtomically(manifest, "payload_v1").ok());
 
@@ -69,7 +49,8 @@ TEST(AtomicFileTest, WriteReadAndSweepTempFiles) {
 }
 
 TEST(AtomicFileTest, SweepOrphanPrefixDirsStrictParsingAndSafety) {
-  ScopedTempDir tmp("sweep_orphans");
+  test::ScopedTempDir tmp("rocksql_atomic_file_sweep_orphans");
+  ASSERT_TRUE(tmp.CreateDir());
   const fs::path root = tmp.path();
 
   // Live artifact dir and orphan artifact dir with nested file.
@@ -114,7 +95,8 @@ TEST(AtomicFileTest, SweepOrphanPrefixDirsStrictParsingAndSafety) {
   EXPECT_EQ(SweepOrphanPrefixDirs(root, "g_", nullptr), 0u);
 
   // Batch sweep across many orphan & live dirs removes every orphan cleanly.
-  ScopedTempDir batch_tmp("sweep_batch");
+  test::ScopedTempDir batch_tmp("rocksql_atomic_file_sweep_batch");
+  ASSERT_TRUE(batch_tmp.CreateDir());
   for (uint64_t i = 1; i <= 50; ++i) {
     fs::create_directories(batch_tmp.path() / ("g_" + std::to_string(i)));
   }

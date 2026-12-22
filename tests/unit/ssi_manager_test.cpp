@@ -44,6 +44,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -1190,9 +1191,7 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
   //    writes) fails ValidateCommit with 40001 BEFORE writing cf_meta, and
   //    non-doomed DROP TABLE transaction fails Pattern A BEFORE DeleteRange!
   {
-    auto tmp =
-        std::filesystem::temp_directory_path() / "rocksql_ssi_pure_ddl_test";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_ssi_pure_ddl_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), false);
     auto cat = Catalog::Load(eng.get(), false).value();
@@ -1287,8 +1286,6 @@ TEST(SsiManagerTest, DroppedTableIdsConflictAndDoomedPureDdlValidateCommit) {
                                     &raw_target)
                     .value());
     EXPECT_TRUE(cat->GetTable("public", "target_tbl").ok());
-
-    std::filesystem::remove_all(tmp);
   }
 }
 

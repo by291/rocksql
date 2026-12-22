@@ -33,6 +33,7 @@
 #include "storage/kv_codec.hpp"
 #include "storage/kv_store.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -40,15 +41,12 @@ namespace {
 namespace fs = std::filesystem;
 
 struct KvStorageEnv {
-  fs::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<KvStore> kv;
 
-  explicit KvStorageEnv(const std::string& tag, bool sync_wal = false) {
-    dir = fs::temp_directory_path() /
-          ("rocksql_kv_unit_" + tag + "_" + std::to_string(getpid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+  explicit KvStorageEnv(const std::string& tag, bool sync_wal = false)
+      : dir("rocksql_kv_unit_" + tag) {
     Open(sync_wal);
   }
 
@@ -68,8 +66,6 @@ struct KvStorageEnv {
   ~KvStorageEnv() {
     kv.reset();
     engine.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
   }
 };
 

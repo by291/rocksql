@@ -39,6 +39,7 @@
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
 #include "runtime/tuple_data_collection.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -1407,21 +1408,8 @@ TEST(CompactAggJoinUnitTest,
 }
 
 TEST(CompactAggJoinUnitTest, HashJoinSingleFdParallelAndOuterNullKeySpill) {
-  namespace fs = std::filesystem;
-  const fs::path spill_root =
-      fs::temp_directory_path() / "rocksql_hj_single_fd_unit";
-  std::error_code ec;
-  fs::remove_all(spill_root, ec);
-  fs::create_directories(spill_root, ec);
-  ASSERT_FALSE(ec);
-
-  struct DirCleanupGuard {
-    fs::path path;
-    ~DirCleanupGuard() noexcept {
-      std::error_code clean_ec;
-      fs::remove_all(path, clean_ec);
-    }
-  } dir_guard{spill_root};
+  test::ScopedTempDir spill_root("rocksql_hj_single_fd_unit");
+  ASSERT_TRUE(spill_root.CreateDir());
 
   const std::vector<LogicalType> kv_types = {
       LogicalType{TypeId::INT4},

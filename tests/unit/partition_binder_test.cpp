@@ -15,6 +15,7 @@
 #include "catalog/catalog.hpp"
 #include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -24,10 +25,7 @@ namespace {
 class PartitionBinderTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_part_binder_" + std::to_string(ts));
-    std::filesystem::create_directories(dir_);
+    ASSERT_TRUE(dir_.CreateDir());
 
     auto eng_res = RocksEngine::Open(dir_.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -46,8 +44,6 @@ class PartitionBinderTest : public ::testing::Test {
     txn_mgr_.reset();
     catalog_.reset();
     engine_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   Result<std::unique_ptr<ast::Statement>> ParseOne(std::string_view sql) {
@@ -135,7 +131,7 @@ class PartitionBinderTest : public ::testing::Test {
     return catalog_->GetTable("public", name).value();
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_part_binder"};
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<TxnManager> txn_mgr_;
   std::unique_ptr<Catalog> catalog_;

@@ -41,6 +41,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -55,13 +56,6 @@ std::string MakeRowKey(uint32_t table_id, int32_t pk) {
 
 std::string MakeRowValue(int32_t val) {
   return RowCodec::EncodeLiveRow(1, std::vector<Value>{Value::MakeInt4(val)});
-}
-
-std::filesystem::path FreshTestDir(const std::string& name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
 }
 
 TEST(LockManagerTest, CompatibilityReentrancyUpgradeNowaitSkipLocked) {
@@ -639,7 +633,8 @@ TEST(LockManagerTest, CatalogLockTimeout55P03) {
   // Catalog SetLockManager / lock_manager wiring and LockManager RELATION
   // MDL lock_timeout (55P03) enforcement.
   {
-    auto tmp = FreshTestDir("rocksql_catalog_lock_timeout_test");
+    test::ScopedTempDir tmp("rocksql_catalog_lock_timeout_test");
+    ASSERT_TRUE(tmp.CreateDir());
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -688,12 +683,12 @@ TEST(LockManagerTest, CatalogLockTimeout55P03) {
 
     lm.ReleaseAll(12);
     s1.EndStatementExecution();
-    std::filesystem::remove_all(tmp);
   }
 }
 
 TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
-  auto tmp = FreshTestDir("rocksql_txn_lock_integration_test");
+  test::ScopedTempDir tmp("rocksql_txn_lock_integration_test");
+  ASSERT_TRUE(tmp.CreateDir());
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   ASSERT_NE(mgr.lock_manager(), nullptr);
@@ -1003,8 +998,6 @@ TEST(LockManagerTest, TxnManagerPublishBeforeUnlockAndEpqHelpers) {
     mgr.Abort(t1.get());
     EXPECT_TRUE(mgr.lock_manager()->Snapshot().empty());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(LockManagerTest, HasWaiterForHolderDirectTransitiveAndCleanup) {
@@ -1113,7 +1106,8 @@ TEST(LockManagerTest, HasWaiterForHolderDirectTransitiveAndCleanup) {
 }
 
 TEST(LockManagerTest, CrossLockRowVsMdlDeadlockAndCatalogRebindSafety) {
-  auto tmp = FreshTestDir("rocksql_cross_lock_deadlock_test");
+  test::ScopedTempDir tmp("rocksql_cross_lock_deadlock_test");
+  ASSERT_TRUE(tmp.CreateDir());
   auto eng = RocksEngine::Open(tmp.string()).value();
   const std::string tbl_key = LockManager::EncodeTableMdlKey("public", "t1");
 
@@ -1255,8 +1249,6 @@ TEST(LockManagerTest, CrossLockRowVsMdlDeadlockAndCatalogRebindSafety) {
     cat->SetLockManager(lm2.get());
     lm2.reset();  // Destroy `lm2` before `cat` tears down.
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(LockManagerTest,
@@ -1656,7 +1648,8 @@ TEST(
   // 2. MaterializeVirtualTableRows on `pg_locks` renders TUPLE, RELATION
   //    (including NULL relation when table_id == 0), and OBJECT locks.
   {
-    auto tmp = FreshTestDir("rocksql_pg_locks_mdl_render_test");
+    test::ScopedTempDir tmp("rocksql_pg_locks_mdl_render_test");
+    ASSERT_TRUE(tmp.CreateDir());
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false).value();
     LockManager lm;
@@ -1747,7 +1740,6 @@ TEST(
     lm.ReleaseAll(11);
     lm.ReleaseAll(13);
     lm.ReleaseAll(14);
-    std::filesystem::remove_all(tmp);
   }
 }
 

@@ -31,19 +31,13 @@
 #include "plan/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 
 namespace {
 
 using namespace rocksql;
-
-std::filesystem::path FreshTestDir(const std::string& name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 // -----------------------------------------------------------------------------
 // Timeout Parsing / Formatting & PostgreSQL Epoch Timestamp Tests
@@ -280,7 +274,8 @@ TEST(SessionActivityTest,
 // -----------------------------------------------------------------------------
 
 TEST(SessionActivityTest, LockManagerMdlInterruptibleAndCatalogRegistry) {
-  auto tmp = FreshTestDir("rocksql_catalog_interruptible_test");
+  test::ScopedTempDir tmp("rocksql_catalog_interruptible_test");
+  ASSERT_TRUE(tmp.CreateDir());
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -326,8 +321,6 @@ TEST(SessionActivityTest, LockManagerMdlInterruptibleAndCatalogRegistry) {
   ASSERT_TRUE(ok_shared.ok());
   lm.ReleaseAll(103);
   s2.EndStatementExecution();
-
-  std::filesystem::remove_all(tmp);
 }
 
 // -----------------------------------------------------------------------------

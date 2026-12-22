@@ -39,6 +39,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 #include "vector_index/hnsw_format.hpp"
 #include "vector_index/hnsw_graph.hpp"
@@ -254,11 +255,8 @@ TEST(HnswGraphTest, MultiVersionMvccVisibilityAndGcGatedCompaction) {
 }
 
 TEST(HnswGraphTest, PersistenceRoundTripAndCorruptionDetection) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto dir = std::filesystem::temp_directory_path() /
-                   ("rocksql_hnsw_fmt_" + std::to_string(nonce));
-  std::filesystem::remove_all(dir);
+  test::ScopedTempDir dir_guard("rocksql_hnsw_fmt");
+  const std::filesystem::path& dir = dir_guard.path();
 
   const auto dataset = GenerateRandomVectors(200, 16, 314);
   HnswGraph orig(16, VectorDistanceMetric::COSINE, 12, 48);
@@ -305,9 +303,6 @@ TEST(HnswGraphTest, PersistenceRoundTripAndCorruptionDetection) {
     f.write(&b, 1);
   }
   EXPECT_FALSE(hnsw_format::LoadGraphFromFile(gpath).ok());
-
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(HnswGraphTest, StatefulIterativeFilteredSearchCursor) {
@@ -384,9 +379,10 @@ TEST(HnswGraphTest, DeltaStoreMultiVersionAndVectorIndexEviction) {
       {IndexColumnDef{0, false}}, 1, false, IndexAccessMethod::HNSW,
       /*artifact_id=*/1,
       std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2, 8, 32));
-  VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
-                   std::filesystem::temp_directory_path(), &pool, graph, 1, 1,
-                   gbytes, ChangeStream::Subscription{},
+  test::ScopedTempDir vidx_dir_1("rocksql_hnsw_vidx");
+  ASSERT_TRUE(vidx_dir_1.CreateDir());
+  VectorIndex vidx(/*table=*/nullptr, idx_entry, 4, vidx_dir_1.path(), &pool,
+                   graph, 1, 1, gbytes, ChangeStream::Subscription{},
                    /*initial_min_visible_snapshot_ts=*/5);
   EXPECT_EQ(pool.VectorIndexBytes(), gbytes);
 
@@ -556,11 +552,8 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
 
   // Verify persistence round-trip, manifest byte-13 encoding, corruption catch,
   // and MVCC-safe lossless compaction for every quantized encoding.
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto base_dir = std::filesystem::temp_directory_path() /
-                        ("rocksql_hnsw_quant_" + std::to_string(nonce));
-  std::filesystem::remove_all(base_dir);
+  test::ScopedTempDir base_dir_guard("rocksql_hnsw_quant");
+  const std::filesystem::path& base_dir = base_dir_guard.path();
 
   for (HnswVectorEncoding enc :
        {HnswVectorEncoding::FLOAT16, HnswVectorEncoding::SQ8_PER_VECTOR,
@@ -664,9 +657,10 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
         /*artifact_id=*/7,
         std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2, 8, 32,
                                         VectorQuantization::SQ8));
-    VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
-                     std::filesystem::temp_directory_path(), &pool, g0, 1, 1,
-                     b0, ChangeStream::Subscription{});
+    test::ScopedTempDir vidx_dir_2("rocksql_hnsw_vidx");
+    ASSERT_TRUE(vidx_dir_2.CreateDir());
+    VectorIndex vidx(/*table=*/nullptr, idx_entry, 4, vidx_dir_2.path(), &pool,
+                     g0, 1, 1, b0, ChangeStream::Subscription{});
     const uint64_t cur_epoch = vidx.residency_epoch();
     EXPECT_FALSE(vidx.TryEvictFromMemory(cur_epoch + 99u));
     ASSERT_TRUE(vidx.TryEvictFromMemory(cur_epoch));
@@ -691,9 +685,6 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
     EXPECT_EQ(vidx.state(), SidecarResidencyState::FAILED);
     EXPECT_EQ(pool.VectorIndexBytes(), 0u);
   }
-
-  std::error_code ec;
-  std::filesystem::remove_all(base_dir, ec);
 }
 
 TEST(HnswGraphTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
@@ -717,8 +708,9 @@ TEST(HnswGraphTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
 
   RootMemoryPool pool(/*limit_bytes=*/0);
   auto g0 = std::make_shared<HnswGraph>(3, VectorDistanceMetric::L2, 8, 32);
-  VectorIndex vidx(tbl, idx_entry, /*dim=*/3,
-                   std::filesystem::temp_directory_path(), &pool, g0,
+  test::ScopedTempDir vidx_dir_3("rocksql_hnsw_vidx");
+  ASSERT_TRUE(vidx_dir_3.CreateDir());
+  VectorIndex vidx(tbl, idx_entry, /*dim=*/3, vidx_dir_3.path(), &pool, g0,
                    /*initial_applied_ts=*/1, /*initial_gen=*/1,
                    /*initial_tracked_bytes=*/0, ChangeStream::Subscription{});
   ASSERT_EQ(vidx.visible_ts(), 1u);
@@ -782,12 +774,9 @@ TEST(HnswGraphTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
 }
 
 TEST(HnswGraphTest, VectorIndexManagerGen2Parity) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto db_dir = std::filesystem::temp_directory_path() /
-                      ("rocksql_vec_gen2_parity_" + std::to_string(nonce));
+  test::ScopedTempDir db_dir_guard("rocksql_vec_gen2_parity");
+  const std::filesystem::path& db_dir = db_dir_guard.path();
   std::error_code ec;
-  std::filesystem::remove_all(db_dir, ec);
 
   RocksEngineOptions opts;
   opts.sync_wal = false;
@@ -946,16 +935,12 @@ TEST(HnswGraphTest, VectorIndexManagerGen2Parity) {
   mgr.Stop();
   cat.reset();
   engine.reset();
-  std::filesystem::remove_all(db_dir, ec);
 }
 
 TEST(HnswGraphTest, VectorIndexSchemaRefreshWithoutResync) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto db_dir = std::filesystem::temp_directory_path() /
-                      ("rocksql_vec_schema_refresh_" + std::to_string(nonce));
+  test::ScopedTempDir db_dir_guard("rocksql_vec_schema_refresh");
+  const std::filesystem::path& db_dir = db_dir_guard.path();
   std::error_code ec;
-  std::filesystem::remove_all(db_dir, ec);
 
   RocksEngineOptions opts;
   opts.sync_wal = false;
@@ -1082,7 +1067,6 @@ TEST(HnswGraphTest, VectorIndexSchemaRefreshWithoutResync) {
   mgr.Stop();
   cat.reset();
   engine.reset();
-  std::filesystem::remove_all(db_dir, ec);
 }
 
 }  // namespace

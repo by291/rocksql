@@ -25,6 +25,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "text/text_query.hpp"
 #include "text/text_tokenizer.hpp"
 #include "text_index/bm25_format.hpp"
@@ -427,11 +428,9 @@ TEST(Bm25SegmentTest, MvccRepeatableReadAndZeroRetokenizationCompact) {
 }
 
 TEST(Bm25SegmentTest, FormatPersistenceRoundTripAndCorruptionDetection) {
-  const std::filesystem::path tmp_dir =
-      std::filesystem::temp_directory_path() / "rocksql_bm25_format_unit_test";
-  std::error_code ec;
-  std::filesystem::remove_all(tmp_dir, ec);
-  std::filesystem::create_directories(tmp_dir, ec);
+  test::ScopedTempDir tmp_dir_guard("rocksql_bm25_format_unit_test");
+  ASSERT_TRUE(tmp_dir_guard.CreateDir());
+  const std::filesystem::path& tmp_dir = tmp_dir_guard.path();
 
   const std::vector<float> weights = {2.5f, 1.0f};
   Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, 1.5f, 0.6f, weights);
@@ -506,8 +505,6 @@ TEST(Bm25SegmentTest, FormatPersistenceRoundTripAndCorruptionDetection) {
   }
   auto corrupt_manifest = bm25_format::LoadManifest(tmp_dir);
   EXPECT_FALSE(corrupt_manifest.ok());
-
-  std::filesystem::remove_all(tmp_dir, ec);
 }
 
 TEST(Bm25SegmentTest, TrigramSegmentLeapfrogWandCompactionAndPersistence) {
@@ -607,10 +604,8 @@ TEST(Bm25SegmentTest, TrigramSegmentLeapfrogWandCompactionAndPersistence) {
   EXPECT_EQ(compacted.index_mode(), TextIndexMode::TRIGRAM);
   EXPECT_TRUE(compacted.positions_blob_raw().empty());
 
-  const std::filesystem::path tmp_dir =
-      std::filesystem::temp_directory_path() / "rocksql_trigram_format_test";
-  std::error_code ec;
-  std::filesystem::remove_all(tmp_dir, ec);
+  test::ScopedTempDir tmp_dir_guard("rocksql_trigram_format_test");
+  const std::filesystem::path& tmp_dir = tmp_dir_guard.path();
   const auto seg_path = bm25_format::SegmentFilePath(tmp_dir, 1);
   ASSERT_TRUE(bm25_format::SaveSegmentToFile(seg_path, compacted,
                                              /*artifact_id=*/99, 20)
@@ -639,8 +634,6 @@ TEST(Bm25SegmentTest, TrigramSegmentLeapfrogWandCompactionAndPersistence) {
   EXPECT_EQ(loaded_seg.value().segment.gram_size(), 3u);
   EXPECT_TRUE(loaded_seg.value().segment.cjk_bigram());
   EXPECT_TRUE(loaded_seg.value().segment.positions_blob_raw().empty());
-
-  std::filesystem::remove_all(tmp_dir, ec);
 }
 
 TEST(Bm25SegmentTest, TrigramSimilarityCursorIeee754UlpBoundarySoundness) {
@@ -722,10 +715,8 @@ TEST(Bm25SegmentTest, JiebaTokenizerSegmentSearchAndPersistenceRoundTrip) {
   }
 
   // Persistence round-trip preserves `TextTokenizerKind::JIEBA` cleanly.
-  const std::filesystem::path tmp_dir =
-      std::filesystem::temp_directory_path() / "rocksql_jieba_seg_unit_test";
-  std::error_code ec;
-  std::filesystem::remove_all(tmp_dir, ec);
+  test::ScopedTempDir tmp_dir_guard("rocksql_jieba_seg_unit_test");
+  const std::filesystem::path& tmp_dir = tmp_dir_guard.path();
   const auto seg_path = bm25_format::SegmentFilePath(tmp_dir, 1);
   ASSERT_TRUE(
       bm25_format::SaveSegmentToFile(seg_path, seg, /*artifact_id=*/77, 10)
@@ -749,8 +740,6 @@ TEST(Bm25SegmentTest, JiebaTokenizerSegmentSearchAndPersistenceRoundTrip) {
   auto loaded_seg = bm25_format::LoadSegmentFromFile(seg_path);
   ASSERT_TRUE(loaded_seg.ok());
   EXPECT_EQ(loaded_seg.value().segment.tokenizer(), TextTokenizerKind::JIEBA);
-
-  std::filesystem::remove_all(tmp_dir, ec);
 }
 
 TEST(Bm25SegmentTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
@@ -776,8 +765,10 @@ TEST(Bm25SegmentTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
   RootMemoryPool pool(/*limit_bytes=*/0);
   Bm25SegmentBuilder builder(TextTokenizerKind::STANDARD, 1.2f, 0.75f, {1.0f});
   auto seg0 = std::make_shared<Bm25Segment>(builder.Build());
-  TextIndex tidx(tbl, idx_entry, std::filesystem::temp_directory_path(), &pool,
-                 seg0, /*initial_applied_ts=*/1, /*initial_gen=*/1,
+  test::ScopedTempDir idx_dir("rocksql_text_index_unit");
+  ASSERT_TRUE(idx_dir.CreateDir());
+  TextIndex tidx(tbl, idx_entry, idx_dir.path(), &pool, seg0,
+                 /*initial_applied_ts=*/1, /*initial_gen=*/1,
                  /*initial_tracked_bytes=*/0, ChangeStream::Subscription{});
   ASSERT_EQ(tidx.visible_ts(), 1u);
 
@@ -841,12 +832,9 @@ TEST(Bm25SegmentTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
 }
 
 TEST(Bm25SegmentTest, TextIndexManagerGen2Parity) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const auto db_dir = std::filesystem::temp_directory_path() /
-                      ("rocksql_text_gen2_parity_" + std::to_string(nonce));
+  test::ScopedTempDir db_dir_guard("rocksql_text_gen2_parity");
+  const std::filesystem::path& db_dir = db_dir_guard.path();
   std::error_code ec;
-  std::filesystem::remove_all(db_dir, ec);
 
   RocksEngineOptions opts;
   opts.sync_wal = false;
@@ -1079,7 +1067,6 @@ TEST(Bm25SegmentTest, TextIndexManagerGen2Parity) {
   mgr.Stop();
   cat.reset();
   engine.reset();
-  std::filesystem::remove_all(db_dir, ec);
 }
 
 }  // namespace

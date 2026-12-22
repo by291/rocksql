@@ -34,6 +34,7 @@
 #include "parser/parser.hpp"
 #include "plan/const_eval.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 using namespace rocksql;
 
@@ -578,9 +579,7 @@ TEST(FunctionRegistryTest, RejectsInvalidAndDuplicateRegistrationsAtomically) {
 TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
 
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_fn_reg_binder_internal_ops_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_fn_reg_binder_internal_ops_test");
   auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   auto cat_res = Catalog::Load(eng_res.value().get(), /*sync_wal=*/false);
@@ -729,7 +728,6 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
 
   cat_res.value().reset();
   eng_res.value().reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(FunctionRegistryTest, ImmutableSingleShotBootstrapAndConcurrentLookup) {

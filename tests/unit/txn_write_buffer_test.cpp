@@ -17,22 +17,14 @@
 
 #include "common/base/status.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-class ScopedTempDir {
- public:
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-  ~ScopedTempDir() { std::filesystem::remove_all(path); }
-
-  std::filesystem::path path;
-};
+using test::ScopedTempDir;
 
 size_t CountSpillFiles(const std::filesystem::path& dir) {
   if (!std::filesystem::exists(dir)) {
@@ -506,7 +498,7 @@ TEST(TxnWriteBufferTest, SmallTxnZeroSpillFastPath) {
   TxnBufferConfig cfg;
   cfg.spill_bytes = 64 * 1024;
   cfg.max_write_bytes = 1024 * 1024;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/1, cfg);
   buf.Savepoint("sp0");
@@ -526,7 +518,7 @@ TEST(TxnWriteBufferTest, SmallTxnZeroSpillFastPath) {
   EXPECT_EQ(stats.spilled_disk_bytes, 0u);
   EXPECT_FALSE(stats.has_spilled);
   EXPECT_FALSE(buf.HasSpilledData());
-  EXPECT_FALSE(std::filesystem::exists(tmp.path));
+  EXPECT_FALSE(std::filesystem::exists(tmp.path()));
 }
 
 TEST(TxnWriteBufferTest,
@@ -535,7 +527,7 @@ TEST(TxnWriteBufferTest,
   TxnBufferConfig cfg;
   cfg.spill_bytes = 2048;
   cfg.max_write_bytes = 0;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/7, cfg);
   std::map<std::string, WriteEntry> oracle;
@@ -582,7 +574,7 @@ TEST(TxnWriteBufferTest,
   EXPECT_TRUE(stats.has_spilled);
   EXPECT_TRUE(buf.HasSpilledData());
   EXPECT_GT(stats.spilled_disk_bytes, 0u);
-  EXPECT_GT(CountSpillFiles(tmp.path), 0u);
+  EXPECT_GT(CountSpillFiles(tmp.path()), 0u);
   EXPECT_EQ(buf.CommittedCount(), oracle.size());
 
   size_t expected_bytes = 0;
@@ -632,7 +624,7 @@ TEST(TxnWriteBufferTest,
   EXPECT_TRUE(buf.Empty());
   EXPECT_EQ(buf.EstimatedWriteBytes(), 0u);
   EXPECT_EQ(buf.GetStats().spilled_disk_bytes, 0u);
-  EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+  EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
 }
 
 TEST(TxnWriteBufferTest,
@@ -641,7 +633,7 @@ TEST(TxnWriteBufferTest,
   TxnBufferConfig cfg;
   cfg.spill_bytes = 1024;
   cfg.max_write_bytes = 0;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/8, cfg);
 
@@ -731,7 +723,7 @@ TEST(TxnWriteBufferTest,
   ASSERT_TRUE(buf.CommitStatement(3, IsolationLevel::REPEATABLE_READ).ok());
   EXPECT_EQ(buf.CommittedCount(), 47u);
   buf.Clear();
-  EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+  EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
 }
 
 TEST(TxnWriteBufferTest, OversizedSingleValueFlushesCleanlyWithoutLoop) {
@@ -739,7 +731,7 @@ TEST(TxnWriteBufferTest, OversizedSingleValueFlushesCleanlyWithoutLoop) {
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
   cfg.max_write_bytes = 0;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/9, cfg);
   const std::string big_val(cfg.spill_bytes * 4, 'Z');
@@ -769,7 +761,7 @@ TEST(TxnWriteBufferTest, OversizedSingleValueFlushesCleanlyWithoutLoop) {
   }
 
   buf.Clear();
-  EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+  EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
 }
 
 TEST(TxnWriteBufferTest,
@@ -778,7 +770,7 @@ TEST(TxnWriteBufferTest,
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
   cfg.max_write_bytes = 0;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/10, cfg);
 
@@ -842,7 +834,7 @@ TEST(TxnWriteBufferTest,
   EXPECT_EQ(ins_upd_intent, WriteIntent::INSERT);
 
   buf.Clear();
-  EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+  EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
 }
 
 TEST(TxnWriteBufferTest,
@@ -851,7 +843,7 @@ TEST(TxnWriteBufferTest,
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
   cfg.max_write_bytes = 0;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   // Part A: Savepoint on empty buffer + spilled post-savepoint writes + inner
   // shadowed savepoint -> rollback restores Empty() == true, ERASED hides
@@ -906,7 +898,7 @@ TEST(TxnWriteBufferTest,
     ASSERT_TRUE(buf.ReleaseSavepoint("sp").ok());
     EXPECT_EQ(buf.SavepointDepth(), 0u);
     EXPECT_EQ(buf.UndoLogSize(), 0u);
-    EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+    EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
   }
 
   // Part B: Pre-savepoint spilled keys + post-savepoint spilled new keys ->
@@ -960,9 +952,9 @@ TEST(TxnWriteBufferTest,
     EXPECT_EQ(buf.UndoLogSize(), 0u);
     // Only committed spill file may remain (undo spill file unlinked on
     // ReleaseSavepoint).
-    EXPECT_LE(CountSpillFiles(tmp.path), 1u);
+    EXPECT_LE(CountSpillFiles(tmp.path()), 1u);
     buf.Clear();
-    EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+    EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
   }
 }
 
@@ -971,7 +963,7 @@ TEST(TxnWriteBufferTest, ReadCommittedConflictTsPreservedAcrossSpill) {
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
   cfg.max_write_bytes = 0;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/13, cfg);
 
@@ -1027,7 +1019,7 @@ TEST(TxnWriteBufferTest, ReadCommittedConflictTsPreservedAcrossSpill) {
   EXPECT_EQ(seen_ts.at(MakePaddedKey(35)), 300u);
 
   buf.Clear();
-  EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+  EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
 }
 
 TEST(TxnWriteBufferTest,
@@ -1036,7 +1028,7 @@ TEST(TxnWriteBufferTest,
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
   cfg.max_write_bytes = 2048;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/14, cfg);
 
@@ -1130,7 +1122,7 @@ TEST(TxnWriteBufferTest,
             pre_fail_k0_val);
 
   buf.Clear();
-  EXPECT_EQ(CountSpillFiles(tmp.path), 0u);
+  EXPECT_EQ(CountSpillFiles(tmp.path()), 0u);
 }
 
 TEST(TxnWriteBufferTest, HasWritesInPrefixInMemorySavepointAndSpilled) {
@@ -1138,7 +1130,7 @@ TEST(TxnWriteBufferTest, HasWritesInPrefixInMemorySavepointAndSpilled) {
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
   cfg.max_write_bytes = 64 * 1024;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/15, cfg);
 
@@ -1183,7 +1175,7 @@ TEST(TxnWriteBufferTest, ForEachCommittedInPrefixInMemorySavepointAndSpilled) {
   TxnBufferConfig cfg;
   cfg.spill_bytes = 512;
   cfg.max_write_bytes = 64 * 1024;
-  cfg.spill_dir = tmp.path.string();
+  cfg.spill_dir = tmp.path().string();
 
   TxnWriteBuffer buf(/*txn_id=*/16, cfg);
 

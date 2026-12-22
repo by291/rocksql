@@ -28,6 +28,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_commit_participant.hpp"
@@ -50,8 +51,7 @@ std::string MakeRowValue(int32_t val) {
 }  // namespace
 
 TEST(TxnMvccTest, SnapshotVisibilityAndTimestampRecovery) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_txn_m1_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_snapshot_recovery_test");
 
   std::string k1 = MakeRowKey(1, 1);
   std::string v1 = MakeRowValue(100);
@@ -102,13 +102,11 @@ TEST(TxnMvccTest, SnapshotVisibilityAndTimestampRecovery) {
     }
     mgr.Abort(t3.get());
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest,
      StatementRollbackPreservesEarlierWritesAndHidesInFlightWrites) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_txn_stmt_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_stmt_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -141,12 +139,10 @@ TEST(TxnMvccTest,
   EXPECT_TRUE(t->Get(k1).value().has_value());
   EXPECT_FALSE(t->Get(k2).value().has_value());
   mgr.Abort(t.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, TwoWayMergeReadYourOwnWritesDeletesAndTableIsolation) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_txn_merge_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_merge_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -220,13 +216,10 @@ TEST(TxnMvccTest, TwoWayMergeReadYourOwnWritesDeletesAndTableIsolation) {
   EXPECT_EQ(verify->Get(k2).value().value(), MakeRowValue(200));
   EXPECT_EQ(verify->Get(t2_k1).value().value(), MakeRowValue(999));
   mgr.Abort(verify.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, RocksDbTombstoneBlocksFallthroughAndPreservesOlderSnapshot) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_tombstone_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_tombstone_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -279,13 +272,10 @@ TEST(TxnMvccTest, RocksDbTombstoneBlocksFallthroughAndPreservesOlderSnapshot) {
     EXPECT_FALSE(it->Valid());
   }
   mgr.Abort(snap_after_delete.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, DeleteThenReinsertAndConflictDetection) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_conflict_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_conflict_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -351,14 +341,10 @@ TEST(TxnMvccTest, DeleteThenReinsertAndConflictDetection) {
     ASSERT_TRUE(mgr.Commit(ro.get()).ok());
   }
   EXPECT_EQ(mgr.CurrentTimestamp(), ts_before);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_multiver_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_multiver_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -475,14 +461,10 @@ TEST(TxnMvccTest, MultiVersionScanSkipReadCommittedAndActiveRegistryCleanup) {
     EXPECT_EQ(mgr.ActiveTxnCount(), 1u);
   }
   EXPECT_EQ(mgr.ActiveTxnCount(), 0u);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, ReadOnlyTxnFastPathAndWriteGuard) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_readonly_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_readonly_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -622,14 +604,10 @@ TEST(TxnMvccTest, ReadOnlyTxnFastPathAndWriteGuard) {
     EXPECT_EQ(mgr.CurrentTimestamp(), ts_before_bad_commit);
     mgr.Abort(txn.get());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, SavepointCommitAndReadCommittedGcWatermark) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_savepoint_gc_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_savepoint_gc_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -767,14 +745,10 @@ TEST(TxnMvccTest, SavepointCommitAndReadCommittedGcWatermark) {
     EXPECT_EQ(st.sql_state(), SqlState::SERIALIZATION_FAILURE);
     mgr.Abort(t1.get());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, SerializableWriteSkewRangePhantomDisjointAndPruning) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_ssi_skew_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_ssi_skew_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -941,14 +915,10 @@ TEST(TxnMvccTest, SerializableWriteSkewRangePhantomDisjointAndPruning) {
     mgr.Abort(t4.get());
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, SetTransactionCharacteristicsSerializableTransitions) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_set_chars_ssi_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_set_chars_ssi_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -1064,14 +1034,10 @@ TEST(TxnMvccTest, SetTransactionCharacteristicsSerializableTransitions) {
     ASSERT_TRUE(mgr.Commit(txn.get()).ok());
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, AcquireSafeSnapshotWaitExemptAndCancel) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_safe_snap_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_safe_snap_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -1235,14 +1201,10 @@ TEST(TxnMvccTest, AcquireSafeSnapshotWaitExemptAndCancel) {
     mgr.Abort(rw.get());
     EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_pglocks_ssi_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_pglocks_ssi_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -1347,8 +1309,6 @@ TEST(TxnMvccTest, PgLocksProjectsSiReadLocksAlongsideRowLocks) {
   EXPECT_TRUE(
       MaterializeVirtualTableRows(pg_locks, cat->View(), full_proj).empty());
   EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
-
-  std::filesystem::remove_all(tmp);
 }
 namespace {
 
@@ -1367,9 +1327,7 @@ bool WaitUntilQueueSize(const TxnManager& mgr, size_t expected_size) {
 }  // namespace
 
 TEST(TxnMvccTest, GroupCommitCoalescesConcurrentWritesDeterministically) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_gc_coalesce_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_gc_coalesce_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/true);
 
@@ -1458,13 +1416,10 @@ TEST(TxnMvccTest, GroupCommitCoalescesConcurrentWritesDeterministically) {
     EXPECT_EQ(row.value().value(), MakeRowValue(1000 + i));
   }
   mgr.Abort(reader.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, GroupCommitIsolatesSameBatchConflicts23505And40001) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_gc_conflicts_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_gc_conflicts_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -1569,13 +1524,10 @@ TEST(TxnMvccTest, GroupCommitIsolatesSameBatchConflicts23505And40001) {
   EXPECT_EQ(reader->Get(k1).value().value(), MakeRowValue(11));
   EXPECT_EQ(reader->Get(k4).value().value(), MakeRowValue(44));
   mgr.Abort(reader.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, GroupCommitSameBatchDeleteThenInsertSucceeds) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_gc_del_ins_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_gc_del_ins_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -1661,13 +1613,10 @@ TEST(TxnMvccTest, GroupCommitSameBatchDeleteThenInsertSucceeds) {
   EXPECT_EQ(latest.commit_ts, 4u);
   EXPECT_EQ(latest.value, MakeRowValue(200));
   mgr.Abort(reader.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, GroupCommitAllRejectedBatchSkipsWriteBatchAndHandsOffLeader) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_gc_all_rejected_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_gc_all_rejected_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -1750,13 +1699,10 @@ TEST(TxnMvccTest, GroupCommitAllRejectedBatchSkipsWriteBatchAndHandsOffLeader) {
   ASSERT_TRUE(mgr.Commit(t3.get()).ok());
   EXPECT_EQ(hook_batch_sizes, (std::vector<size_t>{1, 1}));
   EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_gc_wb_fail_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_gc_wb_fail_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -1877,16 +1823,13 @@ TEST(TxnMvccTest, GroupCommitWriteBatchFailureRewindsWatermarkAndCleansSsi) {
   EXPECT_FALSE(reader->Get(k_s2).value().has_value());
   EXPECT_EQ(reader->Get(k_next).value().value(), MakeRowValue(50));
   mgr.Abort(reader.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest,
      GroupCommitRespectsMaxBatchSizeMaxBatchBytesAndOversizedSoloTxn) {
   // 1. max_batch_size = 2 splits 5 queued transactions into batches of 2, 2, 1.
   {
-    auto tmp =
-        std::filesystem::temp_directory_path() / "rocksql_txn_gc_max_size_test";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_txn_gc_max_size_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
     GroupCommitConfig cfg;
     cfg.delay_us = 0;
@@ -1962,15 +1905,12 @@ TEST(TxnMvccTest,
     EXPECT_EQ(batch_sizes, (std::vector<size_t>{1, 2, 2, 1}));
     EXPECT_EQ(mgr.CurrentTimestamp(), 6u);
     EXPECT_EQ(mgr.GetCommitPipelineStats().max_batch_size, 2u);
-    std::filesystem::remove_all(tmp);
   }
 
   // 2. max_batch_bytes splits batches cleanly AND oversized single txn commits
   // solo without stalling subsequent transactions.
   {
-    auto tmp = std::filesystem::temp_directory_path() /
-               "rocksql_txn_gc_max_bytes_test";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_txn_gc_max_bytes_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
 
     // Measure exact EstimatedWriteBytes() of a standard single-row transaction.
@@ -2083,14 +2023,11 @@ TEST(TxnMvccTest,
     }
     EXPECT_EQ(batch_sizes, (std::vector<size_t>{1, 2, 1, 1, 2}));
     EXPECT_EQ(mgr.CurrentTimestamp(), 7u);
-    std::filesystem::remove_all(tmp);
   }
 }
 
 TEST(TxnMvccTest, GroupCommitDelayUsAccumulatesConcurrentWriters) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_gc_delay_us_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_gc_delay_us_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   GroupCommitConfig cfg;
@@ -2138,13 +2075,10 @@ TEST(TxnMvccTest, GroupCommitDelayUsAccumulatesConcurrentWriters) {
   EXPECT_EQ(stats.committed_txns, 2u);
   EXPECT_EQ(stats.max_batch_size, 2u);
   EXPECT_EQ(mgr.CurrentTimestamp(), 2u);
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, GroupCommitBarrierInterleavesTransactionalDdlCleanly) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_gc_barrier_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_gc_barrier_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
   auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
@@ -2249,13 +2183,10 @@ TEST(TxnMvccTest, GroupCommitBarrierInterleavesTransactionalDdlCleanly) {
   EXPECT_EQ(reader->Get(k_ddl_data).value().value(), MakeRowValue(20));
   EXPECT_EQ(reader->Get(k2).value().value(), MakeRowValue(30));
   mgr.Abort(reader.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, GetLatestCommittedRowBoundedByVisibleTs) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_latest_row_watermark_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_latest_row_watermark_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -2309,14 +2240,10 @@ TEST(TxnMvccTest, GetLatestCommittedRowBoundedByVisibleTs) {
     EXPECT_FALSE(res3.value().exists);
     mgr.Abort(probe.get());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, SpilledTxnCommitsSoloWithoutCoalescingAndUnlinksTempFiles) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_spilled_solo_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_spilled_solo_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   GroupCommitConfig gc_cfg;
@@ -2327,12 +2254,12 @@ TEST(TxnMvccTest, SpilledTxnCommitsSoloWithoutCoalescingAndUnlinksTempFiles) {
   TxnBufferConfig buf_cfg;
   buf_cfg.spill_bytes = 2048;
   buf_cfg.max_write_bytes = 10ULL * 1024ULL * 1024ULL;
-  buf_cfg.spill_dir = (tmp / "tmp").string();
+  buf_cfg.spill_dir = (tmp.path() / "tmp").string();
 
   TxnManager mgr(eng.get(), /*sync_wal=*/false, gc_cfg, buf_cfg);
 
   auto count_spill_files = [&]() -> size_t {
-    const auto spill_path = tmp / "tmp";
+    const auto spill_path = tmp.path() / "tmp";
     if (!std::filesystem::exists(spill_path)) {
       return 0;
     }
@@ -2462,14 +2389,10 @@ TEST(TxnMvccTest, SpilledTxnCommitsSoloWithoutCoalescingAndUnlinksTempFiles) {
   EXPECT_EQ(reader->Get(MakeRowKey(1, 1002)).value().value(),
             MakeRowValue(1002));
   mgr.Abort(reader.get());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_post_snap_del_conflict_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_post_snap_del_conflict_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   GroupCommitConfig gc_cfg;
   gc_cfg.delay_us = 0;
@@ -2592,14 +2515,10 @@ TEST(TxnMvccTest, PostSnapshotInsertThenDeleteAndSameBatchTombstoneConflict) {
   EXPECT_FALSE(st_upd2.ok());
   EXPECT_EQ(st_upd2.sql_state(), SqlState::SERIALIZATION_FAILURE);
   mgr.Abort(t_upd2.get());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, RocksEngineBatchHasPutInTimestampRangeParityAcrossCfs) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_rocks_batch_range_probe_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_rocks_batch_range_probe_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   // Construct keys spanning all 3 UDT column families (`cf_data` 0x01,
@@ -2682,14 +2601,10 @@ TEST(TxnMvccTest, RocksEngineBatchHasPutInTimestampRangeParityAcrossCfs) {
   ASSERT_TRUE(eng->AdvanceFullHistoryTsLow(6).ok());
   verify_parity({1, 2, 3, 4, 5, 6, 7}, /*end_ts=*/10);
   verify_parity({1, 2, 3, 4, 5, 6, 7}, /*end_ts=*/5);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, PipelinedThreeStageCommitOverlapsAndCoalescesSyncWal) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_pipelined_sync_wal_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_pipelined_sync_wal_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   GroupCommitConfig gc_cfg;
@@ -2837,13 +2752,10 @@ TEST(TxnMvccTest, PipelinedThreeStageCommitOverlapsAndCoalescesSyncWal) {
   EXPECT_EQ(reader->Get(MakeRowKey(1, 1)).value().value(), MakeRowValue(101));
   EXPECT_EQ(reader->Get(MakeRowKey(1, 2)).value().value(), MakeRowValue(202));
   mgr.Abort(reader.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, Stage1ConflictCheckSeesInFlightStage2MemTableWrites) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_stage1_inflight_conflict_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_stage1_inflight_conflict_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/true);
 
@@ -3022,15 +2934,11 @@ TEST(TxnMvccTest, Stage1ConflictCheckSeesInFlightStage2MemTableWrites) {
   EXPECT_EQ(st_s2.sql_state(), SqlState::SERIALIZATION_FAILURE);
   mgr.Abort(s2.get());
   EXPECT_EQ(mgr.ssi_manager()->TrackedTxnCount(), 0u);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest,
      Stage2SyncWalFailurePoisonsFailStopFreezesVisibleTsAndWakesBarrier) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_txn_stage2_poison_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_stage2_poison_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/true);
   auto cat = Catalog::Load(eng.get(), /*sync_wal=*/true).value();
@@ -3184,14 +3092,10 @@ TEST(TxnMvccTest,
   EXPECT_EQ(st_after.sql_state(), SqlState::INTERNAL_ERROR);
   EXPECT_NE(st_after.message().find("injected SyncWAL EIO"), std::string::npos);
   mgr.Abort(t_after.get());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, ChangeStreamIntegrationWithCommittedTransactions) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_change_stream_integration_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_change_stream_integration_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -3275,14 +3179,10 @@ TEST(TxnMvccTest, ChangeStreamIntegrationWithCommittedTransactions) {
 
   sub.Close();
   EXPECT_FALSE(mgr.change_stream()->HasAnySubscriber());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, ChangeStreamSubscribeVsInFlightCommitTriggersResync) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_change_stream_sub_race_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_change_stream_sub_race_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/true);
 
@@ -3362,16 +3262,12 @@ TEST(TxnMvccTest, ChangeStreamSubscribeVsInFlightCommitTriggersResync) {
   EXPECT_EQ(batches[0].events[0].commit_ts, 2u);
   EXPECT_EQ(batches[0].events[0].op, ChangeOp::PUT);
   EXPECT_EQ(batches[0].events[0].logical_pk, k2.substr(6));
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(
     TxnMvccTest,
     ChunkedPreWriteHidesUncommittedChunksFromReadersAndSignalsOversizedChangeStream) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_chunked_reader_oversized_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_chunked_reader_oversized_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   TxnBufferConfig buf_cfg;
@@ -3470,15 +3366,11 @@ TEST(
             ChangePollStatus::RESYNC_REQUIRED);
   EXPECT_EQ(resync_through_ts, 2u);
   EXPECT_TRUE(batches.empty());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest,
      ChunkedPreWriteEscalatesSerializableWriteSetAndDetectsWriteSkew) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_chunked_ssi_escalation_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_chunked_ssi_escalation_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   TxnBufferConfig buf_cfg;
@@ -3529,14 +3421,10 @@ TEST(TxnMvccTest,
   const Status st2 = mgr.Commit(t2.get());
   EXPECT_EQ(st2.sql_state(), SqlState::SERIALIZATION_FAILURE);
   mgr.Abort(t2.get());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, TombstoneHeavyTxnIteratorAndPrefixScanHonorCancellation) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_txn_iter_tombstone_cancel_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_iter_tombstone_cancel_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -3620,21 +3508,17 @@ TEST(TxnMvccTest, TombstoneHeavyTxnIteratorAndPrefixScanHonorCancellation) {
     activity.EndStatementExecution();
     mgr.Abort(txn.get());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest,
      HasCommittedDataWritesAndCommittedDataIteratorSpillAndHalloween) {
-  const auto tmp = std::filesystem::temp_directory_path() /
-                   "rocksql_txn_committed_data_iter_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_committed_data_iter_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
 
   TxnBufferConfig buf_cfg;
   buf_cfg.spill_bytes = 1024;
   buf_cfg.max_write_bytes = 4ULL * 1024ULL * 1024ULL;
-  buf_cfg.spill_dir = (tmp / "spill").string();
+  buf_cfg.spill_dir = (tmp.path() / "spill").string();
 
   TxnManager mgr(eng.get(), /*sync_wal=*/false, GroupCommitConfig{}, buf_cfg);
   auto txn = mgr.Begin();
@@ -3738,13 +3622,10 @@ TEST(TxnMvccTest,
   }
 
   mgr.Abort(txn.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest, SuppressChangeCaptureOnFullTableRewrite) {
-  const auto tmp = std::filesystem::temp_directory_path() /
-                   "rocksql_txn_suppress_rewrite_change_capture_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_txn_suppress_rewrite_change_capture_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), /*sync_wal=*/false);
 
@@ -3861,8 +3742,6 @@ TEST(TxnMvccTest, SuppressChangeCaptureOnFullTableRewrite) {
     ASSERT_EQ(batches[0].events.size(), 1u);
     EXPECT_EQ(batches[0].events[0].table_id, kRewrittenTid);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(TxnMvccTest,
@@ -3889,9 +3768,7 @@ TEST(TxnMvccTest,
   // NEVER held across `engine_->SyncWAL()`).
   // ===========================================================================
   {
-    const auto tmp = std::filesystem::temp_directory_path() /
-                     "rocksql_txn_decoupled_wal_sync_bypass_test";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_txn_decoupled_wal_sync_bypass_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
 
     GroupCommitConfig gc_cfg;
@@ -4077,7 +3954,6 @@ TEST(TxnMvccTest,
 
     mgr.SetBeforeStage2HookForTest(nullptr);
     mgr.SetBeforeWalSyncHookForTest(nullptr);
-    std::filesystem::remove_all(tmp);
   }
 
   // ===========================================================================
@@ -4089,9 +3965,7 @@ TEST(TxnMvccTest,
   // cleanly as poisoned.
   // ===========================================================================
   {
-    const auto tmp = std::filesystem::temp_directory_path() /
-                     "rocksql_txn_out_of_order_stage2_fail_test";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_txn_out_of_order_stage2_fail_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), /*sync_wal=*/true);
 
@@ -4190,7 +4064,6 @@ TEST(TxnMvccTest,
 
     mgr.SetBeforeStage2HookForTest(nullptr);
     mgr.SetBeforeWalSyncHookForTest(nullptr);
-    std::filesystem::remove_all(tmp);
   }
 
   // ===========================================================================
@@ -4198,9 +4071,7 @@ TEST(TxnMvccTest,
   // `sync_wal=true` adaptive coalescing stress.
   // ===========================================================================
   {
-    const auto tmp = std::filesystem::temp_directory_path() /
-                     "rocksql_txn_max_batch_1_sync_wal_test";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_txn_max_batch_1_sync_wal_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
 
     GroupCommitConfig gc_cfg;
@@ -4240,14 +4111,10 @@ TEST(TxnMvccTest,
     EXPECT_EQ(stats.max_batch_size, 1u);
     EXPECT_EQ(stats.wal_sync_calls + stats.coalesced_wal_syncs,
               stats.total_batches);
-
-    std::filesystem::remove_all(tmp);
   }
 
   {
-    const auto tmp = std::filesystem::temp_directory_path() /
-                     "rocksql_txn_adaptive_coalesce_stress_test";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_txn_adaptive_coalesce_stress_test");
     auto eng = RocksEngine::Open(tmp.string()).value();
 
     GroupCommitConfig gc_cfg;
@@ -4287,7 +4154,5 @@ TEST(TxnMvccTest,
     EXPECT_EQ(stats.wal_sync_calls + stats.coalesced_wal_syncs,
               stats.total_batches);
     EXPECT_LT(stats.wal_sync_calls, stats.committed_txns);
-
-    std::filesystem::remove_all(tmp);
   }
 }

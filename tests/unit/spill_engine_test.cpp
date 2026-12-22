@@ -38,6 +38,7 @@
 #include "runtime/memory_pool.hpp"
 #include "runtime/sorted_spill_file.hpp"
 #include "runtime/spill_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -46,28 +47,7 @@ namespace fs = std::filesystem;
 
 constexpr uint64_t kKiB = 1024ULL;
 
-class TempDirGuard {
- public:
-  explicit TempDirGuard(std::string prefix) {
-    static std::atomic<uint64_t> seq{1};
-    path_ = fs::temp_directory_path() /
-            (prefix + "_" + std::to_string(seq.fetch_add(1)));
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_, ec);
-  }
-
-  ~TempDirGuard() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const fs::path& path() const noexcept { return path_; }
-  [[nodiscard]] std::string string() const { return path_.string(); }
-
- private:
-  fs::path path_;
-};
+using test::ScopedTempDir;
 
 size_t CountSpillFiles(const fs::path& dir) {
   size_t count = 0;
@@ -167,7 +147,8 @@ class MapMemorySource : public SpillMergeCursor::MemorySource {
 };
 
 TEST(SpillEngineTest, PerPoolO1LruEvictsOldestUnpinnedAndTracksLiveDisk) {
-  TempDirGuard dir("se_lru");
+  ScopedTempDir dir("se_lru");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(SpillEngineConfig{
       .spill_dir = dir.string(),
       .max_disk_bytes = 0,
@@ -275,7 +256,8 @@ TEST(SpillEngineTest, PerPoolO1LruEvictsOldestUnpinnedAndTracksLiveDisk) {
 TEST(SpillEngineTest, ConcurrentPinVsZeroCopyEvictAndDiskFullRollback) {
   // Subtest A: Concurrent Thread 1 EvictBlock vs Thread 2 PinBlock under TSan.
   {
-    TempDirGuard dir("se_conc_evict_pin");
+    ScopedTempDir dir("se_conc_evict_pin");
+    ASSERT_TRUE(dir.CreateDir());
     SpillEngine engine(dir.string());
 
     constexpr size_t kPayloadBytes = 64 * kKiB;
@@ -343,7 +325,8 @@ TEST(SpillEngineTest, ConcurrentPinVsZeroCopyEvictAndDiskFullRollback) {
 
   // Subtest B: Disk-full rollback restores moved-out payload cleanly.
   {
-    TempDirGuard dir("se_disk_full_rollback");
+    ScopedTempDir dir("se_disk_full_rollback");
+    ASSERT_TRUE(dir.CreateDir());
     SpillEngine engine(SpillEngineConfig{
         .spill_dir = dir.string(),
         .max_disk_bytes = 128,
@@ -375,7 +358,8 @@ TEST(SpillEngineTest, ConcurrentPinVsZeroCopyEvictAndDiskFullRollback) {
 }
 
 TEST(SpillEngineTest, ConcurrentEvictVsDestroyAndPoolTeardown) {
-  TempDirGuard dir("se_evict_destroy_pool");
+  ScopedTempDir dir("se_evict_destroy_pool");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(dir.string());
   RootMemoryPool root(0, 0);
 
@@ -473,7 +457,8 @@ TEST(SpillEngineTest, ConcurrentEvictVsDestroyAndPoolTeardown) {
 }
 
 TEST(SpillEngineTest, UnifiedDiskQuotaAcrossBlocksStreamsAndSortedFiles) {
-  TempDirGuard dir("se_unified_quota");
+  ScopedTempDir dir("se_unified_quota");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(SpillEngineConfig{
       .spill_dir = dir.string(),
       .max_disk_bytes = 64 * kKiB,
@@ -544,7 +529,8 @@ TEST(SpillEngineTest, UnifiedDiskQuotaAcrossBlocksStreamsAndSortedFiles) {
 }
 
 TEST(SpillEngineTest, SpillStreamScratchUsesForceReserveAndReleasesOnReset) {
-  TempDirGuard dir("se_force_scratch");
+  ScopedTempDir dir("se_force_scratch");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(dir.string());
 
   RootMemoryPool root(/*max_query_memory_bytes=*/512 * kKiB,
@@ -599,7 +585,8 @@ TEST(SpillEngineTest, SpillStreamScratchUsesForceReserveAndReleasesOnReset) {
 }
 
 TEST(SpillEngineTest, WriteRateLimiterPacesBurst) {
-  TempDirGuard dir("se_rate_limit");
+  ScopedTempDir dir("se_rate_limit");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(SpillEngineConfig{
       .spill_dir = dir.string(),
       .max_disk_bytes = 0,
@@ -644,7 +631,8 @@ TEST(SpillEngineTest, WriteRateLimiterPacesBurst) {
 }
 
 TEST(SpillEngineTest, SortedSpillFileAndUndoLogRoundTrip) {
-  TempDirGuard dir("se_sorted_undo");
+  ScopedTempDir dir("se_sorted_undo");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(dir.string());
 
   SortedSpillFile file(dir.string(), "sorted_rt", &engine);
@@ -781,7 +769,8 @@ TEST(SpillEngineTest, SortedSpillFileAndUndoLogRoundTrip) {
 // =============================================================================
 
 TEST(SpillEngineTest, SpillBackingFileLazyOpenSharedWritersAndQuotaRollback) {
-  TempDirGuard dir("se_backing_lazy_quota");
+  ScopedTempDir dir("se_backing_lazy_quota");
+  ASSERT_TRUE(dir.CreateDir());
 
   // 1. Lazy open: empty writers sharing a backing file open 0 OS files.
   {
@@ -920,7 +909,8 @@ TEST(SpillEngineTest, SpillBackingFileLazyOpenSharedWritersAndQuotaRollback) {
 
 TEST(SpillEngineTest,
      PartitionedSpillWriterCodecsOversizedEmptyRecordsAndRelease) {
-  TempDirGuard dir("se_part_codecs");
+  ScopedTempDir dir("se_part_codecs");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(dir.string());
   RootMemoryPool root(0, 0);
 
@@ -1012,7 +1002,8 @@ TEST(SpillEngineTest,
 
 TEST(SpillEngineTest,
      SpillPartitionHandleAppendCoalesceMoveReaderAndCorruptValidation) {
-  TempDirGuard dir("se_handle_ops");
+  ScopedTempDir dir("se_handle_ops");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(dir.string());
   RootMemoryPool root(0, 0);
   OperatorMemoryPool pool(&root, 0, /*is_spillable=*/false,
@@ -1190,7 +1181,8 @@ TEST(SpillEngineTest,
 
 TEST(SpillEngineTest,
      PartitionedSpillWriterIdempotentDeltaRecordingAndIterativeReader) {
-  TempDirGuard dir("se_delta_iterative");
+  ScopedTempDir dir("se_delta_iterative");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(dir.string());
   RootMemoryPool root(0, 0);
   OperatorMemoryPool scratch_pool(&root, 0, /*is_spillable=*/false,
@@ -1285,7 +1277,8 @@ TEST(SpillEngineTest,
 }
 
 TEST(SpillEngineTest, ConcurrentMultiThreadPartitionedSpillWriterSharedFile) {
-  TempDirGuard dir("se_conc_part_writer");
+  ScopedTempDir dir("se_conc_part_writer");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine engine(dir.string());
   RootMemoryPool root(0, 0);
   OperatorMemoryPool pool(&root, 0, /*is_spillable=*/false,

@@ -25,18 +25,13 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
 namespace {
-
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
 
 int CountCfDataPrefix(const RocksEngine* eng, std::string_view prefix) {
   const std::string upper = KeyCodec::PrefixUpperBound(prefix);
@@ -54,7 +49,7 @@ int CountCfDataPrefix(const RocksEngine* eng, std::string_view prefix) {
 
 TEST(CatalogIndexTest,
      CreateIndexBackfillsPersistsEnforcesUniqueAndDropsCleanly) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_test");
+  test::ScopedTempDir tmp("rocksql_cat_idx_test");
 
   uint32_t table_id = 0, idx_id = 0;
   {
@@ -145,12 +140,10 @@ TEST(CatalogIndexTest,
     }
     mgr.Abort(reader.get());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_uniq_fail_test");
+  test::ScopedTempDir tmp("rocksql_cat_idx_uniq_fail_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -220,12 +213,10 @@ TEST(CatalogIndexTest, UniqueBackfillRejectsDuplicateNonNullAtomically) {
     EXPECT_EQ(count, 3);
   }
   mgr.Abort(reader.get());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_comp_test");
+  test::ScopedTempDir tmp("rocksql_cat_idx_comp_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -308,12 +299,10 @@ TEST(CatalogIndexTest, CompositeAscDescBackfillOrderAndHiddenRowIdHandling) {
   // and ties on score=10 break ascending by player ('alice' before 'bob').
   // Deleted row 'ghost' must not be backfilled.
   EXPECT_EQ(ordered_players, (std::vector<std::string>{"zoe", "alice", "bob"}));
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_valid_test");
+  test::ScopedTempDir tmp("rocksql_cat_idx_valid_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
   auto cat = Catalog::Load(eng.get(), false).value();
@@ -461,12 +450,10 @@ TEST(CatalogIndexTest, ValidationIfNotExistsIfExistsAndSchemaScopedNames) {
   EXPECT_TRUE(test_helpers::TestDropIndex(cat.get(), &mgr, "public",
                                           "missing_idx", true)
                   .ok());
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_droptbl_test");
+  test::ScopedTempDir tmp("rocksql_cat_idx_droptbl_test");
   uint32_t t1_id = 0;
   uint32_t t2_id = 0;
   uint32_t t1_idx1 = 0;
@@ -612,12 +599,10 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
     EXPECT_GT(reused_name.value().index_id, t2_idx);
     EXPECT_GT(reused_name.value().index_id, t1_idx2);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_proto_test");
+  test::ScopedTempDir tmp("rocksql_cat_idx_proto_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TableCatalogEntry tbl;
@@ -671,12 +656,10 @@ TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
     EXPECT_FALSE(cat.ok());
     EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(CatalogIndexTest, SpatialIndexMetadataPersistenceDefAndDeferredDrop) {
-  auto tmp = FreshTestDir("rocksql_cat_idx_spatial_test");
+  test::ScopedTempDir tmp("rocksql_cat_idx_spatial_test");
   uint32_t idx_def_id = 0;
   uint32_t idx_cust_id = 0;
   {
@@ -757,6 +740,4 @@ TEST(CatalogIndexTest, SpatialIndexMetadataPersistenceDefAndDeferredDrop) {
     EXPECT_EQ(dropped_sidecars[0],
               (RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, cust_aid}));
   }
-
-  std::filesystem::remove_all(tmp);
 }

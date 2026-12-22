@@ -29,6 +29,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
@@ -346,8 +347,7 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
                    .ok());
 
   // RocksEngine persistence across close and reopen, plus UDT StorageIterator scan.
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_storage_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_storage_test");
   std::string lk1 = KeyCodec::EncodeTableLogicalKey(
       1, std::vector<Value>{Value::MakeInt4(9)});
   {
@@ -400,13 +400,10 @@ TEST(StorageCodecTest, RowCodecSelectiveProjectionAndRocksPersistence) {
     EXPECT_FALSE(it->Valid());
     EXPECT_TRUE(it->status().ok());
   }
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
-  const auto tmp = std::filesystem::temp_directory_path() /
-                   "rocksql_tiered_compression_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_tiered_compression_test");
 
   auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -544,7 +541,6 @@ TEST(StorageCodecTest, RocksEngineConfiguresFourCfUdtAndTieredCompression) {
   }
 
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StorageCodecTest, RowCodecSchemaVersionEvolutionAddAndDropColumns) {
@@ -974,9 +970,7 @@ TEST(StorageCodecTest, KeyBuilderAndForEachKeyCellBitForBitParity) {
 
 TEST(RocksEngineHtapTuningTest,
      PrefixExtractorForwardBackwardAndUpperBoundExactness) {
-  const auto tmp = std::filesystem::temp_directory_path() /
-                   "rocksql_rocks_prefix_bloom_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_rocks_prefix_bloom_test");
 
   auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1263,14 +1257,11 @@ TEST(RocksEngineHtapTuningTest,
 
   mgr.Abort(reader.get());
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(RocksEngineHtapTuningTest,
      ElasticBlockCacheResizeAndStorageStatsReporting) {
-  const auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_rocks_htap_stats_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_rocks_htap_stats_test");
 
   constexpr uint64_t kCache16MiB = 16ULL * 1024ULL * 1024ULL;
   constexpr uint64_t kCache8MiB = 8ULL * 1024ULL * 1024ULL;
@@ -1400,7 +1391,6 @@ TEST(RocksEngineHtapTuningTest,
   EXPECT_EQ(eng->GetStorageStats().block_cache_capacity_bytes, kCache8MiB);
 
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StorageCodecTest, ComputeMidpointKeyInt4Int8AdjacentAndPrefixFree) {
@@ -1530,9 +1520,7 @@ TEST(StorageCodecTest, ComputeMidpointKeyInt4Int8AdjacentAndPrefixFree) {
 
 TEST(StorageCodecTest,
      EstimateRangesApproximateBytesIsolatedAcrossSharedSstsAndMemTables) {
-  const auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_approx_bytes_iso_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_approx_bytes_iso_test");
 
   auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1636,14 +1624,11 @@ TEST(StorageCodecTest,
   EXPECT_GT(mixed_bytes, 300u * 1024u);
 
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StorageCodecTest,
      PlanTableSampleRangesExactMultiSstAndSingleSstMemTableFallback) {
-  const auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_plan_sample_ranges";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_plan_sample_ranges");
 
   auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -1784,14 +1769,11 @@ TEST(StorageCodecTest,
   }
 
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(RocksEngineTest,
      ForEachRawDataDeltaInRangeNewestPutAndTombstoneFiltering) {
-  const auto tmp = std::filesystem::temp_directory_path() /
-                   "rocksql_for_each_raw_data_delta_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_for_each_raw_data_delta_test");
 
   auto eng = RocksEngine::Open(tmp.string()).value();
 
@@ -1938,35 +1920,17 @@ TEST(RocksEngineTest,
   }
 
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
-namespace {
-
-struct ScopedFormatTestDir {
-  std::filesystem::path path;
-
-  explicit ScopedFormatTestDir(std::string_view name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-
-  ~ScopedFormatTestDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
-
-}  // namespace
+namespace {}  // namespace
 
 TEST(RocksEngineTest, FormatVersionGuardFreshDbAndReopen) {
-  ScopedFormatTestDir tmp("rocksql_format_version_fresh_reopen");
+  test::ScopedTempDir tmp("rocksql_format_version_fresh_reopen");
   RocksEngineOptions opts;
   opts.sync_wal = false;
 
   {
-    auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+    auto engine_res = RocksEngine::Open(tmp.string(), opts);
     ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
     auto engine = std::move(engine_res).value();
 
@@ -1979,7 +1943,7 @@ TEST(RocksEngineTest, FormatVersionGuardFreshDbAndReopen) {
 
   // Reopening an initialized v2 directory must succeed and retain the marker.
   {
-    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    auto reopen_res = RocksEngine::Open(tmp.string(), opts);
     ASSERT_TRUE(reopen_res.ok()) << reopen_res.status().message();
     auto engine = std::move(reopen_res).value();
 
@@ -1997,9 +1961,9 @@ TEST(RocksEngineTest, FormatVersionGuardRejectsPre020Db) {
   // Case 1: existing DB containing `cf_sys` metadata (e.g., `blob_id:next_lease`
   // or `meta:schemas_initialized`) but missing `meta:format_version`.
   {
-    ScopedFormatTestDir tmp("rocksql_format_version_pre020_sys");
+    test::ScopedTempDir tmp("rocksql_format_version_pre020_sys");
     {
-      auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+      auto engine_res = RocksEngine::Open(tmp.string(), opts);
       ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
       auto engine = std::move(engine_res).value();
 
@@ -2007,7 +1971,7 @@ TEST(RocksEngineTest, FormatVersionGuardRejectsPre020Db) {
       ASSERT_TRUE(engine->DeleteSys(RocksEngine::kSysFormatVersionKey).ok());
     }
 
-    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    auto reopen_res = RocksEngine::Open(tmp.string(), opts);
     ASSERT_FALSE(reopen_res.ok());
     EXPECT_EQ(reopen_res.status().sql_state(), SqlState::INTERNAL_ERROR);
     EXPECT_NE(reopen_res.status().message().find("0.2.0"), std::string::npos)
@@ -2017,9 +1981,9 @@ TEST(RocksEngineTest, FormatVersionGuardRejectsPre020Db) {
   // Case 2: existing DB containing `cf_data` row data but missing
   // `meta:format_version` (and even with `blob_id:next_lease` absent).
   {
-    ScopedFormatTestDir tmp("rocksql_format_version_pre020_data");
+    test::ScopedTempDir tmp("rocksql_format_version_pre020_data");
     {
-      auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+      auto engine_res = RocksEngine::Open(tmp.string(), opts);
       ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
       auto engine = std::move(engine_res).value();
 
@@ -2032,7 +1996,7 @@ TEST(RocksEngineTest, FormatVersionGuardRejectsPre020Db) {
       ASSERT_TRUE(engine->WriteBatch(&batch, /*sync_wal=*/false).ok());
     }
 
-    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    auto reopen_res = RocksEngine::Open(tmp.string(), opts);
     ASSERT_FALSE(reopen_res.ok());
     EXPECT_EQ(reopen_res.status().sql_state(), SqlState::INTERNAL_ERROR);
     EXPECT_NE(reopen_res.status().message().find("0.2.0"), std::string::npos)
@@ -2045,10 +2009,10 @@ TEST(RocksEngineTest, FormatVersionGuardRejectsMismatchedVersion) {
   opts.sync_wal = false;
 
   for (const std::string_view bad_version : {"1", "99"}) {
-    ScopedFormatTestDir tmp(std::string("rocksql_format_version_bad_") +
+    test::ScopedTempDir tmp(std::string("rocksql_format_version_bad_") +
                             std::string(bad_version));
     {
-      auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+      auto engine_res = RocksEngine::Open(tmp.string(), opts);
       ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
       auto engine = std::move(engine_res).value();
 
@@ -2056,7 +2020,7 @@ TEST(RocksEngineTest, FormatVersionGuardRejectsMismatchedVersion) {
           engine->PutSys(RocksEngine::kSysFormatVersionKey, bad_version).ok());
     }
 
-    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    auto reopen_res = RocksEngine::Open(tmp.string(), opts);
     ASSERT_FALSE(reopen_res.ok()) << "bad_version=" << bad_version;
     EXPECT_EQ(reopen_res.status().sql_state(), SqlState::INTERNAL_ERROR);
     EXPECT_NE(reopen_res.status().message().find("0.2.0"), std::string::npos)

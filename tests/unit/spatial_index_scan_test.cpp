@@ -68,6 +68,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -171,15 +172,7 @@ template <typename... BranchT>
 class SpatialIndexScanTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_spatial_scan_test_" + std::string(info->name()) + "_" +
-            std::to_string(nonce));
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
-    std::filesystem::create_directories(dir_, ec);
+    ASSERT_TRUE(dir_.CreateDir());
 
     RocksEngineOptions opts;
     opts.sync_wal = false;
@@ -212,8 +205,6 @@ class SpatialIndexScanTest : public ::testing::Test {
     txn_mgr_.reset();
     engine_.reset();
     pool_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   void CreatePlacesTableAndIndex(bool geom_nullable) {
@@ -378,7 +369,7 @@ class SpatialIndexScanTest : public ::testing::Test {
     return node;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_spatial_scan_test"};
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<TxnManager> txn_mgr_;
   std::unique_ptr<Catalog> catalog_;

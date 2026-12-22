@@ -51,6 +51,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -525,26 +526,6 @@ TEST(NativeParallelExecTest,
 
 namespace fs = std::filesystem;
 
-class ScopedTestTempDir {
- public:
-  explicit ScopedTestTempDir(const std::string& suffix) {
-    path_ = fs::temp_directory_path() / ("rocksql_p5_4a_unit_" + suffix);
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_, ec);
-  }
-
-  ~ScopedTestTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string path() const { return path_.string(); }
-
- private:
-  fs::path path_;
-};
-
 std::shared_ptr<TableCatalogEntry> MakeIndexedTestTable() {
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 77;
@@ -578,8 +559,9 @@ std::shared_ptr<TableCatalogEntry> MakeIndexedTestTable() {
 
 TEST(NativeParallelExecTest,
      RocksRangeSplitKeysAndParallelIndexScanWithOrderAndG1Guards) {
-  ScopedTestTempDir tmp("index_scan_parallel");
-  auto eng_res = RocksEngine::Open(tmp.path());
+  test::ScopedTempDir tmp("rocksql_parallel_exec_index_scan_parallel");
+  ASSERT_TRUE(tmp.CreateDir());
+  auto eng_res = RocksEngine::Open(tmp.string());
   ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
   std::unique_ptr<RocksEngine> engine = std::move(eng_res).value();
 
@@ -979,7 +961,8 @@ class PairSource final : public PhysicalSource {
 
 TEST(NativeParallelExecTest,
      ParallelPostBreakerSourcesUnionCteAndPartitionAlignedWindow) {
-  ScopedTestTempDir spill_tmp("task3_spills");
+  test::ScopedTempDir spill_tmp("rocksql_parallel_exec_task3_spills");
+  ASSERT_TRUE(spill_tmp.CreateDir());
   CooperativeScheduler par_exec(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
   RootMemoryPool mem_mgr;
@@ -991,7 +974,7 @@ TEST(NativeParallelExecTest,
       false;  // exercise parallel paths directly at unit scale
   ctx.services.memory_pool = &mem_mgr;
   ctx.config.work_mem_bytes = 4 * 1024 * 1024;
-  ctx.config.spill_dir = spill_tmp.path();
+  ctx.config.spill_dir = spill_tmp.string();
 
   const std::vector<LogicalType> two_int4{LogicalType{TypeId::INT4},
                                           LogicalType{TypeId::INT4}};
@@ -1432,7 +1415,8 @@ std::string CanonicalRowKey(const std::vector<Value>& row) {
 
 TEST(NativeParallelExecTest,
      SpilledHashJoinPartitionParallelProbeAndDrainAllEightTypes) {
-  ScopedTestTempDir spill_tmp("task4_hj_spills");
+  test::ScopedTempDir spill_tmp("rocksql_parallel_exec_task4_hj_spills");
+  ASSERT_TRUE(spill_tmp.CreateDir());
   CooperativeScheduler par_exec(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
   RootMemoryPool mem_mgr;
@@ -1472,7 +1456,7 @@ TEST(NativeParallelExecTest,
     ctx.config.enable_aqe = false;
     ctx.services.memory_pool = &mem_mgr;
     ctx.config.work_mem_bytes = 24 * 1024;  // force Grace-Hash build spill!
-    ctx.config.spill_dir = spill_tmp.path();
+    ctx.config.spill_dir = spill_tmp.string();
 
     auto st = std::make_shared<HashJoinState>(&ctx, nullptr, nullptr);
     st->join_type = jt;
@@ -1555,7 +1539,7 @@ TEST(NativeParallelExecTest,
 
   // Zero leftover `.spill` files on disk after all 8 join types complete.
   size_t spill_files = 0;
-  for (const auto& entry : fs::directory_iterator(spill_tmp.path())) {
+  for (const auto& entry : fs::directory_iterator(spill_tmp.string())) {
     if (entry.path().extension() == ".spill") {
       ++spill_files;
     }
@@ -1619,8 +1603,9 @@ TEST(NativeParallelExecTest,
   //    4 splits (3 interior keys) MUST place splits in the heavy byte region
   //    rather than clustering them in the 6-row tiny L0 prefix!
   {
-    ScopedTestTempDir tmp("byte_weighted_splits");
-    auto eng_res = RocksEngine::Open(tmp.path());
+    test::ScopedTempDir tmp("rocksql_parallel_exec_byte_weighted_splits");
+    ASSERT_TRUE(tmp.CreateDir());
+    auto eng_res = RocksEngine::Open(tmp.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     auto engine = std::move(eng_res).value();
     TxnManager txn_mgr(engine.get());
@@ -1692,8 +1677,9 @@ TEST(NativeParallelExecTest,
   //    preserving the exact last committed row AND uncommitted RYOW rows at
   //    both extremes, while small tables (< 8192) remain on Mode B.
   {
-    ScopedTestTempDir tmp("single_sst_mode_a_ryow");
-    auto eng_res = RocksEngine::Open(tmp.path());
+    test::ScopedTempDir tmp("rocksql_parallel_exec_single_sst_mode_a_ryow");
+    ASSERT_TRUE(tmp.CreateDir());
+    auto eng_res = RocksEngine::Open(tmp.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     auto engine = std::move(eng_res).value();
     TxnManager txn_mgr(engine.get());

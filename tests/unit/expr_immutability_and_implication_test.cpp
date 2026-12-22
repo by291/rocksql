@@ -20,19 +20,18 @@
 #include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
 
 struct ValidatorTestEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<Catalog> catalog;
   std::shared_ptr<const TableCatalogEntry> table;
 
-  explicit ValidatorTestEnv(const std::string& name)
-      : dir(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(dir);
+  explicit ValidatorTestEnv(const std::string& name) : dir(name) {
     engine = RocksEngine::Open(dir.string()).value();
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
@@ -60,7 +59,6 @@ struct ValidatorTestEnv {
     table.reset();
     catalog.reset();
     engine.reset();
-    std::filesystem::remove_all(dir);
   }
 
   std::unique_ptr<BoundExpr> BindSelectExpr(const std::string& expr_sql) const {

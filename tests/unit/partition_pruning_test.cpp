@@ -28,6 +28,7 @@
 #include "plan/physical_plan.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -95,10 +96,7 @@ std::unique_ptr<BoundExpr> Or(std::unique_ptr<BoundExpr> a,
 class PartitionPruningTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_part_prune_test_" + std::to_string(ts));
-    std::filesystem::create_directories(dir_);
+    ASSERT_TRUE(dir_.CreateDir());
     auto eng_res = RocksEngine::Open(dir_.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     engine_ = std::move(eng_res).value();
@@ -112,8 +110,6 @@ class PartitionPruningTest : public ::testing::Test {
     txn_mgr_.reset();
     catalog_.reset();
     engine_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   std::shared_ptr<const TableCatalogEntry> CreateParent(
@@ -153,7 +149,7 @@ class PartitionPruningTest : public ::testing::Test {
     return catalog_->GetTable("public", req.table_name).value();
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_part_prune_test"};
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<TxnManager> txn_mgr_;

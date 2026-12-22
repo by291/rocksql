@@ -37,6 +37,7 @@
 
 #include "common/base/atomic_file.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
@@ -69,22 +70,10 @@ struct BlockingWaitCounter {
 
 class SidecarBinaryFrameTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_sidecar_frame_test_" + std::string(info->name()));
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
-    std::filesystem::create_directories(dir_, ec);
-  }
-
-  void TearDown() override {
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
-  }
+  void SetUp() override { ASSERT_TRUE(dir_.CreateDir()); }
 
   [[nodiscard]] std::string FilePath(std::string_view name) const {
-    return (dir_ / name).string();
+    return (dir_.path() / name).string();
   }
 
   static void WriteRawBytes(const std::string& path,
@@ -102,7 +91,7 @@ class SidecarBinaryFrameTest : public ::testing::Test {
     return std::vector<uint8_t>(raw.begin(), raw.end());
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_sidecar_frame_test"};
 };
 
 // -----------------------------------------------------------------------------

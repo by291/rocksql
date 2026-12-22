@@ -18,6 +18,7 @@
 #include "catalog/pax_segment_ledger.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -27,27 +28,18 @@ namespace {
 namespace fs = std::filesystem;
 
 struct LedgerTestEnv {
-  fs::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<TxnManager> txn_mgr;
   std::unique_ptr<Catalog> catalog;
 
-  explicit LedgerTestEnv(std::string_view tag, GroupCommitConfig gc_cfg = {}) {
-    const auto now_ns =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = fs::temp_directory_path() /
-          ("rocksql_pax_ledger_test_" + std::string(tag) + "_" +
-           std::to_string(now_ns));
-    fs::remove_all(dir);
-    fs::create_directories(dir);
+  explicit LedgerTestEnv(std::string_view tag, GroupCommitConfig gc_cfg = {})
+      : dir("rocksql_pax_ledger_test_" + std::string(tag)) {
+    EXPECT_TRUE(dir.CreateDir());
     Open(gc_cfg);
   }
 
-  ~LedgerTestEnv() {
-    Close();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-  }
+  ~LedgerTestEnv() { Close(); }
 
   void Open(GroupCommitConfig gc_cfg = {}) {
     auto eng_res = RocksEngine::Open(dir.string());

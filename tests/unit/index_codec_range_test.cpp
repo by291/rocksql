@@ -22,6 +22,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -343,8 +344,7 @@ TEST(IndexCodecRangeTest, NonUniqueIndexSearchPrefixAndDecodeTablePk) {
 }
 
 TEST(IndexCodecRangeTest, ScanRangeRespectsHalfOpenBoundsAndWriteSet) {
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_scan_range_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_scan_range_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -387,13 +387,10 @@ TEST(IndexCodecRangeTest, ScanRangeRespectsHalfOpenBoundsAndWriteSet) {
   }
   EXPECT_EQ(seen, (std::vector<int32_t>{2, 4}));
   mgr.Abort(t2.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(IndexCodecRangeTest, ScanRangeEdgeCasesUnboundedEmptyAndWriteSetBounds) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_scan_range_edge_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_scan_range_edge_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   TxnManager mgr(eng.get(), false);
 
@@ -495,7 +492,6 @@ TEST(IndexCodecRangeTest, ScanRangeEdgeCasesUnboundedEmptyAndWriteSetBounds) {
 
   t2->RollbackStatement();
   mgr.Abort(t2.get());
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
@@ -551,9 +547,7 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
 
   // 2. Proper-prefix logical key < start_key is cleanly excluded under UDT bounds.
   {
-    auto tmp = std::filesystem::temp_directory_path() /
-               "rocksql_scan_range_prefix_skip";
-    std::filesystem::remove_all(tmp);
+    test::ScopedTempDir tmp("rocksql_scan_range_prefix_skip");
     auto eng = RocksEngine::Open(tmp.string()).value();
     TxnManager mgr(eng.get(), false);
 
@@ -577,7 +571,6 @@ TEST(IndexCodecRangeTest, DecodeIndexEntryGuardsAndProperPrefixLowerBoundSkip) {
     }
     EXPECT_EQ(seen, (std::vector<std::string>{"a\x00"s, "ab"}));
     mgr.Abort(txn.get());
-    std::filesystem::remove_all(tmp);
   }
 }
 

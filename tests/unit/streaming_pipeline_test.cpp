@@ -38,6 +38,7 @@
 #include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -46,14 +47,6 @@ namespace {
 class StreamingPipelineTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = std::filesystem::temp_directory_path() /
-              ("rocksql_p24a_pipe_" + std::string(info->name()) + "_" +
-               std::to_string(nonce));
-    std::filesystem::remove_all(db_dir_);
-
     auto eng_res = RocksEngine::Open(db_dir_.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     engine_ = std::move(eng_res).value();
@@ -69,8 +62,6 @@ class StreamingPipelineTest : public ::testing::Test {
     txn_mgr_.reset();
     catalog_.reset();
     engine_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(db_dir_, ec);
   }
 
   void ExecDdlOrDml(std::string_view sql) {
@@ -148,7 +139,7 @@ class StreamingPipelineTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_streaming_pipe"};
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<TxnManager> txn_mgr_;

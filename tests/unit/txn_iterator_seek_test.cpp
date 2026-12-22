@@ -23,27 +23,13 @@
 #include "common/types/jsonb_gin.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
 
 namespace rocksql {
 namespace {
-
-class ScopedDir {
- public:
-  explicit ScopedDir(const std::string& name)
-      : path_(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path_);
-    std::filesystem::create_directories(path_);
-  }
-  ~ScopedDir() { std::filesystem::remove_all(path_); }
-
-  const std::filesystem::path& path() const { return path_; }
-
- private:
-  std::filesystem::path path_;
-};
 
 std::string MakeGinKey(uint32_t sid, uint32_t iid, std::string_view term,
                        int32_t pk) {
@@ -84,7 +70,8 @@ TEST(TxnIteratorSeekTest, KeyCodecGinEntryRoundTripMatchesTableLogicalKey) {
 }
 
 TEST(TxnIteratorSeekTest, RocksDbAndInMemoryRyowSeekAndDeleteMasking) {
-  ScopedDir dir("rocksql_txn_seek_ryow_test");
+  test::ScopedTempDir dir("rocksql_txn_seek_ryow_test");
+  ASSERT_TRUE(dir.CreateDir());
   auto eng = RocksEngine::Open(dir.path().string()).value();
   TxnManager mgr(eng.get(), true);
 
@@ -154,7 +141,8 @@ TEST(TxnIteratorSeekTest, RocksDbAndInMemoryRyowSeekAndDeleteMasking) {
 }
 
 TEST(TxnIteratorSeekTest, SpilledWriteBufferMultiRunSparseAnchorAndSavepoint) {
-  ScopedDir dir("rocksql_txn_seek_spilled_test");
+  test::ScopedTempDir dir("rocksql_txn_seek_spilled_test");
+  ASSERT_TRUE(dir.CreateDir());
   TxnBufferConfig cfg;
   cfg.spill_dir = dir.path().string();
   // Tiny RAM budget forces multiple 64 KiB+ runs on disk with sparse anchors.

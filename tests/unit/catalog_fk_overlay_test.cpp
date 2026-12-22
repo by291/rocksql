@@ -19,6 +19,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -28,12 +29,6 @@ namespace {
 class CatalogFkOverlayTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto now =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_p22b_cat_test_" + std::to_string(now));
-    std::filesystem::remove_all(dir_);
-
     auto eng_res = RocksEngine::Open(dir_.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
     engine_ = std::move(eng_res).value();
@@ -49,8 +44,6 @@ class CatalogFkOverlayTest : public ::testing::Test {
     txn_mgr_.reset();
     catalog_.reset();
     engine_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   void ReopenCatalog() {
@@ -60,7 +53,7 @@ class CatalogFkOverlayTest : public ::testing::Test {
     catalog_ = std::move(cat_res).value();
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_catalog_fk_overlay_test"};
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<TxnManager> txn_mgr_;

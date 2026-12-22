@@ -18,6 +18,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -26,19 +27,14 @@ namespace {
 namespace fs = std::filesystem;
 
 struct TempTxnEnv {
-  fs::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<TxnManager> txn_mgr;
 
   explicit TempTxnEnv(std::string_view tag, GroupCommitConfig gc_cfg = {},
-                      TxnBufferConfig buf_cfg = {}, bool sync_wal = false) {
-    const auto now_ns =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = fs::temp_directory_path() /
-          ("rocksql_txn_pax_test_" + std::string(tag) + "_" +
-           std::to_string(now_ns));
-    fs::remove_all(dir);
-    fs::create_directories(dir);
+                      TxnBufferConfig buf_cfg = {}, bool sync_wal = false)
+      : dir("rocksql_txn_pax_test_" + std::string(tag)) {
+    EXPECT_TRUE(dir.CreateDir());
 
     auto eng_res = RocksEngine::Open(dir.string());
     EXPECT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -52,12 +48,10 @@ struct TempTxnEnv {
   ~TempTxnEnv() {
     txn_mgr.reset();
     engine.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
   }
 
   std::string CreateDummyPaxFile(std::string_view name) const {
-    const fs::path p = dir / name;
+    const fs::path p = dir.path() / name;
     std::ofstream ofs(p, std::ios::binary | std::ios::trunc);
     ofs << "RSPX_TEST_PAYLOAD";
     return p.string();

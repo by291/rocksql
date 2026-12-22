@@ -43,30 +43,12 @@
 #include "runtime/spill_engine.hpp"
 #include "runtime/tuple_data_collection.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-class ScopedSpillTempDir {
- public:
-  explicit ScopedSpillTempDir(const std::string& suffix) {
-    path_ = fs::temp_directory_path() / ("rocksql_p3_1a_unit_" + suffix);
-    fs::remove_all(path_);
-    fs::create_directories(path_);
-  }
-
-  ~ScopedSpillTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string path() const { return path_.string(); }
-
- private:
-  fs::path path_;
-};
 
 std::vector<LogicalType> AllThirteenTypes() {
   return {
@@ -478,8 +460,9 @@ TEST(MemorySortDistinctUnitTest,
 }
 
 TEST(MemorySortDistinctUnitTest, SpillStreamMultiRunNewRangeReader) {
-  ScopedSpillTempDir dir("range_reader");
-  SpillStream file(dir.path(), "runs");
+  test::ScopedTempDir dir("rocksql_spill_range_reader");
+  ASSERT_TRUE(dir.CreateDir());
+  SpillStream file(dir.string(), "runs");
 
   // Append 3 logical runs into a single file descriptor.
   struct RunRange {
