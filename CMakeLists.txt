@@ -847,6 +847,8 @@ if(BUILD_TESTING)
     tests/unit/analytics_parser_binder_test.cpp
     tests/unit/binder_planner_test.cpp
     tests/unit/catalog_test.cpp
+    tests/unit/catalog_codec_history_test.cpp
+    tests/unit/catalog_concurrency_sidecar_test.cpp
     tests/unit/ec_outerjoin_test.cpp
     tests/unit/function_registry_test.cpp
     tests/unit/geometry_functions_test.cpp
