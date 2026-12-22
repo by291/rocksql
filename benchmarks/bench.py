@@ -4,8 +4,15 @@
 # =============================================================================
 #
 # Single developer entrypoint orchestrating RockSQL's three benchmark layers:
-#   - Layer 1 (Micro): `rocksql_bench_storage_runtime`,
-#     `rocksql_bench_columnar_exec`, and `rocksql_bench_txn_engine`
+#   - Layer 1 (Micro): core `rocksql_bench_storage_runtime`,
+#     `rocksql_bench_columnar_exec`, and `rocksql_bench_txn_engine` (`--suite micro`),
+#     plus specialized suites `vector` (`rocksql_bench_vector_hnsw`), `text`
+#     (`rocksql_bench_bm25_search`), `graph` (`rocksql_bench_graph_csr`),
+#     `document` (`rocksql_bench_document_db`), `spatial`
+#     (`rocksql_bench_spatial_htap`), `columnar`
+#     (`rocksql_bench_partition_columnar`), `timeseries`
+#     (`rocksql_bench_pax_ts_codecs`, `rocksql_bench_timeseries`), and `kv`
+#     (`rocksql_bench_kv`)
 #   - Layer 2 (Macro): `rocksql_bench_macro` (embedded OLTP, external `.sql`
 #     OLAP Row vs. Columnar, Spill, and concurrent HTAP isolation)
 #   - Layer 3 (Wire): Live TCP `rocksql-server` + `pgbench` + `psycopg3`
@@ -78,6 +85,18 @@ _MICRO_SUITES: tuple[tuple[str, str], ...] = (
     ("txn_engine", "rocksql_bench_txn_engine"),
 )
 
+_VECTOR_SUITES: tuple[tuple[str, str], ...] = (
+    ("vector_hnsw", "rocksql_bench_vector_hnsw"),
+)
+
+_TEXT_SUITES: tuple[tuple[str, str], ...] = (
+    ("bm25_search", "rocksql_bench_bm25_search"),
+)
+
+_GRAPH_SUITES: tuple[tuple[str, str], ...] = (
+    ("graph_csr", "rocksql_bench_graph_csr"),
+)
+
 _DOCUMENT_SUITES: tuple[tuple[str, str], ...] = (
     ("document_db", "rocksql_bench_document_db"),
 )
@@ -89,6 +108,27 @@ _SPATIAL_SUITES: tuple[tuple[str, str], ...] = (
 _COLUMNAR_SUITES: tuple[tuple[str, str], ...] = (
     ("partition_columnar", "rocksql_bench_partition_columnar"),
 )
+
+_TIMESERIES_SUITES: tuple[tuple[str, str], ...] = (
+    ("pax_ts_codecs", "rocksql_bench_pax_ts_codecs"),
+    ("timeseries", "rocksql_bench_timeseries"),
+)
+
+_KV_SUITES: tuple[tuple[str, str], ...] = (("kv", "rocksql_bench_kv"),)
+
+# Named specialized Layer 1 micro suites dispatched individually via `--suite`
+# (kept separate from `_MICRO_SUITES` so `--suite micro` and `--suite all` stay
+# focused on the core three micro binaries unless explicitly requested).
+_SPECIALIZED_MICRO_SUITES: dict[str, tuple[tuple[str, str], ...]] = {
+    "vector": _VECTOR_SUITES,
+    "text": _TEXT_SUITES,
+    "graph": _GRAPH_SUITES,
+    "document": _DOCUMENT_SUITES,
+    "spatial": _SPATIAL_SUITES,
+    "columnar": _COLUMNAR_SUITES,
+    "timeseries": _TIMESERIES_SUITES,
+    "kv": _KV_SUITES,
+}
 
 _MICRO_SCALE_SETTINGS: dict[str, tuple[str, int]] = {
     "quick": ("0.1s", 3),
@@ -170,12 +210,8 @@ def _required_binaries_for_suite(suite: str) -> list[str]:
     bins: list[str] = []
     if suite in ("micro", "all"):
         bins.extend(binary for _, binary in _MICRO_SUITES)
-    if suite == "document":
-        bins.extend(binary for _, binary in _DOCUMENT_SUITES)
-    if suite == "spatial":
-        bins.extend(binary for _, binary in _SPATIAL_SUITES)
-    if suite == "columnar":
-        bins.extend(binary for _, binary in _COLUMNAR_SUITES)
+    if suite in _SPECIALIZED_MICRO_SUITES:
+        bins.extend(binary for _, binary in _SPECIALIZED_MICRO_SUITES[suite])
     if suite in ("macro", "all"):
         bins.append("rocksql_bench_macro")
     if suite in ("wire", "all"):
@@ -745,7 +781,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                         guardrails=guardrails,
                     )
                 )
-            if args.suite == "document":
+            if args.suite in _SPECIALIZED_MICRO_SUITES:
                 all_benchmarks.extend(
                     _run_micro_suite(
                         build_dir=build_dir,
@@ -754,31 +790,7 @@ def _cmd_run(args: argparse.Namespace, raw_argv: Sequence[str]) -> int:
                         repeat=args.repeat,
                         scratch_dir=scratch_dir,
                         guardrails=guardrails,
-                        suites=_DOCUMENT_SUITES,
-                    )
-                )
-            if args.suite == "spatial":
-                all_benchmarks.extend(
-                    _run_micro_suite(
-                        build_dir=build_dir,
-                        scale=args.scale,
-                        filter_regex=filter_regex,
-                        repeat=args.repeat,
-                        scratch_dir=scratch_dir,
-                        guardrails=guardrails,
-                        suites=_SPATIAL_SUITES,
-                    )
-                )
-            if args.suite == "columnar":
-                all_benchmarks.extend(
-                    _run_micro_suite(
-                        build_dir=build_dir,
-                        scale=args.scale,
-                        filter_regex=filter_regex,
-                        repeat=args.repeat,
-                        scratch_dir=scratch_dir,
-                        guardrails=guardrails,
-                        suites=_COLUMNAR_SUITES,
+                        suites=_SPECIALIZED_MICRO_SUITES[args.suite],
                     )
                 )
 
@@ -1113,7 +1125,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run_p.add_argument(
         "--suite",
-        choices=("micro", "document", "spatial", "columnar", "macro", "wire", "all"),
+        choices=(
+            "micro",
+            "vector",
+            "text",
+            "graph",
+            "document",
+            "spatial",
+            "columnar",
+            "timeseries",
+            "kv",
+            "macro",
+            "wire",
+            "all",
+        ),
         default="all",
         help="Benchmark layer(s) to run (default: all)",
     )

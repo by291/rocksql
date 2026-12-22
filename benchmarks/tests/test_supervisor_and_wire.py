@@ -1303,3 +1303,130 @@ Binary Images:
             scale="quick",
             guardrails=GuardrailConfig(timeout_sec=15.0),
         )
+
+
+def test_bench_suite_choices_cover_all_benchmark_binaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify all 13 CMake benchmark targets are wired into `bench.py` suites."""
+    import re
+
+    import benchmarks.bench as bench_mod
+
+    expected_suite_bins: dict[str, list[str]] = {
+        "micro": [
+            "rocksql_bench_storage_runtime",
+            "rocksql_bench_columnar_exec",
+            "rocksql_bench_txn_engine",
+        ],
+        "vector": ["rocksql_bench_vector_hnsw"],
+        "text": ["rocksql_bench_bm25_search"],
+        "graph": ["rocksql_bench_graph_csr"],
+        "document": ["rocksql_bench_document_db"],
+        "spatial": ["rocksql_bench_spatial_htap"],
+        "columnar": ["rocksql_bench_partition_columnar"],
+        "timeseries": [
+            "rocksql_bench_pax_ts_codecs",
+            "rocksql_bench_timeseries",
+        ],
+        "kv": ["rocksql_bench_kv"],
+        "macro": ["rocksql_bench_macro"],
+        "wire": ["rocksql-server"],
+        "all": [
+            "rocksql_bench_storage_runtime",
+            "rocksql_bench_columnar_exec",
+            "rocksql_bench_txn_engine",
+            "rocksql_bench_macro",
+            "rocksql-server",
+        ],
+    }
+
+    parser = bench_mod.build_parser()
+    for suite, expected_bins in expected_suite_bins.items():
+        args = parser.parse_args(["run", "--suite", suite, "--scale", "quick"])
+        assert args.suite == suite
+        assert bench_mod._required_binaries_for_suite(suite) == expected_bins
+
+    with pytest.raises(SystemExit):
+        parser.parse_args(["run", "--suite", "nonexistent"])
+
+    # Cross-check against CMake `add_executable(rocksql_bench_...)` so newly
+    # added benchmark binaries cannot silently go unwired in `bench.py`.
+    cmake_text = (Path(__file__).resolve().parents[2] / "CMakeLists.txt").read_text(
+        encoding="utf-8"
+    )
+    cmake_bench_targets = set(
+        re.findall(r"add_executable\((rocksql_bench_[A-Za-z0-9_]+)\b", cmake_text)
+    )
+    wired_bench_targets = {
+        binary
+        for suite in expected_suite_bins
+        for binary in bench_mod._required_binaries_for_suite(suite)
+        if binary.startswith("rocksql_bench_")
+    }
+    assert len(cmake_bench_targets) == 13
+    assert wired_bench_targets == cmake_bench_targets
+
+    # Verify `_cmd_run` dispatches every specialized micro suite through
+    # `_run_micro_suite` with its exact suite tuple.
+    bench_dir = tmp_path / "build-bench"
+    results_dir = tmp_path / "results"
+    baselines_dir = tmp_path / "baselines"
+    bench_dir.mkdir()
+    results_dir.mkdir()
+    baselines_dir.mkdir()
+
+    for binary in wired_bench_targets:
+        fake_bin = bench_dir / binary
+        fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake_bin.chmod(0o755)
+
+    monkeypatch.setattr(
+        bench_mod,
+        "_PRESET_BUILD_DIRS",
+        {"bench": bench_dir, "default": tmp_path / "build"},
+    )
+    monkeypatch.setattr(bench_mod, "_RESULTS_DIR", results_dir)
+    monkeypatch.setattr(bench_mod, "_BASELINES_DIR", baselines_dir)
+
+    dispatched: list[tuple[tuple[str, str], ...]] = []
+
+    def _fake_run_micro_suite(**kwargs: object) -> list[dict[str, object]]:
+        suites_arg = kwargs["suites"]
+        assert isinstance(suites_arg, tuple)
+        dispatched.append(suites_arg)
+        return [
+            {
+                "id": f"{suites_arg[0][0]}/smoke",
+                "layer": "micro",
+                "suite": suites_arg[0][0],
+                "unit": "us",
+                "primary_metric": "median",
+                "lower_is_better": True,
+                "stats": {
+                    "median": 1.0,
+                    "mean": 1.0,
+                    "p50": 1.0,
+                    "p95": 1.0,
+                    "p99": 1.0,
+                    "min": 1.0,
+                    "max": 1.0,
+                    "stddev": 0.0,
+                    "cv_pct": 0.0,
+                    "iterations": 1,
+                },
+                "counters": {},
+                "explain_top_ops": [],
+            }
+        ]
+
+    monkeypatch.setattr(bench_mod, "_run_micro_suite", _fake_run_micro_suite)
+
+    for suite_name, expected_tuple in bench_mod._SPECIALIZED_MICRO_SUITES.items():
+        dispatched.clear()
+        rc = bench_mod.main(
+            ["run", "--suite", suite_name, "--scale", "quick", "--min-free-disk-gb", "0"]
+        )
+        assert rc == 0, f"--suite {suite_name} exited with {rc}"
+        assert dispatched == [expected_tuple]
