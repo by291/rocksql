@@ -585,8 +585,9 @@ TEST(ColumnarDdlTest,
 }
 
 // =============================================================================
-// 4. Option Validation (`22023`), Explicit-Txn Rejection (`25001`), All Boolean
-//    Forms, and MDL Classification (`SHARE_UPDATE_EXCLUSIVE` vs `EXCLUSIVE`)
+// 4. Option Validation (`22023`), Explicit-Txn Rejection (`25001`), Canonical
+//    `'replica'` / `'none'` Forms, and MDL Classification
+//    (`SHARE_UPDATE_EXCLUSIVE` vs `EXCLUSIVE`)
 // =============================================================================
 
 TEST(ColumnarDdlTest, ReloptionsValidationMdlClassificationAndInTxnRejection) {

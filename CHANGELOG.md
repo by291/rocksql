@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Breaking Changes
 
-- **On-disk format v2**: `RocksEngine::Open` now writes `format_version = "2"` atomically on fresh initialization, rejects pre-0.2.0 data directories, and disables `create_missing_column_families` on existing databases. Fresh initialization is required.
+- **On-disk format v2**: `RocksEngine::Open` now writes `meta:format_version = "2"` atomically on fresh initialization, rejects pre-0.2.0 data directories, and disables `create_missing_column_families` on existing databases. Fresh initialization is required.
 - **PAX columnar & manifest format v2**: Columnar PAX files and manifests advance to format v2 with nested `SpatialZoneMapPb` metadata.
 - **Table option `columnar_mode`**: Removed legacy `columnar_replica` table option in favor of `columnar_mode`.
 - **GUC `spill_compression`**: Removed `enable_spill_compression` GUC; use `spill_compression`.

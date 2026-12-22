@@ -65,6 +65,9 @@ struct FramedFileView {
 // XXH3-64 checksum computed over `[0..header+payload)`, and persists `*buf`
 // atomically to `path`.
 //
+// Mutates `*buf` in place by appending the 8-byte trailer, so this function is
+// NOT idempotent if called twice on the same buffer.
+//
 // Requires `buf != nullptr`, `magic8.size() == 8`, and
 // `buf->size() >= kFrameHeaderBytes`.
 [[nodiscard]] Status FinalizeAndWriteFramedFile(const std::string& path,
