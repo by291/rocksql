@@ -67,7 +67,7 @@ src/sidecar/sidecar_index_manager_base.{hpp,cpp}
 
 Runtime building blocks remaining in `src/runtime/`:
 - `SidecarSyncDriver` (`src/runtime/sidecar_sync_driver.{hpp,cpp}`): Dekker lost-wakeup-free `WakeSync()` (`L1_INTERACTIVE`), coalesced `ScheduleCompactionIfIdle()` (`L2_OLAP`), tracked ad-hoc tasks, and `StopAndDrain()`.
-- `SidecarResidencyGate` (`src/runtime/sidecar_residency.{hpp,cpp}`): epoch-guarded LRU eviction & single-flight reload state machine (`READY <-> EVICTED -> RELOADING -> READY`, plus `RESYNCING` and `DROPPING`) with 1-second anti-thrash backoff.
+- `SidecarResidencyGate` (`src/runtime/sidecar_residency.{hpp,cpp}`): epoch-guarded LRU eviction & single-flight reload state machine (`SidecarResidencyState = {READY = 0, EVICTED = 1, RELOADING = 2, RESYNCING = 3, FAILED = 4}`; dropping is tracked separately via `is_dropping()` / `MarkDroppingAndClose()`) with 1-second anti-thrash backoff.
 
 Execution hot-path helper in `src/execution/operators/`:
 - `SidecarScanHelper` (`src/execution/operators/sidecar_scan_helper.{hpp,cpp}`): shared MVCC catch-up, batched `MultiGet` verification, O(W) RYOW overlay, and exact fallback (invoked by `vector_index_scan.cpp`, `bm25_index_scan.cpp`, `trigram_index_scan.cpp`, `spatial_index_scan.cpp`, and `graph_query_adapter.cpp`).

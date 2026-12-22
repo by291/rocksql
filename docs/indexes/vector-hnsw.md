@@ -120,7 +120,8 @@ Stored under `<data_dir>/vector_index/v_<artifact_id>/` and wrapped in the canon
 ### 4.2 `VECTOR_INDEX` Budget Governance, LRU Eviction & Single-Flight Cold Reload
 
 - **Memory Tier**: Every `HnswGraph` and `VectorDeltaStore` (backed by shared `MvccPkDeltaMap`) accounts exact bytes under `MemoryPoolKind::VECTOR_INDEX` (visible in `pg_catalog.rocksql_memory_pools`, 10 rows total). When `max_query_memory_bytes > 0` and no explicit budget is configured, each of the four secondary-index sidecar sub-pools (`VECTOR_INDEX`, `TEXT_INDEX`, `GRAPH_INDEX`, `SPATIAL_INDEX`) defaults to `25%` of `OlapCapBytes()` while enforcing the instance-wide `EffectiveStandardTotalCapBytes()` ceiling.
-- **State Machine (`SidecarResidencyState` via `SidecarResidencyGate`)**:
+- **State Machine (`SidecarResidencyState` via `SidecarResidencyGate`, `src/runtime/sidecar_residency.hpp`)**:
+  Enum values are `{READY = 0, EVICTED = 1, RELOADING = 2, RESYNCING = 3, FAILED = 4}`. Dropping is tracked separately via `is_dropping()` / `MarkDroppingAndClose()` (not a residency enum value).
   ```text
                     (memory pressure / LRU)
         READY -----------------------------------> EVICTED
@@ -128,15 +129,15 @@ Stored under `<data_dir>/vector_index/v_<artifact_id>/` and wrapped in the canon
           |  (reload ok + reserve ok)               |   | (budget full or I/O error ->
           |                                  CAS    |   |  1s anti-thrash backoff)
           +--------------- RELOADING <--------------+---+
-                               |
-                               +---> DROPPING (DROP / Stop: release bytes, abort)
+          |
+          +-----> RESYNCING (RESYNC_REQUIRED rebuild) / FAILED
   ```
-- **Single-Flight Reload (`VectorIndexManager::TriggerReloadIfEvicted`)**:
-  1. When `WaitForVisibleTs` sees `state == EVICTED` and cooldown is inactive, one caller wins CAS `EVICTED -> RELOADING` and submits `RunCooperativeReloadTask` via `SidecarSyncDriver::TrySubmitBackgroundTask` (`L1_INTERACTIVE`). Concurrent readers wait on `WaitForStateOrVisibleTs` under `ScopedBlockingWait` up to `hnsw.catchup_timeout_ms`.
-  2. The reload task subscribes `ChangeStream` **before** sampling `recovered_ts` (Dekker fence), loads `manifest.bin` + `graph_<gen>.hnsw` (or rebuilds from RocksDB if `FullHistoryTsLow() > applied_ts + 1` or corrupt), and replays `(applied_ts, recovered_ts]` via `ForEachRawDataDeltaInRange`.
-  3. **Anti-Thrash Guard**: If `graph_bytes + delta_bytes > VectorIndexLimitBytes()`, it aborts with a 1-second backoff **without** evicting sibling resident indexes; otherwise it calls `TryReserveWithLruEviction`, atomically installs the graph (`RELOADING -> READY` CAS so a concurrent `DROP INDEX` can never be resurrected), increments `reload_count_`, and wakes waiters.
+- **Single-Flight Reload (`SidecarIndexManagerBase::TriggerReloadIfEvicted`, `src/sidecar/sidecar_index_manager_base.hpp`)**:
+  1. When `AwaitIndexState` (backing `EnsureResident` / `WaitForVisibleTs`) sees `state == EVICTED` and cooldown is inactive, one caller wins CAS `EVICTED -> RELOADING` (`idx->TryBeginReload(&reload_epoch)`) and submits `ReloadOneIndex(idx, reload_epoch)` via `SidecarSyncDriver::TrySubmitBackgroundTask` (`L1_INTERACTIVE`). Concurrent readers wait via `idx->WaitForVisibleTs(target_ts, slice_ms, activity, cancel_flag)` under `ScopedBlockingWait` (bounded by `hnsw.catchup_timeout_ms`).
+  2. `VectorIndexManager::DoReloadOne` subscribes `ChangeStream` **before** sampling `recovered_ts` (Dekker fence), loads `manifest.bin` + `graph_<gen>.hnsw` (or rebuilds from RocksDB if `FullHistoryTsLow() > applied_ts + 1` or corrupt), and replays `(applied_ts, recovered_ts]` via `ReplayDeltaTailIntoDeltaStore`.
+  3. **Two-Phase Anti-Thrash Guard**: Pre-checks `graph_bytes > budget_limit` **before** tail replay (and again after a tail-pruned rebuild) and re-checks `graph_bytes + delta_bytes > budget_limit` **afterward**; on overflow it aborts with a 1-second backoff **without** evicting sibling resident indexes. Otherwise it calls `TryReserveWithLruEviction`, atomically installs the graph (`RELOADING -> READY` CAS so a concurrent `DROP INDEX` / `is_dropping()` can never be resurrected), increments `reload_count_`, and wakes waiters.
 - **CRTP Base, `ArtifactIoGate`, GC-Safe Compaction & Zero-WAL `RecoverOnOpen()`**:
-  - `VectorIndexManager` inherits `SidecarIndexManagerBase<VectorIndexManager, VectorIndex>` (`src/sidecar/`), gaining full Gen-2 parity: `ArtifactIoGate` guarding disk writes against `DeferredDropQueue` reclamation, drop-tombstone registration fencing, startup orphan `v_<id>` / `.tmp*` sweeps, `MinDurableAppliedTs()` pinning all non-`DROPPING`/non-`FAILED` indexes (including `EVICTED`/`RELOADING`/`RESYNCING`), and unified `Database::FlushSidecar(SidecarKind::VECTOR_INDEX)`.
+  - `VectorIndexManager` inherits `SidecarIndexManagerBase<VectorIndexManager, VectorIndex>` (`src/sidecar/`), gaining full Gen-2 parity: `ArtifactIoGate` guarding disk writes against `DeferredDropQueue` reclamation, drop-tombstone registration fencing, startup orphan `v_<id>` / `.tmp*` sweeps, `MinDurableAppliedTs()` pinning all non-dropping (`!is_dropping()`), non-`FAILED` indexes (including `EVICTED`/`RELOADING`/`RESYNCING`), and unified `Database::FlushSidecar(SidecarKind::VECTOR_INDEX)`.
   - Background `L2_OLAP` compaction rebuilds a fresh graph retaining all nodes with `delete_ts > safe_gc_ts` (defaults: `delta_merge_threshold = 2048`, `compaction_delete_ratio_threshold = 0.20`, `kSyncBeforeCompactIndex = true`, `kForceCompactOnFlush = true`).
   - `RecoverOnOpen()` sweeps orphans, Dekker-subscribes `ChangeStream`, validates `XXH3-64`, and replays `(applied_ts, recovered_ts]` from RocksDB UDT `cf_data` (rebuilding cleanly if GC advanced past `applied_ts + 1`).
 
