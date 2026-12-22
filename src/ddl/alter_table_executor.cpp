@@ -1169,8 +1169,7 @@ Status HandleSetOrResetRelOptions(
     return Status::Error(
         SqlState::INVALID_PARAMETER_VALUE,
         "cannot configure columnar_compression or columnar_row_group_rows "
-        "when columnar_mode is 'none'; specify columnar_mode = 'replica' or "
-        "'tiered'");
+        "when columnar_mode is 'none'; specify columnar_mode = 'replica'");
   }
 
   // Case 0a: Target is `APPEND_ONLY` (`USING pax`) — pure O(1) metadata-only

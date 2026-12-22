@@ -9,7 +9,7 @@
 #      reloptions lifecycle + wire error codes (`22023`, `25001`).
 #   2. `EXPLAIN (ANALYZE, BUFFERS)` verifying `ColumnarScan on ...
 #      [columnar_replica]`, `row_groups=`, `pax_bytes=`, and `mini_blocks_skipped=`.
-#   3. `SELECT * FROM pg_catalog.rocksql_columnar_replicas` verifying all 18
+#   3. `SELECT * FROM pg_catalog.rocksql_columnar_replicas` verifying all 21
 #      columns, exact column names, and live row/segment/byte telemetry.
 #   4. `SET enable_columnar_scan = off` vs `on` bit-for-bit SQL parity across
 #      `INSERT`, `UPDATE`, `DELETE`, `SAVEPOINT`/`ROLLBACK TO SAVEPOINT`,
@@ -44,6 +44,9 @@ _EXPECTED_TELEMETRY_COLUMNS = [
     "compressed_bytes",
     "uncompressed_bytes",
     "compaction_count",
+    "order_by",
+    "sorted_segments",
+    "ledger_segments",
 ]
 
 
@@ -87,7 +90,7 @@ def _assert_col_vs_row_parity(
 def test_columnar_replica_ddl_explain_and_telemetry_wire(
     server: RockSqlServer,
 ) -> None:
-    """Verify CREATE/ALTER/RESET reloptions, EXPLAIN telemetry, and 18-col view."""
+    """Verify CREATE/ALTER/RESET reloptions, EXPLAIN telemetry, and 21-col view."""
     with server.connect(autocommit=True) as conn:
         with conn.cursor() as cur:
             cur.execute(
@@ -133,7 +136,7 @@ def test_columnar_replica_ddl_explain_and_telemetry_wire(
             assert "mini_blocks_skipped=" in plan, plan
             assert "fallback=row_store" not in plan, plan
 
-            # Verify all 18 columns & accurate counts in
+            # Verify all 21 columns & accurate counts in
             # `pg_catalog.rocksql_columnar_replicas`.
             cur.execute(
                 "SELECT * FROM pg_catalog.rocksql_columnar_replicas "

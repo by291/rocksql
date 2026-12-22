@@ -951,12 +951,20 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
           "RocksEngine::Open: failed to read meta:format_version: " +
               ver_st.ToString());
     }
-    if (ver_st.IsNotFound() || format_version != kCurrentOnDiskFormatVersion) {
+    if (ver_st.IsNotFound()) {
       cleanup_handles();
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Incompatible pre-0.2.0 on-disk format: RockSQL 0.2.0 requires "
           "format version 2 (fresh data directory)");
+    }
+    if (format_version != kCurrentOnDiskFormatVersion) {
+      cleanup_handles();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Incompatible on-disk format version '" + format_version +
+              "': RockSQL 0.2.0 requires format version 2 (fresh data "
+              "directory)");
     }
   }
 

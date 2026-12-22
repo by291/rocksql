@@ -776,7 +776,8 @@ Status EvalJsonbExtractPathRow(const LogicalType& /*return_type*/,
 // accepts native `ARRAY<TEXT>` and rejects NULL path elements with `22004`.
 Status ExtractStrictPathArg(const Vector& path_vec, size_t in_idx,
                             std::vector<std::string>* out_path) {
-  if (path_vec.type().id != TypeId::ARRAY) {
+  if (path_vec.type().id != TypeId::ARRAY ||
+      path_vec.type().ArrayElemType().id != TypeId::TEXT) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExtractStrictPathArg expected ARRAY<TEXT> after bind-time coercion");
@@ -805,7 +806,8 @@ Status ExtractOptionalTextArrayArg(
     const Vector& arr_vec, size_t in_idx,
     std::vector<std::optional<std::string>>* out_elems) {
   out_elems->clear();
-  if (arr_vec.type().id != TypeId::ARRAY) {
+  if (arr_vec.type().id != TypeId::ARRAY ||
+      arr_vec.type().ArrayElemType().id != TypeId::TEXT) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ExtractOptionalTextArrayArg expected ARRAY<TEXT> after bind-time "

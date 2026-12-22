@@ -223,6 +223,13 @@ Status WriteColumnarMetadataToPb(const TableCatalogEntry& entry,
     return Status::Ok();
   }
 
+  if (!pb::ColumnarStorageModePb_IsValid(
+          static_cast<int>(entry.columnar_mode))) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: unsupported columnar_mode for Protobuf serialization");
+  }
+
   doc->set_columnar_mode(
       static_cast<pb::ColumnarStorageModePb>(entry.columnar_mode));
 
