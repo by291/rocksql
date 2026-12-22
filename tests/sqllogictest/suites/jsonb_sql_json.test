@@ -1,0 +1,236 @@
+# =============================================================================
+# jsonb_sql_json.test — JSONB, GIN, JSONPATH, SQL/JSON & Strict Array Coercion
+# =============================================================================
+#
+# Verifies RockSQL 0.2.0's Document & SQL/JSON SQL surface end-to-end:
+#   1. JSONB operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`,
+#      `||`, `-`) and mutation helpers (`jsonb_set`, `jsonb_strip_nulls`).
+#   2. `GENERATED ALWAYS AS (...) STORED` columns plus expression, partial
+#      B-Tree, and `USING gin` (`jsonb_ops` and `jsonb_path_ops`) indexes.
+#   3. `JSONPATH` (`lax`/`strict`, `@?`, `@@`, `jsonb_path_query_first`,
+#      `jsonb_path_exists`).
+#   4. SQL/JSON query functions (`JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`),
+#      constructors (`JSON_OBJECT`, `JSON_ARRAY`), aggregates (`JSON_OBJECTAGG`,
+#      `JSON_ARRAYAGG`), and streaming `LATERAL JSON_TABLE`.
+#   5. Strict PG16 bind-time JSONB array-literal coercion error checks (`22P02`,
+#      `42883`).
+# =============================================================================
+
+# 1. Schema with GENERATED ALWAYS AS (...) STORED, expression/partial B-Tree, and GIN
+
+statement ok
+CREATE TABLE docs (
+  id INT PRIMARY KEY,
+  status TEXT NOT NULL,
+  doc JSONB NOT NULL,
+  tier TEXT GENERATED ALWAYS AS (COALESCE(doc ->> 'tier', 'standard')) STORED
+)
+
+statement ok
+CREATE INDEX idx_docs_city_expr ON docs ((doc #>> '{shipping,city}'))
+
+statement ok
+CREATE INDEX idx_docs_active_tier ON docs (tier) WHERE status = 'active'
+
+statement ok
+CREATE INDEX idx_docs_gin_ops ON docs USING gin (doc)
+
+statement ok
+CREATE INDEX idx_docs_gin_path ON docs USING gin (doc jsonb_path_ops)
+
+statement ok
+INSERT INTO docs (id, status, doc) VALUES
+  (1, 'active',   '{"name":"alpha","tier":"vip","tags":["db","sql"],"shipping":{"city":"Tokyo","express":true},"items":[{"sku":"A1","price":100},{"sku":"A2","price":250}],"meta":null}'::jsonb),
+  (2, 'active',   '{"name":"beta","tier":"pro","tags":["sql","olap"],"shipping":{"city":"London","express":false},"items":[{"sku":"B1","price":80}]}'::jsonb),
+  (3, 'archived', '{"name":"gamma","tags":["archive"],"shipping":{"city":"Tokyo","express":false},"items":[]}'::jsonb)
+
+statement ok
+ANALYZE docs
+
+# 2. JSONB operators (`->`, `->>`, `#>`, `#>>`, `@>`, `<@`, `?`, `?|`, `?&`, `||`, `-`)
+#    and mutations (`jsonb_set`, `jsonb_strip_nulls`).
+
+query TTTT nosort
+SELECT
+  doc -> 'shipping' ->> 'city',
+  doc #>> '{shipping,city}',
+  (doc #> '{items,0,price}')::TEXT,
+  tier
+FROM docs
+ORDER BY id
+----
+Tokyo	Tokyo	100	vip
+London	London	80	pro
+Tokyo	Tokyo	NULL	standard
+
+query TTTTT nosort
+SELECT
+  doc @> '{"tier":"vip","tags":["sql"]}',
+  '{"tier":"vip"}'::jsonb <@ doc,
+  doc ? 'meta',
+  doc ?| ARRAY['missing', 'tags'],
+  doc ?& ARRAY['name', 'tags']
+FROM docs
+WHERE id = 1
+----
+t	t	t	t	t
+
+query TTTTT nosort
+SELECT
+  doc @> '{"tier":"vip"}',
+  doc ? 'meta',
+  doc ?| ARRAY['missing', 'meta'],
+  doc ?& ARRAY['name', 'meta'],
+  tier
+FROM docs
+WHERE id = 3
+----
+f	f	f	f	standard
+
+query TTT nosort
+SELECT
+  ((doc || '{"note":"updated"}'::jsonb) - 'meta' - 'items' - 'tags' - 'shipping')::TEXT,
+  (jsonb_set(doc -> 'shipping', '{express}', 'false'::jsonb) ->> 'express'),
+  (jsonb_strip_nulls('{"a":1,"b":null,"c":{"x":null,"y":2}}'::jsonb))::TEXT
+FROM docs
+WHERE id = 1
+----
+{"name": "alpha", "note": "updated", "tier": "vip"}	false	{"a": 1, "c": {"y": 2}}
+
+# 3. Verify generated/expression/partial/GIN indexed queries
+
+query IT rowsort
+SELECT id, doc ->> 'name'
+FROM docs
+WHERE doc #>> '{shipping,city}' = 'Tokyo'
+----
+1	alpha
+3	gamma
+
+query IT nosort
+SELECT id, tier
+FROM docs
+WHERE status = 'active' AND tier = 'vip'
+----
+1	vip
+
+query I rowsort
+SELECT id
+FROM docs
+WHERE doc @> '{"tags":["sql"]}'
+----
+1
+2
+
+query I nosort
+SELECT id
+FROM docs
+WHERE doc ? 'meta'
+----
+1
+
+# 4. JSONPATH (`lax`/`strict`, `@?`, `@@`, `jsonb_path_query_first`, `jsonb_path_exists`)
+
+query TTTT nosort
+SELECT
+  doc @? 'lax $.items[*] ? (@.price >= 200)',
+  doc @@ 'strict $.shipping.express == true',
+  (jsonb_path_query_first(doc, '$.items[*] ? (@.price > 150).sku'))::TEXT,
+  jsonb_path_exists(doc, 'strict $.meta')
+FROM docs
+WHERE id = 1
+----
+t	t	"A2"	t
+
+query TTTT nosort
+SELECT
+  doc @? '$.items[*] ? (@.price >= 200)',
+  doc @@ 'strict $.shipping.express == true',
+  (jsonb_path_query_first(doc, '$.items[*] ? (@.price > 150).sku'))::TEXT,
+  jsonb_path_exists(doc, 'lax $.missing')
+FROM docs
+WHERE id = 2
+----
+f	f	NULL	f
+
+query I rowsort
+SELECT id
+FROM docs
+WHERE doc @? '$.tags[*] ? (@ == "sql")'
+----
+1
+2
+
+# 5. SQL/JSON query functions, constructors, aggregates & `JSON_TABLE`
+
+query TTTT nosort
+SELECT
+  JSON_VALUE(doc, '$.shipping.city' RETURNING TEXT DEFAULT 'unknown' ON EMPTY),
+  JSON_VALUE(doc, '$.missing_key' RETURNING TEXT DEFAULT 'fallback' ON EMPTY),
+  (JSON_QUERY(doc, '$.tags' WITH UNCONDITIONAL ARRAY WRAPPER))::TEXT,
+  JSON_EXISTS(doc, '$.meta')
+FROM docs
+WHERE id = 1
+----
+Tokyo	fallback	[["db", "sql"]]	t
+
+query TT nosort
+SELECT
+  (JSON_OBJECT('name': doc ->> 'name', 'city': doc #>> '{shipping,city}', 'opt': NULL ABSENT ON NULL))::TEXT,
+  (JSON_ARRAY(id, doc ->> 'name', NULL NULL ON NULL))::TEXT
+FROM docs
+WHERE id = 2
+----
+{"city": "London", "name": "beta"}	[2, "beta", null]
+
+query TT nosort
+SELECT
+  (JSON_OBJECTAGG(doc ->> 'name': tier))::TEXT,
+  (JSON_ARRAYAGG(doc ->> 'name' ORDER BY id))::TEXT
+FROM docs
+----
+{"beta": "pro", "alpha": "vip", "gamma": "standard"}	["alpha", "beta", "gamma"]
+
+query ITTII nosort
+SELECT
+  d.id,
+  jt.city,
+  jt.sku,
+  jt.line_no,
+  jt.price
+FROM docs d,
+     LATERAL JSON_TABLE(
+       d.doc,
+       '$'
+       COLUMNS (
+         city TEXT PATH '$.shipping.city',
+         NESTED PATH '$.items[*]' COLUMNS (
+           line_no FOR ORDINALITY,
+           sku     TEXT PATH '$.sku',
+           price   INT  PATH '$.price'
+         )
+       )
+     ) AS jt
+ORDER BY d.id, jt.line_no
+----
+1	Tokyo	A1	1	100
+1	Tokyo	A2	2	250
+2	London	B1	1	80
+3	Tokyo	NULL	NULL	NULL
+
+# 6. Strict PG16 bind-time JSONB array-literal coercion & JSONPATH error checks
+
+statement error 22P02
+SELECT doc ?| '{unclosed' FROM docs WHERE id = 1
+
+statement error 22P02
+SELECT doc ?& 'not_an_array' FROM docs WHERE id = 1
+
+statement error 22P02
+SELECT doc ?| ('{bad'::TEXT[]) FROM docs WHERE id = 1
+
+statement error 2203A
+SELECT jsonb_path_exists(doc, 'strict $.missing') FROM docs WHERE id = 2
+
+statement error 42883
+SELECT doc @? status FROM docs WHERE id = 1

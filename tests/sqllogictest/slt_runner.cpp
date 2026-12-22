@@ -183,7 +183,8 @@ bool MatchesColTypeLetter(char letter, TypeId type_id) noexcept {
              type_id == TypeId::TIMESTAMPTZ || type_id == TypeId::INTERVAL ||
              type_id == TypeId::UUID || type_id == TypeId::BYTEA ||
              type_id == TypeId::JSONB || type_id == TypeId::ARRAY ||
-             type_id == TypeId::STRUCT;
+             type_id == TypeId::STRUCT || type_id == TypeId::VECTOR ||
+             type_id == TypeId::JSONPATH || type_id == TypeId::GEOMETRY;
     default:
       return false;
   }
@@ -196,7 +197,8 @@ const char* ExpectedTypeDescription(char letter) noexcept {
     case 'R':
       return "R (FLOAT8/NUMERIC)";
     case 'T':
-      return "T (TEXT/BOOLEAN/DATE/TIMESTAMP)";
+      return "T (TEXT/BOOLEAN/DATE/TIMESTAMP/JSONB/ARRAY/STRUCT/VECTOR/"
+             "JSONPATH/GEOMETRY)";
     default:
       return "<invalid>";
   }

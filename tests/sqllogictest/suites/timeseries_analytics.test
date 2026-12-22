@@ -1,0 +1,206 @@
+# =============================================================================
+# timeseries_analytics.test — Time-Series Functions, Gapfill & Continuous Views
+# =============================================================================
+#
+# Verifies RockSQL 0.2.0's Time-Series SQL surface end-to-end:
+#   1. Named arguments (`=>` and `:=`).
+#   2. Temporal `generate_series`.
+#   3. `time_bucket` and `date_bin` (with `origin` / `offset`).
+#   4. Time-series aggregates: `first`, `last`, `arg_min`, `arg_max`,
+#      `counter_delta`, `rate`, and `lttb`.
+#   5. `time_bucket_gapfill` with `locf` and `interpolate`.
+#   6. Continuous materialized view (`WITH (continuous = true, ...)`),
+#      `rocksql_refresh_continuous_aggregate`, and `realtime = on` fusion query.
+# =============================================================================
+
+# 1. Named arguments (`=>` and `:=`) & temporal `generate_series`
+
+query TT nosort
+SELECT
+  date_bin(
+    origin => TIMESTAMP '2026-06-01 00:05:00',
+    stride => INTERVAL '15 minutes',
+    source => TIMESTAMP '2026-06-01 10:37:45'
+  )::TEXT,
+  (struct_pack(a := 1, b := 'ok'))::TEXT
+----
+2026-06-01 10:35:00	(1,ok)
+
+query T nosort
+SELECT g::TEXT
+FROM generate_series(
+  TIMESTAMP '2026-06-01 00:00:00',
+  TIMESTAMP '2026-06-01 02:00:00',
+  INTERVAL '1 hour'
+) AS g
+ORDER BY g
+----
+2026-06-01 00:00:00
+2026-06-01 01:00:00
+2026-06-01 02:00:00
+
+# 2. `time_bucket` and `date_bin` (with `origin` and `offset`)
+
+query TT nosort
+SELECT
+  time_bucket(
+    INTERVAL '15 minutes',
+    TIMESTAMP '2026-06-01 10:37:45',
+    origin => TIMESTAMP '2026-06-01 00:05:00'
+  )::TEXT,
+  time_bucket(
+    INTERVAL '15 minutes',
+    TIMESTAMP '2026-06-01 10:37:45',
+    INTERVAL '5 minutes'
+  )::TEXT
+----
+2026-06-01 10:35:00	2026-06-01 10:35:00
+
+statement error 22023
+SELECT date_bin('1 month', TIMESTAMP '2026-06-01 10:00:00', TIMESTAMP '2026-06-01 00:00:00')
+
+# 3. Time-series aggregates (`first`, `last`, `arg_min`, `arg_max`,
+#    `counter_delta`, `rate`, `lttb`)
+
+statement ok
+CREATE TABLE readings (
+  ts TIMESTAMP NOT NULL,
+  device_id INT NOT NULL,
+  temp DOUBLE PRECISION NOT NULL
+)
+
+statement ok
+INSERT INTO readings VALUES
+  ('2025-06-01 00:05:00', 1, 20.0),
+  ('2025-06-01 06:05:00', 1, 26.0),
+  ('2025-06-01 09:05:00', 1, 29.0),
+  ('2025-06-01 01:05:00', 2, 18.0),
+  ('2025-06-01 02:05:00', 2, 19.0)
+
+query IRRR nosort
+SELECT
+  device_id,
+  first(temp, ts),
+  last(temp, ts),
+  COUNT(*)::DOUBLE PRECISION
+FROM readings
+GROUP BY device_id
+ORDER BY device_id
+----
+1	20	29	3
+2	18	19	2
+
+query TT nosort
+SELECT
+  (arg_min(ts, temp))::TEXT,
+  (arg_max(ts, temp))::TEXT
+FROM readings
+WHERE device_id = 1
+----
+2025-06-01 00:05:00	2025-06-01 09:05:00
+
+statement ok
+CREATE TABLE counters (
+  id INT PRIMARY KEY,
+  dev INT NOT NULL,
+  ts TIMESTAMP NOT NULL,
+  bytes DOUBLE PRECISION NOT NULL
+)
+
+statement ok
+INSERT INTO counters VALUES
+  (1, 1, '2025-06-01 00:00:00', 100.0),
+  (2, 1, '2025-06-01 00:00:10', 250.0),
+  (3, 1, '2025-06-01 00:00:20', 50.0),
+  (4, 1, '2025-06-01 00:00:30', 200.0)
+
+query RR nosort
+SELECT
+  counter_delta(bytes, ts),
+  round(rate(bytes, ts)::NUMERIC, 2)
+FROM counters
+WHERE dev = 1
+----
+350	11.67
+
+statement ok
+CREATE TABLE wave (x BIGINT PRIMARY KEY, y DOUBLE PRECISION)
+
+statement ok
+INSERT INTO wave VALUES (0, 0), (1, 10), (2, 1), (3, 9), (4, 0)
+
+query T nosort
+SELECT lttb(x, y, 2)::TEXT
+FROM wave
+----
+[[0, 0], [4, 0]]
+
+statement error 22023
+SELECT lttb(x, y, 1) FROM wave
+
+# 4. `time_bucket_gapfill` with `locf` and `interpolate`
+
+query TRRR nosort
+SELECT
+  time_bucket_gapfill(
+    '3 hours',
+    ts,
+    '2025-06-01 00:00:00'::timestamp,
+    '2025-06-01 12:00:00'::timestamp
+  ) AS bucket,
+  AVG(temp),
+  locf(AVG(temp)),
+  interpolate(AVG(temp))
+FROM readings
+WHERE device_id = 1
+  AND ts >= '2025-06-01 00:00:00'
+  AND ts < '2025-06-01 12:00:00'
+GROUP BY 1
+ORDER BY 1
+----
+2025-06-01 00:00:00	20	20	20
+2025-06-01 03:00:00	NULL	20	23
+2025-06-01 06:00:00	26	26	26
+2025-06-01 09:00:00	29	29	29
+
+# 5. Continuous Materialized View (`continuous = true`, `realtime = on`)
+
+statement ok
+CREATE MATERIALIZED VIEW mv_readings_hourly WITH (
+  continuous = true,
+  realtime = on,
+  refresh_interval = '5 minutes',
+  refresh_lag = '0 seconds',
+  partition_interval = '1 day',
+  columnar_tier_after = '7 days',
+  retention = '3650 days'
+) AS
+SELECT
+  time_bucket('1 hour', ts) AS bucket,
+  device_id,
+  COUNT(*) AS sample_count,
+  AVG(temp) AS avg_temp
+FROM readings
+GROUP BY 1, 2
+WITH NO DATA
+
+query T nosort
+SELECT rocksql_refresh_continuous_aggregate(
+  'mv_readings_hourly',
+  '2025-06-01 00:00:00'::timestamp,
+  '2025-06-01 07:00:00'::timestamp
+) > 0
+----
+t
+
+# Realtime fusion spans materialized history (00:00, 06:00) + live tail (09:00)
+
+query TIIR nosort
+SELECT bucket::TEXT, device_id, sample_count, avg_temp
+FROM mv_readings_hourly
+WHERE device_id = 1
+ORDER BY bucket
+----
+2025-06-01 00:00:00	1	1	20
+2025-06-01 06:00:00	1	1	26
+2025-06-01 09:00:00	1	1	29

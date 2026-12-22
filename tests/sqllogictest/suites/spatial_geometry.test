@@ -1,0 +1,183 @@
+# =============================================================================
+# spatial_geometry.test — GEOMETRY Type, Spatial Functions, GiST & Guards
+# =============================================================================
+#
+# Verifies RockSQL 0.2.0's native Spatial / GIS SQL surface end-to-end:
+#   1. `GEOMETRY` I/O (`ST_GeomFromText`, `ST_GeomFromEWKT`, `ST_AsText`,
+#      `ST_AsEWKT`, `ST_SRID`, `ST_SetSRID`, `ST_X`, `ST_Y`).
+#   2. Measurements, predicates, bounds & `ST_Extent` aggregate
+#      (`ST_Area`, `ST_Length`, `ST_Perimeter`, `ST_Distance`,
+#      `ST_DistanceSphere`, `ST_DWithin`, `ST_DWithinSphere`, `ST_Intersects`,
+#      `ST_Contains`, `ST_Within`, `ST_Covers`, `ST_CoveredBy`, `ST_Touches`,
+#      `ST_Disjoint`, `ST_Equals`, `ST_Centroid`, `ST_Envelope`, `ST_Extent`).
+#   3. Spatial operators (`&&` bbox overlap, `<->` KNN distance) and
+#      `CREATE INDEX ... USING gist`.
+#   4. Error guards: SRID mismatch (`22023`) and removed `USING rtree` (`0A000`).
+# =============================================================================
+
+# 1. Schema & GiST index (`USING gist`, oid = 783)
+
+statement ok
+CREATE TABLE zones (
+  id INT PRIMARY KEY,
+  name TEXT NOT NULL,
+  geom GEOMETRY(Polygon, 4326) NOT NULL
+)
+
+statement ok
+CREATE TABLE pois (
+  id INT PRIMARY KEY,
+  name TEXT NOT NULL,
+  geom GEOMETRY(Point, 4326) NOT NULL
+)
+
+statement ok
+INSERT INTO zones VALUES
+  (1, 'square', ST_GeomFromEWKT('SRID=4326;POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))')),
+  (2, 'east',   ST_GeomFromText('POLYGON((10 0, 20 0, 20 10, 10 10, 10 0))', 4326))
+
+statement ok
+INSERT INTO pois VALUES
+  (1, 'center', ST_GeomFromEWKT('SRID=4326;POINT(5 5)')),
+  (2, 'origin', ST_SetSRID(ST_GeomFromText('POINT(0 0)'), 4326)),
+  (3, 'far',    ST_GeomFromEWKT('SRID=4326;POINT(15 5)'))
+
+statement ok
+CREATE INDEX idx_pois_geom ON pois USING gist (geom)
+
+statement ok
+ANALYZE pois
+
+statement ok
+ANALYZE zones
+
+# 2. Constructors, accessors & SRID handling
+
+query TTIRRR nosort
+SELECT
+  ST_AsText(geom),
+  ST_AsEWKT(geom),
+  ST_SRID(geom),
+  ST_X(geom),
+  ST_Y(geom),
+  ST_Length(ST_GeomFromEWKT('SRID=4326;LINESTRING(0 0, 3 4)'))
+FROM pois
+WHERE id = 1
+----
+POINT (5 5)	SRID=4326;POINT (5 5)	4326	5	5	5
+
+query I nosort
+SELECT ST_SRID(ST_SetSRID(ST_GeomFromText('POINT(1 2)'), 3857))
+----
+3857
+
+# 3. Measurements, predicates, envelopes & GeoJSON round-trip
+
+query RRRTTI nosort
+SELECT
+  ST_Area(geom),
+  ST_Perimeter(geom),
+  ST_Distance(geom, ST_GeomFromEWKT('SRID=4326;POINT(15 5)')),
+  ST_AsText(ST_Centroid(geom)),
+  ST_GeometryType(geom),
+  ST_NPoints(geom)
+FROM zones
+WHERE id = 1
+----
+100	40	5	POINT (5 5)	ST_Polygon	5
+
+query TTTTTTTT nosort
+SELECT
+  ST_Intersects(z.geom, p.geom),
+  ST_Contains(z.geom, p.geom),
+  ST_Within(p.geom, z.geom),
+  ST_Covers(z.geom, p.geom),
+  ST_CoveredBy(p.geom, z.geom),
+  ST_Touches(z.geom, p.geom),
+  ST_Disjoint(z.geom, p.geom),
+  ST_Equals(p.geom, ST_SetSRID(ST_MakePoint(0, 0), 4326))
+FROM zones z, pois p
+WHERE z.id = 1 AND p.id = 2
+----
+t	f	f	t	t	t	f	t
+
+query TTTTT nosort
+SELECT
+  ST_DWithin(
+    ST_GeomFromEWKT('SRID=4326;POINT(0 0)'),
+    ST_GeomFromEWKT('SRID=4326;POINT(3 4)'),
+    5.0
+  ),
+  ST_DWithinSphere(
+    ST_SetSRID(ST_MakePoint(116.40, 39.90), 4326),
+    ST_SetSRID(ST_MakePoint(116.41, 39.90), 4326),
+    1500.0
+  ),
+  ST_IsValid(geom),
+  ST_IsEmpty(geom),
+  ST_AsText(ST_GeomFromGeoJSON('{"type":"Point","coordinates":[1,2]}')) = 'POINT (1 2)'
+FROM zones
+WHERE id = 1
+----
+t	t	t	f	t
+
+query RRRR nosort
+SELECT
+  ST_XMin(ST_Envelope(geom)),
+  ST_YMin(ST_Envelope(geom)),
+  ST_XMax(ST_Envelope(geom)),
+  ST_YMax(ST_Envelope(geom))
+FROM zones
+WHERE id = 2
+----
+10	0	20	10
+
+query T nosort
+SELECT ST_AsText(ST_Extent(geom))
+FROM pois
+----
+POLYGON ((0 0, 15 0, 15 5, 0 5, 0 0))
+
+# 4. Bounding-box overlap (`&&`), KNN distance (`<->`) & GiST-backed queries
+
+query I rowsort
+SELECT id
+FROM pois
+WHERE geom && ST_GeomFromEWKT('SRID=4326;POLYGON((0 0, 6 0, 6 6, 0 6, 0 0))')
+----
+1
+2
+
+query IT nosort
+SELECT id, name
+FROM pois
+ORDER BY geom <-> ST_GeomFromEWKT('SRID=4326;POINT(4 5)')
+LIMIT 2
+----
+1	center
+2	origin
+
+query I nosort
+SELECT COUNT(*)
+FROM pois
+WHERE ST_DWithin(geom, ST_GeomFromEWKT('SRID=4326;POINT(5 5)'), 8.0)
+----
+2
+
+query T nosort
+SELECT geom::TEXT
+FROM pois
+WHERE id = 1
+----
+0101000020E610000000000000000014400000000000001440
+
+# 5. Negative guards: SRID mismatch & removed `USING rtree` (`0A000`)
+
+statement error 22023
+SELECT ST_Distance(
+  ST_GeomFromEWKT('SRID=4326;POINT(0 0)'),
+  ST_GeomFromEWKT('SRID=3857;POINT(0 0)')
+)
+
+statement error 0A000
+CREATE INDEX idx_pois_bad_rtree ON pois USING rtree (geom)
