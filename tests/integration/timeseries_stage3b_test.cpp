@@ -129,7 +129,7 @@ TEST(TimeSeriesStage3BIntegrationTest, GlobalAdminGucLifecycleAcrossSessions) {
                 .rows[0][0]
                 .GetText(),
             "on");
-  EXPECT_TRUE(env.db->pax_enable_ts_codecs());
+  EXPECT_TRUE(env.db->runtime_config()->pax_enable_ts_codecs());
   EXPECT_TRUE(env.db->columnar_manager()->enable_ts_codecs());
 
   // `GLOBAL_ADMIN` rejects `SET LOCAL` inside a transaction with `55P02`.
@@ -142,7 +142,7 @@ TEST(TimeSeriesStage3BIntegrationTest, GlobalAdminGucLifecycleAcrossSessions) {
 
   // `SET` updates process-wide across all sessions and `ColumnarManager`.
   MustExec(s1.get(), "SET rocksql.pax_enable_ts_codecs = off");
-  EXPECT_FALSE(env.db->pax_enable_ts_codecs());
+  EXPECT_FALSE(env.db->runtime_config()->pax_enable_ts_codecs());
   EXPECT_FALSE(env.db->columnar_manager()->enable_ts_codecs());
   EXPECT_EQ(MustExec(s2.get(), "SHOW rocksql.pax_enable_ts_codecs")
                 .rows[0][0]
@@ -157,7 +157,7 @@ TEST(TimeSeriesStage3BIntegrationTest, GlobalAdminGucLifecycleAcrossSessions) {
                 .GetText(),
             "off");
   MustExec(s1.get(), "RESET rocksql.pax_enable_ts_codecs");
-  EXPECT_TRUE(env.db->pax_enable_ts_codecs());
+  EXPECT_TRUE(env.db->runtime_config()->pax_enable_ts_codecs());
   EXPECT_TRUE(env.db->columnar_manager()->enable_ts_codecs());
   EXPECT_EQ(MustExec(s2.get(), "SHOW rocksql.pax_enable_ts_codecs")
                 .rows[0][0]

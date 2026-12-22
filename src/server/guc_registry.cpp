@@ -2,18 +2,21 @@
 // server/guc_registry.cpp — Table-Driven PostgreSQL GUC Registry Implementation
 // =============================================================================
 //
-// Implements all 49 supported configuration descriptors (50 map keys including
+// Implements all 78 supported configuration descriptors (79 map keys including
 // the `"time zone"` alias) behind a single
 // `ankerl::unordered_dense::map<std::string_view, const GucDescriptor*>` table:
-//   - 30 writable `USERSET` parameters (plus `"time zone"` alias for
+//   - 48 writable `USERSET` parameters (plus `"time zone"` alias for
 //     `"timezone"`)
-//   - 12 startup-read-only `POSTMASTER_RO` parameters (`max_query_memory`,
+//   - 13 startup-read-only `POSTMASTER_RO` parameters (`max_query_memory`,
 //     `total_memory_budget`, `block_cache_bytes`, `rocksdb_write_buffer_bytes`,
 //     `rocksdb_max_background_jobs`, `rocksdb_rate_limit_bytes_per_sec`,
 //     `temp_file_limit`, `spill_io_limit_bytes_per_sec`, `gc_interval_ms`,
-//     `auto_analyze_interval_ms`, `worker_threads`, `olap_max_cores`)
+//     `auto_analyze_interval_ms`, `partition_maintenance_interval_ms`,
+//     `worker_threads`, `olap_max_cores`)
 //   - 7 internal-read-only `INTERNAL_RO` parameters (`server_version`,
 //     `transaction_*`, `default_transaction_*`)
+//   - 10 process-global `GLOBAL_ADMIN` parameters (`rocksql.log_level`,
+//     `rocksql.log_components`, plus 8 `GlobalRuntimeConfig`-backed knobs)
 // =============================================================================
 
 #include "server/guc_registry.hpp"
@@ -37,6 +40,7 @@
 #include "common/obs/session_activity.hpp"
 #include "common/types/timezone.hpp"
 #include "server/concurrency_policy.hpp"
+#include "server/global_runtime_config.hpp"
 #include "txn/txn.hpp"
 
 namespace rocksql {
@@ -614,6 +618,121 @@ GucDescriptor MakeCostParamGuc(std::string_view name,
   };
 }
 
+GucDescriptor MakeGlobalAdminUint64Guc(
+    std::string_view name, uint64_t min_val, uint64_t max_val,
+    uint64_t DbConfig::* db_field, uint64_t SessionGucs::* session_field,
+    uint64_t (GlobalRuntimeConfig::*getter)() const noexcept,
+    void (GlobalRuntimeConfig::*setter)(uint64_t) noexcept) {
+  return GucDescriptor{
+      name,
+      GucMutability::GLOBAL_ADMIN,
+      [name, min_val, max_val, db_field, session_field, setter](
+          const ast::SetGucStmt& stmt, bool /*persist_session*/,
+          bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
+        uint64_t val = (ctx.db_config != nullptr)
+                           ? ctx.db_config->*db_field
+                           : ctx.config->reset_baseline().*session_field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed =
+              ParseBoundedUint64Guc(name, stmt.value_text, min_val, max_val);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        ctx.config->mutable_session().*session_field = val;
+        ctx.config->mutable_effective().*session_field = val;
+        if (ctx.runtime_config != nullptr) {
+          (ctx.runtime_config->*setter)(val);
+        }
+        return Status::Ok();
+      },
+      [session_field, getter](const GucShowContext& ctx) -> std::string {
+        const uint64_t live = (ctx.runtime_config != nullptr)
+                                  ? (ctx.runtime_config->*getter)()
+                                  : ctx.config->effective().*session_field;
+        return std::to_string(live);
+      },
+  };
+}
+
+GucDescriptor MakeGlobalAdminBoolGuc(
+    std::string_view name, bool DbConfig::* db_field,
+    bool SessionGucs::* session_field,
+    bool (GlobalRuntimeConfig::*getter)() const noexcept,
+    void (GlobalRuntimeConfig::*setter)(bool)) {
+  return GucDescriptor{
+      name,
+      GucMutability::GLOBAL_ADMIN,
+      [name, db_field, session_field, setter](
+          const ast::SetGucStmt& stmt, bool /*persist_session*/,
+          bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
+        bool val = (ctx.db_config != nullptr)
+                       ? ctx.db_config->*db_field
+                       : ctx.config->reset_baseline().*session_field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParsePgBoolGuc(name, stmt.value_text);
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = parsed.value();
+        }
+        ctx.config->mutable_session().*session_field = val;
+        ctx.config->mutable_effective().*session_field = val;
+        if (ctx.runtime_config != nullptr) {
+          (ctx.runtime_config->*setter)(val);
+        }
+        return Status::Ok();
+      },
+      [session_field, getter](const GucShowContext& ctx) -> std::string {
+        const bool live = (ctx.runtime_config != nullptr)
+                              ? (ctx.runtime_config->*getter)()
+                              : ctx.config->effective().*session_field;
+        return live ? "on" : "off";
+      },
+  };
+}
+
+// Requires `min_val >= 0` (delegates numeric parsing to `ParseBoundedUint64Guc`).
+GucDescriptor MakeGlobalAdminInt64Guc(
+    std::string_view name, int64_t min_val, int64_t max_val,
+    int64_t DbConfig::* db_field, int64_t SessionGucs::* session_field,
+    int64_t (GlobalRuntimeConfig::*getter)() const noexcept,
+    void (GlobalRuntimeConfig::*setter)(int64_t)) {
+  return GucDescriptor{
+      name,
+      GucMutability::GLOBAL_ADMIN,
+      [name, min_val, max_val, db_field, session_field, setter](
+          const ast::SetGucStmt& stmt, bool /*persist_session*/,
+          bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
+        int64_t val = (ctx.db_config != nullptr)
+                          ? ctx.db_config->*db_field
+                          : ctx.config->reset_baseline().*session_field;
+        if (!stmt.is_default && !stmt.is_reset) {
+          auto parsed = ParseBoundedUint64Guc(
+              name, stmt.value_text, static_cast<uint64_t>(min_val),
+              static_cast<uint64_t>(max_val));
+          if (!parsed.ok()) {
+            return parsed.status();
+          }
+          val = static_cast<int64_t>(parsed.value());
+        }
+        ctx.config->mutable_session().*session_field = val;
+        ctx.config->mutable_effective().*session_field = val;
+        if (ctx.runtime_config != nullptr) {
+          (ctx.runtime_config->*setter)(val);
+        }
+        return Status::Ok();
+      },
+      [session_field, getter](const GucShowContext& ctx) -> std::string {
+        const int64_t live = (ctx.runtime_config != nullptr)
+                                 ? (ctx.runtime_config->*getter)()
+                                 : ctx.config->effective().*session_field;
+        return std::to_string(live);
+      },
+  };
+}
+
 }  // namespace
 
 // =============================================================================
@@ -629,7 +748,7 @@ struct GucRegistry::Impl {
 
 GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   std::vector<GucDescriptor>& d = impl_->descriptors;
-  d.reserve(66);
+  d.reserve(80);
 
   // --- 1. Session Timeouts & Logging (4 writable + 2 process-global) -------
   d.push_back(
@@ -725,7 +844,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
-  // --- 2. Memory & Concurrency (2 writable + 12 startup-RO) ----------------
+  // --- 2. Memory & Concurrency (2 writable + 13 startup-RO) ----------------
   d.push_back(GucDescriptor{
       "work_mem",
       GucMutability::USERSET,
@@ -944,7 +1063,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
-  // --- 3. Optimizer Toggles (12) & Optimizer Config Bools (2) --------------
+  // --- 3. Optimizer Toggles (14) & Optimizer Config Bools (2) --------------
   d.push_back(MakeOptToggleBoolGuc("enable_runtime_filter",
                                    &OptimizerToggles::enable_runtime_filter));
   d.push_back(MakeOptToggleBoolGuc("enable_seqscan",
@@ -1154,7 +1273,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
-  // --- 6b. HNSW Vector Index Runtime GUCs (5, outside OptimizerConfig) -----
+  // --- 6b. HNSW, Text & Graph Runtime GUCs (10, outside OptimizerConfig) ---
   d.push_back(GucDescriptor{
       "hnsw.ef_search",
       GucMutability::USERSET,
@@ -1516,76 +1635,22 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
   });
 
   // --- 6d. Tiered Cold-Partition Patch Compaction GUCs (2, GLOBAL_ADMIN) ---
-  d.push_back(GucDescriptor{
-      "rocksql.tiered_patch_compact_rows",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        uint64_t val = (ctx.db_config != nullptr)
-                           ? ctx.db_config->tiered_patch_compact_rows
-                           : ctx.config->reset_baseline()
-                                 .tiered_patch_compact_rows;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed = ParseBoundedUint64Guc(
-              "rocksql.tiered_patch_compact_rows", stmt.value_text,
-              kMinTieredPatchCompactRows, kMaxTieredPatchCompactRows);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = parsed.value();
-        }
-        ctx.config->mutable_session().tiered_patch_compact_rows = val;
-        ctx.config->mutable_effective().tiered_patch_compact_rows = val;
-        if (ctx.on_tiered_patch_compact_rows_changed) {
-          ctx.on_tiered_patch_compact_rows_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const uint64_t live = (ctx.live_tiered_patch_compact_rows > 0)
-                                  ? ctx.live_tiered_patch_compact_rows
-                                  : ctx.config->effective()
-                                        .tiered_patch_compact_rows;
-        return std::to_string(live);
-      },
-  });
+  d.push_back(MakeGlobalAdminUint64Guc(
+      "rocksql.tiered_patch_compact_rows", kMinTieredPatchCompactRows,
+      kMaxTieredPatchCompactRows, &DbConfig::tiered_patch_compact_rows,
+      &SessionGucs::tiered_patch_compact_rows,
+      &GlobalRuntimeConfig::tiered_patch_compact_rows,
+      &GlobalRuntimeConfig::SetTieredPatchCompactRows));
 
-  d.push_back(GucDescriptor{
-      "rocksql.tiered_patch_compact_bytes",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        uint64_t val = (ctx.db_config != nullptr)
-                           ? ctx.db_config->tiered_patch_compact_bytes
-                           : ctx.config->reset_baseline()
-                                 .tiered_patch_compact_bytes;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed = ParseBoundedUint64Guc(
-              "rocksql.tiered_patch_compact_bytes", stmt.value_text,
-              kMinTieredPatchCompactBytes, kMaxTieredPatchCompactBytes);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = parsed.value();
-        }
-        ctx.config->mutable_session().tiered_patch_compact_bytes = val;
-        ctx.config->mutable_effective().tiered_patch_compact_bytes = val;
-        if (ctx.on_tiered_patch_compact_bytes_changed) {
-          ctx.on_tiered_patch_compact_bytes_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const uint64_t live = (ctx.live_tiered_patch_compact_bytes > 0)
-                                  ? ctx.live_tiered_patch_compact_bytes
-                                  : ctx.config->effective()
-                                        .tiered_patch_compact_bytes;
-        return std::to_string(live);
-      },
-  });
+  d.push_back(MakeGlobalAdminUint64Guc(
+      "rocksql.tiered_patch_compact_bytes", kMinTieredPatchCompactBytes,
+      kMaxTieredPatchCompactBytes, &DbConfig::tiered_patch_compact_bytes,
+      &SessionGucs::tiered_patch_compact_bytes,
+      &GlobalRuntimeConfig::tiered_patch_compact_bytes,
+      &GlobalRuntimeConfig::SetTieredPatchCompactBytes));
 
-  // --- 6e. Append-Only (`USING pax`) Direct-Write, Staging & Compaction GUCs
-  //         (1 USERSET + 4 GLOBAL_ADMIN) ------------------------------------
+  // --- 6e. Append-Only (`USING pax`), Gapfill, CAGG & KV GUCs
+  //         (3 USERSET + 6 GLOBAL_ADMIN) ------------------------------------
   d.push_back(GucDescriptor{
       "rocksql.pax_direct_write_min_rows",
       GucMutability::USERSET,
@@ -1615,172 +1680,39 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
-  d.push_back(GucDescriptor{
-      "rocksql.pax_staging_flush_rows",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        uint64_t val =
-            (ctx.db_config != nullptr)
-                ? ctx.db_config->pax_staging_flush_rows
-                : ctx.config->reset_baseline().pax_staging_flush_rows;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed = ParseBoundedUint64Guc(
-              "rocksql.pax_staging_flush_rows", stmt.value_text,
-              kMinPaxStagingFlushRows, kMaxPaxStagingFlushRows);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = parsed.value();
-        }
-        ctx.config->mutable_session().pax_staging_flush_rows = val;
-        ctx.config->mutable_effective().pax_staging_flush_rows = val;
-        if (ctx.on_pax_staging_flush_rows_changed) {
-          ctx.on_pax_staging_flush_rows_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const uint64_t live = (ctx.live_pax_staging_flush_rows > 0)
-                                  ? ctx.live_pax_staging_flush_rows
-                                  : ctx.config->effective()
-                                        .pax_staging_flush_rows;
-        return std::to_string(live);
-      },
-  });
+  d.push_back(MakeGlobalAdminUint64Guc(
+      "rocksql.pax_staging_flush_rows", kMinPaxStagingFlushRows,
+      kMaxPaxStagingFlushRows, &DbConfig::pax_staging_flush_rows,
+      &SessionGucs::pax_staging_flush_rows,
+      &GlobalRuntimeConfig::pax_staging_flush_rows,
+      &GlobalRuntimeConfig::SetPaxStagingFlushRows));
 
-  d.push_back(GucDescriptor{
-      "rocksql.pax_staging_flush_bytes",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        uint64_t val =
-            (ctx.db_config != nullptr)
-                ? ctx.db_config->pax_staging_flush_bytes
-                : ctx.config->reset_baseline().pax_staging_flush_bytes;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed = ParseBoundedUint64Guc(
-              "rocksql.pax_staging_flush_bytes", stmt.value_text,
-              kMinPaxStagingFlushBytes, kMaxPaxStagingFlushBytes);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = parsed.value();
-        }
-        ctx.config->mutable_session().pax_staging_flush_bytes = val;
-        ctx.config->mutable_effective().pax_staging_flush_bytes = val;
-        if (ctx.on_pax_staging_flush_bytes_changed) {
-          ctx.on_pax_staging_flush_bytes_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const uint64_t live = (ctx.live_pax_staging_flush_bytes > 0)
-                                  ? ctx.live_pax_staging_flush_bytes
-                                  : ctx.config->effective()
-                                        .pax_staging_flush_bytes;
-        return std::to_string(live);
-      },
-  });
+  d.push_back(MakeGlobalAdminUint64Guc(
+      "rocksql.pax_staging_flush_bytes", kMinPaxStagingFlushBytes,
+      kMaxPaxStagingFlushBytes, &DbConfig::pax_staging_flush_bytes,
+      &SessionGucs::pax_staging_flush_bytes,
+      &GlobalRuntimeConfig::pax_staging_flush_bytes,
+      &GlobalRuntimeConfig::SetPaxStagingFlushBytes));
 
-  d.push_back(GucDescriptor{
-      "rocksql.pax_staging_flush_interval_ms",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        uint64_t val =
-            (ctx.db_config != nullptr)
-                ? ctx.db_config->pax_staging_flush_interval_ms
-                : ctx.config->reset_baseline().pax_staging_flush_interval_ms;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed = ParseBoundedUint64Guc(
-              "rocksql.pax_staging_flush_interval_ms", stmt.value_text,
-              kMinPaxStagingFlushIntervalMs, kMaxPaxStagingFlushIntervalMs);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = parsed.value();
-        }
-        ctx.config->mutable_session().pax_staging_flush_interval_ms = val;
-        ctx.config->mutable_effective().pax_staging_flush_interval_ms = val;
-        if (ctx.on_pax_staging_flush_interval_ms_changed) {
-          ctx.on_pax_staging_flush_interval_ms_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const uint64_t live = (ctx.live_pax_staging_flush_interval_ms > 0)
-                                  ? ctx.live_pax_staging_flush_interval_ms
-                                  : ctx.config->effective()
-                                        .pax_staging_flush_interval_ms;
-        return std::to_string(live);
-      },
-  });
+  d.push_back(MakeGlobalAdminUint64Guc(
+      "rocksql.pax_staging_flush_interval_ms", kMinPaxStagingFlushIntervalMs,
+      kMaxPaxStagingFlushIntervalMs, &DbConfig::pax_staging_flush_interval_ms,
+      &SessionGucs::pax_staging_flush_interval_ms,
+      &GlobalRuntimeConfig::pax_staging_flush_interval_ms,
+      &GlobalRuntimeConfig::SetPaxStagingFlushIntervalMs));
 
-  d.push_back(GucDescriptor{
-      "rocksql.pax_compaction_min_segments",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        uint64_t val =
-            (ctx.db_config != nullptr)
-                ? ctx.db_config->pax_compaction_min_segments
-                : ctx.config->reset_baseline().pax_compaction_min_segments;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed = ParseBoundedUint64Guc(
-              "rocksql.pax_compaction_min_segments", stmt.value_text,
-              kMinPaxCompactionMinSegments, kMaxPaxCompactionMinSegments);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = parsed.value();
-        }
-        ctx.config->mutable_session().pax_compaction_min_segments = val;
-        ctx.config->mutable_effective().pax_compaction_min_segments = val;
-        if (ctx.on_pax_compaction_min_segments_changed) {
-          ctx.on_pax_compaction_min_segments_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const uint64_t live = (ctx.live_pax_compaction_min_segments > 0)
-                                  ? ctx.live_pax_compaction_min_segments
-                                  : ctx.config->effective()
-                                        .pax_compaction_min_segments;
-        return std::to_string(live);
-      },
-  });
+  d.push_back(MakeGlobalAdminUint64Guc(
+      "rocksql.pax_compaction_min_segments", kMinPaxCompactionMinSegments,
+      kMaxPaxCompactionMinSegments, &DbConfig::pax_compaction_min_segments,
+      &SessionGucs::pax_compaction_min_segments,
+      &GlobalRuntimeConfig::pax_compaction_min_segments,
+      &GlobalRuntimeConfig::SetPaxCompactionMinSegments));
 
-  d.push_back(GucDescriptor{
-      "rocksql.pax_enable_ts_codecs",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        bool val = (ctx.db_config != nullptr)
-                       ? ctx.db_config->pax_enable_ts_codecs
-                       : ctx.config->reset_baseline().pax_enable_ts_codecs;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed =
-              ParsePgBoolGuc("rocksql.pax_enable_ts_codecs", stmt.value_text);
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = parsed.value();
-        }
-        ctx.config->mutable_session().pax_enable_ts_codecs = val;
-        ctx.config->mutable_effective().pax_enable_ts_codecs = val;
-        if (ctx.on_pax_enable_ts_codecs_changed) {
-          ctx.on_pax_enable_ts_codecs_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const bool live = ctx.live_pax_enable_ts_codecs.has_value()
-                              ? *ctx.live_pax_enable_ts_codecs
-                              : ctx.config->effective().pax_enable_ts_codecs;
-        return live ? "on" : "off";
-      },
-  });
+  d.push_back(MakeGlobalAdminBoolGuc(
+      "rocksql.pax_enable_ts_codecs", &DbConfig::pax_enable_ts_codecs,
+      &SessionGucs::pax_enable_ts_codecs,
+      &GlobalRuntimeConfig::pax_enable_ts_codecs,
+      &GlobalRuntimeConfig::SetPaxEnableTsCodecs));
 
   d.push_back(GucDescriptor{
       "rocksql.max_gapfill_buckets",
@@ -1810,40 +1742,12 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       },
   });
 
-  d.push_back(GucDescriptor{
-      "rocksql.cagg_refresh_interval_ms",
-      GucMutability::GLOBAL_ADMIN,
-      [](const ast::SetGucStmt& stmt, bool /*persist_session*/,
-         bool /*apply_effective*/, const GucSetContext& ctx) -> Status {
-        int64_t val =
-            (ctx.db_config != nullptr)
-                ? ctx.db_config->cagg_refresh_interval_ms
-                : ctx.config->reset_baseline().cagg_refresh_interval_ms;
-        if (!stmt.is_default && !stmt.is_reset) {
-          auto parsed = ParseBoundedUint64Guc(
-              "rocksql.cagg_refresh_interval_ms", stmt.value_text,
-              /*min_val=*/0u,
-              static_cast<uint64_t>(kMaxCaggRefreshIntervalMs));
-          if (!parsed.ok()) {
-            return parsed.status();
-          }
-          val = static_cast<int64_t>(parsed.value());
-        }
-        ctx.config->mutable_session().cagg_refresh_interval_ms = val;
-        ctx.config->mutable_effective().cagg_refresh_interval_ms = val;
-        if (ctx.on_cagg_refresh_interval_ms_changed) {
-          ctx.on_cagg_refresh_interval_ms_changed(val);
-        }
-        return Status::Ok();
-      },
-      [](const GucShowContext& ctx) -> std::string {
-        const int64_t live =
-            ctx.live_cagg_refresh_interval_ms.has_value()
-                ? *ctx.live_cagg_refresh_interval_ms
-                : ctx.config->effective().cagg_refresh_interval_ms;
-        return std::to_string(live);
-      },
-  });
+  d.push_back(MakeGlobalAdminInt64Guc(
+      "rocksql.cagg_refresh_interval_ms", /*min_val=*/0,
+      kMaxCaggRefreshIntervalMs, &DbConfig::cagg_refresh_interval_ms,
+      &SessionGucs::cagg_refresh_interval_ms,
+      &GlobalRuntimeConfig::cagg_refresh_interval_ms,
+      &GlobalRuntimeConfig::SetCaggRefreshIntervalMs));
 
   d.push_back(GucDescriptor{
       "rocksql.kv_sync_wal",

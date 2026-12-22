@@ -54,14 +54,7 @@ Database::Database(
     std::unique_ptr<SidecarCoordinator> sidecars,
     std::unique_ptr<ResourceScheduler> resource_scheduler) noexcept
     : config_(std::move(config)),
-      tiered_patch_compact_rows_(config_.tiered_patch_compact_rows),
-      tiered_patch_compact_bytes_(config_.tiered_patch_compact_bytes),
-      pax_staging_flush_rows_(config_.pax_staging_flush_rows),
-      pax_staging_flush_bytes_(config_.pax_staging_flush_bytes),
-      pax_staging_flush_interval_ms_(config_.pax_staging_flush_interval_ms),
-      pax_compaction_min_segments_(config_.pax_compaction_min_segments),
-      pax_enable_ts_codecs_(config_.pax_enable_ts_codecs),
-      cagg_refresh_interval_ms_(config_.cagg_refresh_interval_ms),
+      runtime_config_(config_),
       spill_dir_(std::move(spill_dir)),
       block_cache_min_bytes_(block_cache_min_bytes),
       block_cache_max_bytes_(block_cache_max_bytes),
@@ -99,23 +92,6 @@ ColumnarManager* Database::columnar_manager() const noexcept {
   return (sidecars_ != nullptr) ? sidecars_->columnar_manager() : nullptr;
 }
 
-void Database::SetPaxEnableTsCodecs(bool enabled) noexcept {
-  pax_enable_ts_codecs_.store(enabled, std::memory_order_relaxed);
-  if (ColumnarManager* col_mgr = columnar_manager(); col_mgr != nullptr) {
-    col_mgr->SetEnableTsCodecs(enabled);
-  }
-}
-
-void Database::SetCaggRefreshIntervalMs(int64_t interval_ms) {
-  const int64_t clamped =
-      std::clamp<int64_t>(interval_ms, 0, kMaxCaggRefreshIntervalMs);
-  cagg_refresh_interval_ms_.store(clamped, std::memory_order_relaxed);
-  if (resource_scheduler_ != nullptr) {
-    resource_scheduler_->SetCaggRefreshIntervalMs(
-        static_cast<uint64_t>(clamped));
-  }
-}
-
 VectorIndexManager* Database::vector_index_manager() const noexcept {
   return (sidecars_ != nullptr) ? sidecars_->vector_index_manager() : nullptr;
 }
@@ -146,6 +122,7 @@ Database::~Database() {
   if (resource_scheduler_ != nullptr) {
     resource_scheduler_->Stop();
   }
+  runtime_config_.ClearObservers();
   const auto t1 = std::chrono::steady_clock::now();
 
   // 2. Detach all cross-subsystem callbacks before flushing and stopping
@@ -226,15 +203,13 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
   normalized.spill_io_limit_bytes_per_sec = std::min(
       normalized.spill_io_limit_bytes_per_sec, kMaxSpillIoLimitBytesPerSec);
 
-  // Normalize `AUTO-ANALYZE` knobs to safe bounded ranges.
-  constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
-  constexpr uint64_t kMaxAutoAnalyzeThreshold = 100000000;
+  // Normalize `AUTO-ANALYZE` and maintenance worker knobs to safe bounds.
   normalized.auto_analyze_interval_ms =
-      std::min(normalized.auto_analyze_interval_ms, kMaxAutoAnalyzeIntervalMs);
+      std::min(normalized.auto_analyze_interval_ms, kMaxMaintenanceIntervalMs);
   normalized.partition_maintenance_interval_ms = std::min(
-      normalized.partition_maintenance_interval_ms, kMaxAutoAnalyzeIntervalMs);
+      normalized.partition_maintenance_interval_ms, kMaxMaintenanceIntervalMs);
   normalized.append_only_maintenance_interval_ms = std::min(
-      normalized.append_only_maintenance_interval_ms, kMaxAutoAnalyzeIntervalMs);
+      normalized.append_only_maintenance_interval_ms, kMaxMaintenanceIntervalMs);
   // Clamp `APPEND_ONLY` (`USING pax`) dual-path write, staging flush, and L2
   // compaction knobs so embedded C++ callers cannot pass degenerate bounds.
   normalized.pax_direct_write_min_rows = std::clamp<uint64_t>(
@@ -669,6 +644,21 @@ Result<std::unique_ptr<Database>> Database::Open(const DbConfig& config) {
       std::move(notify_broker), std::move(catalog), std::move(sidecars),
       std::move(resource_scheduler)));
   db->catalog_->SetTelemetryProvider(db.get());
+
+  // Wire live `GLOBAL_ADMIN` observers so `SET`/`RESET` propagates directly to
+  // `ColumnarManager` and `ResourceScheduler` (cleared strictly before
+  // shutdown teardown in `~Database()`).
+  if (ColumnarManager* col_mgr = db->columnar_manager(); col_mgr != nullptr) {
+    db->runtime_config_.SetPaxEnableTsCodecsObserver(
+        [col_mgr](bool enabled) { col_mgr->SetEnableTsCodecs(enabled); });
+  }
+  if (ResourceScheduler* sched = db->resource_scheduler_.get();
+      sched != nullptr) {
+    db->runtime_config_.SetCaggRefreshIntervalObserver(
+        [sched](uint64_t interval_ms) {
+          sched->SetCaggRefreshIntervalMs(interval_ms);
+        });
+  }
 
   const double elapsed_ms = std::chrono::duration<double, std::milli>(
                                 std::chrono::steady_clock::now() - t0)

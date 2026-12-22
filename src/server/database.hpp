@@ -36,6 +36,7 @@
 #include "runtime/spill_engine.hpp"
 #include "server/append_only_storage_manager.hpp"
 #include "server/continuous_agg_manager.hpp"
+#include "server/global_runtime_config.hpp"
 #include "server/partition_lifecycle_manager.hpp"
 #include "server/tiered_storage_manager.hpp"
 #include "txn/mvcc_gc.hpp"
@@ -277,60 +278,14 @@ class Database final : public EngineTelemetryProvider {
       const override;
   [[nodiscard]] KvTelemetrySnapshot SnapshotKvStats() const override;
 
-  // Live runtime tiered cold-partition `S_patch` re-compaction thresholds
-  // (initialized from `DbConfig`, updated dynamically on `SET rocksql.tiered_*`).
-  [[nodiscard]] uint64_t tiered_patch_compact_rows() const noexcept {
-    return tiered_patch_compact_rows_.load(std::memory_order_relaxed);
+  // Live process-global `GLOBAL_ADMIN` runtime knobs (initialized from
+  // `DbConfig`, mutated dynamically via `SET`/`RESET` across all sessions).
+  [[nodiscard]] GlobalRuntimeConfig* runtime_config() noexcept {
+    return &runtime_config_;
   }
-  [[nodiscard]] uint64_t tiered_patch_compact_bytes() const noexcept {
-    return tiered_patch_compact_bytes_.load(std::memory_order_relaxed);
+  [[nodiscard]] const GlobalRuntimeConfig* runtime_config() const noexcept {
+    return &runtime_config_;
   }
-  void SetTieredPatchCompactRows(uint64_t rows) noexcept {
-    tiered_patch_compact_rows_.store(rows, std::memory_order_relaxed);
-  }
-  void SetTieredPatchCompactBytes(uint64_t bytes) noexcept {
-    tiered_patch_compact_bytes_.store(bytes, std::memory_order_relaxed);
-  }
-  void SetTieredPatchCompactThresholds(uint64_t rows, uint64_t bytes) noexcept {
-    tiered_patch_compact_rows_.store(rows, std::memory_order_relaxed);
-    tiered_patch_compact_bytes_.store(bytes, std::memory_order_relaxed);
-  }
-
-  // Live runtime Stage 2C `APPEND_ONLY` (`USING pax`) staging-flush and
-  // compaction thresholds (initialized from `DbConfig`, updated dynamically via
-  // `SET rocksql.pax_*`).
-  [[nodiscard]] uint64_t pax_staging_flush_rows() const noexcept {
-    return pax_staging_flush_rows_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] uint64_t pax_staging_flush_bytes() const noexcept {
-    return pax_staging_flush_bytes_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] uint64_t pax_staging_flush_interval_ms() const noexcept {
-    return pax_staging_flush_interval_ms_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] uint64_t pax_compaction_min_segments() const noexcept {
-    return pax_compaction_min_segments_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] bool pax_enable_ts_codecs() const noexcept {
-    return pax_enable_ts_codecs_.load(std::memory_order_relaxed);
-  }
-  [[nodiscard]] int64_t cagg_refresh_interval_ms() const noexcept {
-    return cagg_refresh_interval_ms_.load(std::memory_order_relaxed);
-  }
-  void SetPaxStagingFlushRows(uint64_t rows) noexcept {
-    pax_staging_flush_rows_.store(rows, std::memory_order_relaxed);
-  }
-  void SetPaxStagingFlushBytes(uint64_t bytes) noexcept {
-    pax_staging_flush_bytes_.store(bytes, std::memory_order_relaxed);
-  }
-  void SetPaxStagingFlushIntervalMs(uint64_t ms) noexcept {
-    pax_staging_flush_interval_ms_.store(ms, std::memory_order_relaxed);
-  }
-  void SetPaxCompactionMinSegments(uint64_t min_segs) noexcept {
-    pax_compaction_min_segments_.store(min_segs, std::memory_order_relaxed);
-  }
-  void SetPaxEnableTsCodecs(bool enabled) noexcept;
-  void SetCaggRefreshIntervalMs(int64_t interval_ms);
   [[nodiscard]] std::vector<VectorIndexTelemetryRow> GetVectorIndexStats()
       const override;
   [[nodiscard]] std::vector<TextIndexTelemetryRow> GetTextIndexStats()
@@ -369,18 +324,7 @@ class Database final : public EngineTelemetryProvider {
       std::string_view trigger);
 
   DbConfig config_;
-  std::atomic<uint64_t> tiered_patch_compact_rows_{
-      kDefaultTieredPatchCompactRows};
-  std::atomic<uint64_t> tiered_patch_compact_bytes_{
-      kDefaultTieredPatchCompactBytes};
-  std::atomic<uint64_t> pax_staging_flush_rows_{kDefaultPaxStagingFlushRows};
-  std::atomic<uint64_t> pax_staging_flush_bytes_{kDefaultPaxStagingFlushBytes};
-  std::atomic<uint64_t> pax_staging_flush_interval_ms_{
-      kDefaultPaxStagingFlushIntervalMs};
-  std::atomic<uint64_t> pax_compaction_min_segments_{
-      kDefaultPaxCompactionMinSegments};
-  std::atomic<bool> pax_enable_ts_codecs_{kDefaultPaxEnableTsCodecs};
-  std::atomic<int64_t> cagg_refresh_interval_ms_{0};
+  GlobalRuntimeConfig runtime_config_;
   std::string spill_dir_;
   uint64_t block_cache_min_bytes_ = 0;
   uint64_t block_cache_max_bytes_ = 0;

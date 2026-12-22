@@ -333,8 +333,8 @@ TEST(ColumnarStage2CTest,
               "512");
     MustExec(s1.get(), "RESET rocksql.pax_staging_flush_rows");
     MustExec(s1.get(), "RESET rocksql.pax_compaction_min_segments");
-    EXPECT_EQ(db->pax_staging_flush_rows(), 16384u);
-    EXPECT_EQ(db->pax_compaction_min_segments(), 8u);
+    EXPECT_EQ(db->runtime_config()->pax_staging_flush_rows(), 16384u);
+    EXPECT_EQ(db->runtime_config()->pax_compaction_min_segments(), 8u);
   }
 
   // 2. Standalone `USING pax` + `pg_am` / `pg_class` / `rocksql_columnar_tables`.

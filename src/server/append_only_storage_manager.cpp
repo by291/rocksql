@@ -372,10 +372,12 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
       const auto [writes, bytes] = catalog->GetColdPatchCounters(table_id);
       const int64_t first_ns = catalog->GetFirstStageWriteSteadyNs(table_id);
       const int64_t now_ns = NowSteadyNs();
-      const uint64_t row_thresh = db_->pax_staging_flush_rows();
-      const uint64_t byte_thresh = db_->pax_staging_flush_bytes();
+      const uint64_t row_thresh =
+          db_->runtime_config()->pax_staging_flush_rows();
+      const uint64_t byte_thresh =
+          db_->runtime_config()->pax_staging_flush_bytes();
       const uint64_t interval_ns =
-          db_->pax_staging_flush_interval_ms() * 1'000'000ULL;
+          db_->runtime_config()->pax_staging_flush_interval_ms() * 1'000'000ULL;
 
       const bool row_due = (writes >= row_thresh);
       const bool byte_due = (bytes >= byte_thresh);
@@ -731,7 +733,8 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
   ColumnarManager* col_mgr = db_->columnar_manager();
   PaxSegmentLedger* ledger = catalog->pax_segment_ledger();
   LockManager& lock_mgr = *txn_mgr->lock_manager();
-  const uint64_t min_segments = db_->pax_compaction_min_segments();
+  const uint64_t min_segments =
+      db_->runtime_config()->pax_compaction_min_segments();
 
   auto check_cancelled = [&]() -> Status {
     if (activity != nullptr) {

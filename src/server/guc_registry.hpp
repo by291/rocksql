@@ -5,10 +5,11 @@
 // =============================================================================
 //
 // Centralizes parsing, validation, formatting, mutability checks, and alias
-// dispatch for all 49 supported PostgreSQL configuration descriptors (30
-// writable `USERSET`, 12 startup-read-only `POSTMASTER_RO` `55P02`, and 7
-// internal-read-only `INTERNAL_RO` `0A000`, plus the `"time zone"` alias for 50
-// map keys) inside a single `ankerl::unordered_dense`-indexed descriptor table.
+// dispatch for all 78 supported PostgreSQL configuration descriptors (48
+// writable `USERSET`, 13 startup-read-only `POSTMASTER_RO` `55P02`, 7
+// internal-read-only `INTERNAL_RO` `0A000`, and 10 process-global
+// `GLOBAL_ADMIN`, plus the `"time zone"` alias for 79 map keys) inside a single
+// `ankerl::unordered_dense`-indexed descriptor table.
 //
 // Keeping GUC metadata declarative decouples `Session` from ~700 lines of
 // procedural `if/else if` branching and prepares cleanly for future
@@ -26,6 +27,7 @@
 namespace rocksql {
 
 struct DbConfig;
+class GlobalRuntimeConfig;
 class Transaction;
 
 // Mutability tier determining PostgreSQL error behavior on `SET`/`RESET`.
@@ -43,18 +45,11 @@ enum class GucMutability : uint8_t {
 struct GucShowContext {
   const SessionConfig* config = nullptr;
   const DbConfig* db_config = nullptr;
+  const GlobalRuntimeConfig* runtime_config = nullptr;
   const Transaction* active_txn = nullptr;
   bool in_active_txn = false;
   uint32_t resolved_worker_threads = 0;
   uint32_t resolved_olap_max_cores = 0;
-  uint64_t live_tiered_patch_compact_rows = 0;
-  uint64_t live_tiered_patch_compact_bytes = 0;
-  uint64_t live_pax_staging_flush_rows = 0;
-  uint64_t live_pax_staging_flush_bytes = 0;
-  uint64_t live_pax_staging_flush_interval_ms = 0;
-  uint64_t live_pax_compaction_min_segments = 0;
-  std::optional<bool> live_pax_enable_ts_codecs;
-  std::optional<int64_t> live_cagg_refresh_interval_ms;
 };
 
 // Runtime context passed to `GucRegistry::ExecuteSet` (`SET` / `SET LOCAL` /
@@ -62,28 +57,12 @@ struct GucShowContext {
 struct GucSetContext {
   SessionConfig* config = nullptr;
   const DbConfig* db_config = nullptr;
+  GlobalRuntimeConfig* runtime_config = nullptr;
   bool in_active_txn = false;
 
   // Invoked whenever `application_name` changes on `effective()` (including
   // `RESET ALL`) so `SessionActivity` updates `pg_stat_activity` immediately.
   std::function<void(std::string_view)> on_application_name_changed;
-
-  // Invoked whenever `GLOBAL_ADMIN` tiered cold-patch compaction threshold GUCs
-  // change via `SET`/`RESET` so `Database` updates live background thresholds.
-  std::function<void(uint64_t)> on_tiered_patch_compact_rows_changed;
-  std::function<void(uint64_t)> on_tiered_patch_compact_bytes_changed;
-
-  // Invoked whenever `GLOBAL_ADMIN` Stage 2C `APPEND_ONLY` (`USING pax`)
-  // staging-flush / compaction threshold GUCs change via `SET`/`RESET`.
-  std::function<void(uint64_t)> on_pax_staging_flush_rows_changed;
-  std::function<void(uint64_t)> on_pax_staging_flush_bytes_changed;
-  std::function<void(uint64_t)> on_pax_staging_flush_interval_ms_changed;
-  std::function<void(uint64_t)> on_pax_compaction_min_segments_changed;
-  std::function<void(bool)> on_pax_enable_ts_codecs_changed;
-
-  // Invoked whenever `GLOBAL_ADMIN` Stage 3C `rocksql.cagg_refresh_interval_ms`
-  // changes via `SET`/`RESET`.
-  std::function<void(int64_t)> on_cagg_refresh_interval_ms_changed;
 };
 
 // Stateless singleton descriptor registry for all RockSQL GUCs.

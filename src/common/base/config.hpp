@@ -111,6 +111,12 @@ inline constexpr uint64_t kMaxPaxCompactionMinSegments = 1024;
 inline constexpr int64_t kDefaultCaggRefreshIntervalMs = 5000;
 inline constexpr int64_t kMaxCaggRefreshIntervalMs = 3'600'000;
 
+// Shared upper bounds for background maintenance worker intervals
+// (`auto_analyze_interval_ms`, `partition_maintenance_interval_ms`,
+// `append_only_maintenance_interval_ms`) and `auto_analyze_threshold`.
+inline constexpr uint64_t kMaxMaintenanceIntervalMs = 3'600'000;
+inline constexpr uint64_t kMaxAutoAnalyzeThreshold = 100'000'000;
+
 // PostgreSQL-compatible `work_mem` bounds shared by CLI parsing, `DbConfig`,
 // `ExecContext`, and `Session` GUC validation: default 4 MiB, range [64 KiB,
 // 1 GiB], and 64 MiB auto-derived ceiling when `total_memory_budget_bytes > 0`.

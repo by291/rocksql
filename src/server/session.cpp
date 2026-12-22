@@ -462,50 +462,11 @@ Result<QueryResult> Session::ExecuteSetGuc(const ast::SetGucStmt& stmt) {
   GucSetContext ctx;
   ctx.config = &config_;
   ctx.db_config = (db_ != nullptr) ? &db_->config() : nullptr;
+  ctx.runtime_config = (db_ != nullptr) ? db_->runtime_config() : nullptr;
   ctx.in_active_txn = (txn_ctrl_.txn_state() == TxnState::IN_TXN);
   ctx.on_application_name_changed = [this](std::string_view app_name) {
     if (activity_ != nullptr) {
       activity_->SetApplicationName(std::string(app_name));
-    }
-  };
-  ctx.on_tiered_patch_compact_rows_changed = [this](uint64_t rows) {
-    if (db_ != nullptr) {
-      db_->SetTieredPatchCompactRows(rows);
-    }
-  };
-  ctx.on_tiered_patch_compact_bytes_changed = [this](uint64_t bytes) {
-    if (db_ != nullptr) {
-      db_->SetTieredPatchCompactBytes(bytes);
-    }
-  };
-  ctx.on_pax_staging_flush_rows_changed = [this](uint64_t rows) {
-    if (db_ != nullptr) {
-      db_->SetPaxStagingFlushRows(rows);
-    }
-  };
-  ctx.on_pax_staging_flush_bytes_changed = [this](uint64_t bytes) {
-    if (db_ != nullptr) {
-      db_->SetPaxStagingFlushBytes(bytes);
-    }
-  };
-  ctx.on_pax_staging_flush_interval_ms_changed = [this](uint64_t ms) {
-    if (db_ != nullptr) {
-      db_->SetPaxStagingFlushIntervalMs(ms);
-    }
-  };
-  ctx.on_pax_compaction_min_segments_changed = [this](uint64_t min_segs) {
-    if (db_ != nullptr) {
-      db_->SetPaxCompactionMinSegments(min_segs);
-    }
-  };
-  ctx.on_pax_enable_ts_codecs_changed = [this](bool enabled) {
-    if (db_ != nullptr) {
-      db_->SetPaxEnableTsCodecs(enabled);
-    }
-  };
-  ctx.on_cagg_refresh_interval_ms_changed = [this](int64_t interval_ms) {
-    if (db_ != nullptr) {
-      db_->SetCaggRefreshIntervalMs(interval_ms);
     }
   };
 
@@ -524,15 +485,7 @@ Result<QueryResult> Session::ExecuteShowGuc(
   ctx.active_txn = txn_ctrl_.active_txn();
   ctx.in_active_txn = (txn_ctrl_.txn_state() == TxnState::IN_TXN);
   if (db_ != nullptr) {
-    ctx.live_tiered_patch_compact_rows = db_->tiered_patch_compact_rows();
-    ctx.live_tiered_patch_compact_bytes = db_->tiered_patch_compact_bytes();
-    ctx.live_pax_staging_flush_rows = db_->pax_staging_flush_rows();
-    ctx.live_pax_staging_flush_bytes = db_->pax_staging_flush_bytes();
-    ctx.live_pax_staging_flush_interval_ms =
-        db_->pax_staging_flush_interval_ms();
-    ctx.live_pax_compaction_min_segments = db_->pax_compaction_min_segments();
-    ctx.live_pax_enable_ts_codecs = db_->pax_enable_ts_codecs();
-    ctx.live_cagg_refresh_interval_ms = db_->cagg_refresh_interval_ms();
+    ctx.runtime_config = db_->runtime_config();
     if (db_->scheduler() != nullptr) {
       const CooperativeSchedulerStats sched_stats =
           db_->scheduler()->GetStats();

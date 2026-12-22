@@ -240,13 +240,13 @@ TEST(ColumnarStage2BTest,
 
     MustExec(sess.get(), "SET rocksql.tiered_patch_compact_rows = 256");
     MustExec(sess.get(), "SET rocksql.tiered_patch_compact_bytes = 65536");
-    EXPECT_EQ(db->tiered_patch_compact_rows(), 256u);
-    EXPECT_EQ(db->tiered_patch_compact_bytes(), 65536u);
+    EXPECT_EQ(db->runtime_config()->tiered_patch_compact_rows(), 256u);
+    EXPECT_EQ(db->runtime_config()->tiered_patch_compact_bytes(), 65536u);
 
     MustExec(sess.get(), "RESET rocksql.tiered_patch_compact_rows");
     MustExec(sess.get(), "RESET rocksql.tiered_patch_compact_bytes");
-    EXPECT_EQ(db->tiered_patch_compact_rows(), 8192u);
-    EXPECT_EQ(db->tiered_patch_compact_bytes(), 8388608u);
+    EXPECT_EQ(db->runtime_config()->tiered_patch_compact_rows(), 8192u);
+    EXPECT_EQ(db->runtime_config()->tiered_patch_compact_bytes(), 8388608u);
   }
 
   // 2. Create `TIERED` partitioned table + two manual children.

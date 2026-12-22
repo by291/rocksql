@@ -400,15 +400,12 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
 
   // Standalone `rocksql-server` enables background `AUTO-ANALYZE` by default
   // (`5000` ms polling interval; `0` disables).
-  constexpr uint64_t kMaxAutoAnalyzeIntervalMs = 3600000;
-  constexpr uint64_t kMaxAutoAnalyzeThreshold = 100000000;
-
   CLI::Option* opt_auto_analyze_interval =
       app.add_option("--auto-analyze-interval-ms", cfg.auto_analyze_interval_ms,
                      "Background AUTO-ANALYZE polling interval in ms "
                      "(0 disables)")
           ->envname("ROCKSQL_AUTO_ANALYZE_INTERVAL_MS")
-          ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
+          ->check(CLI::Range(uint64_t{0}, kMaxMaintenanceIntervalMs))
           ->capture_default_str();
 
   CLI::Option* opt_partition_maint_interval =
@@ -417,7 +414,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "Background partition lifecycle maintenance polling "
                      "interval in ms (0 disables)")
           ->envname("ROCKSQL_PARTITION_MAINTENANCE_INTERVAL_MS")
-          ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
+          ->check(CLI::Range(uint64_t{0}, kMaxMaintenanceIntervalMs))
           ->capture_default_str();
 
   CLI::Option* opt_append_only_maint_interval =
@@ -426,7 +423,7 @@ CliParseResult ParseServerConfig(int argc, const char* const* argv,
                      "Background APPEND_ONLY (PAX) maintenance polling "
                      "interval in ms (0 disables)")
           ->envname("ROCKSQL_APPEND_ONLY_MAINTENANCE_INTERVAL_MS")
-          ->check(CLI::Range(uint64_t{0}, kMaxAutoAnalyzeIntervalMs))
+          ->check(CLI::Range(uint64_t{0}, kMaxMaintenanceIntervalMs))
           ->capture_default_str();
 
   CLI::Option* opt_cagg_refresh_interval =

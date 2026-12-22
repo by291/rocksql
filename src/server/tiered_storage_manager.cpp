@@ -610,8 +610,10 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
     if (!force_if_any_patch_or_stale_order) {
       const auto [patch_writes, patch_bytes] =
           catalog->GetColdPatchCounters(child_table_id);
-      const uint64_t thresh_rows = db_->tiered_patch_compact_rows();
-      const uint64_t thresh_bytes = db_->tiered_patch_compact_bytes();
+      const uint64_t thresh_rows =
+          db_->runtime_config()->tiered_patch_compact_rows();
+      const uint64_t thresh_bytes =
+          db_->runtime_config()->tiered_patch_compact_bytes();
       bool eligible =
           (patch_writes >= thresh_rows) || (patch_bytes >= thresh_bytes);
       if (!eligible) {
