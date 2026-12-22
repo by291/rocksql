@@ -11,6 +11,7 @@ indent-style = "space"
 
 [tool.pytest.ini_options]
 testpaths = ["tests/e2e", "benchmarks/tests"]
+pythonpath = ["."]
 python_files = ["test_*.py"]
 markers = [
     "e2e: tests requiring a live rocksql-server process",

@@ -44,7 +44,6 @@
 #include "common/base/config.hpp"
 #include "common/base/sql_enums.hpp"
 #include "common/base/status.hpp"
-#include "common/obs/logging.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "micro_bench_common.hpp"

@@ -265,9 +265,7 @@ struct SharedHybridSqlFixture {
   Database* db = nullptr;
 
   SharedHybridSqlFixture() {
-    if (!bench_db.Open("bm25").ok()) {
-      return;
-    }
+    bench_db.OpenOrAbort("bm25");
     db = bench_db.db();
 
     auto sess = bench_db.NewSession();
