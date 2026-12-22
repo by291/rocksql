@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import math
 import pathlib
+import shutil
 import struct
 import subprocess
 import sys
@@ -170,6 +171,12 @@ def build_rjbd_payload(
 
 
 def compress_zstd(raw: bytes, level: int = 19) -> bytes:
+    if shutil.which("zstd") is None:
+        raise FileNotFoundError(
+            "Required 'zstd' CLI binary not found in PATH. "
+            "Install it first (e.g., `brew install zstd` on macOS or "
+            "`sudo apt-get install zstd` on Debian/Ubuntu)."
+        )
     with tempfile.TemporaryDirectory(prefix="rocksql_jieba_") as td:
         in_path = pathlib.Path(td) / "rjbd.bin"
         out_path = pathlib.Path(td) / "rjbd.bin.zst"
