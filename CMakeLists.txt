@@ -738,6 +738,7 @@ if(BUILD_TESTING)
     tests/unit/txn_mvcc_group_commit_test.cpp
     tests/unit/txn_mvcc_pipeline_wal_test.cpp
     tests/unit/lock_manager_test.cpp
+    tests/unit/lock_manager_fastpath_escalation_test.cpp
     tests/unit/ssi_manager_test.cpp
     tests/unit/catalog_index_test.cpp
     tests/unit/index_am_test.cpp
