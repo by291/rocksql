@@ -27,34 +27,21 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::unique_ptr<Database> OpenFreshDb(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  auto db_res = Database::Open(cfg);
-  EXPECT_TRUE(db_res.ok()) << db_res.status().message();
-  return db_res.ok() ? std::move(db_res.value()) : nullptr;
+std::unique_ptr<Database> OpenFreshDb(const test::ScopedTempDir& dir) {
+  return test::OpenTestDb(dir, DbConfig{});
 }
 
 void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
+  test::ExecOk(sess, sql);
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return {};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, std::string_view sql,
@@ -87,7 +74,8 @@ std::vector<std::vector<std::string>> RowsToStrings(const QueryResult& qr) {
 
 TEST(OlapRewritesIntegrationTest,
      CombinedFourPillarOlapSynergyAndExplainAnalyze) {
-  auto db = OpenFreshDb("rocksql_p45a_int_synergy");
+  test::ScopedTempDir dir("rocksql_olap_rewrites_synergy");
+  auto db = OpenFreshDb(dir);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
@@ -183,7 +171,8 @@ TEST(OlapRewritesIntegrationTest,
 
 TEST(OlapRewritesIntegrationTest,
      PreparedPlanCacheInvalidationAndMvccSnapshotGatingForMultiIndex) {
-  auto db = OpenFreshDb("rocksql_p45a_int_plancache");
+  test::ScopedTempDir dir("rocksql_olap_rewrites_plancache");
+  auto db = OpenFreshDb(dir);
   ASSERT_NE(db, nullptr);
   Session s1(db.get());
   Session s2(db.get());
@@ -255,7 +244,8 @@ TEST(OlapRewritesIntegrationTest,
 }
 
 TEST(OlapRewritesIntegrationTest, MultiIndexMvccRyowAndSerializableSsi) {
-  auto db = OpenFreshDb("rocksql_p45a_int_mvcc_ssi");
+  test::ScopedTempDir dir("rocksql_olap_rewrites_mvcc_ssi");
+  auto db = OpenFreshDb(dir);
   ASSERT_NE(db, nullptr);
   Session s1(db.get());
   Session s2(db.get());

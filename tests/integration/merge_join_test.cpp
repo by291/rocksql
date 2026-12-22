@@ -25,51 +25,34 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path FreshMergeJoinDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p32b_mj_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
-
 class MergeJoinTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshMergeJoinDir(tag);
+    dir_.CreateDir();
 
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
     cfg.auto_analyze_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   std::string ExplainText(Session& sess, const std::string& sql,
                           bool analyze = false) {
-    const std::string prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
-    auto res = sess.Execute(prefix + sql);
-    EXPECT_TRUE(res.ok()) << prefix << "failed for [" << sql
-                          << "]: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return "";
+    if (!analyze) {
+      return test::ExplainSql(sess, sql);
     }
+    const QueryResult qr = test::MustExec(sess, "EXPLAIN ANALYZE " + sql);
     std::string out;
-    for (const auto& row : res.value().back().rows) {
+    for (const auto& row : qr.rows) {
       if (!row.empty() && !row[0].IsNull()) {
         if (!out.empty()) {
           out.push_back('\n');
@@ -111,7 +94,7 @@ class MergeJoinTest : public ::testing::Test {
   }
 
   size_t CountSpillFiles() const {
-    const auto tmp_dir = dir_ / "tmp";
+    const auto tmp_dir = dir_.path() / "tmp";
     if (!std::filesystem::exists(tmp_dir)) {
       return 0;
     }
@@ -124,7 +107,7 @@ class MergeJoinTest : public ::testing::Test {
     return count;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_merge_join"};
   std::unique_ptr<Database> db_;
 };
 

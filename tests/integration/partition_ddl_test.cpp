@@ -46,6 +46,7 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 extern char** environ;
 
@@ -53,51 +54,34 @@ namespace rocksql {
 namespace {
 
 struct PartitionTestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit PartitionTestDb(std::string_view suffix) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir =
-        std::filesystem::temp_directory_path() /
-        ("rocksql_part_ddl_" + std::string(suffix) + "_" + std::to_string(ts));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+  explicit PartitionTestDb(std::string_view suffix)
+      : dir("rocksql_part_ddl_" + std::string(suffix)) {
     Open();
   }
 
   ~PartitionTestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   void Open() {
     session.reset();
     db.reset();
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db = std::move(db_res).value();
+    db = test::OpenTestDb(dir);
+    ASSERT_NE(db, nullptr);
     session = db->CreateSession();
   }
 
   QueryResult MustExec(std::string_view sql) {
-    auto res = session->Execute(sql);
-    EXPECT_TRUE(res.ok()) << sql << " -> " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(*session, sql);
   }
 
   Status ExecStatus(std::string_view sql) {
-    auto res = session->Execute(sql);
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecStatus(*session, sql);
   }
 };
 
@@ -619,13 +603,8 @@ TEST(PartitionDdlTest,
     ::_exit(94);
   }
 
-  const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-  const std::filesystem::path crash_dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_part_sigkill_" + std::to_string(ts));
-  std::error_code ec;
-  std::filesystem::remove_all(crash_dir, ec);
-  std::filesystem::create_directories(crash_dir, ec);
+  test::ScopedTempDir crash_dir("rocksql_part_sigkill");
+  ASSERT_TRUE(crash_dir.CreateDir());
 
   const std::string exe_path = ResolveCurrentExePath();
   ASSERT_FALSE(exe_path.empty());
@@ -669,12 +648,8 @@ TEST(PartitionDdlTest,
   // children, PartitionDirectory, cascading indexes, `pg_inherits`, and
   // direct bound enforcement!
   {
-    DbConfig cfg;
-    cfg.data_dir = crash_dir.string();
-    cfg.gc_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    auto db = std::move(db_res).value();
+    auto db = test::OpenTestDb(crash_dir);
+    ASSERT_NE(db, nullptr);
     auto s = db->CreateSession();
 
     auto parent = db->catalog()->GetTable("public", "k_events").value();
@@ -705,8 +680,6 @@ TEST(PartitionDdlTest,
     ASSERT_EQ(rows.value().back().rows.size(), 1u);
     EXPECT_EQ(rows.value().back().rows[0][0].GetText(), "attached_row");
   }
-
-  std::filesystem::remove_all(crash_dir, ec);
 }
 
 TEST(PartitionDdlTest, ConcurrentTopologyDdlAndRepeatableReadSiblingDml) {

@@ -30,31 +30,14 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
-
-std::unique_ptr<Database> OpenTestDb(const ScopedTempDir& dir) {
-  DbConfig cfg;
-  cfg.data_dir = dir.path.string();
-  cfg.gc_interval_ms = 0;
-  return Database::Open(cfg).value();
-}
+using test::OpenTestDb;
+using test::ScopedTempDir;
 
 QueryResult MustExecOne(Session* s, std::string_view sql) {
   auto res = s->Execute(sql);
@@ -67,17 +50,12 @@ QueryResult MustExecOne(Session* s, std::string_view sql) {
 }
 
 std::string ExplainText(Session* s, std::string_view sql) {
-  QueryResult exp = MustExecOne(s, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (const auto& row : exp.rows) {
-    out += row[0].GetText() + "\n";
-  }
-  return out;
+  return test::ExplainSql(*s, sql);
 }
 
 TEST(PgCatalogTest,
      VirtualCatalogTablesReflectSchemasTypesAttributesAndIndexes) {
-  ScopedTempDir dir("rocksql_m4_pg_catalog_tables_test");
+  ScopedTempDir dir("rocksql_pg_catalog_tables_test");
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
@@ -320,7 +298,7 @@ TEST(PgCatalogTest,
 }
 
 TEST(PgCatalogTest, Psql18DescribeDtAndDTableQueriesWorkEndToEnd) {
-  ScopedTempDir dir("rocksql_m4_pg_catalog_psql_queries_test");
+  ScopedTempDir dir("rocksql_pg_catalog_psql_queries_test");
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
@@ -446,7 +424,7 @@ TEST(PgCatalogTest, Psql18DescribeDtAndDTableQueriesWorkEndToEnd) {
 }
 
 TEST(PgCatalogTest, RegexOperatorsCollateCastsAndMetadataFunctions) {
-  ScopedTempDir dir("rocksql_m4_pg_catalog_ops_funcs_test");
+  ScopedTempDir dir("rocksql_pg_catalog_ops_funcs_test");
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
@@ -583,7 +561,7 @@ TEST(PgCatalogTest, RegexOperatorsCollateCastsAndMetadataFunctions) {
 
 TEST(PgCatalogTest,
      ShadowingDynamicReflectionPruningExplainAndWriteRejections) {
-  ScopedTempDir dir("rocksql_m4_pg_catalog_lifecycle_test");
+  ScopedTempDir dir("rocksql_pg_catalog_lifecycle_test");
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
@@ -702,7 +680,7 @@ TEST(PgCatalogTest, VirtualOidRangesRemainDisjointAbove8191) {
 }
 
 TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
-  ScopedTempDir dir("rocksql_m4_pg_catalog_fk_pk_test");
+  ScopedTempDir dir("rocksql_pg_catalog_fk_pk_test");
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 
@@ -808,7 +786,7 @@ TEST(PgCatalogTest, ForeignKeysAndCustomPkNamesInPgCatalog) {
 }
 
 TEST(PgCatalogTest, LiveMultiSchemaViewsAndSearchPathMetadataFunctions) {
-  ScopedTempDir dir("rocksql_p22c_live_pg_catalog_test");
+  ScopedTempDir dir("rocksql_live_pg_catalog_test");
   auto db = OpenTestDb(dir);
   auto s = db->CreateSession();
 

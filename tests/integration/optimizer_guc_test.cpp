@@ -14,25 +14,18 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
+std::unique_ptr<Database> OpenNoSyncDb(const test::ScopedTempDir& dir) {
+  return test::OpenTestDbWith(dir, [](DbConfig& cfg) { cfg.sync_wal = false; });
 }
 
 QueryResult ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 void ExpectSqlState(Session& sess, std::string_view sql, SqlState expected) {
@@ -52,15 +45,7 @@ std::string ShowGuc(Session& sess, std::string_view name) {
 }
 
 std::string ExplainText(Session& sess, std::string_view sql) {
-  QueryResult qr = ExecOk(sess, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (const auto& row : qr.rows) {
-    if (!row.empty() && !row[0].IsNull()) {
-      out += row[0].GetText();
-      out.push_back('\n');
-    }
-  }
-  return out;
+  return test::ExplainSql(sess, sql);
 }
 
 std::vector<std::string> FormatSortedRows(const QueryResult& qr) {
@@ -80,13 +65,9 @@ std::vector<std::string> FormatSortedRows(const QueryResult& qr) {
 }
 
 TEST(OptimizerGucTest, TransactionalGucLifecycleAndDoubleParsingEdgeCases) {
-  auto dir = FreshTestDir("rocksql_opt_guc_lifecycle");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_opt_guc_lifecycle");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
   // 1. Defaults.
@@ -174,13 +155,9 @@ TEST(OptimizerGucTest, TransactionalGucLifecycleAndDoubleParsingEdgeCases) {
 
 TEST(OptimizerGucTest,
      EndToEndPlanSwitchingResultParityAndSubqueryInheritance) {
-  auto dir = FreshTestDir("rocksql_opt_guc_parity");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_opt_guc_parity");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
   ExecOk(*sess, "CREATE TABLE t1 (id INT PRIMARY KEY, k INT, pad TEXT)");
@@ -263,13 +240,9 @@ TEST(OptimizerGucTest,
 }
 
 TEST(OptimizerGucTest, PreparedStatementPlanCacheInvalidatesOnOptimizerGucs) {
-  auto dir = FreshTestDir("rocksql_opt_guc_plan_cache");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_opt_guc_plan_cache");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
   ExecOk(*sess, "CREATE TABLE pc (id INT PRIMARY KEY, k INT, pad TEXT)");
@@ -346,13 +319,9 @@ TEST(OptimizerGucTest, PreparedStatementPlanCacheInvalidatesOnOptimizerGucs) {
 
 TEST(ReviewFindingsRegressionSuite,
      DisableSeqScanJoinParitySingleJoinAndSetLocalEdgeCases) {
-  auto dir = FreshTestDir("rocksql_opt_review_guc_regression");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_opt_review_guc_regression");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
   ExecOk(*sess, "CREATE TABLE a (id INT PRIMARY KEY, k INT, pad TEXT)");

@@ -38,41 +38,13 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class TempDbDir {
- public:
-  explicit TempDbDir(std::string_view prefix) {
-    const auto tag = std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + tag);
-    std::filesystem::remove_all(path_);
-  }
-
-  ~TempDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
- private:
-  std::filesystem::path path_;
-};
-
 std::vector<std::vector<Value>> ExecRows(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << " -> "
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return {};
-  }
-  return std::move(res.value().back().rows);
+  return test::MustExec(*sess, sql).rows;
 }
 
 std::string ExplainText(Session* sess, std::string_view sql,
@@ -110,7 +82,7 @@ size_t CountSpillFiles(const std::filesystem::path& spill_dir) {
 
 TEST(RangeAsOfJoinRfIntegrationTest,
      RangeJoinAndAsOfJoinConcurrentSessionsSpillAndParallelParity) {
-  TempDbDir dir("rocksql_p55b_int_range_asof");
+  test::ScopedTempDir dir("rocksql_range_asof_join");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);
@@ -247,7 +219,7 @@ TEST(RangeAsOfJoinRfIntegrationTest,
 
 TEST(RangeAsOfJoinRfIntegrationTest,
      EnhancedAndTransitiveCompositeRuntimeFiltersUnderMvcc) {
-  TempDbDir dir("rocksql_p55b_int_rf_mvcc");
+  test::ScopedTempDir dir("rocksql_range_asof_rf_mvcc");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);
@@ -340,7 +312,7 @@ TEST(RangeAsOfJoinRfIntegrationTest,
 
 TEST(RangeAsOfJoinRfIntegrationTest,
      ExplainAnalyzeBuffersLockWaitMultiGetAndSpillRatioEndToEnd) {
-  TempDbDir dir("rocksql_p55b_int_buffers");
+  test::ScopedTempDir dir("rocksql_range_asof_buffers");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);

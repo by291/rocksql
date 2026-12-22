@@ -45,37 +45,16 @@
 #include "runtime/cooperative_scheduler.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(std::string_view suffix) {
-    const auto stamp =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path = std::filesystem::temp_directory_path() /
-           ("rocksql_" + std::string(suffix) + "_" + std::to_string(stamp));
-    std::filesystem::remove_all(path);
-    std::filesystem::create_directories(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 QueryResult MustExecOne(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << " -> "
-                        << (res.ok() ? "" : res.status().message());
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExecOne(*sess, sql);
 }
 
 // Polls `pg_stat_activity` for `target_pid` until `predicate(row)` returns true
@@ -146,7 +125,7 @@ TEST(PgStatActivityAndSchedulerStatsTest, PgStatActivityHas17ColumnsInOrder) {
 
   ScopedTempDir dir("pg_stat_17cols");
   DbConfig cfg;
-  cfg.data_dir = dir.path.string();
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -203,7 +182,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
      AutocommitPgSleepAndHeavyOlapExposeWaitEventTierAndXmin) {
   ScopedTempDir dir("pg_stat_sleep_olap");
   DbConfig cfg;
-  cfg.data_dir = dir.path.string();
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -328,7 +307,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
      LockMdlSafeSnapshotGroupCommitAndReadCommittedXmin) {
   ScopedTempDir dir("pg_stat_wait_sites");
   DbConfig cfg;
-  cfg.data_dir = dir.path.string();
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -600,7 +579,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
 
   ScopedTempDir dir("scheduler_stats_view");
   DbConfig cfg;
-  cfg.data_dir = dir.path.string();
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.worker_threads = 4;
   cfg.olap_max_cores = 2;
@@ -811,7 +790,7 @@ TEST(PgStatActivityAndSchedulerStatsTest,
   // Verify disabled maintenance threads report `false`.
   ScopedTempDir dir_no_bg("scheduler_stats_no_bg");
   DbConfig cfg2;
-  cfg2.data_dir = dir_no_bg.path.string();
+  cfg2.data_dir = dir_no_bg.string();
   cfg2.sync_wal = false;
   cfg2.gc_interval_ms = 0;
   cfg2.auto_analyze_interval_ms = 0;

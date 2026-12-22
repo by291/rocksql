@@ -52,17 +52,10 @@
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshTestDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p34a_par_rf_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -101,40 +94,25 @@ std::vector<std::vector<std::string>> SortedRows(const QueryResult& res) {
 class ParallelRuntimeFilterTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshTestDir(tag);
+    dir_.CreateDir();
 
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
     cfg.olap_max_cores = 4;
     cfg.max_parallel_workers_per_gather = 4;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   std::unique_ptr<Session> MakeSession() { return db_->CreateSession(); }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   Status ExecErr(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected error but succeeded: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(sess, sql);
   }
 
   std::string ExplainText(Session& sess, std::string_view sql,
@@ -189,7 +167,7 @@ class ParallelRuntimeFilterTest : public ::testing::Test {
     }
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_par_rf"};
   std::unique_ptr<Database> db_;
 };
 
@@ -531,7 +509,7 @@ TEST_F(ParallelRuntimeFilterTest,
                         "SELECT COUNT(*), SUM(p.id) FROM sp_probe p JOIN "
                         "sp_build b ON p.k = b.k");
     ExecOk(*sess, "RESET work_mem");
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 3d. Nested `InitPlan` / `WITH RECURSIVE` `filter_id` isolation:
@@ -689,7 +667,7 @@ TEST_F(ParallelRuntimeFilterTest,
         ") "
         "SELECT grp, COUNT(*), SUM(val) FROM m GROUP BY grp ORDER BY grp");
     ExecOk(*sess, "RESET work_mem");
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 4e. Mode B (MemTable-only, never flushed) + RYOW uncommitted writes inside
@@ -814,7 +792,7 @@ TEST_F(ParallelRuntimeFilterTest,
       *s1,
       "SELECT COUNT(*), SUM(a.val) "
       "FROM spill_t a JOIN spill_t b ON a.id = b.id WHERE a.id <= 1200");
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // 5c. Mid-parallel cooperative cancellation (`57014`) + `0` leftover `.spill`.
   {
@@ -850,7 +828,7 @@ TEST_F(ParallelRuntimeFilterTest,
     if (!query_status.ok()) {
       EXPECT_EQ(query_status.sql_state(), SqlState::QUERY_CANCELED);
     }
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 5d. Transactional GUC `SET` / `SET LOCAL` / `SAVEPOINT` / `ROLLBACK` /
@@ -1013,7 +991,7 @@ TEST_F(ParallelRuntimeFilterTest, EdgeCasesAndRegressions) {
     EXPECT_EQ(sort_plan.find("memory=0B"), std::string::npos) << sort_plan;
     EXPECT_NE(sort_plan.find("spill="), std::string::npos) << sort_plan;
     ExecOk(*sess, "RESET work_mem");
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 }
 

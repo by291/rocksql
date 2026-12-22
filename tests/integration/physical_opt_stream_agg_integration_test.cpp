@@ -30,30 +30,17 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p44a_int_" + name + "_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
+std::unique_ptr<Database> OpenNoSyncDb(const test::ScopedTempDir& dir) {
+  return test::OpenTestDbWith(dir, [](DbConfig& cfg) { cfg.sync_wal = false; });
 }
 
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, const std::string& sql,
@@ -72,13 +59,9 @@ std::string ExplainText(Session& sess, const std::string& sql,
 
 TEST(PhysicalOptStreamAggIntegrationTest,
      ExplainAnalyzeIndexMinMaxTenThousandNullableRows) {
-  const auto dir = MakeFreshDir("minmax_10k");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_stream_agg_minmax_10k");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
   ExecOk(*sess,
@@ -141,19 +124,13 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   ExecOk(*sess, "SET enable_indexscan = on");
 
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(PhysicalOptStreamAggIntegrationTest,
      StreamingPortalPaginationAcrossStreamAggAndSortedDistinct) {
-  const auto dir = MakeFreshDir("streaming_portal");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_stream_agg_streaming_portal");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
   ExecOk(*sess, "CREATE TABLE events (id INT PRIMARY KEY, grp INT, v INT)");
@@ -241,19 +218,13 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   }
 
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(PhysicalOptStreamAggIntegrationTest,
      PreparedGenericPlanCacheStreamAggSortedDistinctAndIndexMinMax) {
-  const auto dir = MakeFreshDir("plan_cache");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_stream_agg_plan_cache");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
   ExecOk(*sess,
@@ -336,19 +307,13 @@ TEST(PhysicalOptStreamAggIntegrationTest,
 
   ExecOk(*sess, "SET plan_cache_mode = auto");
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(PhysicalOptStreamAggIntegrationTest,
      MvccSnapshotIndexGatingAndSqlStreamAggDistinctSpill) {
-  const auto dir = MakeFreshDir("mvcc_and_spill");
-  DbConfig cfg;
-  cfg.data_dir = dir.string();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db = Database::Open(cfg).value();
+  test::ScopedTempDir dir("rocksql_stream_agg_mvcc_and_spill");
+  auto db = OpenNoSyncDb(dir);
+  ASSERT_NE(db, nullptr);
   auto sess1 = db->CreateSession();
   auto sess2 = db->CreateSession();
 
@@ -399,8 +364,6 @@ TEST(PhysicalOptStreamAggIntegrationTest,
   ExecOk(*sess2, "SET work_mem = '64MB'");
 
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace

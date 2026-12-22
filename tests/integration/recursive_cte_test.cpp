@@ -34,17 +34,10 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshRecursiveDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p33b_rec_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -63,32 +56,17 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
 class RecursiveCteTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshRecursiveDir(tag);
-
-    DbConfig cfg;
-    cfg.data_dir = dir_.string();
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    dir_.CreateDir();
+    db_ = test::OpenTestDb(dir_, DbConfig{});
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   std::unique_ptr<Session> MakeSession() { return db_->CreateSession(); }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   void ExpectError(Session& sess, std::string_view sql, SqlState expected) {
@@ -110,7 +88,7 @@ class RecursiveCteTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_recursive_cte"};
   std::unique_ptr<Database> db_;
 };
 
@@ -318,7 +296,7 @@ TEST_F(RecursiveCteTest, LazyStreamingLimitCancellationAndExplainLoops) {
               ") SELECT COUNT(*) FROM inf",
               SqlState::QUERY_CANCELED);
   ExecOk(*sess, "SET statement_timeout = '0'");
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 }
 
 // =============================================================================
@@ -377,7 +355,7 @@ TEST_F(RecursiveCteTest, SpilledUnionDedupNoDoubleEmitSpecialValuesCleanup) {
   EXPECT_EQ(spill_res.rows[0][1].GetInt8(), 2500);
   EXPECT_EQ(spill_res.rows[0][2].GetInt4(), 0);
   EXPECT_EQ(spill_res.rows[0][3].GetInt4(), 2499);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // (c) Early `LIMIT` interrupting a spilled `UNION` fixpoint leaves 0 `.spill`
   //     files behind.
@@ -389,7 +367,7 @@ TEST_F(RecursiveCteTest, SpilledUnionDedupNoDoubleEmitSpecialValuesCleanup) {
                           "  SELECT (id + 1) % 3000, repeat('q', 100) FROM g"
                           ") SELECT id FROM g LIMIT 15");
   ASSERT_EQ(early_lim.rows.size(), 15u);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 }
 
 // =============================================================================
@@ -667,7 +645,7 @@ TEST_F(RecursiveCteTest, EdgeCasesAndRegressions) {
              ") SELECT COUNT(*) FROM s");
   ASSERT_EQ(shared_mem.rows.size(), 1u);
   EXPECT_EQ(shared_mem.rows[0][0].GetInt8(), 1600);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 }
 
 }  // namespace

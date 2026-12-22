@@ -30,27 +30,24 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 struct PartExecTestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::filesystem::path copy_dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit PartExecTestDb(std::string_view suffix) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir =
-        std::filesystem::temp_directory_path() /
-        ("rocksql_part_exec_" + std::string(suffix) + "_" + std::to_string(ts));
-    copy_dir = dir / "copy_out";
+  explicit PartExecTestDb(std::string_view suffix)
+      : dir("rocksql_part_exec_" + std::string(suffix)) {
+    copy_dir = dir.path() / "copy_out";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(copy_dir, ec);
     DbConfig cfg;
-    cfg.data_dir = (dir / "db").string();
+    cfg.data_dir = (dir.path() / "db").string();
     cfg.copy_allowed_dir = copy_dir.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
@@ -64,23 +61,14 @@ struct PartExecTestDb {
   ~PartExecTestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   QueryResult MustExec(std::string_view sql) {
-    auto res = session->Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  -> "
-                          << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(*session, sql);
   }
 
   Status ExecStatus(std::string_view sql) {
-    auto res = session->Execute(sql);
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecStatus(*session, sql);
   }
 
   std::string ExplainText(std::string_view sql) {

@@ -41,6 +41,7 @@
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -55,24 +56,20 @@ int64_t ParseUtcTs(std::string_view text) {
 }
 
 struct LifecycleTestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::filesystem::path copy_dir;
   DbConfig cfg;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
   explicit LifecycleTestDb(std::string_view suffix,
-                           uint64_t part_maint_interval_ms = 0) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_part_lifecycle_" + std::string(suffix) + "_" +
-           std::to_string(ts));
-    copy_dir = dir / "copy_in";
+                           uint64_t part_maint_interval_ms = 0)
+      : dir("rocksql_part_lifecycle_" + std::string(suffix)) {
+    copy_dir = dir.path() / "copy_in";
     std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
     std::filesystem::create_directories(copy_dir, ec);
 
-    cfg.data_dir = (dir / "db").string();
+    cfg.data_dir = (dir.path() / "db").string();
     cfg.copy_allowed_dir = copy_dir.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
@@ -85,8 +82,6 @@ struct LifecycleTestDb {
   ~LifecycleTestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   void Reopen() {
@@ -100,19 +95,12 @@ struct LifecycleTestDb {
 
   QueryResult MustExec(std::string_view sql, Session* s = nullptr) {
     Session* target = (s != nullptr) ? s : session.get();
-    auto res = target->Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  -> "
-                          << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(*target, sql);
   }
 
   Status ExecStatus(std::string_view sql, Session* s = nullptr) {
     Session* target = (s != nullptr) ? s : session.get();
-    auto res = target->Execute(sql);
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecStatus(*target, sql);
   }
 
   int64_t ScalarInt(std::string_view sql, Session* s = nullptr) {

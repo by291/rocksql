@@ -43,6 +43,7 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -52,44 +53,38 @@ namespace {
 constexpr uint64_t kKiB = 1024ULL;
 constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 
-class TempDbDir63 {
- public:
-  explicit TempDbDir63(std::string_view tag) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            ("rocksql_p63_int_" + std::string(tag) + "_" + std::to_string(ts));
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
+size_t CountSpillFiles(const test::ScopedTempDir& dir) {
+  size_t n = 0;
+  const auto tmp = dir.path() / "tmp";
+  std::error_code ec;
+  if (!std::filesystem::exists(tmp, ec)) {
+    return 0;
   }
-  ~TempDbDir63() noexcept {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
+  for (const auto& entry : std::filesystem::directory_iterator(tmp, ec)) {
+    if (entry.path().extension() == ".spill") {
+      ++n;
+    }
   }
-  [[nodiscard]] std::string Path() const { return path_.string(); }
+  return n;
+}
 
+class MemoryGovTempDir {
+ public:
+  explicit MemoryGovTempDir(std::string_view prefix) : dir_(prefix) {
+    dir_.CreateDir();
+  }
+  [[nodiscard]] std::string Path() const { return dir_.string(); }
   [[nodiscard]] size_t CountSpillFiles() const {
-    size_t n = 0;
-    const auto tmp = path_ / "tmp";
-    std::error_code ec;
-    if (!std::filesystem::exists(tmp, ec)) {
-      return 0;
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(tmp, ec)) {
-      if (entry.path().extension() == ".spill") {
-        ++n;
-      }
-    }
-    return n;
+    return rocksql::CountSpillFiles(dir_);
   }
 
  private:
-  std::filesystem::path path_;
+  test::ScopedTempDir dir_;
 };
 
 TEST(MemoryGovernanceIntegrationTest,
      MixedHtapMemoryStormOltpTopNZeroSpillsAndZeroLeaks) {
-  TempDbDir63 dir("htap_mem_storm");
+  MemoryGovTempDir dir("rocksql_mem_gov_htap_mem_storm");
 
   // 2 MiB query ceiling => `oltp_shield_bytes = 512 KiB`, `olap_cap = 1.5 MiB`.
   DbConfig cfg;
@@ -276,7 +271,7 @@ TEST(MemoryGovernanceIntegrationTest,
 
 TEST(MemoryGovernanceIntegrationTest,
      UnifiedTotalMemoryBudgetCoordinatedStormAndOomRecovery) {
-  TempDbDir63 dir("unified_budget");
+  MemoryGovTempDir dir("rocksql_mem_gov_unified_budget");
 
   DbConfig cfg;
   cfg.data_dir = dir.Path();
@@ -357,7 +352,7 @@ TEST(MemoryGovernanceIntegrationTest,
   // Clean `53200 out_of_memory` recovery inside an explicit `BEGIN`
   // transaction on a tightly capped database (`max_query_memory_bytes = 256 KiB`).
   {
-    TempDbDir63 oom_dir("unified_oom");
+    MemoryGovTempDir oom_dir("rocksql_mem_gov_unified_oom");
     DbConfig oom_cfg;
     oom_cfg.data_dir = oom_dir.Path();
     oom_cfg.sync_wal = false;
@@ -399,40 +394,10 @@ TEST(MemoryGovernanceIntegrationTest,
 
 namespace {
 
-class ScopedBlindSpotDir {
+class ScopedBlindSpotDir : public MemoryGovTempDir {
  public:
-  explicit ScopedBlindSpotDir(std::string_view tag) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ =
-        std::filesystem::temp_directory_path() /
-        ("rocksql_blindspot_" + std::string(tag) + "_" + std::to_string(ts));
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
-  }
-  ~ScopedBlindSpotDir() noexcept {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-  [[nodiscard]] std::string Path() const { return path_.string(); }
-
-  [[nodiscard]] size_t CountSpillFiles() const {
-    size_t n = 0;
-    const auto tmp = path_ / "tmp";
-    std::error_code ec;
-    if (!std::filesystem::exists(tmp, ec)) {
-      return 0;
-    }
-    for (const auto& entry : std::filesystem::directory_iterator(tmp, ec)) {
-      if (entry.path().extension() == ".spill") {
-        ++n;
-      }
-    }
-    return n;
-  }
-
- private:
-  std::filesystem::path path_;
+  explicit ScopedBlindSpotDir(std::string_view tag)
+      : MemoryGovTempDir("rocksql_mem_blindspot_" + std::string(tag)) {}
 };
 
 std::string JoinExplainLines(const QueryResult& qr) {

@@ -55,36 +55,14 @@
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
 #include "server/wire/pg_server.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class TempDbDir {
- public:
-  explicit TempDbDir(std::string_view prefix) {
-    const auto tag = std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + tag);
-    std::filesystem::remove_all(path_);
-  }
-
-  ~TempDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
- private:
-  std::filesystem::path path_;
-};
-
 TEST(OltpFastPathIntegrationTest,
      SteadyStateAutoAnalyzeAndInstantPkPlanCacheStability) {
-  TempDbDir tmp("rocksql_p6_2_plan_cache_int");
+  test::ScopedTempDir tmp("rocksql_oltp_fast_path_plan_cache");
 
   DbConfig cfg;
   cfg.data_dir = tmp.path().string();
@@ -219,7 +197,7 @@ TEST(OltpFastPathIntegrationTest,
 
 TEST(OltpFastPathIntegrationTest,
      ConcurrentWideTableUpdateDeleteEpqAndSsiParity) {
-  TempDbDir tmp("rocksql_p6_2_wide_dml_epq");
+  test::ScopedTempDir tmp("rocksql_oltp_fast_path_wide_dml_epq");
 
   DbConfig cfg;
   cfg.data_dir = tmp.path().string();
@@ -381,7 +359,7 @@ TEST(OltpFastPathIntegrationTest,
 }
 
 TEST(OltpFastPathIntegrationTest, SeqScanArenaLateMatParallelAndSpillParity) {
-  TempDbDir tmp("rocksql_p6_2_arena_par");
+  test::ScopedTempDir tmp("rocksql_oltp_fast_path_arena_par");
 
   DbConfig cfg;
   cfg.data_dir = tmp.path().string();
@@ -831,7 +809,7 @@ FusedReply RunFusedExtendedQuery(
 
 TEST(OltpFastPathIntegrationTest,
      EndToEndOltpFastPathWireAndConcurrentStagingDdlGate) {
-  TempDbDir tmp("rocksql_oltp_fast_path_e2e_gate");
+  test::ScopedTempDir tmp("rocksql_oltp_fast_path_e2e_gate");
 
   DbConfig cfg;
   cfg.data_dir = tmp.path().string();

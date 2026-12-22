@@ -51,24 +51,13 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 QueryResult MustExecOne(Session* sess, std::string_view sql) {
   auto res = sess->Execute(sql);
@@ -134,9 +123,9 @@ int64_t CountLocksForPid(Session* observer, uint32_t target_pid,
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, ModesNowaitOfTargetsAndSkipLockedStreaming) {
-  ScopedTempDir tmp("rocksql_p21_area1_modes_skip_test");
+  ScopedTempDir tmp("rocksql_row_locks_area1_modes_skip_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -420,9 +409,9 @@ TEST(RowLocksDeadlockTest, ModesNowaitOfTargetsAndSkipLockedStreaming) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
-  ScopedTempDir tmp("rocksql_p21_area2_epq_test");
+  ScopedTempDir tmp("rocksql_row_locks_area2_epq_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -712,9 +701,9 @@ TEST(RowLocksDeadlockTest, ReadCommittedSingleTableEpqAndJoinSerialization) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, RepeatableReadConcurrentUpdateRaises40001) {
-  ScopedTempDir tmp("rocksql_p21_area3_rr_40001_test");
+  ScopedTempDir tmp("rocksql_row_locks_area3_rr_40001_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -772,9 +761,9 @@ TEST(RowLocksDeadlockTest, RepeatableReadConcurrentUpdateRaises40001) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, DeadlockDetectionAbBaAndUpgradeDeadlock) {
-  ScopedTempDir tmp("rocksql_p21_area4_deadlock_test");
+  ScopedTempDir tmp("rocksql_row_locks_area4_deadlock_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -926,9 +915,9 @@ TEST(RowLocksDeadlockTest, DeadlockDetectionAbBaAndUpgradeDeadlock) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, SavepointRollbackReleasesAndDowngradesLocks) {
-  ScopedTempDir tmp("rocksql_p21_area5_savepoint_locks_test");
+  ScopedTempDir tmp("rocksql_row_locks_area5_savepoint_locks_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -1017,9 +1006,9 @@ TEST(RowLocksDeadlockTest, SavepointRollbackReleasesAndDowngradesLocks) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
-  ScopedTempDir tmp("rocksql_p21_area6_lock_timeout_test");
+  ScopedTempDir tmp("rocksql_row_locks_area6_lock_timeout_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.lock_timeout_ms = 1200;
@@ -1177,9 +1166,9 @@ TEST(RowLocksDeadlockTest, LockTimeoutRowSchemaLockAndGucLifecycle) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
-  ScopedTempDir tmp("rocksql_p21_area7_pg_locks_test");
+  ScopedTempDir tmp("rocksql_row_locks_area7_pg_locks_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -1321,9 +1310,9 @@ TEST(RowLocksDeadlockTest, PgLocksLiveObservabilityAndLockFreeAdminRead) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, ReadCommittedEpqUniqueAndPkReuseAfterLockWait) {
-  ScopedTempDir tmp("rocksql_p21_area8_epq_unique_pk_test");
+  ScopedTempDir tmp("rocksql_row_locks_area8_epq_unique_pk_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -1439,9 +1428,9 @@ TEST(RowLocksDeadlockTest, ReadCommittedEpqUniqueAndPkReuseAfterLockWait) {
 // =============================================================================
 
 TEST(RowLocksDeadlockTest, KeylessTableHiddenRowIdForUpdateSkipLockedAndEpq) {
-  ScopedTempDir tmp("rocksql_p21_area9_keyless_rowid_test");
+  ScopedTempDir tmp("rocksql_row_locks_area9_keyless_rowid_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 

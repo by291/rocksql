@@ -36,56 +36,24 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class ScopedDbDir {
- public:
-  explicit ScopedDbDir(std::string_view name) {
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(name) + "_" +
-             std::to_string(
-                 std::chrono::steady_clock::now().time_since_epoch().count()));
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  ~ScopedDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string str() const { return path_.string(); }
-
- private:
-  std::filesystem::path path_;
-};
-
-std::unique_ptr<Database> OpenDb(const std::string& dir,
+std::unique_ptr<Database> OpenDb(const test::ScopedTempDir& dir,
                                  uint32_t max_parallel_workers = 4) {
   DbConfig cfg;
-  cfg.data_dir = dir;
   cfg.max_parallel_workers_per_gather = max_parallel_workers;
-  auto res = Database::Open(cfg);
-  EXPECT_TRUE(res.ok()) << res.status().message();
-  return res.ok() ? std::move(res).value() : nullptr;
+  return test::OpenTestDb(dir, cfg);
 }
 
 void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
+  test::ExecOk(sess, sql);
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::string ExplainText(Session& sess, std::string_view sql) {
@@ -138,8 +106,8 @@ void ExpectParallelEqualsSequential(Session& sess, std::string_view sql,
 
 TEST(RadixDagGatherIntegrationTest,
      RadixParallelFinalizeParityAcrossHashAggHashJoinAndSort) {
-  ScopedDbDir dir("rocksql_p54b_int_radix");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
+  test::ScopedTempDir dir("rocksql_radix_dag_radix");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
 
   Session sess(db.get());
@@ -267,8 +235,8 @@ TEST(RadixDagGatherIntegrationTest,
 
 TEST(RadixDagGatherIntegrationTest,
      DagConcurrentStarJoinSnowflakeUnionAndCtes) {
-  ScopedDbDir dir("rocksql_p54b_int_dag");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
+  test::ScopedTempDir dir("rocksql_radix_dag_dag");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
 
   Session sess(db.get());
@@ -362,8 +330,8 @@ TEST(RadixDagGatherIntegrationTest,
 
 TEST(RadixDagGatherIntegrationTest,
      StreamingPortalParallelGatherBackpressureAndSuspendedPortals) {
-  ScopedDbDir dir("rocksql_p54b_int_gather");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/2);
+  test::ScopedTempDir dir("rocksql_radix_dag_gather");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/2);
   ASSERT_NE(db, nullptr);
 
   Session setup_sess(db.get());
