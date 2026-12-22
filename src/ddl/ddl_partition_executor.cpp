@@ -515,6 +515,9 @@ void EncodeRowPartitionKeys(
 
       if (!pre_st.ok()) {
         PrebuiltSidecarBackfill cleanup;
+        cleanup.kind = kind;
+        cleanup.table_id = child.table_id;
+        cleanup.new_replica_id = artifact_id;
         cleanup.staging_dir = staging_dir;
         cleanup.CleanupStagingDirNow();
         return pre_st;

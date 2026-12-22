@@ -674,7 +674,19 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::ActivatePrebuiltInternal(
     need_tail_replay = (commit_ts > backfill_read_ts);
   }
 
-  if (need_tail_replay && commit_ts > backfill_read_ts) {
+  if (need_tail_replay) {
+    // Dekker fence: subscribe strictly BEFORE fetching live `TableCatalogEntry`
+    // so concurrent `ALTER TABLE` + `INSERT` commits cannot outpace the
+    // fetched schema version during tail replay (matching `DoResyncOne` /
+    // `DoReloadOne`).
+    ChangeStream::Subscription fresh_sub;
+    uint64_t tail_end = commit_ts;
+    if (cs != nullptr) {
+      const uint64_t attached =
+          SubscribeWithDekkerTs(table->table_id, &fresh_sub);
+      tail_end = std::max(commit_ts, attached);
+    }
+
     std::shared_ptr<const TableCatalogEntry> replay_tbl = table;
     const IndexCatalogEntry* live_entry = nullptr;
     if (FetchLiveTableAndEntry(table->table_id, index_entry.index_id,
@@ -685,31 +697,30 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::ActivatePrebuiltInternal(
       replay_tbl = table;
     }
 
+    std::unique_lock<std::mutex> slk(gidx->sync_mutex());
     if (cs != nullptr) {
-      std::lock_guard<std::mutex> slk(gidx->sync_mutex());
-      ChangeStream::Subscription fresh_sub;
-      const uint64_t attached =
-          SubscribeWithDekkerTs(table->table_id, &fresh_sub);
       gidx->subscription().Close();
       gidx->subscription() = std::move(fresh_sub);
-      const uint64_t tail_end = std::max(commit_ts, attached);
-      if (Status st = ReplayDeltaTailIntoIndex(gidx, replay_tbl,
-                                               backfill_read_ts + 1u, tail_end);
-          !st.ok()) {
-        gidx->MarkDroppingAndClose();
-        return st;
-      }
-      gidx->AdvanceVisibleTs(tail_end);
-    } else {
-      if (Status st = ReplayDeltaTailIntoIndex(
-              gidx, replay_tbl, backfill_read_ts + 1u, commit_ts);
-          !st.ok()) {
-        gidx->MarkDroppingAndClose();
-        return st;
-      }
-      gidx->AdvanceVisibleTs(commit_ts);
     }
-  } else if (commit_ts > gidx->visible_ts() &&
+    if (tail_end > backfill_read_ts) {
+      if (Status st = ReplayDeltaTailIntoIndex(
+              gidx, replay_tbl, backfill_read_ts + 1u, tail_end);
+          !st.ok()) {
+        slk.unlock();
+        gidx->MarkDroppingAndClose();
+        return st;
+      }
+    }
+    if (gidx->state() == SidecarResidencyState::EVICTED) {
+      gidx->subscription().Close();
+    } else if (tail_end > backfill_read_ts) {
+      // `ReplayDeltaTailIntoIndex` collapses multiple versions per key in
+      // `(backfill_read_ts, tail_end]`, so older snapshots must fall back.
+      gidx->AdvanceMinVisibleSnapshotTs(tail_end);
+      gidx->AdvanceVisibleTs(tail_end);
+    }
+  } else if (gidx->state() == SidecarResidencyState::READY &&
+             commit_ts > gidx->visible_ts() &&
              (txn_mgr_ == nullptr ||
               !txn_mgr_->HasTableWritesAfter(table->table_id,
                                              gidx->visible_ts()))) {
@@ -1035,12 +1046,14 @@ Status GraphIndexManager::DoReloadOne(const std::shared_ptr<GraphIndex>& idx,
         *table, decoder, disk_durable_ts + 1u, recovered_ts, &local_delta);
     if (!st.ok()) {
       if (loaded_from_disk &&
-          storage_->FullHistoryTsLow() > disk_durable_ts + 1u) {
+          (storage_->FullHistoryTsLow() > disk_durable_ts + 1u ||
+           ToastCodec::IsMissingBlobError(st))) {
         RSQL_LOG(OPS, WARN, "graph_index_reload_tail_pruned_rebuild",
                  KV("index_id", idx->index_id()),
                  KV("artifact_id", artifact_id),
                  KV("disk_durable_ts", disk_durable_ts),
-                 KV("history_low", storage_->FullHistoryTsLow()));
+                 KV("history_low", storage_->FullHistoryTsLow()),
+                 KV("err", st.message()));
         if (!rebuild_and_persist_snapshot()) {
           return Status::Ok();
         }

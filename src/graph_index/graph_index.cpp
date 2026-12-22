@@ -691,6 +691,13 @@ void GraphIndex::AdvanceVisibleTs(uint64_t ts) noexcept {
   NotifyWaiters();
 }
 
+void GraphIndex::AdvanceMinVisibleSnapshotTs(uint64_t ts) noexcept {
+  uint64_t cur = min_visible_snapshot_ts_.load(std::memory_order_acquire);
+  while (cur < ts &&
+         !min_visible_snapshot_ts_.compare_exchange_weak(
+             cur, ts, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
 void GraphIndex::ClearDeltaForReplay() noexcept {
   std::unique_lock<std::shared_mutex> lk(mu_);
   delta_.Clear(segment_.get());

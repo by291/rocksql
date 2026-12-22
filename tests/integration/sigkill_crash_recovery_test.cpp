@@ -3448,8 +3448,11 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
       }
     }
     double prev_dist = -1.0;
+    std::unordered_set<int32_t> seen_ids;
     for (size_t i = 0; i < knn_idx.rows.size(); ++i) {
       const int32_t idx_id = knn_idx.rows[i][0].GetInt4();
+      ASSERT_TRUE(seen_ids.insert(idx_id).second)
+          << "Duplicate KNN row id=" << idx_id;
       const double idx_d = knn_idx.rows[i][1].GetFloat8();
       const double seq_d = knn_seq.rows[i][1].GetFloat8();
       EXPECT_FALSE(acked_deletes.contains(idx_id));
@@ -3467,10 +3470,12 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
   MustExecOne(sess.get(),
               "INSERT INTO spatial_crash VALUES "
               "(99999, 'post', 'SRID=4326;POINT(500.0 500.0)')");
-  QueryResult post_hit = MustExecOne(
-      sess.get(),
+  const std::string post_sql =
       "SELECT id FROM spatial_crash "
-      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(500.0 500.0)', 1.0)");
+      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(500.0 500.0)', 1.0)";
+  const std::string post_plan = explain_text(post_sql);
+  ASSERT_NE(post_plan.find("SpatialIndexScan"), std::string::npos) << post_plan;
+  QueryResult post_hit = MustExecOne(sess.get(), post_sql);
   ASSERT_EQ(post_hit.rows.size(), 1u);
   EXPECT_EQ(post_hit.rows[0][0].GetInt4(), 99999);
 }

@@ -266,6 +266,10 @@ class GraphIndex {
   // advances `visible_ts_` monotonically to at least `ts`, and wakes waiters.
   void AdvanceVisibleTs(uint64_t ts) noexcept;
 
+  // Monotonically advances `min_visible_snapshot_ts_` to at least `ts` so
+  // older snapshots fall back after collapsed delta-tail replay.
+  void AdvanceMinVisibleSnapshotTs(uint64_t ts) noexcept;
+
   // Discards any buffered delta mutations and resets published delta snapshots
   // back to the clean base `segment_`, releasing tracked delta memory. Used
   // when a pre-registration `ChangeStream` drain fails mid-batch and falls back

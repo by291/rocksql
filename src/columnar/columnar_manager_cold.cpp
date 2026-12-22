@@ -429,6 +429,9 @@ Result<std::vector<BuiltColdSegment>> AppendOnlySegmentStream::FinishAll() {
           fs::remove(seg.full_path, ec);
         }
       }
+      impl_->stream_builder.reset();
+      impl_->finished = true;
+      impl_->io_guard.Release();
       return sync_st;
     }
   }

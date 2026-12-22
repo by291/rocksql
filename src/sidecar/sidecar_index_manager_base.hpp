@@ -1108,6 +1108,9 @@ class SidecarIndexManagerBase : public SidecarEngine {
         break;
       }
       if (poll_st == ChangePollStatus::RESYNC_REQUIRED) {
+        if (clear_delta_on_error) {
+          idx->ClearDeltaForReplay();
+        }
         if (needs_resync_out != nullptr) {
           *needs_resync_out = true;
         }

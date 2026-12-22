@@ -788,6 +788,18 @@ SpatialIndexManager::ActivatePrebuiltInternal(
   }
 
   if (need_tail_replay) {
+    // Dekker fence: subscribe strictly BEFORE fetching live `TableCatalogEntry`
+    // so concurrent `ALTER TABLE` + `INSERT` commits cannot outpace the
+    // fetched schema version during tail replay (matching `DoResyncOne` /
+    // `DoReloadOne`).
+    ChangeStream::Subscription fresh_sub;
+    uint64_t tail_end = commit_ts;
+    if (cs != nullptr) {
+      const uint64_t attached =
+          SubscribeWithDekkerTs(table->table_id, &fresh_sub);
+      tail_end = std::max(commit_ts, attached);
+    }
+
     std::shared_ptr<const TableCatalogEntry> replay_tbl;
     const IndexCatalogEntry* e = nullptr;
     if (FetchLiveTableAndEntry(table->table_id, index_entry.index_id,
@@ -799,14 +811,9 @@ SpatialIndexManager::ActivatePrebuiltInternal(
     }
 
     std::unique_lock<std::mutex> slk(sidx->sync_mutex());
-    uint64_t tail_end = commit_ts;
     if (cs != nullptr) {
-      ChangeStream::Subscription fresh_sub;
-      const uint64_t attached =
-          SubscribeWithDekkerTs(table->table_id, &fresh_sub);
       sidx->subscription().Close();
       sidx->subscription() = std::move(fresh_sub);
-      tail_end = std::max(commit_ts, attached);
     }
     if (tail_end > backfill_read_ts) {
       if (storage_ == nullptr ||
@@ -834,7 +841,8 @@ SpatialIndexManager::ActivatePrebuiltInternal(
       sidx->AdvanceMinVisibleSnapshotTs(tail_end);
       sidx->AdvanceVisibleTs(tail_end);
     }
-  } else if (commit_ts > sidx->visible_ts() &&
+  } else if (sidx->state() == SidecarResidencyState::READY &&
+             commit_ts > sidx->visible_ts() &&
              (txn_mgr_ == nullptr ||
               !txn_mgr_->HasTableWritesAfter(table->table_id,
                                              sidx->visible_ts()))) {

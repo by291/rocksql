@@ -536,12 +536,9 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
       const uint64_t extra = new_graph_bytes - tracked_graph_bytes_;
       if (!memory_pool_->ReserveVectorIndex(extra)) {
         evicted_for_budget = true;
-      } else {
-        tracked_graph_bytes_ = new_graph_bytes;
       }
     } else if (new_graph_bytes < tracked_graph_bytes_) {
       bytes_to_release += (tracked_graph_bytes_ - new_graph_bytes);
-      tracked_graph_bytes_ = new_graph_bytes;
     }
 
     durable_applied_ts_.store(compact_ts, std::memory_order_release);
@@ -551,6 +548,7 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
       EvictSelfUnderLockLocked();
     } else {
       graph_ = std::move(new_graph_ptr);
+      tracked_graph_bytes_ = new_graph_bytes;
       delta_.PruneAtOrBelow(compact_ts);
       const uint64_t remaining_delta_bytes = delta_.EstimatedMemoryBytes();
       if (remaining_delta_bytes < tracked_delta_bytes_) {
