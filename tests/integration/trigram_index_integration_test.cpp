@@ -538,8 +538,8 @@ TEST_F(TrigramIndexIntegrationTest,
     EXPECT_EQ(stats_before[0].access_method, "trigram");
     auto tidx = db_->text_index_manager()->GetIndex(stats_before[0].index_id);
     ASSERT_NE(tidx, nullptr);
-    tidx->EvictFromMemory();
-    EXPECT_EQ(tidx->state(), TextIndexState::EVICTED);
+    ASSERT_TRUE(tidx->TryEvictFromMemory(tidx->residency_epoch()));
+    EXPECT_EQ(tidx->state(), SidecarResidencyState::EVICTED);
 
     // Insert a post-eviction row, then query: cold reload must restore segment
     // + catch up post-eviction delta and increment `reload_count`.

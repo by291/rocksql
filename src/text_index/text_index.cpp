@@ -1,5 +1,5 @@
 // =============================================================================
-// text_index/text_index.cpp — Per-Index Multi-Version BM25F Runtime State
+// text_index/text_index.cpp — Per-Index Multi-Version BM25F/Trigram Runtime
 // =============================================================================
 
 #include "text_index/text_index.hpp"
@@ -14,32 +14,16 @@
 #include <utility>
 
 #include "catalog/table_row_codec.hpp"
-#include "storage/storage_access.hpp"
-#include "storage/toast_codec.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "runtime/memory_pool.hpp"
+#include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "text_index/bm25_format.hpp"
 
 namespace rocksql {
 namespace {
-
-[[nodiscard]] const char* StateName(TextIndexState st) noexcept {
-  switch (st) {
-    case TextIndexState::READY:
-      return "READY";
-    case TextIndexState::RESYNCING:
-      return "RESYNCING";
-    case TextIndexState::EVICTED:
-      return "EVICTED";
-    case TextIndexState::DROPPING:
-      return "DROPPING";
-    case TextIndexState::RELOADING:
-      return "RELOADING";
-  }
-  return "UNKNOWN";
-}
 
 [[nodiscard]] std::vector<LogicalType> ExtractFullSchema(
     const TableCatalogEntry& table) {
@@ -64,7 +48,7 @@ namespace {
 [[nodiscard]] std::string FormatWeights(std::span<const float> weights) {
   std::string out;
   for (size_t i = 0; i < weights.size(); ++i) {
-    if (i > 0) {
+    if (i > 0u) {
       out.push_back(',');
     }
     out += fmt::format("{:g}", weights[i]);
@@ -89,7 +73,9 @@ TextIndex::TextIndex(std::shared_ptr<const TableCatalogEntry> table,
                      uint64_t initial_applied_ts, uint64_t initial_gen,
                      uint64_t initial_tracked_bytes,
                      ChangeStream::Subscription subscription,
-                     uint64_t initial_min_visible_snapshot_ts)
+                     uint64_t initial_min_visible_snapshot_ts,
+                     bool start_evicted,
+                     std::shared_ptr<ArtifactIoGate> io_gate)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
       artifact_id_(index_entry.SidecarArtifactId()),
@@ -105,44 +91,53 @@ TextIndex::TextIndex(std::shared_ptr<const TableCatalogEntry> table,
       index_name_(std::move(index_entry.index_name)),
       artifact_dir_(std::move(artifact_dir)),
       memory_pool_(memory_pool),
+      io_gate_(std::move(io_gate)),
       visible_ts_(initial_applied_ts),
-      applied_ts_(initial_applied_ts),
+      durable_applied_ts_(initial_applied_ts),
       active_gen_(initial_gen),
       min_visible_snapshot_ts_(initial_min_visible_snapshot_ts),
-      last_access_ns_(SteadyNowNs()),
-      tracked_bytes_(initial_tracked_bytes),
+      tracked_bytes_(start_evicted ? 0u : initial_tracked_bytes),
       table_(std::move(table)),
       col_indices_(ExtractKeyColIndices(index_entry)),
       full_schema_(table_ != nullptr ? ExtractFullSchema(*table_)
                                      : std::vector<LogicalType>{}),
-      segment_(std::move(initial_segment)),
-      tracked_segment_bytes_(initial_tracked_bytes),
-      sub_(std::move(subscription)) {}
-
-TextIndex::~TextIndex() noexcept {
-  sub_.Close();
-  std::unique_lock<std::shared_mutex> lk(mu_);
-  const uint64_t total_tracked = tracked_segment_bytes_ + tracked_delta_bytes_;
-  tracked_segment_bytes_ = 0;
-  tracked_delta_bytes_ = 0;
-  tracked_bytes_.store(0u, std::memory_order_relaxed);
-  segment_.reset();
-  delta_.Clear();
-  if (memory_pool_ != nullptr && total_tracked > 0) {
-    memory_pool_->ReleaseTextIndex(total_tracked);
+      segment_(start_evicted ? nullptr : std::move(initial_segment)),
+      tracked_segment_bytes_(start_evicted ? 0u : initial_tracked_bytes),
+      sub_(std::move(subscription)) {
+  residency_gate_.TouchLru(SteadyNowNs());
+  if (start_evicted) {
+    residency_gate_.InitializeEvicted();
   }
 }
 
+TextIndex::~TextIndex() noexcept {
+  MarkDroppingAndClose();
+}
+
 void TextIndex::ReleaseTrackedBytesLocked(uint64_t bytes) noexcept {
-  if (memory_pool_ != nullptr && bytes > 0) {
+  if (memory_pool_ != nullptr && bytes > 0u) {
     memory_pool_->ReleaseTextIndex(bytes);
   }
   tracked_bytes_.store(tracked_segment_bytes_ + tracked_delta_bytes_,
                        std::memory_order_relaxed);
 }
 
+void TextIndex::EvictSelfUnderLockLocked() noexcept {
+  const uint64_t epoch = residency_gate_.current_epoch();
+  if (!residency_gate_.TryMarkEvicted(epoch)) {
+    return;
+  }
+
+  const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
+  segment_.reset();
+  delta_.Clear();
+  tracked_segment_bytes_ = 0u;
+  tracked_delta_bytes_ = 0u;
+  ReleaseTrackedBytesLocked(total);
+}
+
 void TextIndex::NotifyWaiters() noexcept {
-  std::lock_guard<std::mutex> lk(wait_mu_);
+  { std::lock_guard<std::mutex> lk(wait_mu_); }
   wait_cv_.notify_all();
 }
 
@@ -154,14 +149,43 @@ void TextIndex::AdvanceVisibleTs(uint64_t ts) noexcept {
   NotifyWaiters();
 }
 
-void TextIndex::RefreshTable(std::shared_ptr<const TableCatalogEntry> table,
-                             std::vector<uint32_t> new_col_indices) {
+void TextIndex::AdvanceMinVisibleSnapshotTs(uint64_t ts) noexcept {
+  uint64_t cur = min_visible_snapshot_ts_.load(std::memory_order_acquire);
+  while (cur < ts &&
+         !min_visible_snapshot_ts_.compare_exchange_weak(
+             cur, ts, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
+void TextIndex::ClearDeltaForReplay() noexcept {
+  std::unique_lock<std::shared_mutex> lk(mu_);
+  delta_.Clear();
+  if (tracked_delta_bytes_ > 0u) {
+    const uint64_t old_delta = tracked_delta_bytes_;
+    tracked_delta_bytes_ = 0u;
+    ReleaseTrackedBytesLocked(old_delta);
+  }
+}
+
+void TextIndex::SetTable(std::shared_ptr<const TableCatalogEntry> table) {
   if (table == nullptr) {
     return;
   }
+
   std::unique_lock<std::shared_mutex> lk(mu_);
+  // Enforce monotonic `schema_version` upgrades so a detached cold reload
+  // running against an older table snapshot can never regress a newer O(1)
+  // `ALTER TABLE` schema back to an older version.
+  if (table_ != nullptr && table->schema_version <= table_->schema_version) {
+    return;
+  }
+  for (const IndexCatalogEntry& e : table->indexes) {
+    if (e.index_id == index_id_ && e.IsTextInverted() &&
+        e.SidecarArtifactId() == artifact_id_) {
+      col_indices_ = ExtractKeyColIndices(e);
+      break;
+    }
+  }
   table_ = std::move(table);
-  col_indices_ = std::move(new_col_indices);
   full_schema_ = ExtractFullSchema(*table_);
 }
 
@@ -173,22 +197,21 @@ bool TextIndex::SnapshotForSearch(uint64_t read_ts,
                                   double ryow_extra_weighted_len,
                                   std::span<const uint64_t> ryow_extra_term_dfs,
                                   TextIndexSearchSnapshot* out) const {
-  if (out == nullptr ||
-      state_.load(std::memory_order_acquire) != TextIndexState::READY) {
-    return false;
-  }
-  if (read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+  if (out == nullptr || dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
+      read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
   std::shared_lock<std::shared_mutex> lk(mu_);
-  if (state_.load(std::memory_order_acquire) != TextIndexState::READY ||
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
       segment_ == nullptr ||
       read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
-  last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+  residency_gate_.TouchLru(SteadyNowNs());
 
   // Summarize committed delta documents not overridden by caller RYOW.
   TextDeltaStatsSummary delta_summary = delta_.SummarizeVisibleAt(
@@ -213,7 +236,8 @@ bool TextIndex::SnapshotForSearch(uint64_t read_ts,
     extra_term_dfs[i] += ryow_extra_term_dfs[i];
   }
 
-  const uint64_t seg_applied = applied_ts_.load(std::memory_order_acquire);
+  const uint64_t seg_applied =
+      durable_applied_ts_.load(std::memory_order_acquire);
   EffectiveBm25Stats stats = segment_->ComputeEffectiveStats(
       read_ts, seg_applied, query.unique_positive_terms, combined_superseded,
       extra_live_docs, extra_weighted_len, extra_term_dfs);
@@ -234,21 +258,21 @@ bool TextIndex::SnapshotForTrigramDnf(
     const TextDeltaPkSet* ryow_superseded_pks,
     TrigramIndexSearchSnapshot* out) const {
   if (out == nullptr || !IsTrigram() ||
-      state_.load(std::memory_order_acquire) != TextIndexState::READY) {
-    return false;
-  }
-  if (read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+      dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
+      read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
   std::shared_lock<std::shared_mutex> lk(mu_);
-  if (state_.load(std::memory_order_acquire) != TextIndexState::READY ||
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
       segment_ == nullptr || col_indices_.empty() ||
       read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
-  last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+  residency_gate_.TouchLru(SteadyNowNs());
 
   out->segment = segment_;
   out->spec = trigram_spec_;
@@ -270,21 +294,21 @@ bool TextIndex::SnapshotForTrigramSimilarity(
     const TextDeltaPkSet* ryow_superseded_pks,
     TrigramIndexSearchSnapshot* out) const {
   if (out == nullptr || !IsTrigram() ||
-      state_.load(std::memory_order_acquire) != TextIndexState::READY) {
-    return false;
-  }
-  if (read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+      dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
+      read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
   std::shared_lock<std::shared_mutex> lk(mu_);
-  if (state_.load(std::memory_order_acquire) != TextIndexState::READY ||
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
       segment_ == nullptr || col_indices_.empty() ||
       read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
-  last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+  residency_gate_.TouchLru(SteadyNowNs());
 
   out->segment = segment_;
   out->spec = trigram_spec_;
@@ -319,17 +343,27 @@ Result<bool> TextIndex::WaitForVisibleTs(uint64_t target_ts,
   if (Status st = check_cancelled(); !st.ok()) {
     return st;
   }
-  {
-    const TextIndexState st = state_.load(std::memory_order_acquire);
-    if (st == TextIndexState::READY &&
+
+  auto check_ready = [&]() -> std::optional<bool> {
+    if (dropping_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const SidecarResidencyState st = residency_gate_.state();
+    if (st == SidecarResidencyState::READY &&
         visible_ts_.load(std::memory_order_acquire) >= target_ts) {
       return true;
     }
-    if (st != TextIndexState::READY && st != TextIndexState::RELOADING) {
+    if (st != SidecarResidencyState::READY &&
+        st != SidecarResidencyState::RELOADING) {
       return false;
     }
+    return std::nullopt;
+  };
+
+  if (const auto immediate = check_ready(); immediate.has_value()) {
+    return *immediate;
   }
-  if (timeout_ms == 0) {
+  if (timeout_ms == 0u) {
     return false;
   }
 
@@ -339,16 +373,16 @@ Result<bool> TextIndex::WaitForVisibleTs(uint64_t target_ts,
 
   std::unique_lock<std::mutex> lk(wait_mu_);
   for (;;) {
+    // Poll cancellation strictly outside `wait_mu_` so user callbacks never
+    // run under leaf mutexes.
+    lk.unlock();
     if (Status st = check_cancelled(); !st.ok()) {
       return st;
     }
-    const TextIndexState st = state_.load(std::memory_order_acquire);
-    if (st == TextIndexState::READY &&
-        visible_ts_.load(std::memory_order_acquire) >= target_ts) {
-      return true;
-    }
-    if (st != TextIndexState::READY && st != TextIndexState::RELOADING) {
-      return false;
+    lk.lock();
+
+    if (const auto done = check_ready(); done.has_value()) {
+      return *done;
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -362,40 +396,48 @@ Result<bool> TextIndex::WaitForVisibleTs(uint64_t target_ts,
 
 Status TextIndex::ApplySingleEvent(const ChangeEvent& ev,
                                    const StorageAccess* storage) {
-  if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY) {
     return Status::Ok();
   }
 
   if (ev.op == ChangeOp::TRUNCATE) {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
     const uint64_t old_delta = tracked_delta_bytes_;
     delta_.Clear();
-    tracked_delta_bytes_ = 0;
+    tracked_delta_bytes_ = 0u;
     ReleaseTrackedBytesLocked(old_delta);
     return Status::Ok();
   }
 
   if (ev.op == ChangeOp::DELETE) {
-    std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
-      return Status::Ok();
-    }
-    delta_.ApplyDelete(ev.logical_pk, ev.commit_ts);
-    const uint64_t new_delta_bytes = delta_.EstimatedMemoryBytes();
-    if (new_delta_bytes > tracked_delta_bytes_) {
-      const uint64_t diff = new_delta_bytes - tracked_delta_bytes_;
-      if (memory_pool_ == nullptr || memory_pool_->ReserveTextIndex(diff)) {
-        tracked_delta_bytes_ = new_delta_bytes;
-        tracked_bytes_.store(tracked_segment_bytes_ + tracked_delta_bytes_,
-                             std::memory_order_relaxed);
-      } else {
-        lk.unlock();
-        EvictFromMemory();
+    bool evicted = false;
+    {
+      std::unique_lock<std::shared_mutex> lk(mu_);
+      if (dropping_.load(std::memory_order_acquire) ||
+          residency_gate_.state() != SidecarResidencyState::READY) {
         return Status::Ok();
       }
+      delta_.ApplyDelete(ev.logical_pk, ev.commit_ts);
+      const uint64_t new_delta_bytes = delta_.EstimatedMemoryBytes();
+      if (new_delta_bytes > tracked_delta_bytes_) {
+        const uint64_t diff = new_delta_bytes - tracked_delta_bytes_;
+        if (memory_pool_ == nullptr || memory_pool_->ReserveTextIndex(diff)) {
+          tracked_delta_bytes_ = new_delta_bytes;
+          tracked_bytes_.store(tracked_segment_bytes_ + tracked_delta_bytes_,
+                               std::memory_order_relaxed);
+        } else {
+          EvictSelfUnderLockLocked();
+          evicted = true;
+        }
+      }
+    }
+    if (evicted) {
+      NotifyWaiters();
     }
     return Status::Ok();
   }
@@ -407,7 +449,8 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev,
   std::vector<uint32_t> col_indices_copy;
   {
     std::shared_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
     tbl = table_;
@@ -455,9 +498,11 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev,
                   : text_query::TokenizeDocumentFields(
                         fields, spec_.field_weights, spec_.tokenizer);
 
+  bool evicted = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
     delta_.ApplyPut(ev.logical_pk, ev.commit_ts, std::move(tok_doc));
@@ -470,14 +515,16 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev,
         tracked_bytes_.store(tracked_segment_bytes_ + tracked_delta_bytes_,
                              std::memory_order_relaxed);
       } else {
-        lk.unlock();
         RSQL_LOG(OPS, WARN, "text_index_evicted_on_delta_cap",
                  KV("index_id", index_id_), KV("artifact_id", artifact_id_),
                  KV("delta_bytes", new_delta_bytes));
-        EvictFromMemory();
-        return Status::Ok();
+        EvictSelfUnderLockLocked();
+        evicted = true;
       }
     }
+  }
+  if (evicted) {
+    NotifyWaiters();
   }
 
   return Status::Ok();
@@ -485,7 +532,8 @@ Status TextIndex::ApplySingleEvent(const ChangeEvent& ev,
 
 bool TextIndex::NeedsCompaction(size_t delta_merge_threshold,
                                 double delete_ratio_threshold) const {
-  if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY) {
     return false;
   }
 
@@ -498,7 +546,7 @@ bool TextIndex::NeedsCompaction(size_t delta_merge_threshold,
   }
 
   const uint64_t total_docs = segment_->num_docs();
-  if (total_docs > 0) {
+  if (total_docs > 0u) {
     const double del_ratio = static_cast<double>(segment_->deleted_docs()) /
                              static_cast<double>(total_docs);
     if (del_ratio >= delete_ratio_threshold) {
@@ -509,7 +557,8 @@ bool TextIndex::NeedsCompaction(size_t delta_merge_threshold,
 }
 
 Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
-  if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY) {
     return Status::Ok();
   }
 
@@ -522,13 +571,16 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   uint64_t old_gen = 0;
   {
     std::shared_lock<std::shared_mutex> lk(mu_);
-    if (segment_ == nullptr) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY ||
+        segment_ == nullptr) {
       return Status::Ok();
     }
     compact_ts = visible_ts_.load(std::memory_order_acquire);
-    const uint64_t cur_applied = applied_ts_.load(std::memory_order_acquire);
+    const uint64_t cur_applied =
+        durable_applied_ts_.load(std::memory_order_acquire);
     if (!force && delta_.Empty() && compact_ts <= cur_applied &&
-        segment_->deleted_docs() == 0) {
+        segment_->deleted_docs() == 0u) {
       return Status::Ok();
     }
     base_seg = segment_;
@@ -554,8 +606,17 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   }
   Bm25Segment new_seg = std::move(compacted_res).value();
 
-  // Phase 3: Durably persist `seg_<next_gen>.bm25` + atomic `manifest.bin`
-  // BEFORE swapping in memory or unlinking `seg_<old_gen>.bm25`.
+  // Phase 3: Guard all disk writes and old-generation unlinks with
+  // `ArtifactIoGate` so deferred reclamation can never race and leave an
+  // orphaned artifact directory behind.
+  ArtifactIoGate::ScopedWriteGuard io_guard;
+  if (io_gate_ != nullptr) {
+    io_guard = io_gate_->TryBeginWrite(artifact_id_);
+    if (!io_guard || dropping_.load(std::memory_order_acquire)) {
+      return Status::Ok();
+    }
+  }
+
   const uint64_t next_gen = old_gen + 1u;
   const auto new_seg_path =
       bm25_format::SegmentFilePath(artifact_dir_, next_gen);
@@ -576,7 +637,7 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
     manifest.gram_size = trigram_spec_.gram_size;
     manifest.cjk_bigram = trigram_spec_.cjk_bigram;
     manifest.tokenizer = TextTokenizerKind::STANDARD;
-    manifest.num_fields = 1;
+    manifest.num_fields = 1u;
     manifest.k1 = 0.0f;
     manifest.b = 0.0f;
   } else {
@@ -595,14 +656,15 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
 
   // Phase 4: Prune the already-checkpointed delta entries (`<= compact_ts`)
   // BEFORE checking net memory delta so compactions that fold a large delta
-  // into a smaller combined total NEVER spuriously evict under a tight budget.
+  // into a smaller combined total never spuriously evict under a tight budget.
   const uint64_t new_seg_bytes = new_seg.EstimatedMemoryBytes();
   auto new_seg_ptr = std::make_shared<const Bm25Segment>(std::move(new_seg));
 
   bool evicted_for_budget = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != TextIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
 
@@ -619,31 +681,27 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
       ReleaseTrackedBytesLocked(old_total - new_total);
     }
 
-    if (!evicted_for_budget) {
+    durable_applied_ts_.store(compact_ts, std::memory_order_release);
+    active_gen_.store(next_gen, std::memory_order_release);
+
+    if (evicted_for_budget) {
+      EvictSelfUnderLockLocked();
+    } else {
       segment_ = std::move(new_seg_ptr);
       tracked_segment_bytes_ = new_seg_bytes;
       tracked_delta_bytes_ = remaining_delta_bytes;
-      applied_ts_.store(compact_ts, std::memory_order_release);
-      active_gen_.store(next_gen, std::memory_order_release);
+      tracked_bytes_.store(new_total, std::memory_order_relaxed);
       compaction_count_.fetch_add(1u, std::memory_order_relaxed);
     }
   }
 
   if (evicted_for_budget) {
-    applied_ts_.store(compact_ts, std::memory_order_release);
-    active_gen_.store(next_gen, std::memory_order_release);
-    EvictFromMemory();
-    if (old_gen > 0) {
-      std::error_code ec;
-      std::filesystem::remove(
-          bm25_format::SegmentFilePath(artifact_dir_, old_gen), ec);
-    }
-    return Status::Ok();
+    NotifyWaiters();
   }
 
-  // Phase 5: Unlink superseded `seg_<old_gen>.bm25` strictly after `manifest.bin`
-  // is durably fsynced.
-  if (old_gen > 0) {
+  // Phase 5: Unlink superseded `seg_<old_gen>.bm25` strictly after
+  // `manifest.bin` is durably fsynced and while `io_guard` remains active.
+  if (old_gen > 0u) {
     std::error_code ec;
     std::filesystem::remove(
         bm25_format::SegmentFilePath(artifact_dir_, old_gen), ec);
@@ -651,77 +709,109 @@ Status TextIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   return Status::Ok();
 }
 
-void TextIndex::EvictFromMemory() noexcept {
-  // Hold `mu_` across the state transition AND buffer cleanup so a concurrent
-  // `TryBeginReload()` / `InstallReloadedSegment()` can NEVER observe `EVICTED`,
-  // install a fresh `READY` segment, and then have `EvictFromMemory()` wipe it!
+bool TextIndex::TryEvictFromMemory(uint64_t expected_epoch) noexcept {
   bool evicted = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    TextIndexState cur = state_.load(std::memory_order_acquire);
-    for (;;) {
-      if (cur == TextIndexState::DROPPING || cur == TextIndexState::RELOADING) {
-        return;
-      }
-      if (cur == TextIndexState::EVICTED) {
-        break;
-      }
-      if (state_.compare_exchange_weak(cur, TextIndexState::EVICTED,
-                                       std::memory_order_acq_rel,
-                                       std::memory_order_acquire)) {
-        break;
-      }
+    if (dropping_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (!residency_gate_.TryMarkEvicted(expected_epoch)) {
+      return false;
     }
 
     const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
     segment_.reset();
     delta_.Clear();
-    tracked_segment_bytes_ = 0;
-    tracked_delta_bytes_ = 0;
+    tracked_segment_bytes_ = 0u;
+    tracked_delta_bytes_ = 0u;
     ReleaseTrackedBytesLocked(total);
     evicted = true;
   }
+
   if (evicted) {
     NotifyWaiters();
   }
+  return evicted;
 }
 
-bool TextIndex::TryBeginReload() noexcept {
-  const uint64_t now_ns = SteadyNowNs();
-  if (now_ns < reload_backoff_until_ns_.load(std::memory_order_acquire)) {
+void TextIndex::MarkDroppingAndClose() noexcept {
+  dropping_.store(true, std::memory_order_release);
+  residency_gate_.MarkFailed("index dropped");
+
+  // Strict lock ordering: `sync_mu_` -> `mu_`, matching
+  // `InstallReloadedSegment`.
+  {
+    std::lock_guard<std::mutex> slk(sync_mu_);
+    sub_.Close();
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
+    segment_.reset();
+    delta_.Clear();
+    tracked_segment_bytes_ = 0u;
+    tracked_delta_bytes_ = 0u;
+    ReleaseTrackedBytesLocked(total);
+  }
+  NotifyWaiters();
+}
+
+bool TextIndex::TryBeginReload(uint64_t* reload_epoch_out) noexcept {
+  if (dropping_.load(std::memory_order_acquire)) {
     return false;
   }
-  TextIndexState expected = TextIndexState::EVICTED;
-  return state_.compare_exchange_strong(expected, TextIndexState::RELOADING,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire);
+  return residency_gate_.TryBeginReload(SteadyNowNs(), reload_epoch_out);
 }
 
-void TextIndex::AbortReloadToEvicted(uint64_t backoff_ns) noexcept {
-  if (backoff_ns > 0) {
-    reload_backoff_until_ns_.store(SteadyNowNs() + backoff_ns,
-                                   std::memory_order_release);
+void TextIndex::AbortReloadToEvicted(uint64_t reload_epoch, uint64_t backoff_ns,
+                                     std::string err) noexcept {
+  residency_gate_.AbortReloadToEvicted(reload_epoch, SteadyNowNs(), backoff_ns,
+                                       std::move(err));
+  NotifyWaiters();
+}
+
+bool TextIndex::TryBeginResync(uint64_t* resync_epoch_out) noexcept {
+  if (dropping_.load(std::memory_order_acquire)) {
+    return false;
   }
-  TextIndexState expected = TextIndexState::RELOADING;
-  (void)state_.compare_exchange_strong(expected, TextIndexState::EVICTED,
-                                       std::memory_order_acq_rel,
-                                       std::memory_order_acquire);
+  if (!residency_gate_.TryBeginResync(resync_epoch_out)) {
+    return false;
+  }
+  NotifyWaiters();
+  return true;
+}
+
+void TextIndex::AbortResyncToEvicted(uint64_t resync_epoch) noexcept {
+  // Caller holds `sync_mu_`, preserving lock ordering `sync_mu_ -> mu_`.
+  {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    residency_gate_.AbortResyncToEvicted(resync_epoch);
+    if (residency_gate_.state() == SidecarResidencyState::EVICTED) {
+      sub_.Close();
+      const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
+      segment_.reset();
+      delta_.Clear();
+      tracked_segment_bytes_ = 0u;
+      tracked_delta_bytes_ = 0u;
+      ReleaseTrackedBytesLocked(total);
+    }
+  }
   NotifyWaiters();
 }
 
 bool TextIndex::InstallReloadedSegment(
-    std::shared_ptr<const Bm25Segment> new_segment, TextDeltaStore new_delta,
-    uint64_t new_applied_ts, uint64_t new_visible_ts, uint64_t new_gen,
-    uint64_t new_segment_bytes, uint64_t new_delta_bytes,
+    uint64_t reload_epoch, std::shared_ptr<const Bm25Segment> new_segment,
+    TextDeltaStore new_delta, uint64_t new_applied_ts, uint64_t new_visible_ts,
+    uint64_t new_gen, uint64_t new_segment_bytes, uint64_t new_delta_bytes,
     ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts) {
   // Strict lock ordering: `sync_mu_` -> `mu_`, matching `MarkDroppingAndClose`.
   std::lock_guard<std::mutex> slk(sync_mu_);
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != TextIndexState::RELOADING) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        !residency_gate_.CompleteReload(reload_epoch)) {
       new_sub.Close();
       const uint64_t total_new = new_segment_bytes + new_delta_bytes;
-      if (memory_pool_ != nullptr && total_new > 0) {
+      if (memory_pool_ != nullptr && total_new > 0u) {
         memory_pool_->ReleaseTextIndex(total_new);
       }
       return false;
@@ -738,7 +828,7 @@ bool TextIndex::InstallReloadedSegment(
     ReleaseTrackedBytesLocked(old_total);
 
     const uint64_t eff_vis = std::max(new_applied_ts, new_visible_ts);
-    applied_ts_.store(new_applied_ts, std::memory_order_release);
+    durable_applied_ts_.store(new_applied_ts, std::memory_order_release);
     visible_ts_.store(eff_vis, std::memory_order_release);
     active_gen_.store(new_gen, std::memory_order_release);
 
@@ -748,90 +838,23 @@ bool TextIndex::InstallReloadedSegment(
                cur_min, new_min_visible_snapshot_ts, std::memory_order_release,
                std::memory_order_relaxed)) {}
 
-    reload_backoff_until_ns_.store(0u, std::memory_order_release);
-    last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
-
-    // CAS `RELOADING -> READY` so a concurrent `MarkDroppingAndClose()` storing
-    // `DROPPING` before blocking on `sync_mu_` can NEVER be resurrected!
-    TextIndexState expected = TextIndexState::RELOADING;
-    if (!state_.compare_exchange_strong(expected, TextIndexState::READY,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire)) {
-      sub_.Close();
-      const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
-      segment_.reset();
-      delta_.Clear();
-      tracked_segment_bytes_ = 0;
-      tracked_delta_bytes_ = 0;
-      ReleaseTrackedBytesLocked(total);
-      return false;
-    }
-    reload_count_.fetch_add(1u, std::memory_order_relaxed);
+    residency_gate_.TouchLru(SteadyNowNs());
   }
   NotifyWaiters();
   return true;
-}
-
-void TextIndex::MarkDroppingAndClose() noexcept {
-  state_.store(TextIndexState::DROPPING, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> slk(sync_mu_);
-    sub_.Close();
-  }
-  {
-    std::unique_lock<std::shared_mutex> lk(mu_);
-    const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
-    segment_.reset();
-    delta_.Clear();
-    tracked_segment_bytes_ = 0;
-    tracked_delta_bytes_ = 0;
-    ReleaseTrackedBytesLocked(total);
-  }
-  NotifyWaiters();
-}
-
-bool TextIndex::TryBeginResync() noexcept {
-  TextIndexState expected = TextIndexState::READY;
-  if (!state_.compare_exchange_strong(expected, TextIndexState::RESYNCING,
-                                      std::memory_order_acq_rel,
-                                      std::memory_order_acquire)) {
-    return false;
-  }
-  NotifyWaiters();
-  return true;
-}
-
-void TextIndex::AbortResyncToEvicted() noexcept {
-  std::lock_guard<std::mutex> slk(sync_mu_);
-  {
-    std::unique_lock<std::shared_mutex> lk(mu_);
-    TextIndexState expected = TextIndexState::RESYNCING;
-    if (!state_.compare_exchange_strong(expected, TextIndexState::EVICTED,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire)) {
-      return;
-    }
-    sub_.Close();
-    const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
-    segment_.reset();
-    delta_.Clear();
-    tracked_segment_bytes_ = 0;
-    tracked_delta_bytes_ = 0;
-    ReleaseTrackedBytesLocked(total);
-  }
-  NotifyWaiters();
 }
 
 bool TextIndex::InstallResyncedSegment(
-    std::shared_ptr<const Bm25Segment> new_segment, uint64_t new_applied_ts,
-    uint64_t new_gen, uint64_t new_tracked_bytes,
+    uint64_t resync_epoch, std::shared_ptr<const Bm25Segment> new_segment,
+    uint64_t new_applied_ts, uint64_t new_gen, uint64_t new_tracked_bytes,
     ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts) {
-  std::lock_guard<std::mutex> slk(sync_mu_);
+  // Caller holds `sync_mu_`, preserving lock ordering `sync_mu_ -> mu_`.
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) == TextIndexState::DROPPING) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        !residency_gate_.CompleteResync(resync_epoch)) {
       new_sub.Close();
-      if (memory_pool_ != nullptr && new_tracked_bytes > 0) {
+      if (memory_pool_ != nullptr && new_tracked_bytes > 0u) {
         memory_pool_->ReleaseTextIndex(new_tracked_bytes);
       }
       return false;
@@ -844,9 +867,10 @@ bool TextIndex::InstallResyncedSegment(
     segment_ = std::move(new_segment);
     delta_.Clear();
     tracked_segment_bytes_ = new_tracked_bytes;
-    tracked_delta_bytes_ = 0;
+    tracked_delta_bytes_ = 0u;
     ReleaseTrackedBytesLocked(old_total);
-    applied_ts_.store(new_applied_ts, std::memory_order_release);
+
+    durable_applied_ts_.store(new_applied_ts, std::memory_order_release);
     visible_ts_.store(new_applied_ts, std::memory_order_release);
     active_gen_.store(new_gen, std::memory_order_release);
 
@@ -855,23 +879,8 @@ bool TextIndex::InstallResyncedSegment(
            !min_visible_snapshot_ts_.compare_exchange_weak(
                cur_min, new_min_visible_snapshot_ts, std::memory_order_release,
                std::memory_order_relaxed)) {}
-    last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
 
-    TextIndexState cur_st = state_.load(std::memory_order_acquire);
-    while (cur_st != TextIndexState::DROPPING &&
-           !state_.compare_exchange_weak(cur_st, TextIndexState::READY,
-                                         std::memory_order_acq_rel,
-                                         std::memory_order_acquire)) {}
-    if (cur_st == TextIndexState::DROPPING) {
-      sub_.Close();
-      const uint64_t total = tracked_segment_bytes_ + tracked_delta_bytes_;
-      segment_.reset();
-      delta_.Clear();
-      tracked_segment_bytes_ = 0;
-      tracked_delta_bytes_ = 0;
-      ReleaseTrackedBytesLocked(total);
-      return false;
-    }
+    residency_gate_.TouchLru(SteadyNowNs());
   }
   NotifyWaiters();
   return true;
@@ -886,7 +895,6 @@ TextIndexTelemetryRow TextIndex::GetTelemetryRow(
   row.table_name = table_name_;
   row.index_name = index_name_;
   row.artifact_id = artifact_id_;
-  row.state = StateName(state_.load(std::memory_order_acquire));
   if (IsTrigram()) {
     row.access_method = "trigram";
     row.tokenizer =
@@ -903,15 +911,21 @@ TextIndexTelemetryRow TextIndex::GetTelemetryRow(
     row.b = spec_.b;
     row.weights = FormatWeights(spec_.field_weights);
   }
-  row.applied_ts = applied_ts_.load(std::memory_order_acquire);
+  row.compaction_count = compaction_count_.load(std::memory_order_relaxed);
+
+  // Sample state, timestamps, segment counts, and tracked bytes together under
+  // `mu_` (strictly following lock order `mu_ -> residency_gate_.mu_`).
+  std::shared_lock<std::shared_mutex> lk(mu_);
+  row.state =
+      dropping_.load(std::memory_order_acquire)
+          ? std::string("DROPPING")
+          : std::string(SidecarResidencyStateName(residency_gate_.state()));
+  row.applied_ts = durable_applied_ts_.load(std::memory_order_acquire);
   row.visible_ts = visible_ts_.load(std::memory_order_acquire);
   row.lag_ts = (current_global_ts > row.visible_ts)
                    ? (current_global_ts - row.visible_ts)
                    : 0u;
-  row.compaction_count = compaction_count_.load(std::memory_order_relaxed);
-  row.reload_count = reload_count_.load(std::memory_order_relaxed);
-
-  std::shared_lock<std::shared_mutex> lk(mu_);
+  row.reload_count = residency_gate_.reload_count();
   if (segment_ != nullptr) {
     row.live_docs = segment_->live_docs();
     row.deleted_docs = segment_->deleted_docs();

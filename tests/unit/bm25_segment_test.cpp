@@ -3,6 +3,8 @@
 // =============================================================================
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
@@ -11,12 +13,17 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/deferred_drop_queue.hpp"
 #include "runtime/memory_pool.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "text/text_query.hpp"
 #include "text/text_tokenizer.hpp"
@@ -24,6 +31,8 @@
 #include "text_index/bm25_segment.hpp"
 #include "text_index/text_delta_store.hpp"
 #include "text_index/text_index.hpp"
+#include "text_index/text_index_manager.hpp"
+#include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -829,6 +838,250 @@ TEST(Bm25SegmentTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
   trunc_ev.op = ChangeOp::TRUNCATE;
   ASSERT_TRUE(tidx.ApplySingleEvent(trunc_ev).ok());
   EXPECT_EQ(tidx.visible_ts(), 10u);
+}
+
+TEST(Bm25SegmentTest, TextIndexManagerGen2Parity) {
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto db_dir = std::filesystem::temp_directory_path() /
+                      ("rocksql_text_gen2_parity_" + std::to_string(nonce));
+  std::error_code ec;
+  std::filesystem::remove_all(db_dir, ec);
+
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto eng_res = RocksEngine::Open(db_dir.string(), opts);
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
+  auto cat_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
+  ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+  auto cat = std::move(cat_res).value();
+
+  RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                      /*oltp_shield_bytes=*/4ULL << 20);
+  TextIndexManager mgr(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr.RecoverOnOpen().ok());
+
+  CreateTableRequest req;
+  req.table_name = "txt_docs";
+  req.columns = {
+      {0, "id", {TypeId::INT4}, false},
+      {1, "body", {TypeId::TEXT}, true},
+      {2, "title", {TypeId::TEXT}, true},
+  };
+  req.pk_column_names = {"id"};
+  auto tbl_txn =
+      txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+  ASSERT_NE(tbl_txn, nullptr);
+  auto tbl_res = cat->CreateTableInTxn(req, tbl_txn.get());
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  ASSERT_TRUE(tbl_txn->CommitStatement().ok());
+  ASSERT_TRUE(txn_mgr.Commit(tbl_txn.get(), cat.get()).ok());
+  auto tbl = tbl_res.value();
+
+  auto insert_doc = [&](int32_t id, std::string_view body,
+                        std::string_view title) {
+    auto txn = txn_mgr.Begin();
+    ASSERT_NE(txn, nullptr);
+    const Value pk[1] = {Value::MakeInt4(id)};
+    const std::string key = KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk);
+    const std::vector<Value> row = {Value::MakeInt4(id),
+                                    Value::MakeText(std::string(body)),
+                                    Value::MakeText(std::string(title))};
+    const std::string val = RowCodec::EncodeLiveRow(tbl->schema_version, row);
+    ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(txn.get()).ok());
+  };
+  insert_doc(1, "rocksql inverted fulltext engine", "overview");
+
+  const uint64_t aid_bm25 = cat->AllocateSidecarArtifactId().value();
+  const uint64_t aid_tri = cat->AllocateSidecarArtifactId().value();
+  auto create_text_idx = [&](const std::string& name,
+                             std::vector<IndexColumnDef> cols,
+                             IndexAccessMethod am, uint64_t aid,
+                             std::shared_ptr<IndexAmSpec> spec) {
+    CreateIndexRequest ireq;
+    ireq.table_name = "txt_docs";
+    ireq.index_name = name;
+    ireq.key_columns = std::move(cols);
+    ireq.access_method = am;
+    ireq.sidecar_artifact_id = aid;
+    ireq.am_spec = std::move(spec);
+    auto txn =
+        txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    EXPECT_NE(txn, nullptr);
+    auto res = cat->CreateIndexInTxn(ireq, txn.get());
+    EXPECT_TRUE(res.ok()) << res.status().message();
+    EXPECT_TRUE(txn->CommitStatement().ok());
+    EXPECT_TRUE(txn_mgr.Commit(txn.get(), cat.get()).ok());
+    return res.value();
+  };
+
+  const IndexCatalogEntry bm25_entry = create_text_idx(
+      "idx_txt_bm25", {{1, false}, {2, false}}, IndexAccessMethod::BM25,
+      aid_bm25,
+      std::make_shared<Bm25IndexSpec>(TextTokenizerKind::STANDARD, 1.2f, 0.75f,
+                                      std::vector<float>{1.0f, 2.0f}));
+  const IndexCatalogEntry tri_entry = create_text_idx(
+      "idx_txt_tri", {{1, false}}, IndexAccessMethod::TRIGRAM, aid_tri,
+      std::make_shared<TrigramIndexSpec>(3u, true));
+  tbl = cat->GetTable("public", "txt_docs").value();
+
+  ChangeStream::Subscription bm25_sub =
+      txn_mgr.change_stream()->Subscribe({tbl->table_id});
+  ChangeStream::Subscription tri_sub =
+      txn_mgr.change_stream()->Subscribe({tbl->table_id});
+  const uint64_t snap_ts = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(tbl, bm25_entry, snap_ts).ok());
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(tbl, tri_entry, snap_ts).ok());
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(tbl, bm25_entry, std::move(bm25_sub),
+                                        snap_ts, snap_ts)
+                  .ok());
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(tbl, tri_entry, std::move(tri_sub),
+                                        snap_ts, snap_ts)
+                  .ok());
+
+  auto bm25_idx = mgr.GetIndex(bm25_entry.index_id);
+  auto tri_idx = mgr.GetIndex(tri_entry.index_id);
+  ASSERT_NE(bm25_idx, nullptr);
+  ASSERT_NE(tri_idx, nullptr);
+  const uint64_t durable_ts = bm25_idx->applied_ts();
+  EXPECT_EQ(durable_ts, snap_ts);
+
+  // (a) `MinDurableAppliedTs()` MUST pin an `EVICTED` text index.
+  ASSERT_TRUE(bm25_idx->TryEvictFromMemory(bm25_idx->residency_epoch()));
+  ASSERT_TRUE(tri_idx->TryEvictFromMemory(tri_idx->residency_epoch()));
+  EXPECT_EQ(bm25_idx->state(), SidecarResidencyState::EVICTED);
+  EXPECT_EQ(tri_idx->state(), SidecarResidencyState::EVICTED);
+  EXPECT_EQ(mgr.MinDurableAppliedTs(), durable_ts);
+
+  // Reload both indexes to exercise compaction/reclamation and schema refresh.
+  ASSERT_TRUE(mgr.WaitForVisibleTs(bm25_entry.index_id, aid_bm25, snap_ts,
+                                   /*timeout_ms=*/2000)
+                  .ok());
+  ASSERT_TRUE(mgr.WaitForVisibleTs(tri_entry.index_id, aid_tri, snap_ts,
+                                   /*timeout_ms=*/2000)
+                  .ok());
+  insert_doc(2, "delta_reclaim_needle", "second");
+  ASSERT_TRUE(mgr.SyncIndexNow(bm25_entry.index_id).ok());
+  ASSERT_TRUE(mgr.SyncIndexNow(tri_entry.index_id).ok());
+  EXPECT_TRUE(bm25_idx->IsDirty());
+
+  // (b) `ReclaimRetiredArtifact` blocks behind an active `ArtifactIoGate` write
+  //     guard, prevents subsequent forced compaction from recreating
+  //     `t_<aid_bm25>`, and fences late `ActivatePrebuiltIndex` resurrection
+  //     via `RegisterIndexIfLive`.
+  {
+    auto io_guard = mgr.artifact_io_gate()->TryBeginWrite(aid_bm25);
+    ASSERT_TRUE(static_cast<bool>(io_guard));
+    std::atomic<bool> reclaim_done{false};
+    std::thread reclaimer([&]() {
+      mgr.ReclaimRetiredArtifact(aid_bm25);
+      reclaim_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(reclaim_done.load(std::memory_order_acquire));
+    io_guard.Release();
+    reclaimer.join();
+    EXPECT_TRUE(reclaim_done.load(std::memory_order_acquire));
+  }
+  EXPECT_FALSE(std::filesystem::exists(mgr.ArtifactDirPath(aid_bm25), ec));
+  ASSERT_TRUE(mgr.CompactIndex(bm25_entry.index_id, 0, /*force=*/true).ok());
+  EXPECT_FALSE(std::filesystem::exists(mgr.ArtifactDirPath(aid_bm25), ec));
+
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(tbl, bm25_entry, snap_ts).ok());
+  mgr.OnIndexDropped(bm25_entry.index_id);
+  EXPECT_EQ(mgr.GetIndex(bm25_entry.index_id), nullptr);
+  ChangeStream::Subscription stale_sub =
+      txn_mgr.change_stream()->Subscribe({tbl->table_id});
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(tbl, bm25_entry, std::move(stale_sub),
+                                        snap_ts, snap_ts)
+                  .ok());
+  EXPECT_EQ(mgr.GetIndex(bm25_entry.index_id), nullptr);
+
+  // (c) `RecoverOnOpen()` sweeps orphan `t_999999` while retaining an artifact
+  //     ID pending in `catalog->deferred_drop_queue()`.
+  const uint64_t pending_aid = cat->AllocateSidecarArtifactId().value();
+  const auto orphan_dir = mgr.ArtifactDirPath(999999u);
+  const auto pending_dir = mgr.ArtifactDirPath(pending_aid);
+  std::filesystem::create_directories(orphan_dir, ec);
+  std::filesystem::create_directories(pending_dir, ec);
+  DeferredDropEntry dde;
+  dde.drop_id = cat->deferred_drop_queue()->AllocateDropId();
+  dde.drop_ts = txn_mgr.CurrentTimestamp() + 1000u;
+  dde.retired_sidecars.push_back(
+      RetiredSidecarArtifact{SidecarKind::TEXT_INDEX, pending_aid});
+  cat->deferred_drop_queue()->OnCommitted(std::move(dde));
+
+  TextIndexManager mgr2(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr2.RecoverOnOpen().ok());
+  EXPECT_FALSE(std::filesystem::exists(orphan_dir, ec));
+  EXPECT_TRUE(std::filesystem::exists(pending_dir, ec));
+  mgr2.Stop();
+
+  // (d) `ADD COLUMN` followed by `PUT` refreshes `tri_idx` schema in place
+  //     without triggering a full snapshot resync (`active_gen()` unchanged).
+  const uint64_t tri_gen_before = tri_idx->active_gen();
+  {
+    auto ddl_txn =
+        txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    ASSERT_NE(ddl_txn, nullptr);
+    auto cur = cat->GetTableById(tbl->table_id, {ddl_txn.get()}).value();
+    auto upd = std::make_shared<TableCatalogEntry>(*cur);
+    SchemaVersionEntry old_layout;
+    old_layout.schema_version = cur->schema_version;
+    old_layout.physical_col_ids = {0u, 1u, 2u};
+    upd->schema_history.push_back(std::move(old_layout));
+    upd->schema_version = static_cast<uint16_t>(cur->schema_version + 1u);
+    ColumnDef extra(/*id=*/3u, "tag", LogicalType{TypeId::TEXT},
+                    /*is_nullable=*/true);
+    extra.missing_default_value = Value::Null(LogicalType{TypeId::TEXT});
+    upd->columns.push_back(std::move(extra));
+    upd->next_col_id = 4u;
+    upd->RefreshEvolutionLayouts();
+    TableOverlayMutationFlags flags;
+    ASSERT_TRUE(
+        cat->StageTableMutationInTxn(ddl_txn.get(), upd, flags).ok());
+    ASSERT_TRUE(ddl_txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(ddl_txn.get(), cat.get()).ok());
+  }
+  auto tbl_v2 = cat->GetTable("public", "txt_docs").value();
+  {
+    auto dml_txn = txn_mgr.Begin();
+    ASSERT_NE(dml_txn, nullptr);
+    const Value pk[1] = {Value::MakeInt4(99)};
+    const std::string key =
+        KeyCodec::EncodeTableLogicalKey(tbl_v2->table_id, pk);
+    const std::vector<Value> row = {
+        Value::MakeInt4(99), Value::MakeText("schema_refresh_trigram_token"),
+        Value::MakeText("after"), Value::MakeText("v2_tag")};
+    const std::string val =
+        RowCodec::EncodeLiveRow(tbl_v2->schema_version, row);
+    ASSERT_TRUE(dml_txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(dml_txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(dml_txn.get()).ok());
+  }
+
+  ASSERT_TRUE(mgr.SyncIndexNow(tri_entry.index_id).ok());
+  EXPECT_EQ(tri_idx->active_gen(), tri_gen_before);
+  EXPECT_EQ(tri_idx->table()->schema_version, tbl_v2->schema_version);
+
+  const auto dnf =
+      trigram_query::ExtractTrigramsFromLike("%schema_refresh_trigram%", 3u,
+                                             true);
+  TrigramIndexSearchSnapshot snap;
+  ASSERT_TRUE(tri_idx->SnapshotForTrigramDnf(txn_mgr.CurrentTimestamp(), dnf,
+                                              /*ryow_superseded_pks=*/nullptr,
+                                              &snap));
+  EXPECT_EQ(snap.delta_matches.size(), 1u);
+
+  mgr.Stop();
+  cat.reset();
+  engine.reset();
+  std::filesystem::remove_all(db_dir, ec);
 }
 
 }  // namespace
