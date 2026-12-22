@@ -27,12 +27,12 @@ CREATE TABLE sensor_readings (
   device_id INT       NOT NULL,
   temp_c    DOUBLE PRECISION NOT NULL,
   humidity  DOUBLE PRECISION NOT NULL
-) USING pax
-PARTITION BY RANGE (ts)
+) PARTITION BY RANGE (ts)
+USING pax
 WITH (
   partition_interval = '1 day',
   columnar_order_by  = 'device_id, ts',
-  retention          = '30 days'
+  retention          = '3650 days'
 );
 
 -- Seed 48 hours of readings across 3 devices (skipping hour 02:00 on device 1
@@ -82,7 +82,7 @@ CREATE MATERIALIZED VIEW mv_sensor_hourly WITH (
   refresh_lag         = '0 seconds',
   partition_interval  = '1 day',
   columnar_tier_after = '7 days',
-  retention           = '365 days'
+  retention           = '3650 days'
 ) AS
 SELECT
   time_bucket('1 hour', ts) AS bucket,
@@ -152,7 +152,7 @@ SELECT
   compressed_bytes,
   compression_ratio
 FROM pg_catalog.rocksql_pax_encoding_stats
-WHERE table_name = 'sensor_readings'
+WHERE table_name LIKE 'sensor_readings%'
 ORDER BY column_name, encoding;
 
 -- Cleanup

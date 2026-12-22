@@ -63,7 +63,8 @@ All optimizer intermediate representations respect the compile-firewall invarian
 - **Name and scope resolution**: Resolves schemas via `search_path`, expands views transitively, resolves `SELECT *` / `table.*` (excluding hidden `_rowid`), enforces alias uniqueness (`42712`), and validates `GROUP BY` / aggregate placement (`42803`).
 - **Positional parameter unification**: `BindWithParams` resolves `$1..$n` from caller OID hints (`SQL_NULL` represents unspecified OID `0`) combined with contextual SQL inference and `CommonSuperType` unification, rejecting unresolved slots or numbering gaps with `42P18` (`INDETERMINATE_DATATYPE`).
 - **Constraint and cascade pre-binding**: Dedicated entry points bind column `DEFAULT` expressions (`BindColumnDefaultExpr`), static sequence references (`ExtractDefaultSequenceRefs`), table `CHECK` expressions (`BindTableCheckExpr`), `ALTER COLUMN TYPE ... USING` expressions (`BindAlterColumnUsingExpr`), and transitive referencing-FK cascade graphs (`BindFkCascadeExprs`).
-- **Storage option validation**: `BindTableStorageOptions` validates `columnar_replica`, `columnar_compression`, and `columnar_row_group_rows` (`[1024, 1048576]`), rejecting unknown or duplicate keys with `22023`.
+- **Storage option validation**: `BindTableStorageOptions` validates `columnar_mode` (`'none'|'replica'|'tiered'|'append_only'`), `columnar_compression`, `columnar_row_group_rows` (`[1024, 1048576]`), `columnar_order_by`, `columnar_hot_replica`, `columnar_tier_after`, `partition_interval`, `retention`, `toast_threshold`, and `toast_compression`, rejecting unknown or duplicate keys with `22023`.
+- **Shared flattening & key extraction helpers**: `src/binder/bound_expr_utils.{hpp,cpp}` centralizes `CollectAndConjuncts`, `CollectOrDisjuncts`, and `CollectOrDisjunctsBounded` across `binder/` and `optimizer/`; `src/optimizer/physical/index_selection_internal.hpp` shares `TryExtractKeyPredicate` across `index_selection.cpp` and `inlj_selection.cpp`.
 
 ### `ParsedExprCache` (`src/binder/parsed_expr_cache.hpp`, `src/binder/parsed_expr_cache.cpp`)
 
@@ -159,11 +160,13 @@ A single templated selectivity engine serves both logical (`LogicalColumnStatMap
 | **1a** | Constant Folding | `src/optimizer/rewrites/constant_folding.cpp` | Always | Bottom-up constant eval, 3VL boolean simplification, `WHERE FALSE` pruning |
 | **1b** | Subquery Decorrelation | `src/optimizer/rewrites/subquery_extract.cpp` / `src/optimizer/rewrites/dependent_join_unnest.cpp` / `src/optimizer/rewrites/dependent_join_pushdown.cpp` | `has_subquery_expr \|\| has_dependent_join` | Neumann-Kemper general unnesting for `EXISTS`, `IN`, scalar subqueries, and `LATERAL` joins |
 | **2.1** | Outer Join Simplification | `src/optimizer/rewrites/outer_join_simplify.cpp` | `has_outer_join` | Null-rejecting `LEFT`/`RIGHT`/`FULL` → `INNER`/`LEFT` conversion |
-| **2.2** | Predicate Pushdown | `src/optimizer/rewrites/predicate_pushdown.cpp` | `has_join \|\| (has_filter && has_non_get_filter)` | Push filters across joins, projections, subqueries, and CTE consumers |
+| **2.1a** | `time_bucket` Range Pushdown | `src/optimizer/rewrites/time_bucket_pushdown.{hpp,cpp}` | `has_filter` | `DeriveTimeBucketRangeConjuncts` derives fault-free `col <op> bound` conjuncts (DST ±26h padding) strictly before `PushDownPredicatesInPlan` & `PrunePartitionsInPlan` |
+| **2.2** | Predicate Pushdown | `src/optimizer/rewrites/predicate_pushdown.cpp` | `has_join \|\| (has_filter && has_non_get_filter)` | Push filters across joins, projections, subqueries, and CTE consumers (respects `LogicalGapfillNode` key-only pushdown barrier) |
 | **2.3** | Equivalence Classes | `src/optimizer/analysis/equivalence_class.cpp` | `has_join \|\| has_filter` | Transitive closure (`a = b AND b = c`), `ValueDomain` bound propagation & contradiction folding |
 | **2.4** | Constraint Rewrites | `src/optimizer/rewrites/constraint_rewrites{,_joins,_check}.cpp` | `enable_constraint_rewrites && (filter\|join\|distinct\|agg)` | Redundant outer/FK-inner join elimination, `DISTINCT` elimination, `GROUP BY` FD pruning (`any_value`), 3VL `CHECK` pruning |
 | **2.5** | Partitioned Top-N | `src/optimizer/rewrites/partitioned_topn.cpp` | `enable_partitioned_topn && has_window && has_filter` | Rewrites `ROW_NUMBER`/`RANK`/`DENSE_RANK` + `rn <= K` filter into `LogicalPartitionedTopN` |
-| **2.6** | Constant Folding | `src/optimizer/rewrites/constant_folding.cpp` | `iter_changed \|\| force_fold` | Collapses newly exposed constants/contradictions from Passes 2.1–2.5 |
+| **2.6** | Constant Folding | `src/optimizer/rewrites/constant_folding.cpp` | `iter_changed \|\| force_fold` | Collapses newly exposed constants/contradictions, incl. CAGG empty-branch folding (`Projection`/`GroupedAgg`/`UnionAll`) |
+| **2.7** | Partition Pruning | `src/optimizer/rewrites/partition_pruning.cpp` | Partitioned tables | Static/dynamic `RANGE`/`LIST`/`HASH` pruning producing `LogicalPartitionAppend` / `PhysicalPartitionAppendNode` |
 | **2.5a** | CTE Cost Optimizer | `src/optimizer/rewrites/cte_cost_optimizer.cpp` | `has_cte` | Symmetric post-lowering cost comparison of CTE materialization vs consumer inlining |
 | **2.5b** | Eager Aggregation | `src/optimizer/rewrites/eager_aggregation.cpp` | `has_aggregate && has_join` | Pushes algebraic partial aggregation below `INNER`/`LEFT` joins onto high-fan-in inputs |
 | **3.1** | Large `IN` Rewrite | `src/optimizer/rewrites/in_list_rewrite.cpp` | `has_in_or_neq` | Rewrites non-index-absorbable `IN`/`NOT IN` (`>= 64` constants) to `HashJoin(SEMI/ANTI, Values)` |
@@ -290,7 +293,7 @@ After physical lowering, a dedicated pass traces non-null-safe equi-join probe k
 | `parallel_setup_cost` / `parallel_tuple_cost` / `parallel_efficiency` | `1000.0` / `0.1` / `0.75` | Parallel gather setup, combine per-tuple cost, and Amdahl scaling |
 | `disable_cost` | `1.0e10` | Soft penalty when a `enable_*` toggle is `off` (preserves legality) |
 
-All 12 boolean toggles (`enable_seqscan`, `enable_columnar_scan`, `enable_indexscan`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_inlj`, `enable_runtime_filter`, `enable_eager_aggregation`, `enable_partitioned_topn`, `enable_cost_based_cte`, `enable_multi_index_scan`) are part of `OptimizerConfig` and participate in Plan Cache invalidation.
+All **14 boolean planner toggles** (`enable_seqscan`, `enable_columnar_scan`, `enable_indexscan`, `enable_hashjoin`, `enable_mergejoin`, `enable_nestloop`, `enable_inlj`, `enable_runtime_filter`, `enable_eager_aggregation`, `enable_partitioned_topn`, `enable_cost_based_cte`, `enable_multi_index_scan`, `spatial.enable_indexscan`, `spatial.enable_join`) are part of `OptimizerConfig` and participate in Plan Cache invalidation.
 
 ---
 
@@ -303,8 +306,8 @@ All 12 boolean toggles (`enable_seqscan`, `enable_columnar_scan`, `enable_indexs
 - **Fine-grained `PlanDependencySet`**:
   - `validated_ddl_epoch`: Single atomic load fast path—when `Catalog::ddl_epoch() == validated_ddl_epoch`, validation succeeds with zero per-object lookups.
   - `schema_ddl_epoch`: Bumped only on `CREATE/DROP/ALTER SCHEMA`.
-  - `TableEpochDep{table_id, schema_epoch, replica_epoch}`: Unrelated DDL in the same schema never invalidates cached plans; columnar replica option changes bump `replica_epoch` without bumping `schema_epoch`.
-  - `ViewEpochDep{view_id, schema_epoch}`: Tracks all transitively expanded views.
+  - `TableEpochDep{table_id, schema_epoch, replica_epoch, topology_epoch, storage_generation_epoch, cagg_epoch}`: Unrelated DDL in the same schema never invalidates cached plans; columnar mode/replica updates bump `replica_epoch`, auto-created partitions bump `topology_epoch`, cold seals bump `storage_generation_epoch`, and CAGG create/drop bumps in-memory `cagg_epoch` without mutating `source_table` `cf_meta`.
+  - `ViewEpochDep{view_id, schema_epoch}` & `MatviewEpochDep{matview_id, schema_epoch, watermark_epoch}`: Tracks transitively expanded views and continuous aggregates (`MatviewDiffersOnlyInWatermark` ensures periodic refreshes invalidate strictly plans referencing that CAGG).
   - `UnqualifiedNameDep{rel_name, kind, resolved_schema, resolved_id}`: Immediately invalidates plans if a shadowing table/view is created in an earlier `search_path` schema.
   - `require_exact_ddl_epoch`: Conservative fallback for statements touching sequences or user-defined composite types.
   - Cached plans also fingerprint `search_path`, `timezone`, `param_types`, `table_stats_versions`, and `OptimizerConfig`.
@@ -361,15 +364,19 @@ When a parameterized prepared statement's optimal plan depends on runtime parame
 
 ---
 
-## Sidecar Index CBO Candidates (`HNSW`, `BM25`, `Trigram`)
+## Sidecar, GIN, Spatial, Partitioning, Time-Series & KV Planner Paths (`0.2.0`)
 
-`PhysicalOptimizer` competes sidecar index scan candidates alongside `ROW_ROCKSDB`, `COLUMNAR_PAX`, and `B-Tree` scans under one unified cost model (`AnnotateNodeCost`, strictly enforced across all `optimizer/physical/` TUs by Rule 2y):
+`PhysicalOptimizer` competes sidecar and inline index candidates alongside `ROW_ROCKSDB`, `COLUMNAR_PAX`, and `B-Tree` scans under one unified cost model (`AnnotateNodeCost`):
 
-- **HNSW Vector Top-K (`src/optimizer/physical/physical_vector_candidates.cpp`)**: Matches `ORDER BY l2_distance|cosine_distance|neg_inner_product(emb, q) ASC LIMIT k [OFFSET o]` patterns against MVCC-visible `USING hnsw` indexes, folding optional `WHERE` filters and direct distance emission into `PhysicalVectorIndexScanNode`.
-- **BM25/BM25F Filter & Top-K (`src/optimizer/physical/physical_bm25_candidates.cpp`)**: Matches `@@@` / `bm25_match(...)` filter predicates (`LowerGetLeaf`) and `ORDER BY bm25_score(...) DESC LIMIT k` Top-K patterns (`LowerLimitNode`) against MVCC-visible `USING bm25` indexes. For non-`STANDARD` tokenizers (e.g., `jieba`), `RewriteBm25MatchForTableTokenizers` / `RewriteBm25CallsOverLogicalChild` rewrites fallback `SeqScan`/`Projection`/`Sort`/`TopN` calls into tokenizer-pinned `__bm25_match_tok` / `__bm25_score_tok` so plan choice never alters query semantics.
-- **Trigram Pattern & Similarity (`src/optimizer/physical/physical_trigram_candidates.cpp`)**: Compiles `LIKE`/`ILIKE`/`~`/`~*` predicates into lightweight `TrigramDnfQuery` (`src/text/trigram_dnf.hpp`) and matches `similarity()` filters/Top-K scans against MVCC-visible `USING trigram` indexes.
+- **HNSW Vector Top-K (`physical_vector_candidates.cpp`)**: Matches `ORDER BY l2_distance|cosine_distance|neg_inner_product(emb, q) ASC LIMIT k [OFFSET o]` against MVCC-visible `USING hnsw` indexes, folding optional `WHERE` filters and direct distance emission into `PhysicalVectorIndexScanNode`.
+- **BM25/BM25F Filter & Top-K (`physical_bm25_candidates.cpp`)**: Matches `@@@` / `bm25_match(...)` filter predicates (`LowerGetLeaf`) and `ORDER BY bm25_score(...) DESC LIMIT k` Top-K patterns (`LowerLimitNode`) against MVCC-visible `USING bm25` indexes.
+- **Trigram Pattern & Similarity (`physical_trigram_candidates.cpp`)**: Compiles `LIKE`/`ILIKE`/`~`/`~*` predicates into lightweight `TrigramDnfQuery` (`src/text/trigram_dnf.hpp`) and matches `similarity()` filters/Top-K scans against MVCC-visible `USING trigram` indexes.
+- **Inline JSONB `GIN` & `IndexStats` (`physical_gin_candidates.cpp`, `predicate_implication.cpp`)**: Matches `@>`, `<@`, `?`, `?|`, `?&`, `@?`, `@@`, `jsonb_path_exists`/`match`, and `JSON_EXISTS` using `JsonbColumnStats` collected off-snapshot by `ANALYZE`, preferring `jsonb_path_ops` for containment/path queries. Expression/partial B-Tree indexes leverage `IndexStats` and `PredicateImplies`.
+- **Spatial 2D `16×16` Grid CBO & `SPATIAL_JOIN` (`physical_spatial_candidates.cpp`)**: Estimates `USING gist` STR-Tree selectivity and 2D×2D `SPATIAL_JOIN` output cardinality via `SpatialColumnStats` `16×16` grid histograms, competing `PhysicalSpatialIndexScan` (`PREDICATE_FILTER` DNF<=16 + `KNN_TOPK` `<->`) and parallel block-spill `SPATIAL_JOIN` (6 join types, typmod-safe DPhyp reordering).
+- **Partition Pruning & `Gapfill` (`partition_pruning.cpp`, `logical_planner_gapfill.cpp`, `time_bucket_pushdown.cpp`)**: Prunes `RANGE`/`LIST`/`HASH` partitions statically and dynamically into `PhysicalPartitionAppendNode`; lowers `time_bucket_gapfill`/`locf`/`interpolate` into `PhysicalGapfillNode` with `OrderSpec` propagation.
+- **KV Direct Fast Path (`src/server/kv_direct_planner.{hpp,cpp}`)**: Compiles single-call `SELECT rocksql_kv_*(...)` and `SELECT * FROM rocksql_kv_scan*(...)` into binder/optimizer-bypassing `KvDirectPlan` (`src/plan/kv_plan.hpp`) emitted straight as `DataChunk`s.
 
-All four physical scan candidate TUs share `BoundExprHasLocalColumnRef`, `BoundExprHasVolatileOrSubquery`, and `ResolveSingleProjRef` via `physical_optimizer_internal.hpp`.
+All physical scan candidate TUs share `BoundExprHasLocalColumnRef`, `BoundExprHasVolatileOrSubquery`, and `ResolveSingleProjRef` via `physical_optimizer_internal.hpp`.
 
 ---
 
@@ -377,11 +384,11 @@ All four physical scan candidate TUs share `BoundExprHasLocalColumnRef`, `BoundE
 
 | Subsystem | Source Files |
 | :--- | :--- |
-| **Parser & Binder** | `src/parser/{parse_stmt,parse_dml,parse_utility,parse_ddl,parse_expr,ast_format}.cpp`, `src/binder/{binder,bind_select,bind_dml,bind_ddl,bind_ddl_index,bind_ddl_alter,bind_expr,bind_expr_ops,bind_from_join,bind_cte,bind_functions,parsed_expr_cache}.cpp` |
-| **Logical Planner & Physical IR** | `src/optimizer/logical_planner.{hpp,cpp}`, `src/optimizer/logical_plan.hpp`, `src/plan/physical_plan.{hpp,cpp}`, `src/plan/physical_expr.{hpp,cpp}`, `src/plan/point_plan.hpp`, `src/plan/explain.{hpp,cpp}` |
+| **Parser & Binder** | `src/parser/{parse_stmt,parse_dml,parse_utility,parse_ddl,parse_ddl_matview,parse_json,parse_expr,ast_format}.cpp`, `src/binder/{binder,bind_select,bind_dml,bind_ddl,bind_ddl_index,bind_ddl_alter,bind_ddl_partition,bind_ddl_matview,bind_expr,bind_expr_ops,bind_from_join,bind_cte,bind_functions,bind_json,bind_json_table,bound_expr_utils,predicate_implication,parsed_expr_cache}.cpp` |
+| **Logical Planner & Physical IR** | `src/optimizer/{logical_planner,logical_planner_gapfill}.{hpp,cpp}`, `src/optimizer/logical_plan.hpp`, `src/plan/{physical_plan,physical_plan_base,physical_plan_scans,physical_plan_joins,physical_plan_analytics,physical_plan_dml}.hpp`, `src/plan/physical_plan.cpp`, `src/plan/physical_expr.{hpp,cpp}`, `src/plan/{point_plan,kv_plan,inline_index_spec}.hpp`, `src/plan/explain.{hpp,cpp}` |
 | **Statistics & Sampling** | `src/catalog/stats_manager.{hpp,cpp}`, `src/common/base/table_stats_delta.hpp`, `src/execution/stats/stats_analyzer.{hpp,cpp}` |
 | **Selectivity & Cost Model** | `src/optimizer/cbo/selectivity_estimator.hpp`, `src/optimizer/cbo/selectivity_{scalar,extended,join_index}.cpp`, `src/optimizer/cbo/cost_model.hpp`, `src/optimizer/cbo/cost_model_{logical,physical}.cpp`, `src/optimizer/analysis/logical_properties.{hpp,cpp}`, `src/optimizer/analysis/predicate_properties.cpp` |
-| **4-Stage Logical Optimizer** | `src/optimizer/optimizer.{hpp,cpp}`, `src/optimizer/rewrites/constant_folding.cpp`, `src/optimizer/rewrites/{subquery_extract,dependent_join_unnest,dependent_join_pushdown}.cpp`, `src/optimizer/rewrites/outer_join_simplify.{hpp,cpp}`, `src/optimizer/rewrites/predicate_pushdown.cpp`, `src/optimizer/analysis/{equivalence_class,value_domain,expr_properties}.{hpp,cpp}`, `src/optimizer/rewrites/constraint_rewrites{,_joins,_check}.cpp`, `src/optimizer/rewrites/{partitioned_topn,cte_cost_optimizer,eager_aggregation}.{hpp,cpp}`, `src/optimizer/rewrites/{in_list_rewrite,column_pruning}.cpp` |
+| **4-Stage Logical Optimizer** | `src/optimizer/optimizer.{hpp,cpp}`, `src/optimizer/rewrites/constant_folding.cpp`, `src/optimizer/rewrites/{subquery_extract,dependent_join_unnest,dependent_join_pushdown}.cpp`, `src/optimizer/rewrites/outer_join_simplify.{hpp,cpp}`, `src/optimizer/rewrites/{predicate_pushdown,partition_pruning,time_bucket_pushdown}.cpp`, `src/optimizer/analysis/{equivalence_class,value_domain,expr_properties}.{hpp,cpp}`, `src/optimizer/rewrites/constraint_rewrites{,_joins,_check}.cpp`, `src/optimizer/rewrites/{partitioned_topn,cte_cost_optimizer,eager_aggregation}.{hpp,cpp}`, `src/optimizer/rewrites/{in_list_rewrite,column_pruning}.cpp` |
 | **DPhyp Hypergraph Join Order** | `src/optimizer/cbo/join_hypergraph.{hpp,cpp}`, `src/optimizer/cbo/join_order_{pricing,dphyp}.cpp` |
-| **Physical Optimizer & Lowering** | `src/optimizer/physical/physical_optimizer.{hpp,cpp}`, `src/optimizer/physical/physical_{scan,vector,bm25,trigram}_candidates.cpp`, `src/optimizer/analysis/physical_properties.{hpp,cpp}`, `src/optimizer/physical/{index_selection,inlj_selection,physical_join_lowering,physical_ordered_agg,physical_dml_lowering}.cpp`, `src/optimizer/rewrites/runtime_filter_pushdown.cpp`, `src/optimizer/physical/physical_expr_lowering.{hpp,cpp}` |
-| **Plan Cache, PSP & Point Planner** | `src/server/plan_cache_manager.{hpp,cpp}`, `src/optimizer/psp_dispatcher.{hpp,cpp}`, `src/optimizer/point_planner.{hpp,cpp}` |
+| **Physical Optimizer & Lowering** | `src/optimizer/physical/physical_optimizer.{hpp,cpp}`, `src/optimizer/physical/physical_{scan,gin,spatial,vector,bm25,trigram}_candidates.cpp`, `src/optimizer/analysis/physical_properties.{hpp,cpp}`, `src/optimizer/physical/{index_selection,inlj_selection,physical_join_lowering,physical_ordered_agg,physical_dml_lowering}.cpp`, `src/optimizer/rewrites/runtime_filter_pushdown.cpp`, `src/optimizer/physical/physical_expr_lowering.{hpp,cpp}` |
+| **Plan Cache, PSP, Point & KV Planners** | `src/server/{plan_cache_manager,kv_direct_planner}.{hpp,cpp}`, `src/optimizer/psp_dispatcher.{hpp,cpp}`, `src/optimizer/point_planner.{hpp,cpp}` |

@@ -63,7 +63,7 @@ Both modern `WITH (...)` syntax and legacy PostgreSQL pre-9.0 option lists (`CSV
 ## 3. Format Semantics
 
 ### 3.1 `TEXT`
-- Tab-delimited (`DELIMITER`), `\n` or `\r\n` line endings on input, recognizes standalone `\.` end-of-data marker, decodes/encodes PostgreSQL backslash escapes (`\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`, `\ooo`, `\xhh`, `\<delim>`), distinguishes unescaped `\N` (SQL `NULL`) from escaped `\\N` (literal `"\N"`), and parses/formats all 16 SQL types via `Value::ParseFromText` / `Value::ToString`.
+- Tab-delimited (`DELIMITER`), `\n` or `\r\n` line endings on input, recognizes standalone `\.` end-of-data marker, decodes/encodes PostgreSQL backslash escapes (`\b`, `\f`, `\n`, `\r`, `\t`, `\v`, `\\`, `\ooo`, `\xhh`, `\<delim>`), distinguishes unescaped `\N` (SQL `NULL`) from escaped `\\N` (literal `"\N"`), and parses/formats all **18 concrete SQL types** (including `JSONPATH` and `GEOMETRY` WKT/EWKT/EWKB) via `Value::ParseFromText` / `Value::ToString`.
 
 ### 3.2 `CSV`
 - RFC 4180 stateful streaming scanner supporting multiline quoted fields, doubled quotes (`""`) or custom `ESCAPE`, `\r\n`/`\n`, and UTF-8 BOM stripping.
@@ -98,7 +98,7 @@ Server-side file `COPY` (`FROM/TO '<path>'`) is **disabled by default** (`42501 
 
 ### 5.1 Transactional Pipeline Reuse
 - **MDL**: `COPY FROM` acquires `ROW_EXCLUSIVE` on the target table, `ACCESS_SHARE` on FK parent tables, and post-bind `SHARE` on `DEFAULT`/`IDENTITY` sequences. `COPY TO` acquires `ACCESS_SHARE` on target/query relations.
-- **`COPY FROM`**: Binds column defaults (`Binder::BindTableColumnDefault`), `CHECK` constraints, and optional `WHERE` (`Binder::BindCopyWhereExpr`), then feeds `1,024`-row `DataChunk` batches into `PhysicalInsert::Consume()` inside `TxnStatementScope` — enforcing all constraints, FK cascades, B-Tree indexes, savepoints, SSI, and Columnar/HNSW/BM25/Trigram `ChangeStream` propagation automatically.
+- **`COPY FROM`**: Binds column defaults (`Binder::BindTableColumnDefault`), `CHECK` constraints, and optional `WHERE` (`Binder::BindCopyWhereExpr`), then feeds `1,024`-row `DataChunk` batches into `PhysicalInsert::Consume()` (or `PhysicalPartitionInsert` on partitioned tables and `AppendOnlyWriteBuffer` on `USING pax` / `APPEND_ONLY` tables) inside `TxnStatementScope` — enforcing all constraints, FK cascades, B-Tree/`GIN` indexes, `cf_blob` `TOAST` externalization (`min_blob_size = 1024`), `cagg_dirty` tracking, savepoints, SSI, and all 5 sidecar `ChangeStream` engines (Columnar, HNSW, BM25/Trigram, Graph, Spatial) automatically.
 - **`COPY TO`**: Rejects `COPY view_name TO` (`0A000`) and non-`RETURNING` DML queries (`0A000`), handles both `PointPlan` fast paths and streaming pipeline `DataChunk`s, and streams `<= 64 KiB` frames with TCP backpressure.
 
 ### 5.2 PostgreSQL v3 Wire Loops (`src/server/wire/pg_connection_copy_notify.cpp`)

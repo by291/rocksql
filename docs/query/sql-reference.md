@@ -1,16 +1,22 @@
 # SQL Reference
 
-RockSQL embeds PostgreSQL 16's C SQL parser (`libpg-query`) behind a protocol-agnostic internal AST (`src/parser/`) and speaks the PostgreSQL v3 wire protocol (`server_version = 16.0 (RockSQL)`). This reference specifies every supported data type, implicit coercion rule, DDL and DML statement, analytical SQL construct, built-in function, `EXPLAIN` annotation, and PostgreSQL `SQLSTATE` error code implemented at HEAD.
+RockSQL embeds PostgreSQL 16's C SQL parser (`libpg-query`) behind a protocol-agnostic internal AST (`src/parser/`) and speaks the PostgreSQL v3 wire protocol (`server_version = "16.0 (RockSQL 0.2.0)"`, `version() = "PostgreSQL 16.0 (RockSQL 0.2.0)"`). This reference specifies every supported data type, implicit coercion rule, DDL and DML statement, analytical SQL construct, built-in function, `EXPLAIN` annotation, and PostgreSQL `SQLSTATE` error code implemented in `0.2.0`.
 
 Related documentation:
 - [Architecture Overview](../architecture/overview.md)
 - [Transactional DDL](../storage/ddl.md)
+- [Declarative Partitioning](../storage/partitioning.md)
+- [Low-Latency KV Engine (`cf_kv`)](../storage/kv-engine.md)
 - [Query Optimizer](./optimizer.md)
 - [Execution Engine](./execution-engine.md)
-- [Native PAX Columnar Replicas](../indexes/columnar-pax.md)
+- [Time-Series Analytics & Continuous Aggregates](./timeseries-cagg.md)
+- [Native PAX Columnar Storage](../indexes/columnar-pax.md)
+- [Spatial HTAP (`GEOMETRY` & `USING gist`)](../indexes/spatial-htap.md)
+- [Document DB (`JSONB`, `GIN`, `JSONPath`, `SQL/JSON`, `TOAST`)](../indexes/document-jsonb-gin.md)
 - [Native HNSW Vector Index](../indexes/vector-hnsw.md)
 - [Native BM25 Full-Text Index](../indexes/fulltext-bm25.md)
 - [Native Trigram Inverted Index](../indexes/trigram-index.md)
+- [Native CSR/CSC Graph Index](../indexes/graph-csr.md)
 - [MVCC Transaction Engine](../storage/transactions.md)
 - [PostgreSQL v3 Wire Protocol](../server/wire-protocol.md)
 - [Observability](../operations/observability.md)
@@ -19,7 +25,7 @@ Related documentation:
 
 ## 1. Data Types & Type System
 
-All 16 concrete SQL types (`TypeId` in `src/common/types/type.hpp`, including `VECTOR(d)`) are supported end-to-end across RocksDB row storage (`RowCodec`), MemComparable index keys (`KeyCodec`), native PAX columnar replicas, vectorized execution (`DataChunk`), disk spilling (`SpillEngine`), and PostgreSQL v3 text wire encoding.
+All **18 concrete SQL types** (`20` `TypeId` enums in `src/common/types/type.hpp` including internal sentinels `INVALID` and `SQL_NULL`) are supported end-to-end across RocksDB row storage (`RowCodec`), MemComparable index keys (`KeyCodec`), native PAX v2 columnar storage, vectorized execution (`DataChunk`), disk spilling (`SpillEngine`), and PostgreSQL v3 text wire encoding.
 
 ### 1.1 Supported Types, Physical Layouts & PostgreSQL OIDs
 
@@ -39,6 +45,8 @@ All 16 concrete SQL types (`TypeId` in `src/common/types/type.hpp`, including `V
 | `UUID` | `UUID` | `2950` | `2951` (`_uuid`) | 16 B | 16-byte `PgUuid` in canonical big-endian RFC 4122 byte order; unsigned lexicographical compare matches `uuid_cmp`. |
 | `JSONB` | `JSONB` | `3802` | `3807` (`_jsonb`) | 32 B | Canonical binary JSON parsed via `simdjson`; rejects `\u0000` with `22P05`. |
 | `JSONPATH` | `JSONPATH` | `4072` | `4073` (`_jsonpath`) | 32 B | Validated canonical PostgreSQL 16/17 SQL/JSON Path expression; non-orderable and non-hashable (`ORDER BY`, `GROUP BY`, `DISTINCT`, `=`, `<`, `PK`/`UNIQUE`/B-Tree rejected recursively across `jsonpath`, `jsonpath[]`, and structs containing `jsonpath`). |
+| `VECTOR(d)` | `VECTOR` | `6000` | `6001` (`_vector`) | 32 B | Fixed-dimension float32 embedding (`1 <= d <= 16000`); accelerated by `USING hnsw`. |
+| `GEOMETRY[(Subtype[, srid])]` | `GEOMETRY` | `6010` | `6011` (`_geometry`) | 32 B | Canonical 40B-header `RSG1` binary geometry with optional subtype (`Point`/`LineString`/`Polygon`/Multi/Collection) & SRID typmod (e.g., `GEOMETRY(Point, 4326)`); powered by GEOS 3.15 C-API and accelerated by `USING gist` STR-Tree sidecar + PAX v2 `SpatialZoneMapPb`. |
 | `T[]`, `T ARRAY` (recursive) | `ARRAY` | *(see Array OID)* | *(innermost elem OID; `2277` `anyarray` fallback)* | 64 B | First-class recursive `ARRAY<T>` backed by `ArrayTypeInfo`. Nested `T[][]` reports the innermost element's PG array OID (`int[][]` -> `1007`). |
 | Named `CREATE TYPE ... AS (...)` / anonymous `ROW(...)`, `struct_pack(...)` | `STRUCT` | Named `type_id` (`>= 20000`) or `2249` (`record`) | `2287` (`_record`) | 64 B | First-class recursive `STRUCT<f1: T1, ...>` backed by `StructTypeInfo`. |
 
@@ -48,7 +56,7 @@ Two internal sentinel tags also exist in `TypeId`: `INVALID` (PG OID `0`, unreso
 - **Composite nesting limit**: `LogicalType::kMaxNestingDepth = 16` (`0` for scalars, `1` for 1D arrays or flat structs, `1 + max(child)` recursively).
 - **128-bit `INTERVAL` comparison**: Structural `PgInterval::operator==` checks field-by-field identity, whereas SQL equality, ordering, `GROUP BY`, and `KeyCodec` compare via `IntervalTotalUsecs(iv) = Int128(months) * 30 * 86_400_000_000 + Int128(days) * 86_400_000_000 + Int128(usecs)` (`1 day = 24 hours`, `1 month = 30 days`), preventing 64-bit overflow across extreme ranges.
 - **Storage-class distinction**:
-  - `LogicalType::IsVarLenBytes()` is strictly `TEXT | BYTEA | JSONB | VECTOR | JSONPATH` (stored in `VectorBuffer`'s `StringHeap`).
+  - `LogicalType::IsVarLenBytes()` is strictly `TEXT | BYTEA | JSONB | VECTOR | JSONPATH | GEOMETRY` (stored in `VectorBuffer`'s `StringHeap`).
   - `LogicalType::UsesCompactSlot()` is `IsVarLenBytes() || ARRAY || STRUCT` (stored in 16-byte `CompactStringSlot` entries inside `RowLayout` / `TupleDataCollection`).
 - **Timezone-sensitivity guard**: `LogicalType::TypeContains(TypeId::TIMESTAMPTZ)` recursively checks scalar, array, and struct members so the optimizer never folds timezone-sensitive expressions into cached generic plans.
 
@@ -73,9 +81,9 @@ Two internal sentinel tags also exist in `TypeId`: `INVALID` (PG OID `0`, unreso
 
 ## 2. Data Definition Language (DDL)
 
-All DDL in RockSQL executes **transactionally** inside `TxnWriteBuffer` + `TxnDdlJournal` (UDT `cf_meta` `0x03` keys) and supports multi-statement `BEGIN ... CREATE/ALTER/DROP ... SAVEPOINT ... ROLLBACK`, with one exception: online non-blocking `ALTER TABLE ... SET/RESET (columnar_replica ...)` must run outside explicit transaction blocks (`SQLSTATE 25001`). See [Transactional DDL](../storage/ddl.md) for commit-time metadata locking and MVCC catalog snapshot semantics.
+All DDL in RockSQL executes **transactionally** inside `TxnWriteBuffer` + `TxnDdlJournal` (UDT `cf_meta` `0x03` keys) and supports multi-statement `BEGIN ... CREATE/ALTER/DROP ... SAVEPOINT ... ROLLBACK`, with specific multi-phase/online operations that must run outside explicit transaction blocks (`SQLSTATE 25001`): online `ALTER TABLE ... SET/RESET (columnar_mode = ...)`, `ALTER TABLE ... SET (columnar_tier = 'cold' | 'hot')`, targeted `VACUUM <table>;`, `CREATE MATERIALIZED VIEW ... [WITH DATA]`, `REFRESH MATERIALIZED VIEW`, and `rocksql_refresh_continuous_aggregate(...)`. See [Transactional DDL](../storage/ddl.md) and [Declarative Partitioning](../storage/partitioning.md).
 
-### 2.1 Tables, Constraints & Columnar Storage Options
+### 2.1 Tables, Partitioning, Constraints & Three-Mode Columnar Storage Options
 
 ```sql
 CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
@@ -96,13 +104,27 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
     [, [CONSTRAINT name] FOREIGN KEY (c1, ...)
         REFERENCES [ref_schema.]ref_table [(r1, ...)]
         [ON DELETE fk_action] [ON UPDATE fk_action]]
-) [WITH (
-    columnar_replica = on | off | true | false | 1 | 0,
+)
+[PARTITION BY {RANGE | LIST | HASH} (col_or_expr, ...)]
+[USING {heap | pax}]
+[WITH (
+    columnar_mode = 'none' | 'replica' | 'tiered' | 'append_only',
     columnar_compression = 'zstd' | 'lz4' | 'none',
     columnar_row_group_rows = 1024..1048576,  -- default 65536
-    toast_threshold = 0 | 256..16777216,      -- default 4096 (0 disables externalization)
-    toast_compression = 'lz4' | 'zstd' | 'none'  -- default 'lz4'
+    columnar_order_by = 'col1 [ASC|DESC], ...', -- up to 32 1D MemComparable cols
+    columnar_hot_replica = true | false,        -- TIERED only
+    columnar_tier_after = '<interval>',         -- TIERED RANGE-partitioned only
+    partition_interval = '<interval>' | '<int>',-- auto-interval RANGE partitioning
+    retention = '<interval>',                   -- O(1) background TTL expiry
+    toast_threshold = 0 | 256..16777216,        -- default 4096 (0 disables externalization)
+    toast_compression = 'lz4' | 'zstd' | 'none' -- default 'lz4'
 )];
+
+-- Partition child management (RANGE / LIST / HASH / DEFAULT)
+CREATE TABLE child_part PARTITION OF parent_tbl
+    {FOR VALUES FROM (...) TO (...) | FOR VALUES IN (...) | FOR VALUES WITH (MODULUS m, REMAINDER r) | DEFAULT};
+ALTER TABLE parent_tbl ATTACH PARTITION child_tbl FOR VALUES ...;
+ALTER TABLE parent_tbl DETACH PARTITION child_tbl;
 ```
 
 - **Keyless tables**: Tables without an explicit `PRIMARY KEY` automatically receive a hidden trailing `_rowid INT8 NOT NULL` primary key allocated from a durable 1,024-step sequence lease (user columns cannot be named `_rowid`).
@@ -110,8 +132,8 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 - **`IDENTITY` columns**: Supported on `INT4` and `INT8`. `GENERATED ALWAYS` rejects explicit user values with `428C9` unless `OVERRIDING SYSTEM VALUE` is specified.
 - **Generated `STORED` columns**: `GENERATED ALWAYS AS (expr) STORED` materializes immutable single-row expressions into the base row across `INSERT`, `UPDATE`, `ON CONFLICT DO UPDATE`, `COPY FROM`, FK cascades, and `ALTER TABLE`. Expressions must be `IMMUTABLE`, free of subqueries/aggregates/window functions, and cannot reference other generated columns or `_rowid`. Explicit non-`DEFAULT` writes return `428C9`. (`GENERATED ... VIRTUAL` returns `0A000`.)
 - **Foreign key actions**: `NO ACTION` (default), `RESTRICT`, `CASCADE`, `SET NULL`, and `SET DEFAULT` for both `ON DELETE` and `ON UPDATE` (`MATCH SIMPLE`; self-referencing FKs are supported). Referenced columns must match a `PRIMARY KEY` or `UNIQUE` constraint on the parent table, and each `(child, parent)` column pair must share a valid `CommonSuperType`.
-- **Columnar & TOAST storage options**: Setting `columnar_compression` or `columnar_row_group_rows` requires `columnar_replica = on` (otherwise `22023`). Per-column TOAST (`JSONB`, `TEXT`, `BYTEA`) is configured via `toast_threshold` (`0` disables externalization to `cf_blob`; otherwise `256..16777216` bytes, default `4096`) and `toast_compression` (`'lz4'` default, `'zstd'`, or `'none'`). Unrecognized options or duplicate keys return `22023`. See [Columnar Engine](../indexes/columnar-pax.md).
-- **Explicitly unsupported `CREATE TABLE` clauses (`0A000`)**: `INHERITS`, declarative `PARTITION BY`, `OF type`, `TABLESPACE`, `USING access_method`, `ON COMMIT`, `GENERATED ... VIRTUAL`, `DEFERRABLE` constraints, `NOT VALID` constraints, `UNIQUE NULLS NOT DISTINCT`, and `MATCH FULL`/`PARTIAL`.
+- **Three-Mode Columnar & TOAST options (`0.2.0`)**: `columnar_mode` is the single authoritative columnar storage option (`'none' | 'replica' | 'tiered' | 'append_only'`; `pg_class.reloptions` always emits `columnar_mode=...`; see `CHANGELOG.md` for removed `0.1.0` options). `USING pax` (`pg_am.oid = 3301`) is PostgreSQL Table AM sugar for `columnar_mode = 'append_only'`. Note clause order on partitioned PAX tables: `PARTITION BY RANGE (...) USING pax WITH (...)`. Per-column TOAST (`JSONB`, `TEXT`, `BYTEA`, `GEOMETRY`) is configured via `toast_threshold` (`0` disables externalization to `cf_blob`; otherwise `256..16777216` bytes, default `4096`) and `toast_compression` (`'lz4'` default, `'zstd'`, or `'none'`). Unrecognized options or duplicate keys return `22023`. See [Columnar Engine](../indexes/columnar-pax.md) and [Declarative Partitioning](../storage/partitioning.md).
+- **Explicitly unsupported `CREATE TABLE` clauses (`0A000`)**: `INHERITS`, `OF type`, `TABLESPACE`, `ON COMMIT`, `GENERATED ... VIRTUAL`, `DEFERRABLE` constraints, `NOT VALID` constraints, `UNIQUE NULLS NOT DISTINCT`, and `MATCH FULL`/`PARTIAL`. (`PARTITION BY` and `USING pax` are fully supported in `0.2.0`.)
 
 ### 2.2 `ALTER TABLE` — O(1) Metadata vs. Streaming Rewrite Matrix
 
@@ -134,7 +156,7 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 | `ADD COLUMN ...` (volatile default, `GENERATED STORED`, `SERIAL`, `IDENTITY`, or 257th schema evolution) | **1-pass streaming rewrite** (`StreamRewriteNonPkTable`) | Rewrites rows in place without `ReadAllLiveRows`; resets `schema_history`. |
 | `ALTER COLUMN c [SET DATA] TYPE new_type [USING expr]` (non-PK) | **1-pass streaming rewrite** | Validates cast/expression, rewrites rows and affected secondary indexes. |
 | `ADD PRIMARY KEY`, `DROP PRIMARY KEY`, `DROP COLUMN <pk> CASCADE`, `ADD COLUMN ... PRIMARY KEY`, `ALTER COLUMN <pk> TYPE` | **2-stage spill-backed PK rewrite** (`StreamRewritePkChangingTable`) | Stages new rows in `RootMemoryPool`-tracked `SpillableRowStream`, checks `23505` duplicates, rebuilds all indexes. |
-| `SET (columnar_replica = ..., ...)` / `RESET (...)` | **Online non-blocking backfill / metadata flip** | Must run outside explicit `BEGIN` (`25001`). Pre-builds `.pax` segments at snapshot `T` while concurrent OLTP runs, then commits atomically bumping only `replica_epoch` (not `schema_epoch`, so concurrent `REPEATABLE READ` writers do not abort with `40001`). |
+| `SET (columnar_mode = ..., ...)` / `RESET (...)` | **Online non-blocking backfill / metadata flip** | Must run outside explicit `BEGIN` (`25001`). Pre-builds `.pax` segments at snapshot `T` while concurrent OLTP runs, then commits atomically bumping only `replica_epoch` (not `schema_epoch`, so concurrent `REPEATABLE READ` writers do not abort with `40001`). Child tier flips use `SET (columnar_tier = 'cold' \| 'hot')`. |
 | `SET (toast_threshold = ..., toast_compression = ...)` / `RESET (...)` | **O(1) metadata flip** | Supported both inside and outside explicit `BEGIN` blocks. Applies to future writes without rewriting existing rows and does not bump `schema_epoch`. |
 
 ### 2.3 `DROP TABLE`, `TRUNCATE`, `CTAS` & Other DDL Objects
@@ -145,16 +167,16 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
 - **Indexes**:
   ```sql
   CREATE [UNIQUE] INDEX [IF NOT EXISTS] idx_name
-      ON [schema.]table_name [USING {btree | hnsw | bm25 | trigram | graph}]
+      ON [schema.]table_name [USING {btree | hnsw | bm25 | trigram | graph | gin | gist}]
       ({col_name | (immutable_expr)} [opclass] [ASC | DESC], ...)
       [WITH (option = value, ...)]
       [WHERE (immutable_predicate)];
   DROP INDEX [IF EXISTS] [schema.]idx_name [CASCADE | RESTRICT];
   ```
-  - Explicit index names are required. Five access methods are supported: default `btree` (exact ordered/unique B-Tree in `cf_index`, supporting **expression keys** such as `(doc->>'email')`, `(doc->'a'->'b')`, `lower(name)`, and **partial `WHERE` predicates**), plus sidecar `hnsw` (vector ANN), `bm25` (full-text BM25/BM25F), `trigram` (substring/regex/similarity), and `graph` (CSR/CSC traversal) indexes with `WITH (...)` options (see [§8](#8-multi-modal-search-vectorhnsw-bm25jieba-trigram-graph-copy--listennotify)).
+  - Explicit index names are required. **Seven index access methods** are supported (`pg_am` has 9 rows total: table AMs `heap`, `pax` + 7 index AMs): default `btree` (exact ordered/unique B-Tree in `cf_index`, supporting **expression keys** and **partial `WHERE` predicates**), inline transactional `gin` (`jsonb_ops` / `jsonb_path_ops` in `cf_index`), plus 5 sidecar index AMs — `hnsw` (vector ANN), `bm25` (full-text BM25/BM25F), `trigram` (substring/regex/similarity), `graph` (CSR/CSC traversal), and `gist` (STR-Tree spatial index; legacy `USING rtree` alias removed in `0.2.0`) — see [§8](#8-multi-modal-search-vectorhnsw-bm25jieba-trigram-graph-gin-spatial-kv-copy--listennotify).
   - Expression B-Tree indexes support canonical matching across equivalent spellings (`doc['a']['b']` <-> `doc->'a'->'b'`, `COALESCE`, `CAST`, commutative `AND`/`OR`), composite plain+expression keys, multi-range `IN` scans, and localized single-table `ORDER BY <expr> [ASC|DESC] [LIMIT k]` sort elision. Partial B-Tree indexes are matched automatically whenever the query's `WHERE` conjuncts provably imply the index predicate (and redundant implied filter conjuncts are eliminated).
   - Covering index-only scans are selected automatically by the optimizer whenever all referenced columns appear in a B-Tree index's non-expression key columns plus primary key columns (including composite expression and partial B-Tree indexes when their partial predicate is implied).
-  - Explicitly rejected with `0A000`: `INCLUDE (...)`, explicit `NULLS FIRST`/`LAST`, `CONCURRENTLY`, `NULLS NOT DISTINCT`, `WITH (...)` on `btree` indexes, partial/expression clauses on sidecar indexes (`hnsw`/`bm25`/`trigram`/`graph`), and unsupported methods (`hash`, `gin`, `gist`).
+  - Explicitly rejected with `0A000`: `INCLUDE (...)`, explicit `NULLS FIRST`/`LAST`, `CONCURRENTLY`, `NULLS NOT DISTINCT`, `WITH (...)` on `btree` indexes, partial/expression clauses on sidecar indexes (`hnsw`/`bm25`/`trigram`/`graph`/`gist`), and unsupported methods (`hash`, `brin`, `spgist`). (`USING gin` and `USING gist` are fully supported in `0.2.0`.)
 - **Schemas**: `CREATE SCHEMA [IF NOT EXISTS] name`, `ALTER SCHEMA old RENAME TO new`, `DROP SCHEMA [IF EXISTS] s1 [, s2 ...] [RESTRICT | CASCADE]`. Schema names starting with `pg_` are rejected with `42939`.
 - **Views**: `CREATE [OR REPLACE] VIEW [schema.]v [(c1, ...)] AS <SELECT>`, `ALTER VIEW [IF EXISTS] v RENAME TO new_name`, `DROP VIEW [IF EXISTS] v1 [, v2 ...] [RESTRICT | CASCADE]`. Views capture `created_search_path` and are expanded at bind time.
 - **Sequences**:
@@ -180,7 +202,8 @@ CREATE TABLE [IF NOT EXISTS] [schema.]table_name (
   Supports 2 to 8 table columns (`kMaxExtendedStatColumns = 8`). Omitting `(kinds)` collects all three (`ndistinct`, `dependencies`, `mcv`). Anonymous `CREATE STATISTICS ON c1, c2 FROM t` synthesizes a unique name automatically. Expressions are rejected with `0A000`.
 - **Statistics & Maintenance**:
   - `ANALYZE [schema.table]`: Analyzes one table or all tables. Collects row count, `null_frac`, `ndv`, `min`/`max`, `avg_width`, up to `100` MCVs, up to `100`-bucket equi-depth histograms (reservoir size `30,000` rows), per-index expression-key and partial-index statistics (`IndexStats`: `indexed_row_count`, `indexed_frac`, and expression-key MCV/histogram/NDV summaries), and all attached extended statistics. Automatically switches from exact full scan to bounded multi-bucket range sampling when approximate table footprint exceeds `4 MiB`.
-  - `VACUUM`: Bare command only (table arguments and options like `FULL`/`FREEZE`/`ANALYZE` return `0A000`). Triggers an immediate synchronous MVCC GC pass (`full_history_ts_low` advancement), reclaims eligible `DeferredDropQueue` physical key ranges and retired sidecar directories, and flushes/compacts columnar, vector, and text sidecars via `SidecarCoordinator`.
+  - `VACUUM [schema.table];`: Bare `VACUUM` runs an immediate synchronous MVCC GC pass (`full_history_ts_low` advancement), reclaims eligible `DeferredDropQueue` physical key ranges and retired sidecar directories, and flushes/compacts all 5 sidecars via `SidecarCoordinator`. Targeted `VACUUM <table>;` compacts `APPEND_ONLY` (`USING pax`) staging/fragmented segments and `TIERED` cold `S_patch` overlays for that table (must run outside explicit `BEGIN` -> `25001`; `>1` tables, column lists, and options like `FULL`/`FREEZE`/`ANALYZE` return `0A000`).
+- **Continuous Aggregate Materialized Views (`0.2.0`)**: `CREATE MATERIALIZED VIEW [IF NOT EXISTS] mv WITH (continuous = on, ...) AS <SELECT> [WITH [NO] DATA]`, `REFRESH MATERIALIZED VIEW [CONCURRENTLY] mv [WITH [NO] DATA]`, `ALTER MATERIALIZED VIEW ... SET/RESET/RENAME`, `DROP MATERIALIZED VIEW [CASCADE | RESTRICT]` (non-continuous matviews without `continuous = on` fail with `0A000`). See [Time-Series Analytics & Continuous Aggregates](./timeseries-cagg.md).
 
 ---
 
@@ -333,7 +356,7 @@ RockSQL implements all **11 dedicated window functions** (`src/function/window_f
 
 ## 5. Operators & Built-In Function Catalog
 
-RockSQL registers **132 built-in functions** in `src/function/builtins/`: **111 public scalar functions** (plus 9 internal syntax-desugaring functions), **10 aggregate functions**, and **2 table-valued functions**.
+RockSQL registers **283 built-in descriptors** in `src/function/builtins/` (`RegisterScalar`: 239 incl. 9 internal syntax-desugaring helpers, `RegisterAggregate`: 20, `RegisterTable`: 24), including strict PG16 **bind-time JSONB array-literal coercion**: operators/functions expecting `TEXT[]` (`#>`, `#>>`, `#-`, `?&`, `?|`, `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_delete_path`, `jsonb_object`) accept untyped string literals (`'{a,b}'`) at bind time only; non-literal `TEXT` columns, computed `TEXT` expressions, and `TEXT`-typed parameters require `TEXT[]` or explicit `::text[]` (legacy `TEXT`-string overloads on `array_upper`/`array_to_string` were also removed in `0.2.0`). Named function arguments (`=>` / `:=`, positional prefix allowed) are supported on opt-in functions (`struct_pack`, `date_bin`, `time_bucket`, `time_bucket_gapfill`, `locf`).
 
 ### 5.1 Built-In Operators
 
@@ -504,18 +527,24 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 
 ### 5.3 Aggregate Functions (14) & Table-Valued Functions (18)
 
-- **Aggregates**: `count([* | expr])`, `sum(x)`, `avg(x)`, `min(x)`, `max(x)`, `string_agg(val, delim)`, `bool_and(b)` (alias `every`), `bool_or(b)`, `array_agg(x)`, `any_value(x)`, `jsonb_agg(x)`, `jsonb_object_agg(k, v)`, plus standard SQL/JSON `JSON_ARRAYAGG(v [FORMAT JSON] [ORDER BY ...] [ABSENT | NULL ON NULL] [RETURNING jsonb | text | bytea])` and `JSON_OBJECTAGG(k : v [FORMAT JSON] [NULL | ABSENT ON NULL] [WITH | WITHOUT UNIQUE KEYS] [RETURNING jsonb | text | bytea])`. All built-in aggregates support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), general per-aggregate `ORDER BY` (with `work_mem`-bounded external merge spill via `OrderedAggTracker`, including combined `DISTINCT` + `ORDER BY`), spillable parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), session `TimeZone` (for JSONB/SQL-JSON aggregates), and window `OVER (...)` evaluation (window calls reject per-aggregate `ORDER BY` with `0A000`).
-- **Core Table-Valued Functions** (valid in `FROM` including `LATERAL` and generic `WITH ORDINALITY`):
+- **Aggregates (20)**: `count`, `sum`, `avg`, `min`, `max`, `string_agg`, `bool_and`/`every`, `bool_or`, `array_agg`, `any_value`, `jsonb_agg`, `jsonb_object_agg`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `ST_Extent` (spatial bbox aggregate), and time-series `first`/`arg_min`, `last`/`arg_max`, `counter_delta`, `rate`, `lttb`. All built-in aggregates support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), general per-aggregate `ORDER BY` (with `work_mem`-bounded external merge spill via `OrderedAggTracker`, including combined `DISTINCT` + `ORDER BY`), spillable parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), session `TimeZone` (for JSONB/SQL-JSON/LTTB aggregates), and window `OVER (...)` evaluation (window calls reject per-aggregate `ORDER BY` with `0A000`).
+- **Core Table-Valued Functions (4)** (valid in `FROM` including `LATERAL` and generic `WITH ORDINALITY`):
   - `generate_series(start, stop [, step])`: Supports `INT4`, `INT8`, `NUMERIC`, and `TIMESTAMP`/`TIMESTAMPTZ` (with `INTERVAL` step).
   - `unnest(arr1 [, arr2, ...])`: Expands one or more arrays into rows (multi-argument `unnest` zips arrays in parallel, padding shorter arrays with `NULL`, matching PostgreSQL).
-- **JSONB Table-Valued Functions (11)** (valid in `FROM`, `LATERAL`, and `WITH ORDINALITY`):
+  - `pg_partition_ancestors(rel_oid)` / `generate_subscripts` (see `src/function/builtins/table.cpp`).
+- **JSONB Table-Valued Functions (11)** (`table_jsonb.cpp` + `jsonpath.cpp`; valid in `FROM`, `LATERAL`, and `WITH ORDINALITY`):
   - `jsonb_array_elements(j)` / `jsonb_array_elements_text(j)`: Stream JSONB array elements as `JSONB` or `TEXT`.
   - `jsonb_each(j)` / `jsonb_each_text(j)` / `jsonb_object_keys(j)`: Stream JSONB object entries or keys in canonical PG order.
   - `jsonb_to_record(j)` / `jsonb_to_recordset(j)`: Expand JSONB object or array of objects into typed rows defined by `AS alias(c1 t1, ...)` (`coldeflist`).
   - `jsonb_populate_record(base, j)` / `jsonb_populate_recordset(base, j)`: Expand JSONB object or array of objects using a `STRUCT` composite base value for column schema and defaults.
   - `jsonb_path_query(j, p [, vars [, silent]])` / `jsonb_path_query_tz(...)`: Stream all matched SQL/JSON Path items as `SETOF JSONB` with full `lax`/`strict` semantics, `$var` bindings, RE2 `like_regex` flags (`i/m/s/q/x`), `starts with`, `.**{m to n}`, and all PostgreSQL 16/17 item methods (`.type()`, `.size()`, `.double()`, `.ceiling()`, `.floor()`, `.abs()`, `.keyvalue()`, `.datetime([tmpl])`, `.bigint()`, `.boolean()`, `.date()`, `.decimal([p,s])`, `.integer()`, `.number()`, `.string()`, `.time*()`, `.timestamp*()`).
-- **Graph Table-Valued Functions (7)** (valid in `FROM` and `LATERAL`, backed by `USING graph` CSR/CSC indexes; see §8.4 and [Native CSR/CSC Graph Indexes](../indexes/graph-csr.md)):
+- **Graph Table-Valued Functions (7)** (`graph.cpp`; valid in `FROM` and `LATERAL`, backed by `USING graph` CSR/CSC indexes; see §8.4 and [Native CSR/CSC Graph Indexes](../indexes/graph-csr.md)):
   - `graph_neighbors`, `graph_bfs`, `graph_shortest_path`, `graph_dijkstra`, `graph_pagerank`, `graph_wcc`, `graph_common_neighbors`.
+- **KV Scan Table-Valued Functions (2)** (`kv.cpp`; backed by `cf_kv`, see [Low-Latency KV Engine](../storage/kv-engine.md)):
+  - `rocksql_kv_scan(ns, prefix, limit)` and `rocksql_kv_scan_bytes(ns, prefix, limit)` (+ 17 scalar `rocksql_kv_*` functions).
+- **Time-Series & Spatial Functions**:
+  - Time-Series (`datetime.cpp`, `agg_timeseries.cpp`): `date_bin`, `time_bucket`, `time_bucket_gapfill` + `locf`/`interpolate`, `first`/`arg_min`, `last`/`arg_max`, `counter_delta`, `rate`, `lttb` (see [Time-Series & CAGGs](./timeseries-cagg.md)).
+  - Spatial (`geometry.cpp`, `geometry_ops.cpp`, `agg_geometry.cpp`): 43 scalar/operator functions (`ST_GeomFromText`, `ST_GeomFromEWKT`, `ST_GeomFromGeoJSON`, `ST_MakePoint`, `ST_Intersects`, `ST_Contains`, `ST_Within`, `ST_DWithin`, `ST_DWithinSphere`, `ST_Distance`, `ST_DistanceSphere`, `ST_Buffer`, `ST_Intersection`, `ST_Union`, `ST_Centroid`, `ST_Area`, `ST_Length`, `&&`, `<->`, etc.) + `ST_Extent` aggregate (see [Spatial HTAP](../indexes/spatial-htap.md)).
 
 ---
 
@@ -595,7 +624,7 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
 | `23503` | `FOREIGN_KEY_VIOLATION` | Missing parent key or referenced parent delete/update under `RESTRICT`/`NO ACTION`. |
 | `23505` | `UNIQUE_VIOLATION` | Duplicate `PRIMARY KEY` or `UNIQUE` index key. |
 | `23514` | `CHECK_VIOLATION` | `CHECK (...)` constraint evaluated to `false`. |
-| `25001` | `ACTIVE_SQL_TRANSACTION` | `SET TRANSACTION` after first query/savepoint, or online `ALTER TABLE SET (columnar_replica ...)` inside `BEGIN`. |
+| `25001` | `ACTIVE_SQL_TRANSACTION` | `SET TRANSACTION` after first query/savepoint, or online `ALTER TABLE SET (columnar_mode = ...)` / `columnar_tier` / targeted `VACUUM <table>` / `REFRESH MATERIALIZED VIEW` / `rocksql_refresh_continuous_aggregate(...)` inside `BEGIN`. |
 | `25006` | `READ_ONLY_SQL_TRANSACTION` | Write or DDL attempted inside a `READ ONLY` transaction. |
 | `25P01` / `25P02` / `25P03` | Txn state errors | `SAVEPOINT`/`COMMIT` outside txn (`25P01`), query in aborted txn block (`25P02`), or `idle_in_transaction_session_timeout` expiration (`25P03`). |
 | `2BP01` | `DEPENDENT_OBJECTS_STILL_EXIST` | `DROP` without `CASCADE` on a table/view/type/schema with dependents, or `DROP INDEX` on a constraint-backed unique index. |
@@ -616,7 +645,7 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
 
 ---
 
-## 8. Multi-Modal Search (`VECTOR`/`HNSW`, `BM25`/`Jieba`, `Trigram`, `Graph`), `COPY` & `LISTEN`/`NOTIFY`
+## 8. Multi-Modal Search (`VECTOR`/`HNSW`, `BM25`/`Jieba`, `Trigram`, `Graph`, `GIN`, `Spatial`), `KV`, `COPY` & `LISTEN`/`NOTIFY`
 
 ### 8.1 Vector Type & HNSW ANN Search
 - **Type**: `VECTOR(d)` (fixed-dimension float32 vectors, `1 <= d <= 16000`).
@@ -674,7 +703,14 @@ RockSQL propagates standard 5-character PostgreSQL `SQLSTATE` codes (`src/common
   - `jsonb_path_ops`: accelerates `@>`, `<@`, `@?`, `@@`, `jsonb_path_exists[_tz]`, `jsonb_path_match[_tz]`, and `JSON_EXISTS` with smaller fixed-width inverted keys and fewer posting scans; preferred by the CBO over `jsonb_ops` for containment and path-equality queries.
 - **Execution & JSONB CBO**: Executed by `PhysicalGinIndexScan` via streaming Leapfrog/Zig-Zag `Seek()` intersection + batched `MultiGet` + exact vectorized recheck (with safe runtime fallback to full scan for empty-container `@> '{}'`, error-capable `silent = false` `strict` SQL/JSON Path queries, `JSON_EXISTS` with non-`FALSE` `ON ERROR` or `.datetime()`, or malformed parameters). `ANALYZE` collects off-snapshot `JsonbColumnStats` (top-key and path-value frequencies via a dedicated bounded JSONB reservoir independent of the 1 KiB scalar cap) to drive GIN vs. `SeqScan` costing for `@>`, `?`, `@?`, `@@`, `jsonb_path_exists`/`match`, `JSON_EXISTS`, and unindexed `doc->>'k' = 'v'` selectivity estimation.
 
-### 8.6 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
+### 8.6 Spatial HTAP (`GEOMETRY` & `USING gist`)
+- **Type & Indexes**: `GEOMETRY[(Subtype[, srid])]` (`RSG1` 40B binary envelope, OID `6010`) with online sidecar `CREATE INDEX idx_geo ON places USING gist (geom);` (legacy `USING rtree` removed in `0.2.0`), index-free PAX v2 `SpatialZoneMapPb`, and parallel block-spill `SPATIAL_JOIN`.
+- **Predicates & KNN**: `&&` (bbox overlap), `<->` (exact Best-First filtered KNN), `ST_Intersects`, `ST_Contains`, `ST_Within`, `ST_DWithin`, `ST_DWithinSphere`, `ST_Extent`. Tuned via `spatial.enable_indexscan`, `spatial.enable_join`, `spatial.catchup_timeout_ms`, `spatial.knn_batch_size`. See [Spatial HTAP](../indexes/spatial-htap.md).
+
+### 8.7 Low-Latency KV Engine (`cf_kv`)
+- Non-MVCC direct RocksDB key-value API sharing `rocksql-server` over TCP/UDS (`KvDirectPlan` pure-`DataChunk` fast path): 17 scalar (`rocksql_kv_{get,put,del,del_prefix,exists,ttl,expire,incr,cas,mget,mput,compact}[_bytes]`) + 2 scan TVFs (`rocksql_kv_scan[_bytes]`), tuned via `SET rocksql.kv_sync_wal`. See [Low-Latency KV Engine](../storage/kv-engine.md).
+
+### 8.8 Extended `COPY` (`TEXT`, `CSV`, `JSONL`, `XLSX`)
 ```sql
 COPY table_name [(col1, col2)] FROM { STDIN | '/sandbox/path.csv' }
   WITH (FORMAT csv, HEADER true, DELIMITER ',', ON_ERROR 'ignore') WHERE cond;
@@ -684,7 +720,7 @@ COPY { table_name [(col1, col2)] | (SELECT ...) } TO { STDOUT | '/sandbox/out.xl
 ```
 Supports `FORMAT text | csv | jsonl | xlsx`, wire streaming (`STDIN`/`STDOUT`), sandboxed server-side file paths (`--copy-dir` / `ROCKSQL_COPY_DIR`), `WHERE` filtering on `COPY FROM`, and `ON_ERROR 'stop' | 'ignore'`.
 
-### 8.7 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
+### 8.9 Transactional `LISTEN` / `UNLISTEN` / `NOTIFY`
 ```sql
 LISTEN orders_channel;
 NOTIFY orders_channel, '{"order_id": 42}';

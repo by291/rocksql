@@ -136,7 +136,8 @@ Whenever `Session`'s effective `TimeZone` changes, `SyncReportedTimeZone()` emit
     if max_rows reached before EOF: emit 's' (PortalSuspended); portal holds 0 pool threads
 ```
 
-- **Worker-Side Zero-Boxing Serialization (`PgWireBatchSink`)**: Encodes `DataChunk` slices directly inside `CooperativeScheduler` workers with zero `Value` boxing and zero formatting CPU on reactor threads.
+- **Worker-Side Zero-Boxing Serialization (`PgWireBatchSink`) & Pure-`DataChunk` Wire Path**: In `0.2.0`, PG Wire runs strictly on `DataChunk` end-to-end (legacy row-major wire fallback removed; see `CHANGELOG.md`). `SHOW`, `EXPLAIN`, and `KvDirectPlan` emit `DataChunk`s directly into `PgWireBatchSink` inside `CooperativeScheduler` workers with zero `Value` boxing and zero formatting CPU on reactor threads. Embedded C++ callers can likewise consume zero-boxing batches via `Session::ExecuteChunks()`.
+- **`server_version` & `ParameterStatus`**: Reports `server_version = "16.0 (RockSQL 0.2.0)"` (matching `SHOW server_version` and `version() = "PostgreSQL 16.0 (RockSQL 0.2.0)"`). All 78 GUCs (79 lookup keys) and Unix Domain Sockets (`--unix-socket-dir`, default `"/tmp"`) are supported natively.
 - **Bounded Yield & Backpressure**: Yields back to `PgConnection` at `4,096` rows or `64 KiB`; suspended portals hold **0 scheduler threads** (`ParallelGather` Yield-on-Full ring buffers). Running another statement while a portal is suspended triggers `MaterializeSuspended*Portals()` to drain remaining rows into memory-tracked `DataChunk`s and release active `TxnIterator`s.
 - **Fused Point Serialization (`PointDirectSink`)**: Commits `scope.Commit()` **strictly before** emitting wire frames (ensuring clean `ErrorResponse` on `40001` commit conflicts) and serializes the single row with zero `PipelineExecutor` or `DataChunk` allocation.
 
@@ -144,8 +145,8 @@ Whenever `Session`'s effective `TimeZone` changes, `SyncReportedTimeZone()` emit
 
 ## 5. Client Interoperability (`psql` & `psycopg3`)
 
-- **`psql`**: All interactive meta-commands (`\dt`, `\d <table>`, `\di`, `\dv`, `\ds`, `\dn`, `\df`, `\du`, `\dX`, `\copy`, `\bind`) work out of the box via the 37 virtual `pg_catalog` relations in `VirtualCatalogRegistry` (see [Transactional Catalog](../storage/catalog.md)).
+- **`psql`**: All interactive meta-commands (`\dt`, `\d <table>`, `\d+`, `\di`, `\dv`, `\ds`, `\dn`, `\df`, `\du`, `\dX`, `\copy`, `\bind`) work out of the box via the **44 virtual `pg_catalog` relations** (including `pg_inherits`, `pg_partitioned_table`, `pg_am` with 9 rows, and **17 `rocksql_*` views**) in `VirtualCatalogRegistry` (see [Transactional Catalog](../storage/catalog.md) and [Observability](../operations/observability.md)).
 - **`psycopg3` (`wire_codec.cpp`)**:
-  - **Parameter formats (`param_formats`)**: Text format (`0`) works for all 16 SQL types; PostgreSQL binary parameter format (`1`) is additionally supported for `BYTEA`, `UUID`, `JSONB`, `TIMESTAMPTZ`, and `INTERVAL`. Binary format for other scalar/composite types returns `0A000`.
+  - **Parameter formats (`param_formats`)**: Text format (`0`) works for all **18 concrete SQL types** (including `JSONPATH` OID `4072` and `GEOMETRY` OID `6010`); PostgreSQL binary parameter format (`1`) is additionally supported for `BYTEA`, `UUID`, `JSONB`, `TIMESTAMPTZ`, and `INTERVAL`. Binary format for other scalar/composite types returns `0A000`.
   - **Result formats (`result_formats`)**: Text format (`0`) only (`1` returns `0A000`). Use `%t` (`PyFormat.TEXT`) or default `binary=False` in `psycopg3`.
   - **TLS**: Because `SSLRequest` replies `'N'`, connect with `sslmode=disable` or default `prefer`.

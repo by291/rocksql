@@ -1,6 +1,6 @@
 # Cooperative MLFQ Scheduler
 
-`CooperativeScheduler` (`src/runtime/cooperative_scheduler.{hpp,cpp}`, `src/runtime/scheduler_workers.cpp`) is a single core-aligned thread pool in `rocksql_common` shared across PostgreSQL wire sessions (`PgServer`), intra-query parallel pipelines, gathers, and large-graph analytics (`RunParallel` / `SubmitAsync`), background `AUTO-ANALYZE` (`ResourceScheduler`), and all four sidecar engines via `SidecarSyncDriver` (Dekker lost-wakeup-free `L1_INTERACTIVE` sync and coalesced `L2_OLAP` compaction).
+`CooperativeScheduler` (`src/runtime/cooperative_scheduler.{hpp,cpp}`, `src/runtime/scheduler_workers.cpp`) is a single core-aligned thread pool in `rocksql_common` shared across PostgreSQL wire sessions (`PgServer`), intra-query parallel pipelines, gathers, and large-graph/spatial analytics (`RunParallel` / `SubmitAsync`), `ResourceScheduler`'s multiplexed background maintenance (`AUTO_ANALYZE`, `PARTITION_MAINT`, `APPEND_ONLY_MAINT`, `CAGG_REFRESH`), and all five sidecar engines via `SidecarSyncDriver` (Dekker lost-wakeup-free `L1_INTERACTIVE` sync and coalesced `L2_OLAP` compaction).
 
 Related documentation:
 - [Hierarchical Memory Governance](./memory-governance.md)
@@ -113,7 +113,15 @@ Blocking engine wait sites (`LockManager`, `SsiManager`, `TxnManager` Group Comm
 1. **Strict Leaf Mutex (`mu_`)**: `CooperativeScheduler::mu_` sits strictly below all external engine locks (`LockManager`, `SsiManager`, `TxnManager`, `SessionActivity`). Under `mu_`, the scheduler never runs user tasks, destroys user captures, spawns/joins `std::thread`, or locks `threads_mu_`.
 2. **Independent `threads_mu_`**: Guards only `workers_` registration/reaping; never nested with `mu_`; `std::thread::join()` always runs outside both mutexes.
 3. **Non-Blocking `OnExitBlocking`**: Updates counters under `mu_` and returns immediately without parking on `resume_cv_`, because callers may still hold an external wait mutex while unwinding `ScopedBlockingWait`.
-4. **Graceful Maintenance Shutdown (`ResourceScheduler::Stop`, `src/server/resource_scheduler.{hpp,cpp}`)**: Signals `auto_analyze_stop_` and `gc_cancel_requested_` upfront and joins both maintenance threads strictly **before** calling `scheduler_->Stop()`.
+4. **2-Thread `ResourceScheduler` Timer-Wheel Coordinator (`src/server/resource_scheduler.{hpp,cpp}`)**:
+   In `0.2.0`, `ResourceScheduler` collapses 6 background OS threads down to **at most 2 OS maintenance threads**:
+   - **Dedicated `gc_thread_`**: Runs periodic MVCC GC, `DeferredDropQueue` reclamation, and RocksDB compaction with `gc_cancel_requested_` so embedded `DbConfig` defaults (`gc_interval_ms = 30000`) never eagerly wake the `CooperativeScheduler` worker pool while idle and compaction never competes for `olap_max_cores`.
+   - **Single Timer-Wheel `maint_coord_thread_`**: Multiplexes all 5 non-GC periodic tasks declared in `MaintenanceTaskId` (bounded by `kMaxMaintenanceIntervalMs = 3,600,000` ms, except `HEALTH_SUMMARY` up to `86,400,000` ms):
+     - `HEALTH_SUMMARY` runs inline on `maint_coord_thread_`.
+     - `AUTO_ANALYZE`, `PARTITION_MAINT`, `APPEND_ONLY_MAINT`, and `CAGG_REFRESH` dispatch **asynchronously** onto `CooperativeScheduler` at `WorkloadTier::L2_OLAP` with per-task atomic `in_flight` coalescing and `std::try_to_lock` on `tasks_[i].run_mu` so slow tasks never head-of-line block other timers or deadlock when `olap_max_cores == 1`.
+     - Live `GlobalRuntimeConfig` observer hooks (e.g., `SET rocksql.cagg_refresh_interval_ms`) wake or lazily start `maint_coord_thread_` via `SetCaggRefreshIntervalMs()`.
+     - Explicit `RunNow(MaintenanceTaskId)` / `RunSerialized(id, fn)` share one `SubmitAndWaitL2(id)` helper.
+   - **Lock Hierarchy & Drain Barrier in `Stop()`**: Strictly `lifecycle_mu_` -> `policy_mu_` / `gc_cv_mu_` / `gc_run_mu_` / `maint_coord_mu_` / `tasks_[i].run_mu` / `async_drain_mu_`. `Stop()` signals all stop/cancel flags, joins `maint_coord_thread_` first, drains `active_async_l2_tasks_ == 0` under `ScopedBlockingWait`, joins `gc_thread_`, and calls `scheduler_->Stop()` strictly last.
 
 ### 5.2 `ConcurrencyPolicy::Resolve()` (`src/server/concurrency_policy.hpp`)
 
@@ -132,4 +140,4 @@ Single source of truth shared by `Database`, `ResourceScheduler`, `PgServer`, an
 
 ### 5.3 Telemetry (`pg_catalog.rocksql_scheduler_stats` & `pg_stat_activity`)
 
-`pg_catalog.rocksql_scheduler_stats` (20 columns, 1 row) exposes `compute_cores`, `olap_max_cores`, `interactive_max_cores`, `max_threads`, `active_{compute,l1,l2}_threads`, `blocked_threads`, `{live,peak}_os_threads`, `{l0_control,l0_oltp,l1,l2}_queued`, `demotions_{l0_to_l1,l1_to_l2}`, `cooperative_yields`, `rejected_submissions`, and `{gc,auto_analyze}_thread_running`. `pg_catalog.pg_stat_activity` projects live `workload_tier` and cooperative wait events (`("CPU", "OlapThrottle")`, `("WAL", "GroupCommit")`, `("WAL", "WalSync")`, `("WAL", "WalSyncWait")`, `("IPC", "SafeSnapshot")`, `("Lock", ...)`).
+`pg_catalog.rocksql_scheduler_stats` (20 columns, 1 row) exposes `compute_cores`, `olap_max_cores`, `interactive_max_cores`, `max_threads`, `active_{compute,l1,l2}_threads`, `blocked_threads`, `{live,peak}_os_threads`, `{l0_control,l0_oltp,l1,l2}_queued`, `demotions_{l0_to_l1,l1_to_l2}`, `cooperative_yields`, `rejected_submissions`, and `{gc,auto_analyze}_thread_running` (where `auto_analyze_thread_running` reports task enabled with `interval_ms > 0` and `maint_coord_thread_` active for `0.1.0` monitoring query compatibility). `pg_catalog.pg_stat_activity` projects live `workload_tier` and cooperative wait events (`("CPU", "OlapThrottle")`, `("WAL", "GroupCommit")`, `("WAL", "WalSync")`, `("WAL", "WalSyncWait")`, `("IPC", "SafeSnapshot")`, `("Lock", ...)`).
