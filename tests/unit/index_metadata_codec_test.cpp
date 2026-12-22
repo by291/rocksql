@@ -36,6 +36,7 @@ TableCatalogEntry BuildSampleDocumentTable() {
   tbl.storage_id = 42;
   tbl.schema_name = "public";
   tbl.table_name = "events";
+  tbl.pk_constraint_name = "events_pkey";
   tbl.schema_version = 1;
   tbl.next_col_id = 5;
 

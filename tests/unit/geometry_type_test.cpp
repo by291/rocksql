@@ -671,8 +671,10 @@ TEST(GeometryTypeTest, CatalogProtobufAndPgCatalogFormatting) {
 
   TableCatalogEntry tbl;
   tbl.table_id = 77;
+  tbl.storage_id = 77;
   tbl.schema_name = "public";
   tbl.table_name = "spatial_items";
+  tbl.pk_constraint_name = "spatial_items_pkey";
   tbl.schema_version = 1;
   tbl.next_col_id = 4;
   tbl.columns = {

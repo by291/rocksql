@@ -160,7 +160,9 @@ namespace {
     entry.pk_col_indices.push_back(rowid_idx);
   } else {
     entry.has_hidden_rowid = false;
-    entry.pk_constraint_name = req.pk_constraint_name;
+    entry.pk_constraint_name = req.pk_constraint_name.empty()
+                                   ? (entry.table_name + "_pkey")
+                                   : req.pk_constraint_name;
     entry.pk_col_indices.reserve(req.pk_column_names.size());
     std::unordered_set<uint32_t> seen_pk_cols;
 
@@ -289,6 +291,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
     return tid_res.status();
   }
   new_entry.table_id = tid_res.value();
+  new_entry.storage_id = new_entry.table_id;
 
   // Logical partitioned parents (`is_partitioned == true`) never own physical
   // row-store or columnar-replica storage: retain `columnar_replica` as a pure

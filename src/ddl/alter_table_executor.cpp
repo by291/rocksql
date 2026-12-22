@@ -90,12 +90,8 @@ Status HandleRenameTable(const TableCatalogEntry& cur,
   }
 
   TableCatalogEntry updated = cur;
-  // PostgreSQL preserves the existing PK constraint/index name across table
-  // rename; freeze any implicit `old_name_pkey` before changing `table_name`.
-  if (!updated.has_hidden_rowid && !updated.pk_col_indices.empty() &&
-      updated.pk_constraint_name.empty()) {
-    updated.pk_constraint_name = cur.EffectivePkName();
-  }
+  // PostgreSQL preserves the existing `pk_constraint_name` across table rename;
+  // `CreateTableInTxn` and `ADD PRIMARY KEY` always populate it explicitly.
   updated.table_name = act.new_name;
 
   // Rewrite any table-qualified column references (`old_tbl.col`) inside

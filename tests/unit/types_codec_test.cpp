@@ -466,8 +466,10 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TableCatalogEntry bad_num;
     bad_num.table_id = 100;
+    bad_num.storage_id = 100;
     bad_num.schema_name = "public";
     bad_num.table_name = "bad_num";
+    bad_num.pk_constraint_name = "bad_num_pkey";
     bad_num.schema_version = 1;
     bad_num.columns = {
         ColumnDef{0, "n", LogicalType{TypeId::NUMERIC, 0, 0}, false}};

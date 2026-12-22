@@ -548,7 +548,9 @@ class ScopedTestTempDir {
 std::shared_ptr<TableCatalogEntry> MakeIndexedTestTable() {
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 77;
+  tbl->storage_id = 77;
   tbl->table_name = "items";
+  tbl->pk_constraint_name = "items_pkey";
   tbl->schema_version = 1;
   tbl->columns = {
       ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
@@ -1698,8 +1700,10 @@ TEST(NativeParallelExecTest,
 
     auto tbl = std::make_shared<TableCatalogEntry>();
     tbl->table_id = 902;
+    tbl->storage_id = 902;
     tbl->schema_name = "public";
     tbl->table_name = "mem_mode_a_tbl";
+    tbl->pk_constraint_name = "mem_mode_a_tbl_pkey";
     tbl->columns = {
         ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
         ColumnDef(1, "val", LogicalType{TypeId::INT4}, false),

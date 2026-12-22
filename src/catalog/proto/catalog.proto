@@ -446,8 +446,8 @@ enum ToastCompressionPb {
 }
 
 // Per-table TOAST storage options (`WITH (toast_threshold=...,
-// toast_compression=...)`). Absent on pre-Stage-5 tables, which default to
-// `{toast_threshold = 4096, compression = LZ4}`.
+// toast_compression=...)`). Always serialized and required on persisted
+// `TableCatalogEntryPb` records.
 message ToastStorageOptionsPb {
   uint32 toast_threshold = 1;
   ToastCompressionPb compression = 2;
@@ -455,9 +455,6 @@ message ToastStorageOptionsPb {
 
 // Complete persistent definition of a table (`cf_meta` key `0x03 0x01 <tid>`).
 message TableCatalogEntryPb {
-  reserved 18;
-  reserved "storage_format";
-
   uint32 table_id = 1;
   string schema_name = 2;
   string table_name = 3;

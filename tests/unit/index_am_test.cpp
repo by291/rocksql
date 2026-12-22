@@ -354,6 +354,7 @@ TEST(IndexAmTest, ProtobufRoundTripPreservesAllFourAmSpecsAndRejectsInvalid) {
   tbl.storage_id = 42;
   tbl.schema_name = "public";
   tbl.table_name = "docs";
+  tbl.pk_constraint_name = "docs_pkey";
   tbl.columns = {
       ColumnDef{1, "id", LogicalType{TypeId::INT8}, false},
       ColumnDef{2, "title", LogicalType{TypeId::TEXT}, true},
@@ -467,6 +468,7 @@ TEST(IndexAmTest, GinFormattingAndProtobufRoundTrip) {
   tbl.storage_id = 42;
   tbl.schema_name = "public";
   tbl.table_name = "docs";
+  tbl.pk_constraint_name = "docs_pkey";
   tbl.columns = {
       ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
       ColumnDef{2, "doc", LogicalType{TypeId::JSONB}, true},
@@ -527,6 +529,7 @@ TEST(IndexAmTest, GistFormattingAndProtobufRoundTrip) {
   tbl.storage_id = 42;
   tbl.schema_name = "public";
   tbl.table_name = "places";
+  tbl.pk_constraint_name = "places_pkey";
   tbl.columns = {
       ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
       ColumnDef{2, "geom", LogicalType::Geometry(), true},
@@ -605,6 +608,7 @@ TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
   base_tbl.storage_id = 42;
   base_tbl.schema_name = "public";
   base_tbl.table_name = "places";
+  base_tbl.pk_constraint_name = "places_pkey";
   base_tbl.columns = {
       ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},
       ColumnDef{2, "geom", LogicalType::Geometry(), true},

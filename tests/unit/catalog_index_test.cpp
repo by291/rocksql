@@ -602,8 +602,10 @@ TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     TableCatalogEntry tbl;
     tbl.table_id = 1;
+    tbl.storage_id = 1;
     tbl.schema_name = "public";
     tbl.table_name = "no_idx";
+    tbl.pk_constraint_name = "no_idx_pkey";
     tbl.schema_version = 1;
     tbl.columns = {
         ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},

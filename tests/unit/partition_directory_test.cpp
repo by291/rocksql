@@ -100,8 +100,10 @@ TableCatalogEntry MakeChildTable(uint32_t tid, uint32_t parent_tid,
 TEST(PartitionCodecTest, RoundTripsAllPartitionAndStorageModeFields) {
   TableCatalogEntry parent;
   parent.table_id = 42;
+  parent.storage_id = 42;
   parent.schema_name = "public";
   parent.table_name = "metrics";
+  parent.pk_constraint_name = "metrics_pkey";
   parent.schema_version = 1;
   parent.next_col_id = 3;
   parent.columns = {
@@ -172,8 +174,10 @@ TEST(PartitionCodecTest, RoundTripsAllPartitionAndStorageModeFields) {
 TEST(PartitionCodecTest, RoundTripsChildPartitionBoundsAndColdTier) {
   TableCatalogEntry child;
   child.table_id = 43;
+  child.storage_id = 43;
   child.schema_name = "public";
   child.table_name = "metrics_2026_12";
+  child.pk_constraint_name = "metrics_2026_12_pkey";
   child.schema_version = 1;
   child.next_col_id = 2;
   child.columns = {
@@ -205,8 +209,10 @@ TEST(PartitionCodecTest, RoundTripsChildPartitionBoundsAndColdTier) {
 TEST(PartitionCodecTest, LegacyColumnarReplicaNormalizesToReplicaMode) {
   TableCatalogEntry legacy;
   legacy.table_id = 15;
+  legacy.storage_id = 15;
   legacy.schema_name = "public";
   legacy.table_name = "legacy_tbl";
+  legacy.pk_constraint_name = "legacy_tbl_pkey";
   legacy.schema_version = 1;
   legacy.next_col_id = 1;
   legacy.columns = {ColumnDef(0, "id", LogicalType{TypeId::INT4}, false)};

@@ -348,8 +348,10 @@ namespace {
 std::shared_ptr<TableCatalogEntry> MakeIndexedTestTable(uint32_t table_id) {
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = table_id;
+  tbl->storage_id = table_id;
   tbl->schema_name = "public";
   tbl->table_name = "items";
+  tbl->pk_constraint_name = "items_pkey";
   tbl->columns = {
       ColumnDef(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
       ColumnDef(1, "code", LogicalType{TypeId::INT4}, /*nullable=*/true),
@@ -1035,8 +1037,10 @@ TEST(StorageExecBkaTest,
   // Table with composite PK `(pk0 INT4, pk1 INT4)` + payload.
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 60;
+  tbl->storage_id = 60;
   tbl->schema_name = "public";
   tbl->table_name = "comp_pk";
+  tbl->pk_constraint_name = "comp_pk_pkey";
   tbl->columns = {
       ColumnDef(0, "pk0", LogicalType{TypeId::INT4}, false),
       ColumnDef(1, "pk1", LogicalType{TypeId::INT4}, false),
@@ -1166,8 +1170,10 @@ TEST(StorageExecBkaTest,
 
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 61;
+  tbl->storage_id = 61;
   tbl->schema_name = "public";
   tbl->table_name = "wide_tbl";
+  tbl->pk_constraint_name = "wide_tbl_pkey";
   tbl->columns = {
       ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
       ColumnDef(1, "grp", LogicalType{TypeId::INT4}, true),
@@ -1328,8 +1334,10 @@ TEST(StorageExecBkaTest, IndexScanRangeScanCancellationCleansUpIterator) {
 
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 62;
+  tbl->storage_id = 62;
   tbl->schema_name = "public";
   tbl->table_name = "cancel_idx_tbl";
+  tbl->pk_constraint_name = "cancel_idx_tbl_pkey";
   tbl->columns = {
       ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
       ColumnDef(1, "val", LogicalType{TypeId::INT4}, true),
@@ -1404,8 +1412,10 @@ TEST(StorageExecBkaTest,
   // Inner table: (id INT PRIMARY KEY, grp INT, tag INT)
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 63;
+  tbl->storage_id = 63;
   tbl->schema_name = "public";
   tbl->table_name = "bka_rf_inner";
+  tbl->pk_constraint_name = "bka_rf_inner_pkey";
   tbl->columns = {
       ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
       ColumnDef(1, "grp", LogicalType{TypeId::INT4}, false),
@@ -1715,8 +1725,10 @@ TEST(StorageExecBkaTest,
   // GetData()` path!
   auto tbl = std::make_shared<TableCatalogEntry>();
   tbl->table_id = 64;
+  tbl->storage_id = 64;
   tbl->schema_name = "public";
   tbl->table_name = "non_bka_rf_inner";
+  tbl->pk_constraint_name = "non_bka_rf_inner_pkey";
   tbl->columns = {
       ColumnDef(0, "id", LogicalType{TypeId::INT4}, false),
       ColumnDef(1, "grp", LogicalType{TypeId::INT4}, false),

@@ -76,6 +76,7 @@ TEST_F(CatalogFkOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
   // Round-trip TableCatalogEntry with all fields populated.
   TableCatalogEntry entry;
   entry.table_id = 7;
+  entry.storage_id = 7;
   entry.schema_name = "public";
   entry.table_name = "orders";
   entry.schema_version = 3;
@@ -126,12 +127,15 @@ TEST_F(CatalogFkOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
   ASSERT_TRUE(parsed_res.ok()) << parsed_res.status().message();
   EXPECT_EQ(parsed_res.value(), entry);
 
-  // Defaulted optional Protobuf fields (omitted `next_col_id`, `next_fk_id`,
-  // `pk_constraint_name`, `foreign_keys`) normalize cleanly on decode.
+  // Defaulted optional Protobuf fields (`next_col_id`, `next_fk_id`,
+  // `foreign_keys`) normalize cleanly on decode while `storage_id` and
+  // `pk_constraint_name` are always explicit.
   TableCatalogEntry minimal;
   minimal.table_id = 9;
+  minimal.storage_id = 9;
   minimal.schema_name = "public";
   minimal.table_name = "minimal_t";
+  minimal.pk_constraint_name = "minimal_t_pkey";
   minimal.schema_version = 1;
   minimal.columns = {
       ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
@@ -146,7 +150,7 @@ TEST_F(CatalogFkOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
   EXPECT_EQ(min_dec.value().next_col_id, 2u);
   EXPECT_EQ(min_dec.value().next_fk_id, 1u);
   EXPECT_EQ(min_dec.value().min_compatible_read_ts, 0u);
-  EXPECT_TRUE(min_dec.value().pk_constraint_name.empty());
+  EXPECT_EQ(min_dec.value().pk_constraint_name, "minimal_t_pkey");
   EXPECT_EQ(min_dec.value().EffectivePkName(), "minimal_t_pkey");
   EXPECT_TRUE(min_dec.value().foreign_keys.empty());
 
@@ -155,7 +159,9 @@ TEST_F(CatalogFkOverlayTest, SqlStatesAndJsonCodecRoundTrip) {
   // be rejected on decode.
   TableCatalogEntry bad_fk_entry = minimal;
   bad_fk_entry.table_id = 10;
+  bad_fk_entry.storage_id = 10;
   bad_fk_entry.table_name = "bad_fk_t";
+  bad_fk_entry.pk_constraint_name = "bad_fk_t_pkey";
   bad_fk_entry.foreign_keys = {
       ForeignKeyConstraintDef{1,
                               "bad_fk",

@@ -384,6 +384,19 @@ Result<Value> ReadStatValuePbWithType(const pb::StatValuePb& in,
 // =============================================================================
 
 Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
+  if (entry.storage_id == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: TableCatalogEntry requires non-zero storage_id for Protobuf "
+        "serialization");
+  }
+  if (!entry.has_hidden_rowid && entry.pk_constraint_name.empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: TableCatalogEntry requires non-empty pk_constraint_name when "
+        "!has_hidden_rowid");
+  }
+
   pb::TableCatalogEntryPb doc;
   doc.set_table_id(entry.table_id);
   doc.set_schema_name(entry.schema_name);
@@ -660,8 +673,8 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     }
   }
 
-  // Persist current physical `storage_id` (`0` = identity `table_id`) and any
-  // MVCC `storage_history` entries created by O(1) `TRUNCATE TABLE`.
+  // Persist current physical `storage_id` (always non-zero on persisted
+  // tables) and any MVCC `storage_history` entries created by O(1) `TRUNCATE`.
   doc.set_storage_id(entry.storage_id);
   for (const StorageGenerationEntry& gen : entry.storage_history) {
     pb::StorageGenerationEntryPb* g_pb = doc.add_storage_history();
@@ -697,13 +710,12 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
     r_pb->set_auto_managed(spec.auto_managed);
   }
 
-  // Persist non-default per-table TOAST storage options (tag 22).
-  if (entry.toast_options != ToastStorageOptions{}) {
-    pb::ToastStorageOptionsPb* t_pb = doc.mutable_toast_options();
-    t_pb->set_toast_threshold(entry.toast_options.toast_threshold);
-    t_pb->set_compression(
-        static_cast<pb::ToastCompressionPb>(entry.toast_options.compression));
-  }
+  // Always persist per-table TOAST storage options (tag 22) so decoded
+  // catalog entries never rely on implicit absent-message defaults.
+  pb::ToastStorageOptionsPb* t_pb = doc.mutable_toast_options();
+  t_pb->set_toast_threshold(entry.toast_options.toast_threshold);
+  t_pb->set_compression(
+      static_cast<pb::ToastCompressionPb>(entry.toast_options.compression));
 
   // Persist declarative partitioning, lifecycle policy, and 3-mode columnar
   // storage metadata (tags 23..31 and ColumnarReplicaSpecPb tags 6..8).
@@ -747,6 +759,22 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
   if (doc.columns_size() == 0) {
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Catalog: table metadata has zero columns");
+  }
+  if (doc.storage_id() == 0) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: table metadata requires non-zero storage_id");
+  }
+  if (!doc.has_hidden_rowid() && doc.pk_constraint_name().empty()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: table metadata requires non-empty pk_constraint_name when "
+        "!has_hidden_rowid");
+  }
+  if (!doc.has_toast_options()) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: table metadata is missing required toast_options");
   }
 
   TableCatalogEntry entry;
@@ -801,7 +829,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
     entry.columnar_replica = spec;
   }
 
-  if (doc.has_toast_options()) {
+  {
     const pb::ToastStorageOptionsPb& t_pb = doc.toast_options();
     if (!pb::ToastCompressionPb_IsValid(t_pb.compression())) {
       return Status::Error(

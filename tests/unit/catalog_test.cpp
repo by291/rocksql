@@ -526,8 +526,10 @@ TEST(CatalogTest, CorruptMetaReturnsInternalErrorWithoutThrowing) {
   {
     TableCatalogEntry wrong_id;
     wrong_id.table_id = 99;
+    wrong_id.storage_id = 99;
     wrong_id.schema_name = "public";
     wrong_id.table_name = "mismatch";
+    wrong_id.pk_constraint_name = "mismatch_pkey";
     wrong_id.schema_version = 1;
     wrong_id.columns = {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}};
     wrong_id.pk_col_indices = {0};
@@ -1258,8 +1260,10 @@ TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
         "pair_t", 101);
     TableCatalogEntry tbl;
     tbl.table_id = 7;
+    tbl.storage_id = 7;
     tbl.schema_name = "public";
     tbl.table_name = "proto_t";
+    tbl.pk_constraint_name = "proto_t_pkey";
     tbl.schema_version = 1;
     tbl.columns = {
         ColumnDef{0, "id", LogicalType{TypeId::INT4}, false},
@@ -1498,8 +1502,10 @@ TEST(CatalogTest, ProtobufBinaryDeferredDropStatsAndCompositeTypeRoundTrip) {
   //    `NUMERIC`, and `ARRAY` values without text formatting or TZ drift.
   TableCatalogEntry tbl;
   tbl.table_id = 12;
+  tbl.storage_id = 12;
   tbl.schema_name = "public";
   tbl.table_name = "binary_stats_t";
+  tbl.pk_constraint_name = "binary_stats_t_pkey";
   tbl.schema_version = 1;
   tbl.columns = {
       ColumnDef{0, "ts", LogicalType{TypeId::TIMESTAMPTZ}, false},
@@ -2025,8 +2031,10 @@ TEST(CatalogTest, TableSchemaHistoryAndMissingDefaultProtoRoundTrip) {
 TEST(CatalogTest, ColumnarReplicaSpecProtobufRoundTripAndValidation) {
   TableCatalogEntry row_tbl;
   row_tbl.table_id = 42;
+  row_tbl.storage_id = 42;
   row_tbl.schema_name = "public";
   row_tbl.table_name = "metrics";
+  row_tbl.pk_constraint_name = "metrics_pkey";
   row_tbl.schema_version = 1;
   row_tbl.next_col_id = 2;
   row_tbl.columns = {
@@ -2091,17 +2099,98 @@ TEST(CatalogTest, ColumnarReplicaSpecProtobufRoundTripAndValidation) {
     EXPECT_EQ(col_dec.value(), col_tbl);
   }
 
-  // 3. Retired tag 18 (`storage_format`) present in legacy payloads is ignored
-  //    cleanly by Protobuf reservation.
+  // 3. Required table defaults (`storage_id`, `pk_constraint_name` when
+  //    `!has_hidden_rowid`, and `toast_options`) are enforced strictly on both
+  //    serialize and deserialize.
   {
-    std::string legacy_bytes = row_bytes.value();
-    // Tag `(18 << 3) | 0 = 144` -> varint `0x90 0x01`, value `1`.
-    legacy_bytes.push_back(static_cast<char>(0x90));
-    legacy_bytes.push_back(static_cast<char>(0x01));
-    legacy_bytes.push_back(static_cast<char>(1));
-    auto legacy_dec = catalog_detail::DeserializeTableProto(legacy_bytes, 42);
-    ASSERT_TRUE(legacy_dec.ok()) << legacy_dec.status().message();
-    EXPECT_FALSE(legacy_dec.value().columnar_replica.has_value());
+    TableCatalogEntry missing_sid = row_tbl;
+    missing_sid.storage_id = 0;
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(missing_sid).ok());
+
+    TableCatalogEntry missing_pk = row_tbl;
+    missing_pk.pk_constraint_name.clear();
+    EXPECT_FALSE(catalog_detail::SerializeTableProto(missing_pk).ok());
+
+    // Hand-craft minimal wire-valid TableCatalogEntryPb missing storage_id
+    // (tag 19), pk_constraint_name (tag 8), or toast_options (tag 22).
+    auto append_varint = [](std::string* out, uint64_t v) {
+      while (v >= 0x80u) {
+        out->push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+        v >>= 7;
+      }
+      out->push_back(static_cast<char>(v));
+    };
+    auto append_tag = [&](std::string* out, uint32_t field_num,
+                          uint32_t wire_type) {
+      append_varint(out, (static_cast<uint64_t>(field_num) << 3) | wire_type);
+    };
+    auto append_varint_field = [&](std::string* out, uint32_t field_num,
+                                   uint64_t v) {
+      append_tag(out, field_num, 0u);
+      append_varint(out, v);
+    };
+    auto append_bytes_field = [&](std::string* out, uint32_t field_num,
+                                  std::string_view payload) {
+      append_tag(out, field_num, 2u);
+      append_varint(out, payload.size());
+      out->append(payload);
+    };
+    auto make_wire_table = [&](bool has_sid, bool has_pk_name, bool has_toast,
+                               bool hidden_rowid) {
+      std::string out;
+      append_varint_field(&out, 1u, 42u);         // table_id
+      append_bytes_field(&out, 2u, "public");     // schema_name
+      append_bytes_field(&out, 3u, "metrics");    // table_name
+      append_varint_field(&out, 4u, 1u);          // schema_version
+      if (has_pk_name) {
+        append_bytes_field(&out, 8u, "metrics_pkey");  // pk_constraint_name
+      }
+      std::string type_pb;
+      append_varint_field(
+          &type_pb, 1u,
+          static_cast<uint32_t>(hidden_rowid ? TypeId::INT8 : TypeId::INT4));
+      std::string col_pb;
+      append_varint_field(&col_pb, 1u, 0u);  // col_id
+      append_bytes_field(&col_pb, 2u, hidden_rowid ? "_rowid" : "id");
+      append_bytes_field(&col_pb, 3u, type_pb);
+      append_varint_field(&col_pb, 4u, 0u);  // nullable = false
+      append_bytes_field(&out, 9u, col_pb);  // columns
+      append_varint_field(&out, 10u, 0u);    // pk_col_indices = [0]
+      if (hidden_rowid) {
+        append_varint_field(&out, 11u, 1u);  // has_hidden_rowid = true
+      }
+      if (has_sid) {
+        append_varint_field(&out, 19u, 42u);  // storage_id
+      }
+      if (has_toast) {
+        std::string toast_pb;
+        append_varint_field(&toast_pb, 1u, 4096u);  // toast_threshold
+        append_varint_field(&toast_pb, 2u, 1u);     // TOAST_COMPRESSION_LZ4
+        append_bytes_field(&out, 22u, toast_pb);    // toast_options
+      }
+      return out;
+    };
+
+    const std::string valid_wire = make_wire_table(true, true, true, false);
+    ASSERT_TRUE(catalog_detail::DeserializeTableProto(valid_wire, 42).ok());
+
+    const std::string valid_hidden = make_wire_table(true, false, true, true);
+    ASSERT_TRUE(catalog_detail::DeserializeTableProto(valid_hidden, 42).ok());
+
+    auto no_sid = catalog_detail::DeserializeTableProto(
+        make_wire_table(false, true, true, false), 42);
+    EXPECT_FALSE(no_sid.ok());
+    EXPECT_EQ(no_sid.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    auto no_pk = catalog_detail::DeserializeTableProto(
+        make_wire_table(true, false, true, false), 42);
+    EXPECT_FALSE(no_pk.ok());
+    EXPECT_EQ(no_pk.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    auto no_toast = catalog_detail::DeserializeTableProto(
+        make_wire_table(true, true, false, false), 42);
+    EXPECT_FALSE(no_toast.ok());
+    EXPECT_EQ(no_toast.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
 
   // 4. Invalid `ColumnarReplicaSpec` values (`replica_id == 0`,
@@ -2151,15 +2240,17 @@ TEST(CatalogTest,
      StorageIdAndStorageHistoryMvccResolutionAndProtobufRoundTrip) {
   TableCatalogEntry tbl;
   tbl.table_id = 10;
+  tbl.storage_id = 10;
   tbl.schema_name = "public";
   tbl.table_name = "t_gen";
+  tbl.pk_constraint_name = "t_gen_pkey";
   tbl.schema_version = 1;
   tbl.next_col_id = 1;
   tbl.columns = {ColumnDef{0, "id", LogicalType{TypeId::INT4}, false}};
   tbl.pk_col_indices = {0};
 
-  // Legacy/initial state (`storage_id == 0`, empty `storage_history`): both
-  // active and snapshot-versioned helpers fall back to `table_id`.
+  // Initial state (`storage_id == table_id`, empty `storage_history`): both
+  // active and snapshot-versioned helpers resolve to `10`.
   EXPECT_EQ(tbl.effective_storage_id(), 10u);
   EXPECT_EQ(tbl.effective_storage_id_for_read_ts(0), 10u);
   EXPECT_EQ(tbl.effective_storage_id_for_read_ts(100), 10u);
@@ -3688,8 +3779,10 @@ TEST(CatalogTest, GraphIndexSpecDescriptorCodecAndExtraColHooks) {
   // 4. Protobuf TableCatalogEntry round-trip (with & without optional cols).
   TableCatalogEntry tbl;
   tbl.table_id = 1;
+  tbl.storage_id = 1;
   tbl.schema_name = "public";
   tbl.table_name = "edges";
+  tbl.pk_constraint_name = "edges_pkey";
   tbl.schema_version = 1;
   tbl.columns = {
       ColumnDef{1, "src", LogicalType{TypeId::UUID}, false},
@@ -3735,8 +3828,10 @@ TEST(CatalogTest, GraphIndexSpecDescriptorCodecAndExtraColHooks) {
 TEST(CatalogTest, SpatialColumnStatsProtoRoundTripAndValidation) {
   TableCatalogEntry tbl;
   tbl.table_id = 42;
+  tbl.storage_id = 42;
   tbl.schema_name = "public";
   tbl.table_name = "spatial_meta";
+  tbl.pk_constraint_name = "spatial_meta_pkey";
   tbl.schema_version = 1;
   tbl.columns = {
       ColumnDef{1, "id", LogicalType{TypeId::INT4}, false},

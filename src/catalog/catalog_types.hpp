@@ -587,9 +587,10 @@ struct TableCatalogEntry {
   uint64_t min_compatible_read_ts = 0;
   bool pending_min_compatible_read_ts_stamp = false;
 
-  // Explicit or frozen primary key constraint/index name. Empty means legacy
-  // default `table_name + "_pkey"` (frozen on `ALTER TABLE ... RENAME TO` so
-  // renaming a table preserves its existing PK name, matching PostgreSQL).
+  // Explicit or auto-generated primary key constraint/index name. Always
+  // populated for tables with an explicit PRIMARY KEY (`!has_hidden_rowid`),
+  // and empty for keyless `_rowid` tables. Preserved across `ALTER TABLE ...
+  // RENAME TO`, matching PostgreSQL.
   std::string pk_constraint_name;
 
   std::vector<ColumnDef> columns;
@@ -649,9 +650,9 @@ struct TableCatalogEntry {
   std::vector<uint32_t> self_partition_key_col_indices;
 
   // Current active physical storage prefix (`relfilenode`) for `cf_data`
-  // (`0x01`) and `cf_index` (`0x02`) KV keys. Zero denotes the legacy/initial
-  // identity mapping (`effective_storage_id() == table_id`). Replaced atomically
-  // by O(1) `TRUNCATE TABLE` while logical `table_id` remains immutable.
+  // (`0x01`) and `cf_index` (`0x02`) KV keys. Always non-zero on persisted
+  // tables (initialized to `table_id` on `CreateTableInTxn`) and replaced
+  // atomically by O(1) `TRUNCATE TABLE` while logical `table_id` stays fixed.
   uint32_t storage_id = 0;
 
   // Ordered generation log of committed physical `storage_id`s replaced by
@@ -670,7 +671,7 @@ struct TableCatalogEntry {
   // Current active physical storage prefix used by writes, DDL, and snapshots
   // at or after the most recent committed `TRUNCATE`.
   [[nodiscard]] uint32_t effective_storage_id() const noexcept {
-    return storage_id != 0 ? storage_id : table_id;
+    return storage_id;
   }
 
   // MVCC-accurate physical storage prefix for any reader snapshot `read_ts`.
@@ -896,8 +897,7 @@ struct TableCatalogEntry {
     if (has_hidden_rowid || pk_col_indices.empty()) {
       return {};
     }
-    return pk_constraint_name.empty() ? (table_name + "_pkey")
-                                      : pk_constraint_name;
+    return pk_constraint_name;
   }
 };
 

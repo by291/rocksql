@@ -113,8 +113,10 @@ TEST_F(CatalogPartitionEpochTest,
   // 1. Commit a partitioned parent table (`tid = 10`).
   TableCatalogEntry parent;
   parent.table_id = 10;
+  parent.storage_id = 10;
   parent.schema_name = "public";
   parent.table_name = "events";
+  parent.pk_constraint_name = "events_pkey";
   parent.schema_version = 1;
   parent.next_col_id = 2;
   parent.columns = {
@@ -144,8 +146,10 @@ TEST_F(CatalogPartitionEpochTest,
   //    ONLY `topology_epoch` on parent (`tid = 10`) without rewriting parent.
   TableCatalogEntry child;
   child.table_id = 11;
+  child.storage_id = 11;
   child.schema_name = "public";
   child.table_name = "events_p1";
+  child.pk_constraint_name = "events_p1_pkey";
   child.schema_version = 1;
   child.next_col_id = 7;
   child.columns = {
@@ -215,6 +219,7 @@ TEST_F(CatalogPartitionEpochTest,
   tbl.table_id = 20;
   tbl.schema_name = "public";
   tbl.table_name = "ao_logs";
+  tbl.pk_constraint_name = "ao_logs_pkey";
   tbl.schema_version = 1;
   tbl.next_col_id = 1;
   tbl.columns = {ColumnDef(0, "msg", LogicalType{TypeId::TEXT}, true)};
