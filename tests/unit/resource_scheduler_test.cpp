@@ -391,7 +391,6 @@ TEST(ResourceSchedulerTest,
   std::mutex gate_mu;
   std::condition_variable gate_cv;
   bool release_gate = false;
-  GateReleaseGuard gate_guard{&scheduler, &gate_mu, &gate_cv, &release_gate};
 
   std::atomic<int> aa_entries{0};
   std::atomic<int> aa_active{0};
@@ -399,6 +398,7 @@ TEST(ResourceSchedulerTest,
   std::atomic<int> health_ticks{0};
   std::atomic<int> partition_ticks{0};
   std::atomic<int> cagg_ticks{0};
+  GateReleaseGuard gate_guard{&scheduler, &gate_mu, &gate_cv, &release_gate};
 
   scheduler.StartMaintenance(
       /*gc_tick_fn=*/nullptr,
@@ -472,11 +472,11 @@ TEST(ResourceSchedulerTest,
   std::mutex gate_mu;
   std::condition_variable gate_cv;
   bool release_gate = false;
-  GateReleaseGuard gate_guard{&scheduler, &gate_mu, &gate_cv, &release_gate};
 
   std::atomic<int> aa_entries{0};
   std::atomic<bool> task_completed{false};
   std::atomic<bool> stop_finished{false};
+  GateReleaseGuard gate_guard{&scheduler, &gate_mu, &gate_cv, &release_gate};
 
   scheduler.StartMaintenance(/*gc_tick_fn=*/nullptr, [&]() {
     aa_entries.fetch_add(1, std::memory_order_release);
