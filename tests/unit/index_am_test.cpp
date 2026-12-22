@@ -770,5 +770,237 @@ TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
   }
 }
 
+TEST(IndexAmTest, SidecarArtifactIdCodecStrictness) {
+  auto append_varint = [](std::string* out, uint64_t v) {
+    while (v >= 0x80u) {
+      out->push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
+      v >>= 7;
+    }
+    out->push_back(static_cast<char>(v));
+  };
+  auto append_tag = [&](std::string* out, uint32_t field_num,
+                        uint32_t wire_type) {
+    append_varint(out, (static_cast<uint64_t>(field_num) << 3) | wire_type);
+  };
+  auto append_varint_field = [&](std::string* out, uint32_t field_num,
+                                 uint64_t v) {
+    append_tag(out, field_num, 0u);
+    append_varint(out, v);
+  };
+  auto append_bytes_field = [&](std::string* out, uint32_t field_num,
+                                std::string_view payload) {
+    append_tag(out, field_num, 2u);
+    append_varint(out, payload.size());
+    out->append(payload);
+  };
+
+  auto make_base_table = [](bool is_partitioned) {
+    TableCatalogEntry tbl;
+    tbl.table_id = 42;
+    tbl.storage_id = 42;
+    tbl.schema_name = "public";
+    tbl.table_name = "items";
+    tbl.pk_constraint_name = "items_pkey";
+    tbl.columns = {
+        ColumnDef{1, "id", LogicalType{TypeId::INT8}, false},
+        ColumnDef{2, "emb", LogicalType::Vector(4), true},
+        ColumnDef{3, "doc", LogicalType{TypeId::JSONB}, true},
+        ColumnDef{4, "geom", LogicalType::Geometry(), true},
+    };
+    tbl.pk_col_indices = {0};
+    tbl.next_col_id = 5;
+    if (is_partitioned) {
+      tbl.is_partitioned = true;
+      tbl.partition_spec = PartitionSpec{PartitionStrategy::RANGE, {1}};
+    }
+    return tbl;
+  };
+
+  auto append_index_pb = [&](std::string_view base_pb, uint32_t index_id,
+                             uint32_t col_idx, uint32_t am_tag,
+                             uint64_t sidecar_artifact_id,
+                             uint32_t spec_field_num,
+                             std::string_view spec_pb) {
+    std::string idx_pb;
+    append_varint_field(&idx_pb, 1u, index_id);
+    append_varint_field(&idx_pb, 2u, 42u);
+    append_bytes_field(&idx_pb, 3u, "public");
+    append_bytes_field(&idx_pb, 4u, "idx_test_" + std::to_string(index_id));
+    std::string kc_pb;
+    append_varint_field(&kc_pb, 1u, col_idx);
+    append_bytes_field(&idx_pb, 6u, kc_pb);
+    append_varint_field(&idx_pb, 10u, am_tag);
+    if (sidecar_artifact_id != 0) {
+      append_varint_field(&idx_pb, 11u, sidecar_artifact_id);
+    }
+    if (spec_field_num != 0) {
+      append_bytes_field(&idx_pb, spec_field_num, spec_pb);
+    }
+    std::string full_pb(base_pb);
+    append_bytes_field(&full_pb, 12u, idx_pb);
+    return full_pb;
+  };
+
+  std::string hnsw_spec_pb;
+  append_varint_field(&hnsw_spec_pb, 1u, 0u);   // L2
+  append_varint_field(&hnsw_spec_pb, 2u, 16u);  // m
+  append_varint_field(&hnsw_spec_pb, 3u, 64u);  // ef_construction
+  append_varint_field(&hnsw_spec_pb, 4u, 0u);   // NONE
+
+  std::string gin_spec_pb;
+  append_varint_field(&gin_spec_pb, 1u, 0u);  // JSONB_OPS
+
+  std::string spatial_spec_pb;
+  append_varint_field(&spatial_spec_pb, 1u, 0u);   // GIST_GEOMETRY_OPS_2D
+  append_varint_field(&spatial_spec_pb, 2u, 16u);  // node_capacity
+
+  const TableCatalogEntry concrete_base = make_base_table(false);
+  const auto concrete_base_enc =
+      catalog_detail::SerializeTableProto(concrete_base);
+  ASSERT_TRUE(concrete_base_enc.ok()) << concrete_base_enc.status().message();
+
+  const TableCatalogEntry parent_base = make_base_table(true);
+  const auto parent_base_enc = catalog_detail::SerializeTableProto(parent_base);
+  ASSERT_TRUE(parent_base_enc.ok()) << parent_base_enc.status().message();
+
+  // 1. Inline indexes (BTREE, GIN) on a concrete table MUST reject non-zero
+  //    `sidecar_artifact_id` on both write and read.
+  {
+    TableCatalogEntry bad = concrete_base;
+    bad.indexes.emplace_back(10, 42, "public", "idx_bt", false,
+                             std::vector<IndexColumnDef>{{0, false}}, 0, false,
+                             IndexAccessMethod::BTREE, /*artifact_id=*/42);
+    auto ser = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(ser.ok());
+    EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    const std::string wire =
+        append_index_pb(concrete_base_enc.value(), 10u, 0u, 0u, 42u, 0u, "");
+    auto deser = catalog_detail::DeserializeTableProto(wire, 42);
+    EXPECT_FALSE(deser.ok());
+    EXPECT_EQ(deser.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+  {
+    TableCatalogEntry bad = concrete_base;
+    bad.indexes.emplace_back(
+        11, 42, "public", "idx_gin", false,
+        std::vector<IndexColumnDef>{{2, false}}, 0, false,
+        IndexAccessMethod::GIN, /*artifact_id=*/42,
+        std::make_shared<GinIndexSpec>(GinOpClassKind::JSONB_OPS));
+    auto ser = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(ser.ok());
+    EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    const std::string wire = append_index_pb(concrete_base_enc.value(), 11u, 2u,
+                                             5u, 42u, 16u, gin_spec_pb);
+    auto deser = catalog_detail::DeserializeTableProto(wire, 42);
+    EXPECT_FALSE(deser.ok());
+    EXPECT_EQ(deser.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 2. Concrete table sidecar indexes (HNSW, GIST) MUST reject zero
+  //    `sidecar_artifact_id` on both write and read.
+  {
+    TableCatalogEntry bad = concrete_base;
+    bad.indexes.emplace_back(
+        12, 42, "public", "idx_hnsw_zero", false,
+        std::vector<IndexColumnDef>{{1, false}}, 0, false,
+        IndexAccessMethod::HNSW, /*artifact_id=*/0,
+        std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2));
+    auto ser = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(ser.ok());
+    EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    const std::string wire = append_index_pb(concrete_base_enc.value(), 12u, 1u,
+                                             1u, 0u, 12u, hnsw_spec_pb);
+    auto deser = catalog_detail::DeserializeTableProto(wire, 42);
+    EXPECT_FALSE(deser.ok());
+    EXPECT_EQ(deser.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+  {
+    TableCatalogEntry bad = concrete_base;
+    bad.indexes.emplace_back(
+        13, 42, "public", "idx_gist_zero", false,
+        std::vector<IndexColumnDef>{{3, false}}, 0, false,
+        IndexAccessMethod::GIST, /*artifact_id=*/0,
+        std::make_shared<SpatialIndexSpec>(
+            SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
+            kDefaultSpatialNodeCapacity));
+    auto ser = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(ser.ok());
+    EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    const std::string wire = append_index_pb(concrete_base_enc.value(), 13u, 3u,
+                                             6u, 0u, 17u, spatial_spec_pb);
+    auto deser = catalog_detail::DeserializeTableProto(wire, 42);
+    EXPECT_FALSE(deser.ok());
+    EXPECT_EQ(deser.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+
+  // 3. Partitioned parent sidecar template indexes (HNSW, GIST) MUST accept
+  //    `sidecar_artifact_id == 0` and reject non-zero `sidecar_artifact_id`
+  //    (validated strictly AFTER `ReadPartitionMetadataFromPb`).
+  {
+    TableCatalogEntry ok_parent = parent_base;
+    ok_parent.indexes = {
+        IndexCatalogEntry(
+            20, 42, "public", "idx_parent_hnsw", false,
+            std::vector<IndexColumnDef>{{1, false}}, 0, false,
+            IndexAccessMethod::HNSW, /*artifact_id=*/0,
+            std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2)),
+        IndexCatalogEntry(21, 42, "public", "idx_parent_gist", false,
+                          std::vector<IndexColumnDef>{{3, false}}, 0, false,
+                          IndexAccessMethod::GIST, /*artifact_id=*/0,
+                          std::make_shared<SpatialIndexSpec>(
+                              SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
+                              kDefaultSpatialNodeCapacity)),
+    };
+    auto ser = catalog_detail::SerializeTableProto(ok_parent);
+    ASSERT_TRUE(ser.ok()) << ser.status().message();
+    auto deser = catalog_detail::DeserializeTableProto(ser.value(), 42);
+    ASSERT_TRUE(deser.ok()) << deser.status().message();
+    ASSERT_EQ(deser.value().indexes.size(), 2u);
+    EXPECT_TRUE(deser.value().IsPartitionedParent());
+    EXPECT_EQ(deser.value().indexes[0].SidecarArtifactId(), 0u);
+    EXPECT_EQ(deser.value().indexes[1].SidecarArtifactId(), 0u);
+  }
+  {
+    TableCatalogEntry bad = parent_base;
+    bad.indexes.emplace_back(
+        22, 42, "public", "idx_parent_hnsw_nz", false,
+        std::vector<IndexColumnDef>{{1, false}}, 0, false,
+        IndexAccessMethod::HNSW, /*artifact_id=*/42,
+        std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2));
+    auto ser = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(ser.ok());
+    EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    const std::string wire = append_index_pb(parent_base_enc.value(), 22u, 1u,
+                                             1u, 42u, 12u, hnsw_spec_pb);
+    auto deser = catalog_detail::DeserializeTableProto(wire, 42);
+    EXPECT_FALSE(deser.ok());
+    EXPECT_EQ(deser.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+  {
+    TableCatalogEntry bad = parent_base;
+    bad.indexes.emplace_back(
+        23, 42, "public", "idx_parent_gist_nz", false,
+        std::vector<IndexColumnDef>{{3, false}}, 0, false,
+        IndexAccessMethod::GIST, /*artifact_id=*/42,
+        std::make_shared<SpatialIndexSpec>(
+            SpatialOpClassKind::GIST_GEOMETRY_OPS_2D,
+            kDefaultSpatialNodeCapacity));
+    auto ser = catalog_detail::SerializeTableProto(bad);
+    EXPECT_FALSE(ser.ok());
+    EXPECT_EQ(ser.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    const std::string wire = append_index_pb(parent_base_enc.value(), 23u, 3u,
+                                             6u, 42u, 17u, spatial_spec_pb);
+    auto deser = catalog_detail::DeserializeTableProto(wire, 42);
+    EXPECT_FALSE(deser.ok());
+    EXPECT_EQ(deser.status().sql_state(), SqlState::INTERNAL_ERROR);
+  }
+}
+
 }  // namespace
 }  // namespace rocksql

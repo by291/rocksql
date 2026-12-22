@@ -57,6 +57,42 @@ namespace pb = ::rocksql::catalog::pb;
 // LogicalType Protobuf Conversion & Structural Validation
 // =============================================================================
 
+// Enforces `IndexCatalogEntry::sidecar_artifact_id` ownership invariants:
+//   - Inline indexes (`BTREE`, `GIN`) own zero sidecar storage (`id == 0`).
+//   - Logical partitioned parent sidecar templates own zero storage (`id == 0`).
+//   - Concrete sidecar indexes (`HNSW`, `BM25`, `TRIGRAM`, `GRAPH`, `GIST`)
+//     must reference a live monotonic artifact ID (`id != 0`).
+Status ValidateIndexSidecarArtifactId(const IndexCatalogEntry& idx,
+                                      bool is_partitioned_parent) {
+  const bool is_sidecar = idx.SidecarKindOpt().has_value();
+
+  if (!is_sidecar && idx.sidecar_artifact_id != 0) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: inline index \"{}\" must have sidecar_artifact_id == 0 "
+        "(got {})",
+        idx.index_name, idx.sidecar_artifact_id);
+  }
+
+  if (is_sidecar && is_partitioned_parent && idx.sidecar_artifact_id != 0) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: partitioned parent sidecar template index \"{}\" must have "
+        "sidecar_artifact_id == 0 (got {})",
+        idx.index_name, idx.sidecar_artifact_id);
+  }
+
+  if (is_sidecar && !is_partitioned_parent && idx.sidecar_artifact_id == 0) {
+    return Status::Errorf(
+        SqlState::INTERNAL_ERROR,
+        "Catalog: concrete sidecar index \"{}\" requires non-zero "
+        "sidecar_artifact_id",
+        idx.index_name);
+  }
+
+  return Status::Ok();
+}
+
 bool IsValidPersistedTypeId(uint32_t raw_id) noexcept {
   switch (static_cast<TypeId>(raw_id)) {
     case TypeId::BOOLEAN:
@@ -704,6 +740,12 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
   }
 
   for (const IndexCatalogEntry& idx : entry.indexes) {
+    if (Status st =
+            ValidateIndexSidecarArtifactId(idx, entry.IsPartitionedParent());
+        !st.ok()) {
+      return st;
+    }
+
     pb::IndexCatalogEntryPb* i_pb = doc.add_indexes();
     i_pb->set_index_id(idx.index_id);
     i_pb->set_table_id(idx.table_id);
@@ -1707,6 +1749,18 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
   if (Status st = ReadPartitionMetadataFromPb(doc, &entry); !st.ok()) {
     return st;
   }
+
+  // Validate `sidecar_artifact_id` strictly AFTER `ReadPartitionMetadataFromPb`
+  // so `entry.IsPartitionedParent()` accurately distinguishes zero-storage
+  // partitioned parent templates from concrete sidecar indexes.
+  for (const IndexCatalogEntry& idx : entry.indexes) {
+    if (Status st =
+            ValidateIndexSidecarArtifactId(idx, entry.IsPartitionedParent());
+        !st.ok()) {
+      return st;
+    }
+  }
+
   if (Status st = ReadColumnarMetadataFromPb(doc, &entry); !st.ok()) {
     return st;
   }
