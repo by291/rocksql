@@ -1,6 +1,6 @@
 # Transactional DDL Engine
 
-Every DDL statement in RockSQL executes transactionally through `TxnWriteBuffer` and `TxnDdlJournal`, supporting `BEGIN; ... SAVEPOINT; ROLLBACK; COMMIT;` with true MVCC catalog snapshots, `O(1)` metadata-only schema evolution, `O(1)` `TRUNCATE TABLE`, bounded-RAM spill-backed table rewrites, online non-blocking sidecar backfills, and full PostgreSQL referential integrity enforcement. The DDL subsystem (`src/ddl/`) has zero dependencies on `src/server/` or PostgreSQL wire-protocol types (Rule 2i).
+Every DDL statement in RockSQL executes transactionally through `TxnWriteBuffer` and `TxnDdlJournal`, supporting `BEGIN; ... SAVEPOINT; ROLLBACK; COMMIT;` with true MVCC catalog snapshots, `O(1)` metadata-only schema evolution, `O(1)` `TRUNCATE TABLE`, bounded-RAM spill-backed table rewrites, online non-blocking sidecar backfills, and full PostgreSQL referential integrity enforcement. The DDL subsystem (`src/ddl/`) has zero dependencies on `src/server/` or PostgreSQL wire-protocol types (enforced by `scripts/check_layer_deps.py` `MODULE_ALLOWED_DEPS`).
 
 Related documentation:
 - [Transactional Catalog](./catalog.md)

@@ -16,7 +16,7 @@ Related documentation:
 
 ## 1. Structured Logging Infrastructure (`src/common/obs/logging.{hpp,cpp}`)
 
-All engine logs flow through `RSQL_LOG*` macros in `src/common/obs/logging.hpp`. `spdlog::spdlog` is linked strictly `PRIVATE` on `rocksql_common` and `<spdlog/...>` is confined exclusively to `src/common/obs/logging.cpp` (Rule 2aa).
+All engine logs flow through `RSQL_LOG*` macros in `src/common/obs/logging.hpp`. `spdlog::spdlog` is linked strictly `PRIVATE` on `rocksql_common` and `<spdlog/...>` is confined exclusively to `src/common/obs/logging.cpp` (enforced by `scripts/check_layer_deps.py` third-party confinement).
 
 ### 1.1 Components, Macros & Zero-Overhead Filtering
 

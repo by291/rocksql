@@ -59,7 +59,7 @@ When `--total-memory-budget` (`B`, clamped to `[32 MiB, 144 GiB]`) is active in 
 | `--port` | `ROCKSQL_PORT` | `7654` | `0..65535` | TCP listen port (`0` selects an ephemeral OS port). |
 | `--io-threads` | `ROCKSQL_IO_THREADS` | `0` (`clamp(hw/2, 1, 4)`) | `0..64` | Number of Asio network I/O reactor threads. |
 | `--unix-socket-dir` | `ROCKSQL_UNIX_SOCKET_DIR` | `/tmp` | Directory path (`""` disables) | Directory for `.s.PGSQL.<port>` Unix domain socket (`0700` owner-only permissions). |
-| `--data-dir` | `ROCKSQL_DATA_DIR` | `./rocksql_data` | Path | Root directory holding RocksDB CFs, `tmp/` spills, `columnar/`, `vector_indexes/`, and `text_index/`. |
+| `--data-dir` | `ROCKSQL_DATA_DIR` | `./rocksql_data` | Path | Root directory holding RocksDB CFs, `tmp/` spills, `columnar/`, `vector_index/`, `text_index/`, `graph_index/`, and `spatial_index/`. |
 | `--sync-wal` | `ROCKSQL_SYNC_WAL` | `true` | `true \| false` | Enables RocksDB `WriteOptions::sync` (`fsync` per commit/group-commit batch). |
 | `--log-level` | `ROCKSQL_LOG_LEVEL` | `info` | `trace\|debug\|info\|warn\|warning\|error\|err\|critical\|crit\|off` | Case-insensitive global log verbosity. |
 | `--log-file` | `ROCKSQL_LOG_FILE` | *(empty)* | Path | Optional rotating log file (`50 MiB × 5` files) written in addition to stderr. Supports live reopen on `SIGHUP`. |

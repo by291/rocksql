@@ -25,8 +25,8 @@ All `COPY` implementation lives in `src/server/copy/` (compiled into `rocksql_se
 | `session_copy_coordinator.{hpp,cpp}` | Session collaborator owning active `CopyInSession` / `CopyOutSession` lifecycles and portal COPY status. |
 
 **Enforced Firewall Rules (`scripts/check_layer_deps.py`)**:
-- **Rule 2ab**: `<zip.h>`, `<expat.h>`, and `<zlib.h>` are confined strictly to `src/server/copy/copy_xlsx.cpp`.
-- **Rule 3i**: Inside `src/server/copy/`, only `copy_executor.cpp` may include `txn/txn.hpp` or `server/session_internal.hpp`; `session_copy_coordinator.hpp` stays free of `txn/txn.hpp`, `session_internal.hpp`, and `server/wire/*`.
+- **Third-party confinement**: `<zip.h>`, `<expat.h>`, and `<zlib.h>` are confined strictly to `src/server/copy/copy_xlsx.cpp`.
+- **Session & transaction isolation**: Inside `src/server/copy/`, only `copy_executor.cpp` may include `txn/txn.hpp` or `server/session_internal.hpp`; `session_copy_coordinator.hpp` stays free of `txn/txn.hpp`, `session_internal.hpp`, and `server/wire/*`.
 
 ---
 

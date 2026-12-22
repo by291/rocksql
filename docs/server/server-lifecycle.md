@@ -73,7 +73,7 @@ Member declaration order in `Database` (`src/server/database.hpp`) enforces reve
          • active CopyInSession / CopyOutSession, file-mode COPY dispatch, portal COPY state
 ```
 
-All four collaborator headers stay free of `txn/txn.hpp`, `server/session_internal.hpp`, and `server/wire/*` (Rule 3i). On disconnect or destruction, `~Session()` aborts any active COPY session, clears streams/portals, invokes `Catalog::AbortTxnOverlay()` **before** `TxnManager::Abort()` releases MDL/row locks, and unregisters the session from `NotificationBroker` and `SessionRegistry`.
+All four collaborator headers stay free of `txn/txn.hpp`, `server/session_internal.hpp`, and `server/wire/*` (enforced by `scripts/check_layer_deps.py`). On disconnect or destruction, `~Session()` aborts any active COPY session, clears streams/portals, invokes `Catalog::AbortTxnOverlay()` **before** `TxnManager::Abort()` releases MDL/row locks, and unregisters the session from `NotificationBroker` and `SessionRegistry`.
 
 ### 2.1 Transaction State Machine (`Session::TxnState`)
 

@@ -76,6 +76,7 @@ All C++ GoogleTest binaries use `gtest_discover_tests(... DISCOVERY_MODE PRE_TES
 
 | Tier | CMake Target | Linked Layer Boundary | CTest Labels | Scope |
 | :--- | :--- | :--- | :--- | :--- |
+| **Tier 1a (5 unit targets, 148 `.cpp` files)** | `rocksql_{storage_txn,execution,frontend_opt,server_wire,engine_unit}_tests` | See sub-tiers below | `unit;*` | Combined Tier-1a unit test suite (`rocksql_server_wire_tests` is the sole unit binary linking `asio`). |
 | **Tier 1a-1 (Unit)** | `rocksql_storage_txn_tests` | `rocksql_storage` only (zero frontend/exec/server) | `unit;storage_txn` | Common primitives, `CooperativeScheduler`, codecs, `SpillEngine`, `TxnWriteBuffer`, MVCC, `LockManager`, `SsiManager`, `ChangeStream`, catalog/sequence/FK/view overlays. |
 | **Tier 1a-2 (Unit)** | `rocksql_execution_tests` | `rocksql_execution` only (zero frontend/server) | `unit;execution` | `DataChunk`, vectorized kernels, expression engine, SwissTable HashJoin, radix sort/agg, BKA, spillable sort/distinct, parallel execution, sidecar unit kernels. |
 | **Tier 1a-3 (Unit)** | `rocksql_frontend_opt_tests` | `rocksql_frontend` + `rocksql_execution` (zero ddl/server) | `unit;frontend_opt` | Parser, binder, `FunctionRegistry`, parameter binding, equivalence classes, physical properties, `EXPLAIN`, cost/stats, window parser. |

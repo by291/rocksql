@@ -161,7 +161,7 @@ ALTER TABLE parent_tbl DETACH PARTITION child_tbl;
 
 ### 2.3 `DROP TABLE`, `TRUNCATE`, `CTAS` & Other DDL Objects
 
-- **`DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`**: Transactional; enqueues physical `cf_data`, `cf_index`, and retired columnar, HNSW vector, and BM25/Trigram text sidecar directories into `DeferredDropQueue` for safe post-snapshot GC.
+- **`DROP TABLE [IF EXISTS] t1 [, t2 ...] [RESTRICT | CASCADE]`**: Transactional; enqueues physical `cf_data`, `cf_index`, and retired columnar (`columnar/`), HNSW vector (`vector_index/`), BM25/Trigram text (`text_index/`), CSR/CSC graph (`graph_index/`), and STR-Tree spatial (`spatial_index/`) sidecar directories into `DeferredDropQueue` for safe post-snapshot GC.
 - **`TRUNCATE [TABLE] t1 [, t2 ...] [RESTART IDENTITY | CONTINUE IDENTITY] [RESTRICT | CASCADE]`**: **O(1)** physical `storage_id` swap. Appends the prior generation to `TableCatalogEntry::storage_history` so in-flight `REPEATABLE READ`/`SERIALIZABLE` readers continue seeing pre-truncate rows while new snapshots see an empty table.
 - **`CREATE TABLE [IF NOT EXISTS] [schema.]t [(c1, ...)] AS <SELECT> [WITH [NO] DATA]`**: Creates table with inferred column types and populates atomically inside the same transaction (unless `WITH NO DATA`). `SELECT ... INTO` and `WITH (...)` options on CTAS return `0A000`.
 - **Indexes**:
@@ -370,7 +370,9 @@ RockSQL registers **283 built-in descriptors** in `src/function/builtins/` (`Reg
 | JSONB | `->` (get object field/array elem as `jsonb`), `->>` (as `text`), `#>` (path as `jsonb`), `#>>` (path as `text`), `@>` (contains), `<@` (contained by), `?` (key exists), `?\|` (any key exists), `?&` (all keys exist), `@?` (JSONPath exists, `silent = true`), `@@` (JSONPath match, `silent = true`), `#-` (delete path), `\|\|` (concat/merge), `-` (delete key/index/`text[]`), `doc['k'][i]` (chained subscript read & batched `UPDATE` / `ON CONFLICT DO UPDATE` path assignment), `IS [NOT] JSON [VALUE \| ARRAY \| OBJECT \| SCALAR] [WITH \| WITHOUT UNIQUE KEYS]` |
 | Array & Composite | `ARRAY[...]`, `arr[i]` (1-based), `arr[lo:hi]` (slice), `arr1 \|\| arr2` / `elem \|\| arr` / `arr \|\| elem`, `arr1 @> arr2`, `arr1 <@ arr2`, `arr1 && arr2`, `ROW(...)`, `(struct_expr).field`, `(struct_expr).*` |
 
-### 5.2 Scalar Functions (111 Public)
+### 5.2 Scalar Functions (230 Public / 239 Registered)
+
+*(Core SQL scalar groups are itemized below; specialized vector, full-text/trigram, graph, spatial, time-series, and KV scalar families are summarized in §5.3 and §8. Nine additional `is_internal = true` descriptors power SQL syntax desugaring.)*
 
 Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, `V` = `VOLATILE`, `C` = `CATALOG_DEPENDENT`.
 
@@ -525,13 +527,13 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `pg_terminate_backend(pid)` | 1 | V | Requests connection termination (`57P01`) on `pid`. |
 | `pg_sleep(seconds)` | 1 | V | Zero-polling interruptible sleep honoring `statement_timeout`, `pg_cancel_backend`, and `ScopedBlockingWait`. |
 
-### 5.3 Aggregate Functions (14) & Table-Valued Functions (18)
+### 5.3 Aggregate Functions (20) & Table-Valued Functions (24)
 
 - **Aggregates (20)**: `count`, `sum`, `avg`, `min`, `max`, `string_agg`, `bool_and`/`every`, `bool_or`, `array_agg`, `any_value`, `jsonb_agg`, `jsonb_object_agg`, `JSON_ARRAYAGG`, `JSON_OBJECTAGG`, `ST_Extent` (spatial bbox aggregate), and time-series `first`/`arg_min`, `last`/`arg_max`, `counter_delta`, `rate`, `lttb`. All built-in aggregates support `FILTER (WHERE ...)`, `DISTINCT` (except `COUNT(*)`), general per-aggregate `ORDER BY` (with `work_mem`-bounded external merge spill via `OrderedAggTracker`, including combined `DISTINCT` + `ORDER BY`), spillable parallel partial/final combine (`HashAgg`), streaming ordered aggregation (`StreamAgg`), session `TimeZone` (for JSONB/SQL-JSON/LTTB aggregates), and window `OVER (...)` evaluation (window calls reject per-aggregate `ORDER BY` with `0A000`).
 - **Core Table-Valued Functions (4)** (valid in `FROM` including `LATERAL` and generic `WITH ORDINALITY`):
   - `generate_series(start, stop [, step])`: Supports `INT4`, `INT8`, `NUMERIC`, and `TIMESTAMP`/`TIMESTAMPTZ` (with `INTERVAL` step).
   - `unnest(arr1 [, arr2, ...])`: Expands one or more arrays into rows (multi-argument `unnest` zips arrays in parallel, padding shorter arrays with `NULL`, matching PostgreSQL).
-  - `pg_partition_ancestors(rel_oid)` / `generate_subscripts` (see `src/function/builtins/table.cpp`).
+  - `pg_listening_channels()` and `pg_partition_ancestors(rel_oid)` (see `src/function/builtins/table.cpp`).
 - **JSONB Table-Valued Functions (11)** (`table_jsonb.cpp` + `jsonpath.cpp`; valid in `FROM`, `LATERAL`, and `WITH ORDINALITY`):
   - `jsonb_array_elements(j)` / `jsonb_array_elements_text(j)`: Stream JSONB array elements as `JSONB` or `TEXT`.
   - `jsonb_each(j)` / `jsonb_each_text(j)` / `jsonb_object_keys(j)`: Stream JSONB object entries or keys in canonical PG order.

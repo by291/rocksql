@@ -117,7 +117,7 @@ On commit, `ValidateStageAndCommitDdl()` erases `txn_id` from `ryow_cache_`. On 
 
 ## 3. Open-Closed 7-AM Index Metadata & Strict Codec Invariants (`src/catalog/index_am.{hpp,cpp}`)
 
-RockSQL supports seven index access methods — `B-Tree` (`403`), `HNSW` (`600`), `BM25` (`601`), `Trigram` (`602`), `Graph` (`603`), `GIN` (`2742`), and `GiST` (`783`) — while keeping `src/catalog/catalog_types.hpp` closed for modification (Rule 3f):
+RockSQL supports seven index access methods — `B-Tree` (`403`), `HNSW` (`600`), `BM25` (`601`), `Trigram` (`602`), `Graph` (`603`), `GIN` (`2742`), and `GiST` (`783`) — while keeping `src/catalog/catalog_types.hpp` closed for modification (enforced by the open-closed `IndexAmSpec` catalog boundary):
 
 - **Unified `IndexCatalogEntryPb` (`sidecar_artifact_id` + `oneof am_spec`)**: `IndexCatalogEntry` lifts `uint64_t sidecar_artifact_id = 0` and `uint32_t parent_index_id = 0` directly onto the catalog entry and stores AM-specific parameters behind immutable `std::shared_ptr<const IndexAmSpec> am_spec` (`nullptr` for `BTREE`), accessed via zero-`dynamic_cast` `SpecAs<T>()`. In `catalog.proto`, `IndexCatalogEntryPb` carries `sidecar_artifact_id` (tag `11`) and `oneof am_spec { hnsw=12; bm25=13; trigram=14; graph=15; gin=16; spatial=17; }`.
 - **Strict Codec Ownership Invariants (`ValidateIndexSidecarArtifactId`)**:

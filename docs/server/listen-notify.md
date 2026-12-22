@@ -2,7 +2,7 @@
 
 RockSQL implements native PostgreSQL-compatible transactional asynchronous Pub/Sub (`LISTEN`, `UNLISTEN`, `NOTIFY`, `pg_notify()`, `pg_listening_channels()`) with zero-polling async PostgreSQL v3 `NotificationResponse` (`'A'`) wire delivery and bounded per-listener slow-client isolation.
 
-The pub/sub core lives in standalone `src/notify/` (`rocksql_common`), depending strictly on `common/base/` and `common/obs/` (Rule 2d-notify) and consumed solely by `src/function/` and `src/server/`.
+The pub/sub core lives in standalone `src/notify/` (`rocksql_common`), depending strictly on `common/base/` and `common/obs/` (enforced by `scripts/check_layer_deps.py` `MODULE_ALLOWED_DEPS`) and consumed solely by `src/function/` and `src/server/`.
 
 Related documentation:
 - [Server Lifecycle](./server-lifecycle.md)

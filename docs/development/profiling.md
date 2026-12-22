@@ -39,9 +39,9 @@ To satisfy RockSQL's compile firewall (`src/execution/` never includes `<rocksdb
 
 ### What to Look For in `EXPLAIN (ANALYZE, BUFFERS)`
 
-- **RowStore vs. PAX Columnar**: Compare `storage_read_bytes` / `io_wait_ms` against `pax_bytes`, `row_groups_pruned`, and `mini_blocks_skipped`. High `storage_read_bytes` on an analytical query indicates either a missing `columnar_replica`, stale/catching-up replica state, or `enable_columnar_scan = off`.
+- **RowStore vs. PAX Columnar**: Compare `storage_read_bytes` / `io_wait_ms` against `pax_bytes`, `row_groups_pruned`, and `mini_blocks_skipped`. High `storage_read_bytes` on an analytical query indicates either a missing `columnar_mode` (`'replica'`, `'tiered'`, or `'append_only'`), stale/catching-up replica state, or `enable_columnar_scan = off`.
 - **Memory & Spilling**: Check `peak_mem_bytes` and `spill_bytes` per operator (`HashJoin`, `HashAggregate`, `ExternalSort`, `Window`). Unexpected spills usually trace to undersized `work_mem` or underestimated NDV (`ANALYZE` needed).
-- **Sidecar Index Scans**: On HNSW (`VectorIndexScan`), BM25 (`TextIndexScan`), and Trigram (`TrigramIndexScan`), check candidate counts, WAND skip rates / re-ranking work, and PK hydration `MultiGet` counts.
+- **Sidecar Index Scans & Spatial Joins**: On HNSW (`VectorIndexScan`), BM25 (`TextIndexScan`), Trigram (`TrigramIndexScan`), and GiST STR-Tree (`SpatialIndexScan` / `SPATIAL_JOIN`), check candidate counts, WAND skip rates / re-ranking work, spatial box vs. GEOS exact-verification counts, and PK hydration `MultiGet` counts.
 
 ---
 
