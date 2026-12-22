@@ -33,19 +33,18 @@
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
 struct TempCatalogEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<Catalog> catalog;
 
-  explicit TempCatalogEnv(const std::string& name)
-      : dir(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(dir);
+  explicit TempCatalogEnv(const std::string& name) : dir(name) {
     engine = RocksEngine::Open(dir.string()).value();
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
   }
@@ -53,14 +52,13 @@ struct TempCatalogEnv {
   ~TempCatalogEnv() {
     catalog.reset();
     engine.reset();
-    std::filesystem::remove_all(dir);
   }
 };
 
 }  // namespace
 
 TEST(DmlIndexParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
-  TempCatalogEnv env("rocksql_m2_pb_test");
+  TempCatalogEnv env("rocksql_dml_idx_pb_test");
 
   CreateTableRequest treq;
   treq.table_name = "t";
@@ -155,7 +153,7 @@ TEST(DmlIndexParserBinderTest, ParsesAndBindsM2StatementsAndDesugarsBetweenIn) {
 }
 
 TEST(DmlIndexParserBinderTest, TransactionAndUtilityVariantsAndRejections) {
-  TempCatalogEnv env("rocksql_m2_txn_util_test");
+  TempCatalogEnv env("rocksql_dml_idx_txn_util_test");
 
   CreateTableRequest treq;
   treq.table_name = "t";
@@ -494,7 +492,7 @@ TEST(DmlIndexParserBinderTest, ParsesSetShowResetGucStatementsAndRejections) {
 
 TEST(DmlIndexParserBinderTest,
      IndexUpdateDeleteValidationAndBetweenInDesugaring) {
-  TempCatalogEnv env("rocksql_m2_idx_dml_test");
+  TempCatalogEnv env("rocksql_dml_idx_idx_dml_test");
 
   // Table without explicit PK has hidden `_rowid` that cannot be referenced,
   // indexed, or updated.
@@ -786,7 +784,7 @@ TEST(DmlIndexParserBinderTest,
 
 TEST(DmlIndexParserBinderTest,
      BindsForUpdateShareOuterJoinRulesAndReadOnlySession) {
-  TempCatalogEnv env("rocksql_m2_bind_lock_rows_test");
+  TempCatalogEnv env("rocksql_dml_idx_bind_lock_rows_test");
 
   CreateTableRequest r1;
   r1.table_name = "t1";
@@ -911,9 +909,7 @@ TEST(DmlIndexParserBinderTest,
   // 5. READ ONLY transaction rejects SELECT ... FOR UPDATE/SHARE and EXPLAIN
   //    ANALYZE SELECT ... FOR UPDATE with 25006, while allowing plain EXPLAIN.
   {
-    const std::filesystem::path db_dir =
-        std::filesystem::temp_directory_path() / "rocksql_m2_ro_lock_test";
-    std::filesystem::remove_all(db_dir);
+    test::ScopedTempDir db_dir("rocksql_dml_idx_ro_lock_test");
     DbConfig cfg;
     cfg.data_dir = db_dir.string();
     cfg.sync_wal = false;
@@ -947,13 +943,12 @@ TEST(DmlIndexParserBinderTest,
 
     sess.reset();
     db.reset();
-    std::filesystem::remove_all(db_dir);
   }
 }
 
 TEST(DmlIndexParserBinderTest,
      SerializableDeferrableParsingBindingAndSessionGucs) {
-  TempCatalogEnv env("rocksql_m2_ser_def_pb_test");
+  TempCatalogEnv env("rocksql_dml_idx_ser_def_pb_test");
 
   // 1. Parse and bind SERIALIZABLE and [NOT] DEFERRABLE (including
   //    last-option-wins) across BEGIN, START TRANSACTION, SET TRANSACTION,
@@ -1026,9 +1021,7 @@ TEST(DmlIndexParserBinderTest,
   // 2. Session GUCs, AND CHAIN, RESET ALL, plain EXPLAIN, and lock-free admin
   //    queries under session-default SERIALIZABLE READ ONLY DEFERRABLE.
   {
-    const std::filesystem::path db_dir =
-        std::filesystem::temp_directory_path() / "rocksql_m2_ser_def_sess_test";
-    std::filesystem::remove_all(db_dir);
+    test::ScopedTempDir db_dir("rocksql_dml_idx_ser_def_sess_test");
     DbConfig cfg;
     cfg.data_dir = db_dir.string();
     cfg.sync_wal = false;
@@ -1141,7 +1134,6 @@ TEST(DmlIndexParserBinderTest,
     sess.reset();
     sess_rw.reset();
     db.reset();
-    std::filesystem::remove_all(db_dir);
   }
 }
 

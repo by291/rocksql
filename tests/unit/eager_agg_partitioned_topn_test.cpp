@@ -35,25 +35,30 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::unique_ptr<Database> OpenFreshDb(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
+struct TestDbHandle {
+  std::unique_ptr<test::ScopedTempDir> dir;
+  std::unique_ptr<Database> db;
+
+  Database& operator*() const noexcept { return *db; }
+  Database* operator->() const noexcept { return db.get(); }
+  Database* get() const noexcept { return db.get(); }
+  explicit operator bool() const noexcept { return db != nullptr; }
+};
+
+TestDbHandle OpenFreshDb(const char* name) {
+  TestDbHandle h;
+  h.dir = std::make_unique<test::ScopedTempDir>(name);
   DbConfig cfg;
-  cfg.data_dir = dir.string();
-  auto db_res = Database::Open(cfg);
-  EXPECT_TRUE(db_res.ok()) << db_res.status().message();
-  return db_res.ok() ? std::move(db_res.value()) : nullptr;
+  h.db = test::OpenTestDb(*h.dir, cfg);
+  return h;
 }
 
-void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-}
+using test::ExecOk;
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
@@ -151,8 +156,8 @@ QueryResult AssertEagerAggMatchesBaseline(Session& sess, std::string_view sql) {
 // =============================================================================
 
 TEST(EagerAggPartitionedTopNTest, OlapRewriteGucTogglesSetShowResetAndLocal) {
-  auto db = OpenFreshDb("rocksql_p45a_gucs");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_gucs");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   const std::vector<std::string> gucs = {
@@ -196,7 +201,7 @@ TEST(EagerAggPartitionedTopNTest, OlapRewriteGucTogglesSetShowResetAndLocal) {
 
 TEST(EagerAggPartitionedTopNTest, SpatialEnableJoinGucRoundTrip) {
   auto db = OpenFreshDb("rocksql_spatial_enable_join_guc");
-  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   EXPECT_EQ(ShowGuc(sess, "spatial.enable_join"), "on");
@@ -236,8 +241,8 @@ TEST(EagerAggPartitionedTopNTest, SpatialEnableJoinGucRoundTrip) {
 
 TEST(EagerAggPartitionedTopNTest,
      EagerAggregationInnerJoinPushesPartialAggAndMatchesBaseline) {
-  auto db = OpenFreshDb("rocksql_p45a_eager_inner");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_eager_inner");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -324,8 +329,8 @@ TEST(EagerAggPartitionedTopNTest,
 
 TEST(EagerAggPartitionedTopNTest,
      EagerAggregationManyToOneAndManyToManyMultiplicityExact) {
-  auto db = OpenFreshDb("rocksql_p45a_eager_m2m");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_eager_m2m");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   // Dimension `dim` has DUPLICATE keys `k` (1:M multiplicity on D side!).
@@ -357,8 +362,8 @@ TEST(EagerAggPartitionedTopNTest,
 }
 
 TEST(EagerAggPartitionedTopNTest, EagerAggregationLeftJoinLhsAndRhsSemantics) {
-  auto db = OpenFreshDb("rocksql_p45a_eager_left");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_eager_left");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE TABLE dim (id INT PRIMARY KEY, grp TEXT NOT NULL)");
@@ -414,8 +419,8 @@ TEST(EagerAggPartitionedTopNTest, EagerAggregationLeftJoinLhsAndRhsSemantics) {
 
 TEST(EagerAggPartitionedTopNTest,
      EagerAggregationSafetyGuardsBlockUnsoundOrUnprofitableRewrites) {
-  auto db = OpenFreshDb("rocksql_p45a_eager_guards");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_eager_guards");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE TABLE d (id INT PRIMARY KEY, grp TEXT NOT NULL)");
@@ -535,8 +540,8 @@ QueryResult AssertPartitionedTopNMatchesBaseline(Session& sess,
 
 TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNRowNumberRankDenseRankAndTieEviction) {
-  auto db = OpenFreshDb("rocksql_p45a_ptopn_core");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_ptopn_core");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -646,8 +651,8 @@ TEST(EagerAggPartitionedTopNTest,
 
 TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNEmptyOrderByEmptyPartSortElimAndZeroKGuard) {
-  auto db = OpenFreshDb("rocksql_p45a_ptopn_edge");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_ptopn_edge");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -711,8 +716,8 @@ TEST(EagerAggPartitionedTopNTest,
 
 TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNWorkMemSpillFallbackAndZeroMemoryLeak) {
-  auto db = OpenFreshDb("rocksql_p45a_ptopn_spill");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_ptopn_spill");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -779,8 +784,8 @@ TEST(EagerAggPartitionedTopNTest,
 
 TEST(EagerAggPartitionedTopNTest,
      EagerAggLeftJoinNullableRhsGuardsNonNullStrictArgsAndOverflow) {
-  auto db = OpenFreshDb("rocksql_p45a_harden_eager");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_harden_eager");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE TABLE l_tbl (id INT PRIMARY KEY)");
@@ -880,8 +885,8 @@ TEST(EagerAggPartitionedTopNTest,
 
 TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNDoesNotBypassPrecedingFaultingSiblingConjunct) {
-  auto db = OpenFreshDb("rocksql_p45a_harden_topn_fault");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_eager_ptopn_harden_topn_fault");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE TABLE t_fault (id INT PRIMARY KEY)");
@@ -908,7 +913,7 @@ TEST(EagerAggPartitionedTopNTest,
 TEST(EagerAggPartitionedTopNTest,
      PartitionedTopNStreamingPresortedModesNullsMultiChunkAndSortElimination) {
   auto db = OpenFreshDb("rocksql_ptn_streaming_presorted");
-  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   // 1. Covering composite index on `(dept ASC, score DESC)` enables streaming

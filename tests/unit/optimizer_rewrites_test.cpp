@@ -27,25 +27,14 @@
 #include "plan/explain.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
@@ -82,7 +71,7 @@ const LogicalPlanNode* FindFirstNode(const LogicalPlanNode* node,
 }
 
 TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
-  auto dir = FreshTestDir("rocksql_p42a_cnf");
+  test::ScopedTempDir dir("rocksql_opt_rewrite_cnf");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -238,7 +227,7 @@ TEST(OptimizerRewritesTest, OrCnfCommonFactorAndAbsorptionSafety) {
 }
 
 TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
-  auto dir = FreshTestDir("rocksql_p42a_agg_subq");
+  test::ScopedTempDir dir("rocksql_opt_rewrite_agg_subq");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -407,7 +396,7 @@ TEST(OptimizerRewritesTest, CrossAggregateSubqueryDistinctPushdown) {
 }
 
 TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
-  auto dir = FreshTestDir("rocksql_p42a_union_cte");
+  test::ScopedTempDir dir("rocksql_opt_rewrite_union_cte");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -590,7 +579,7 @@ TEST(OptimizerRewritesTest, CrossUnionSetOpAndAutoMaterializedCtePushdown) {
 
 TEST(OptimizerRewritesTest,
      EquivalenceClassRangePropagationContradictionsAndCteIdempotency) {
-  auto dir = FreshTestDir("rocksql_p42a_ec_range");
+  test::ScopedTempDir dir("rocksql_opt_rewrite_ec_range");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -829,7 +818,7 @@ TEST(OptimizerRewritesTest,
 }
 
 TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
-  auto dir = FreshTestDir("rocksql_p42a_large_in");
+  test::ScopedTempDir dir("rocksql_opt_rewrite_large_in");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -1050,7 +1039,7 @@ TEST(OptimizerRewritesTest, LargeInAndNotInHashJoinRewriteAndGuards) {
 
 TEST(OptimizerRewritesTest,
      CteDependentJoinFaultOrderEcContradictionAndRuntimeFilterSafety) {
-  auto dir = FreshTestDir("rocksql_p42a_rev_findings");
+  test::ScopedTempDir dir("rocksql_opt_rewrite_rev_findings");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

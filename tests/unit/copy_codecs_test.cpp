@@ -24,6 +24,7 @@
 #include "server/copy/copy_options.hpp"
 #include "server/copy/copy_text_csv.hpp"
 #include "server/copy/copy_xlsx.hpp"
+#include "tests/common/test_temp_dir.hpp"
 
 namespace rocksql::copy {
 namespace {
@@ -31,20 +32,14 @@ namespace {
 namespace fs = std::filesystem;
 
 struct ScopedTempDir {
-  fs::path path;
+  test::ScopedTempDir dir;
 
   explicit ScopedTempDir(const std::string& suffix)
-      : path(fs::temp_directory_path() /
-             ("rocksql_copy_codec_test_" + suffix)) {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-    fs::create_directories(path, ec);
+      : dir("rocksql_copy_codec_test_" + suffix) {
+    EXPECT_TRUE(dir.CreateDir());
   }
 
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
+  [[nodiscard]] const fs::path& path() const noexcept { return dir.path(); }
 };
 
 Result<CopyOptions> ParseSqlCopyOptions(std::string_view sql) {
@@ -122,8 +117,8 @@ TEST(CopyCodecsTest, OptionsParsingFormatInferenceAndSecurityRejections) {
 
 TEST(CopyCodecsTest, PathSandboxConfinementAndSymlinkEscapePrevention) {
   ScopedTempDir tmp("sandbox");
-  const fs::path allowed = tmp.path / "allowed";
-  const fs::path sibling_evil = tmp.path / "allowed_evil";
+  const fs::path allowed = tmp.dir.path() / "allowed";
+  const fs::path sibling_evil = tmp.dir.path() / "allowed_evil";
   fs::create_directories(allowed / "sub");
   fs::create_directories(sibling_evil);
 
@@ -362,8 +357,8 @@ TEST(CopyCodecsTest, XlsxWriteAndReadRoundTripTypesDatesAndStreamingStdin) {
   wopts.header = CopyHeaderMode::TRUE;
   wopts.sheet_name = "SalesReport";
 
-  const fs::path xlsx_path = tmp.path / "sales.xlsx";
-  const fs::path sheet_tmp = tmp.path / "sheet.xml.tmp";
+  const fs::path xlsx_path = tmp.dir.path() / "sales.xlsx";
+  const fs::path sheet_tmp = tmp.dir.path() / "sheet.xml.tmp";
 
   auto d1 =
       Value::ParseFromText(LogicalType{TypeId::DATE}, "2026-12-14", tz.get());
@@ -435,7 +430,7 @@ TEST(CopyCodecsTest, XlsxWriteAndReadRoundTripTypesDatesAndStreamingStdin) {
   std::ifstream ifs(xlsx_path, std::ios::binary);
   const std::string raw_xlsx((std::istreambuf_iterator<char>(ifs)),
                              std::istreambuf_iterator<char>());
-  const fs::path stage_path = tmp.path / "stdin_stage.xlsx";
+  const fs::path stage_path = tmp.dir.path() / "stdin_stage.xlsx";
   std::vector<ParsedCopyRow> stream_rows;
   {
     CopyOptions sopts;
@@ -632,9 +627,9 @@ TEST(CopyCodecsTest, AdversarialCsvTextSandboxAndXlsxEdgeCases) {
   // 3. I9: `COPY TO` dangling symlink escape blocked (`42501`).
   {
     ScopedTempDir tmp("copy_dangling_symlink");
-    const fs::path sandbox = tmp.path / "box";
+    const fs::path sandbox = tmp.dir.path() / "box";
     fs::create_directories(sandbox);
-    const fs::path outside_target = tmp.path / "nonexistent_outside.csv";
+    const fs::path outside_target = tmp.dir.path() / "nonexistent_outside.csv";
     const fs::path dangling_link = sandbox / "dangling.csv";
     std::error_code ec;
     fs::create_symlink(outside_target, dangling_link, ec);
@@ -651,7 +646,7 @@ TEST(CopyCodecsTest, AdversarialCsvTextSandboxAndXlsxEdgeCases) {
   //    `date1904="1"` + `t="d"` ISO date + sparse cells (`A1`, `C1`).
   {
     ScopedTempDir tmp("xlsx_shared_1904");
-    const fs::path zpath = tmp.path / "shared1904.xlsx";
+    const fs::path zpath = tmp.dir.path() / "shared1904.xlsx";
     const std::string zip_bytes = BuildStoreZip({
         {"xl/workbook.xml",
          "<?xml version=\"1.0\"?><workbook>"
@@ -729,7 +724,7 @@ TEST(CopyCodecsTest, AdversarialCsvTextSandboxAndXlsxEdgeCases) {
         [&](const std::string& name,
             const std::vector<std::pair<std::string, std::string>>& entries)
         -> Status {
-      const fs::path p = tmp.path / name;
+      const fs::path p = tmp.dir.path() / name;
       const std::string zb = BuildStoreZip(entries);
       std::ofstream ofs(p, std::ios::binary);
       ofs.write(zb.data(), static_cast<std::streamsize>(zb.size()));

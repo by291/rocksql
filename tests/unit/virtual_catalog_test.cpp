@@ -32,6 +32,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -245,19 +246,7 @@ TEST(VirtualCatalogTest, EstimatesAndNullSafety) {
 
 namespace {
 
-struct ScopedVirtualTestDir {
-  std::filesystem::path path;
-
-  explicit ScopedVirtualTestDir(const std::string& suffix)
-      : path(std::filesystem::temp_directory_path() / suffix) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedVirtualTestDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using ScopedVirtualTestDir = test::ScopedTempDir;
 
 }  // namespace
 
@@ -284,7 +273,7 @@ TEST(VirtualCatalogTest, PgLocksSchemaEstimateAndLiveMaterialization) {
   EXPECT_EQ(pg_locks->columns[7].type, LogicalType{TypeId::TIMESTAMP});
 
   ScopedVirtualTestDir dir("rocksql_pg_locks_unit_test");
-  auto engine = RocksEngine::Open(dir.path.string()).value();
+  auto engine = RocksEngine::Open(dir.string()).value();
   auto cat = Catalog::Load(engine.get(), false).value();
   LockManager lm;
   cat->SetLockManager(&lm);
@@ -377,7 +366,7 @@ TEST(VirtualCatalogTest, PgLocksSchemaEstimateAndLiveMaterialization) {
 TEST(VirtualCatalogTest, LockTimeoutGucAndLockFreePgLocksSessionIntegration) {
   ScopedVirtualTestDir dir("rocksql_lock_timeout_pg_locks_sess_test");
   DbConfig cfg;
-  cfg.data_dir = dir.path.string();
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.lock_timeout_ms = 2500;
@@ -573,7 +562,7 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
   constexpr uint64_t kMiB = 1024ULL * 1024ULL;
   ScopedVirtualTestDir dir("rocksql_telemetry_views_test");
   DbConfig cfg;
-  cfg.data_dir = dir.path.string();
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.total_memory_budget_bytes = 64ULL * kMiB;
@@ -804,7 +793,7 @@ TEST(SqlTelemetryViews, MemoryStorageAndSpillViewsReturnLiveRows) {
     };
 
     ScopedVirtualTestDir mdir("rocksql_spatial_tel_mock_test");
-    auto meng = RocksEngine::Open(mdir.path.string()).value();
+    auto meng = RocksEngine::Open(mdir.string()).value();
     auto mcat = Catalog::Load(meng.get(), false).value();
     MockSpatialTelemetry mock_tel;
     mcat->SetTelemetryProvider(&mock_tel);

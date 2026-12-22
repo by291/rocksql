@@ -25,6 +25,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_cagg_dirty_tracker.hpp"
 
 namespace rocksql {
@@ -33,22 +34,14 @@ namespace {
 namespace fs = std::filesystem;
 
 struct CaggUnitEnv {
-  fs::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit CaggUnitEnv(const std::string& tag) {
-    dir = fs::temp_directory_path() /
-          ("rocksql_cagg_unit_" + tag + "_" + std::to_string(getpid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.sync_wal = false;
-    auto res = Database::Open(cfg);
-    EXPECT_TRUE(res.ok()) << res.status().message();
-    if (res.ok()) {
-      db = std::move(res).value();
+  explicit CaggUnitEnv(const std::string& tag)
+      : dir("rocksql_cagg_unit_" + tag) {
+    db = test::OpenTestDbWith(dir, [](DbConfig& cfg) { cfg.sync_wal = false; });
+    if (db != nullptr) {
       session = db->CreateSession();
     }
   }
@@ -56,19 +49,11 @@ struct CaggUnitEnv {
   ~CaggUnitEnv() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
   }
 };
 
 QueryResult MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {

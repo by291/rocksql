@@ -28,22 +28,15 @@
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
-namespace {
-
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
-}  // namespace
+namespace {}  // namespace
 
 TEST(StatsAnalyzeTest, AnalyzeComputesPersistsAndReloadsTableAndColumnStats) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -98,12 +91,10 @@ TEST(StatsAnalyzeTest, AnalyzeComputesPersistsAndReloadsTableAndColumnStats) {
     EXPECT_NEAR(st->column_stats[2].null_frac, 0.25, 1e-6);
     EXPECT_EQ(st->column_stats[2].ndv, 2u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, EmptyTableAllNullColumnsAndHiddenRowIdExcluded) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_empty_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_empty_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -158,12 +149,10 @@ TEST(StatsAnalyzeTest, EmptyTableAllNullColumnsAndHiddenRowIdExcluded) {
     EXPECT_FALSE(st1->column_stats[1].min_val.has_value());
     EXPECT_FALSE(st1->column_stats[1].max_val.has_value());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, AllEightTypesMinMaxNdvAndRestartRoundTrip) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_alltypes_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_alltypes_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -255,12 +244,10 @@ TEST(StatsAnalyzeTest, AllEightTypesMinMaxNdvAndRestartRoundTrip) {
     EXPECT_EQ(st->column_stats[7].max_val->ToPgText(),
               "2026-11-27 12:34:56.789");
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, BareAnalyzeAllTablesRespectsMvccAndReanalyzeUpdates) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_bare_mvcc_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_bare_mvcc_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -315,12 +302,10 @@ TEST(StatsAnalyzeTest, BareAnalyzeAllTablesRespectsMvccAndReanalyzeUpdates) {
     EXPECT_EQ(st2->row_count, 2u);
     EXPECT_EQ(st2->column_stats[0].min_val->GetInt4(), 20);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, AnalyzeInTxnRejectedAndMissingTableErrors) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_txn_err_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_txn_err_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -361,12 +346,10 @@ TEST(StatsAnalyzeTest, AnalyzeInTxnRejectedAndMissingTableErrors) {
     EXPECT_EQ(s->TransactionStatusChar(), 'E');
     ASSERT_TRUE(s->Execute("ROLLBACK").ok());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_catalog_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_catalog_test");
 
   uint32_t t1_id = 0;
   uint32_t t2_id = 0;
@@ -496,12 +479,10 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     ASSERT_TRUE(cat.ok()) << cat.status().message();
     EXPECT_EQ(cat.value()->GetTableStats(t2_id), nullptr);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, LargeCardinalityNdvExtrapolatesAndBoundsMemory) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_ndv_cap_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_ndv_cap_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -542,13 +523,11 @@ TEST(StatsAnalyzeTest, LargeCardinalityNdvExtrapolatesAndBoundsMemory) {
     EXPECT_EQ(st->column_stats[0].min_val->GetInt4(), 1);
     EXPECT_EQ(st->column_stats[0].max_val->GetInt4(), kTotalRows);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      PinnedSnapshotWithConcurrentUpdatesVacuumAndZeroActiveTxns) {
-  auto tmp = FreshTestDir("rocksql_m3_stats_concurrent_vacuum_test");
+  test::ScopedTempDir tmp("rocksql_stats_stats_concurrent_vacuum_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 2;
@@ -684,13 +663,11 @@ TEST(StatsAnalyzeTest,
     EXPECT_EQ(stb->column_stats[1].min_val->GetInt4(), 41);
     EXPECT_EQ(stb->column_stats[1].max_val->GetInt4(), 140);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      ZeroCopyPointerIdentityPreEncodedCachesAndPgClassReltuples) {
-  auto tmp = FreshTestDir("rocksql_stats_zerocopy_identity_test");
+  test::ScopedTempDir tmp("rocksql_stats_zerocopy_identity_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -778,13 +755,11 @@ TEST(StatsAnalyzeTest,
     ASSERT_EQ(rel_res.value()[0].rows.size(), 1u);
     EXPECT_DOUBLE_EQ(rel_res.value()[0].rows[0][0].GetFloat8(), 200.0);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      ShardedMutationCountersPersistAcrossRestartAndCleanupOnDdl) {
-  auto tmp = FreshTestDir("rocksql_stats_mut_persist_test");
+  test::ScopedTempDir tmp("rocksql_stats_mut_persist_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -863,13 +838,11 @@ TEST(StatsAnalyzeTest,
     EXPECT_EQ(post_trunc.live_row_delta, 0);
     EXPECT_EQ(post_trunc.EffectiveRowCount(), 1u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      SameTxnInsertDeleteNetZeroAndLinearizableAnalyzeHandoff) {
-  auto tmp = FreshTestDir("rocksql_stats_linearizable_handoff_test");
+  test::ScopedTempDir tmp("rocksql_stats_linearizable_handoff_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -1033,12 +1006,10 @@ TEST(StatsAnalyzeTest,
       EXPECT_EQ(live.live_row_delta, 10);
     }
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, ManualAnalyzePersistsResetMutationCountersBeforeClose) {
-  auto tmp = FreshTestDir("rocksql_stats_manual_analyze_persist_mut_test");
+  test::ScopedTempDir tmp("rocksql_stats_manual_analyze_persist_mut_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -1106,13 +1077,11 @@ TEST(StatsAnalyzeTest, ManualAnalyzePersistsResetMutationCountersBeforeClose) {
     EXPECT_EQ(crash_live.live_row_delta, 0);
     EXPECT_EQ(crash_live.EffectiveRowCount(), 35u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      PostAnalyzeMonotonicInsertsAvoidCatastrophicInljPlanFlip) {
-  auto tmp = FreshTestDir("rocksql_stats_oob_plan_stability_test");
+  test::ScopedTempDir tmp("rocksql_stats_oob_plan_stability_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -1193,13 +1162,11 @@ TEST(StatsAnalyzeTest,
     ASSERT_EQ(cnt_res.value()[0].rows.size(), 1u);
     EXPECT_EQ(cnt_res.value()[0].rows[0][0].GetInt8(), 1500);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      SampledAnalyzeMultiSstRowCountHaasStokesNdvMcvHistogramAndExtStats) {
-  auto tmp = FreshTestDir("rocksql_sampled_analyze_multi_sst_test");
+  test::ScopedTempDir tmp("rocksql_sampled_analyze_multi_sst_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -1377,13 +1344,11 @@ TEST(StatsAnalyzeTest,
     EXPECT_GE(st->extended_stats[0].ndistinct[0].ndv, 85u);
     EXPECT_LE(st->extended_stats[0].ndistinct[0].ndv, 115u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      SampledAnalyzeSingleSstFallbackAndZeroApproxSizeDefense) {
-  auto tmp = FreshTestDir("rocksql_sampled_analyze_single_sst_zero_def_test");
+  test::ScopedTempDir tmp("rocksql_sampled_analyze_single_sst_zero_def_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -1508,13 +1473,11 @@ TEST(StatsAnalyzeTest,
       EXPECT_LE(sample.row_count, 4000u * 4u);
     }
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      FlushDirtyMutationCountersSerializesWithAnalyzeClearAndDrop) {
-  auto tmp = FreshTestDir("rocksql_stats_mut_race_resurrection_test");
+  test::ScopedTempDir tmp("rocksql_stats_mut_race_resurrection_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -1656,13 +1619,11 @@ TEST(StatsAnalyzeTest,
     EXPECT_EQ(reloaded.live_row_delta, 0);
     EXPECT_EQ(reloaded.EffectiveRowCount(), 12u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest,
      HistoricalRepeatableReadSnapshotIsolatesPostDdlStatsAndExecutesCleanly) {
-  auto tmp = FreshTestDir("rocksql_rr_historical_stats_isolation_test");
+  test::ScopedTempDir tmp("rocksql_rr_historical_stats_isolation_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
@@ -1784,12 +1745,10 @@ TEST(StatsAnalyzeTest,
     EXPECT_EQ(hist_alter_res.value()[0].rows[0][0].GetInt8(), 15);
     ASSERT_TRUE(s1->Execute("COMMIT").ok());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, AnalyzeGeometryBuildsSpatialGridAndSkips1DStats) {
-  auto tmp = FreshTestDir("rocksql_spatial_analyze_grid_test");
+  test::ScopedTempDir tmp("rocksql_spatial_analyze_grid_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -1900,12 +1859,10 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryBuildsSpatialGridAndSkips1DStats) {
     ASSERT_NE(st, nullptr);
     check_stats(*st);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
-  auto tmp = FreshTestDir("rocksql_spatial_analyze_degen_test");
+  test::ScopedTempDir tmp("rocksql_spatial_analyze_degen_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -2049,8 +2006,6 @@ TEST(StatsAnalyzeTest, AnalyzeGeometryDegenerateMixedSridAndReservoirCap) {
     res.Release(3900ULL);
     EXPECT_EQ(res.reserved_bytes(), 0u);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(StatsAnalyzeTest, SpatialStatsExtremeExtentsAnd1DSegments) {

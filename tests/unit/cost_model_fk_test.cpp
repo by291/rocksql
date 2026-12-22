@@ -46,31 +46,14 @@
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p43b_" + name + "_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 // =============================================================================
@@ -78,7 +61,8 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
 // =============================================================================
 
 TEST(CostModelFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
-  const auto dir = MakeFreshDir("task1_avg_width");
+  test::ScopedTempDir dir("rocksql_cost_fk_task1_avg_width");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -194,7 +178,8 @@ TEST(CostModelFkTest, AvgWidthAnalyzePersistenceAndTupleWidthHelpers) {
 // =============================================================================
 
 TEST(CostModelFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
-  const auto dir = MakeFreshDir("task2_fk_pk_cardinality");
+  test::ScopedTempDir dir("rocksql_cost_fk_task2_fk_pk_cardinality");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -409,7 +394,8 @@ TEST(CostModelFkTest, FkPkJoinCardinalityCompositeFilteredMvccAndParity) {
 // =============================================================================
 
 TEST(CostModelFkTest, RowWidthLsmPointGetAndCoveringIndexSelection) {
-  const auto dir = MakeFreshDir("task3_width_lsm");
+  test::ScopedTempDir dir("rocksql_cost_fk_task3_width_lsm");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -477,7 +463,8 @@ TEST(CostModelFkTest, RowWidthLsmPointGetAndCoveringIndexSelection) {
 }
 
 TEST(CostModelFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
-  const auto dir = MakeFreshDir("task3_spill_cliffs");
+  test::ScopedTempDir dir("rocksql_cost_fk_task3_spill_cliffs");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -607,7 +594,8 @@ TEST(CostModelFkTest, WorkMemSpillCliffsBuildOrientationAndTopNFallback) {
 }
 
 TEST(CostModelFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
-  const auto dir = MakeFreshDir("task3_parallel_gucs");
+  test::ScopedTempDir dir("rocksql_cost_fk_task3_parallel_gucs");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -713,7 +701,8 @@ TEST(CostModelFkTest, ParallelDopCombineSpeedupAndParallelCostGucs) {
 }
 
 TEST(CostModelFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
-  const auto dir = MakeFreshDir("task4_table_func_set_op");
+  test::ScopedTempDir dir("rocksql_cost_fk_task4_table_func_set_op");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -873,7 +862,8 @@ TEST(CostModelFkTest, TableFuncAndSetOpCalibrationLogicalAndPhysical) {
 }
 
 TEST(CostModelFkTest, ReviewHardeningRegressions) {
-  const auto dir = MakeFreshDir("review_hardening");
+  test::ScopedTempDir dir("rocksql_cost_fk_review_hardening");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

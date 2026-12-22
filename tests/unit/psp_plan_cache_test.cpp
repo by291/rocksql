@@ -35,27 +35,31 @@
 #include "server/database.hpp"
 #include "server/plan_cache_manager.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
-std::unique_ptr<Database> OpenFreshDb(std::string_view dir_name) {
-  auto tmp = std::filesystem::temp_directory_path() / std::string(dir_name);
-  std::error_code ec;
-  std::filesystem::remove_all(tmp, ec);
+struct TestDbHandle {
+  std::unique_ptr<test::ScopedTempDir> dir;
+  std::unique_ptr<Database> db;
+
+  Database& operator*() const noexcept { return *db; }
+  Database* operator->() const noexcept { return db.get(); }
+  Database* get() const noexcept { return db.get(); }
+  explicit operator bool() const noexcept { return db != nullptr; }
+};
+
+TestDbHandle OpenFreshDb(std::string_view dir_name) {
+  TestDbHandle h;
+  h.dir = std::make_unique<test::ScopedTempDir>(dir_name);
   DbConfig cfg;
-  cfg.data_dir = tmp.string();
-  auto res = Database::Open(cfg);
-  EXPECT_TRUE(res.ok()) << res.status().message();
-  return res.ok() ? std::move(res).value() : nullptr;
+  h.db = test::OpenTestDb(*h.dir, cfg);
+  return h;
 }
 
-void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-}
+using test::ExecOk;
 
 std::unique_ptr<BoundStatement> BindSql(
     Database& db, std::string_view sql,
@@ -112,8 +116,8 @@ bool PlanContainsKind(const PhysicalPlanNode& node, PhysicalPlanKind kind) {
 // =============================================================================
 
 TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
-  auto db = OpenFreshDb("rocksql_p45b_psp_dispatcher");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_psp_psp_dispatcher");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -314,8 +318,8 @@ TEST(PspPlanCacheTest, AnalyzePspSensitivityAndBucketClassification) {
 // =============================================================================
 
 TEST(PspPlanCacheTest, SampleParamsSteerPlanChoiceWithoutFoldingParams) {
-  auto db = OpenFreshDb("rocksql_p45b_sample_params");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_psp_sample_params");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -423,8 +427,8 @@ std::string ExplainPreparedTextParams(
 }  // namespace
 
 TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
-  auto db = OpenFreshDb("rocksql_p45b_session_psp");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_psp_session_psp");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -587,8 +591,8 @@ TEST(PspPlanCacheTest, SessionPspMultiVariantHitsRangePairsAndExplainParity) {
 }
 
 TEST(PspPlanCacheTest, PspLruEvictionInvalidationMvccAndModePrecedence) {
-  auto db = OpenFreshDb("rocksql_p45b_session_psp_lifecycle");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_psp_session_psp_lifecycle");
+  ASSERT_TRUE(db);
   Session s1(db.get());
   Session s2(db.get());
 
@@ -729,7 +733,7 @@ TEST(PspPlanCacheTest, PspLruEvictionInvalidationMvccAndModePrecedence) {
 
 TEST(PspPlanCacheTest, ClassifyPspBucketForwardsLiveOverlayOnPostAnalyzeRange) {
   auto db = OpenFreshDb("rocksql_psp_live_overlay_bucket");
-  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -818,7 +822,7 @@ TEST(PspPlanCacheTest, ClassifyPspBucketForwardsLiveOverlayOnPostAnalyzeRange) {
 
 TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
   auto db = OpenFreshDb("rocksql_psp_in_any_composite");
-  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -1047,9 +1051,7 @@ TEST(PspPlanCacheTest, PspDispatcherInListAnyArrayAndCompositeTrailingColumn) {
 
 TEST(PspPlanCacheTest, ReplicaEpochInvalidatesPlanCacheWithoutSchemaEpochBump) {
   auto db = OpenFreshDb("psp_replica_epoch_invalidation");
-  ASSERT_NE(db, nullptr);
-  const auto dir =
-      std::filesystem::temp_directory_path() / "psp_replica_epoch_invalidation";
+  ASSERT_TRUE(db);
 
   auto sess = db->CreateSession();
   ExecOk(*sess, "CREATE TABLE t_cache (id INT PRIMARY KEY, v INT)");
@@ -1105,8 +1107,6 @@ TEST(PspPlanCacheTest, ReplicaEpochInvalidatesPlanCacheWithoutSchemaEpochBump) {
   EXPECT_EQ(fresh_deps.tables[0].schema_epoch, 1u);
   EXPECT_EQ(fresh_deps.tables[0].replica_epoch, 2u);
   EXPECT_TRUE(PlanCacheManager::ValidateDependencies(view, &fresh_deps));
-
-  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

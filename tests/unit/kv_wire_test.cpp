@@ -32,6 +32,7 @@
 #include "server/wire/pg_server.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "storage/kv_store.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -194,21 +195,7 @@ struct SocketPairGuard {
   }
 };
 
-struct TempDirGuard {
-  std::filesystem::path path;
-
-  explicit TempDirGuard(const std::string& name)
-      : path(std::filesystem::temp_directory_path() /
-             (name + "_" + std::to_string(getpid()))) {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-
-  ~TempDirGuard() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using TempDirGuard = test::ScopedTempDir;
 
 // Decodes a single-column PG v3 `DataRow ('D')` packet body into text or nullopt.
 std::optional<std::string> DecodeSingleCellDataRow(
@@ -233,7 +220,7 @@ std::optional<std::string> DecodeSingleCellDataRow(
 TEST(KvWireTest, SimpleDirectExtendedBinaryByteaAndPipelinedBurst) {
   TempDirGuard tmp("rocksql_kv_wire_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();

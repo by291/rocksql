@@ -38,27 +38,13 @@
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p42b_" + name);
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
@@ -92,7 +78,8 @@ std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
 
 TEST(ConstraintRewritesTest,
      MvccConstraintCommitTimestampsAndSnapshotVisibility) {
-  const std::filesystem::path dir = MakeFreshDir("mvcc_constraint_ts");
+  test::ScopedTempDir dir("rocksql_constraint_mvcc_constraint_ts");
+  ASSERT_TRUE(dir.CreateDir());
 
   uint64_t expected_chk_ts = 0;
   uint64_t expected_fk_ts = 0;
@@ -100,7 +87,7 @@ TEST(ConstraintRewritesTest,
 
   {
     DbConfig cfg;
-    cfg.data_dir = dir;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
 
@@ -179,7 +166,7 @@ TEST(ConstraintRewritesTest,
   // Reopen database and verify all three timestamps survive JSON persistence.
   {
     DbConfig cfg;
-    cfg.data_dir = dir;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
 
@@ -208,8 +195,10 @@ TEST(ConstraintRewritesTest,
 // =============================================================================
 
 TEST(ConstraintRewritesTest, AnyValueAggregateAllTypesNullsParallelAndSpill) {
+  test::ScopedTempDir dir("rocksql_constraint_any_value_agg");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("any_value_agg");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -361,8 +350,10 @@ std::unique_ptr<LogicalPlanNode> OptimizeSql(Database& db,
 }
 
 TEST(ConstraintRewritesTest, RedundantDistinctEliminationAndGroupByFdPruning) {
+  test::ScopedTempDir dir("rocksql_constraint_distinct_groupby_fd");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("distinct_groupby_fd");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -531,8 +522,10 @@ TEST(ConstraintRewritesTest, RedundantDistinctEliminationAndGroupByFdPruning) {
 // =============================================================================
 
 TEST(ConstraintRewritesTest, RedundantLeftRightAndFkInnerJoinElimination) {
+  test::ScopedTempDir dir("rocksql_constraint_join_elim");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("join_elim");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -875,8 +868,10 @@ TEST(ConstraintRewritesTest, RedundantLeftRightAndFkInnerJoinElimination) {
 // =============================================================================
 
 TEST(ConstraintRewritesTest, CheckConstraintThreeValuedContradictionPruning) {
+  test::ScopedTempDir dir("rocksql_constraint_check_pruning");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("check_pruning");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -1056,8 +1051,10 @@ TEST(ConstraintRewritesTest, CheckConstraintThreeValuedContradictionPruning) {
 
 TEST(ConstraintRewritesTest,
      OuterJoinAndPkPropertiesRespectMinCompatibleReadTs) {
+  test::ScopedTempDir dir("rocksql_constraint_outer_join_pk_min_compat");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("outer_join_pk_min_compat");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 

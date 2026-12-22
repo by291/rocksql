@@ -37,6 +37,7 @@
 #include "server/metadata_lock_planner.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
@@ -58,10 +59,7 @@ std::optional<RowLockMode> FindTargetMode(
 class MdlPartitionTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_mdl_part_test_" + std::to_string(ts));
-    std::filesystem::create_directories(dir_);
+    ASSERT_TRUE(dir_.CreateDir());
 
     auto eng_res = RocksEngine::Open(dir_.string());
     ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
@@ -87,8 +85,6 @@ class MdlPartitionTest : public ::testing::Test {
     txn_mgr_.reset();
     catalog_.reset();
     engine_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   std::unique_ptr<ast::Statement> ParseOne(std::string_view sql) {
@@ -240,7 +236,7 @@ class MdlPartitionTest : public ::testing::Test {
     return locked;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_mdl_part_test"};
   std::unique_ptr<RocksEngine> engine_;
   std::unique_ptr<Catalog> catalog_;
   std::unique_ptr<TxnManager> txn_mgr_;

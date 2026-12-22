@@ -46,6 +46,7 @@
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -268,26 +269,22 @@ TEST(AggTableRegistryTest, CustomMockAggregateAndTableRegistration) {
 }
 
 struct P13TestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
   explicit P13TestDb(const std::string& name)
-      : dir(std::filesystem::temp_directory_path() /
-            ("rocksql_p1_3_test_" + name)) {
-    std::filesystem::remove_all(dir);
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    db = Database::Open(cfg).value();
-    session = db->CreateSession();
+      : dir("rocksql_agg_reg_test_" + name) {
+    db = test::OpenTestDb(dir);
+    EXPECT_NE(db, nullptr);
+    if (db != nullptr) {
+      session = db->CreateSession();
+    }
   }
 
   ~P13TestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 

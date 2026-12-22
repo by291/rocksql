@@ -53,6 +53,7 @@
 #include "server/session.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/wire_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "wire_test_utils.hpp"
 
 namespace rocksql {
@@ -575,20 +576,7 @@ TEST(WindowPagedSpillTest,
   //    `ExecutePortalBatch()` (even BEFORE `ClosePortal()`), and re-executing
   //    the exhausted portal yields 0 rows + `SELECT <N>` command tag.
   {
-    const auto unique_tag = std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    const std::filesystem::path db_dir =
-        std::filesystem::temp_directory_path() /
-        ("rocksql_p55a_portal_test_" + unique_tag);
-    std::filesystem::remove_all(db_dir);
-
-    struct DirCleanup {
-      std::filesystem::path p;
-      ~DirCleanup() {
-        std::error_code ec;
-        std::filesystem::remove_all(p, ec);
-      }
-    } cleanup{db_dir};
+    test::ScopedTempDir db_dir("rocksql_window_spill_portal_test");
 
     DbConfig cfg;
     cfg.data_dir = db_dir.string();
@@ -753,20 +741,8 @@ TEST(WindowPagedSpillTest,
   //    row, NO 64-row minimum blowup!), emits exact rows, leaves 0 `.spill`
   //    files, and returns `RootMemoryPool::QueryCurrentBytes() == 0`.
   {
-    const auto unique_tag = std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    const std::filesystem::path spill_dir =
-        std::filesystem::temp_directory_path() /
-        ("rocksql_p55a_win_slice_" + unique_tag);
-    std::filesystem::create_directories(spill_dir);
-
-    struct DirCleanup {
-      std::filesystem::path p;
-      ~DirCleanup() {
-        std::error_code ec;
-        std::filesystem::remove_all(p, ec);
-      }
-    } cleanup{spill_dir};
+    test::ScopedTempDir spill_dir("rocksql_window_spill_win_slice");
+    ASSERT_TRUE(spill_dir.CreateDir());
 
     RootMemoryPool mgr(/*max_query_memory_bytes=*/0);
     ExecContext ctx;
@@ -846,7 +822,8 @@ TEST(WindowPagedSpillTest,
 
     // Zero orphaned `.spill` files in `spill_dir`.
     size_t leftover_files = 0;
-    for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+    for (const auto& entry :
+         std::filesystem::directory_iterator(spill_dir.path())) {
       (void)entry;
       ++leftover_files;
     }
@@ -860,20 +837,7 @@ TEST(WindowPagedSpillTest,
 
 TEST(WindowPagedSpillTest,
      OutOfCoreBlockPagedSlidingWindowFullParityAndBoundedRam) {
-  const auto unique_tag = std::to_string(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  const std::filesystem::path db_dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p55a_disk_window_" + unique_tag);
-  std::filesystem::remove_all(db_dir);
-
-  struct DirCleanup {
-    std::filesystem::path p;
-    ~DirCleanup() {
-      std::error_code ec;
-      std::filesystem::remove_all(p, ec);
-    }
-  } cleanup{db_dir};
+  test::ScopedTempDir db_dir("rocksql_window_spill_disk_window");
 
   DbConfig cfg;
   cfg.data_dir = db_dir.string();
@@ -964,7 +928,8 @@ TEST(WindowPagedSpillTest,
   //     sliding window under `work_mem = 64 KiB` MUST peak strictly < 50% of
   //     in-memory `peak_memory_bytes()`!
   {
-    const std::filesystem::path win_spill_dir = db_dir / "direct_win_spill";
+    const std::filesystem::path win_spill_dir =
+        db_dir.path() / "direct_win_spill";
     std::filesystem::create_directories(win_spill_dir);
 
     const std::vector<LogicalType> c_types = {
@@ -1242,20 +1207,7 @@ TEST(WindowPagedSpillTest,
 //      spill + early `LIMIT` cleans up all blocks and spill files cleanly.
 TEST(WindowPagedSpillTest,
      UnifiedWindowMonotonicPrefixEmptySpillDirAndParallelEarlyLimit) {
-  const auto unique_tag = std::to_string(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  const std::filesystem::path db_dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p55a_unified_win_" + unique_tag);
-  std::filesystem::remove_all(db_dir);
-
-  struct DirCleanup {
-    std::filesystem::path p;
-    ~DirCleanup() {
-      std::error_code ec;
-      std::filesystem::remove_all(p, ec);
-    }
-  } cleanup{db_dir};
+  test::ScopedTempDir db_dir("rocksql_window_spill_unified_win");
 
   // 1. Empty `spill_dir` stays cleanly in memory without error even when
   //    partition RAM exceeds `work_mem = 64 KiB`.
@@ -1410,20 +1362,7 @@ TEST(WindowPagedSpillTest,
 
 TEST(WindowPagedSpillTest,
      SpilledHashJoinAndHashAggReportSpillEngineStatsAndZeroLeaks) {
-  const auto unique_tag = std::to_string(
-      std::chrono::steady_clock::now().time_since_epoch().count());
-  const std::filesystem::path db_dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_tbm_hj_ha_stats_" + unique_tag);
-  std::filesystem::remove_all(db_dir);
-
-  struct DirCleanup {
-    std::filesystem::path p;
-    ~DirCleanup() {
-      std::error_code ec;
-      std::filesystem::remove_all(p, ec);
-    }
-  } cleanup{db_dir};
+  test::ScopedTempDir db_dir("rocksql_tbm_hj_ha_stats");
 
   DbConfig cfg;
   cfg.data_dir = db_dir.string();

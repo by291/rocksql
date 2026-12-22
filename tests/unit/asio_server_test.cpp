@@ -66,6 +66,7 @@
 #include "server/wire/pg_server.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -73,18 +74,14 @@ namespace {
 namespace fs = std::filesystem;
 
 struct ScopedTempDir {
-  fs::path path;
+  test::ScopedTempDir dir;
 
   explicit ScopedTempDir(const std::string& suffix)
-      : path(fs::temp_directory_path() / ("rocksql_p2_test_" + suffix)) {
-    fs::remove_all(path);
-    fs::create_directories(path);
+      : dir("rocksql_asio_server_" + suffix) {
+    EXPECT_TRUE(dir.CreateDir());
   }
 
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
+  [[nodiscard]] const fs::path& path() const noexcept { return dir.path(); }
 };
 
 struct SocketPairGuard {
@@ -410,7 +407,7 @@ void DrainQueryCheckingNoError(int fd, char* out_txn_status = nullptr) {
 TEST(AsioServerTest, ResolvesWorkerThreadAndMaxConnectionDefaults) {
   ScopedTempDir tmp("config_defaults");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -429,7 +426,7 @@ TEST(AsioServerTest, ResolvesWorkerThreadAndMaxConnectionDefaults) {
 TEST(AsioServerTest, ConcurrentCoroutineSocketpairSessionsExecuteCleanly) {
   ScopedTempDir tmp("concurrent_coro");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -499,7 +496,7 @@ TEST(AsioServerTest, StopWithoutStartIsSafeAndIdempotent) {
   // isolation while still verifying initial state and `Stop()` idempotency.
   ScopedTempDir tmp("stop_without_start");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -515,7 +512,7 @@ TEST(AsioServerTest, StopWithoutStartIsSafeAndIdempotent) {
 TEST(AsioServerTest, IdleInTransactionTimeoutEmitsFatal25P03AndUnlocksSchema) {
   ScopedTempDir tmp("wire_idle_in_txn");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -571,7 +568,7 @@ TEST(AsioServerTest, IdleInTransactionTimeoutEmitsFatal25P03AndUnlocksSchema) {
 TEST(AsioServerTest, SelfTerminateBackendEmitsFatal57P01WithoutReadyForQuery) {
   ScopedTempDir tmp("wire_self_terminate");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -614,7 +611,7 @@ TEST(AsioServerTest, SelfTerminateBackendEmitsFatal57P01WithoutReadyForQuery) {
 TEST(AsioServerTest, ExternalTerminateWakesIdleInTxnCoroutineImmediately) {
   ScopedTempDir tmp("wire_external_terminate");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -656,7 +653,7 @@ TEST(AsioServerTest, ExternalTerminateWakesIdleInTxnCoroutineImmediately) {
 TEST(AsioServerTest, WireCancelRequestIsSilentAndCancelsActiveQuery) {
   ScopedTempDir tmp("wire_cancel_request");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -744,7 +741,7 @@ TEST(AsioServerTest, WireCancelRequestIsSilentAndCancelsActiveQuery) {
 TEST(AsioServerTest, PgServerMaxWorkerThreadsAndStatsDefaults) {
   ScopedTempDir tmp("max_worker_threads_defaults");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -803,7 +800,7 @@ TEST(AsioServerTest,
      SocketPairConcurrentConnectionsWithSmallPoolSurviveLockStarvation) {
   ScopedTempDir tmp("small_pool_lock_starvation");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -1074,7 +1071,7 @@ TEST(AsioServerTest,
 TEST(AsioServerTest, WorkerQueueBackpressureReturns53300WithoutDroppingClient) {
   ScopedTempDir tmp("worker_queue_backpressure");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -1240,7 +1237,7 @@ TEST(AsioServerTest,
      StreamingContinuationDispatchesAtDemotedTierAndBypassesQueueCap) {
   ScopedTempDir tmp("streaming_continuation_demoted_bypass");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.worker_threads = 2;
@@ -1507,7 +1504,7 @@ TEST(AsioServerTest,
      ServeClientFdForTestBorrowsDatabaseSchedulerWithoutStoppingIt) {
   ScopedTempDir tmp("borrow_shared_scheduler");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.worker_threads = 2;
@@ -1555,7 +1552,7 @@ TEST(AsioServerTest,
      SuspendedExtendedCursorResumesUnderQueueFullPreAndPostDemotion) {
   ScopedTempDir tmp("suspended_cursor_bypass_cap");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -1918,7 +1915,7 @@ std::string DecodeCommandTag(const std::vector<uint8_t>& body) {
 TEST(AsioServerTest, BufferedWireFusesBindExecuteSyncIntoOneHopAndOneWrite) {
   ScopedTempDir tmp("buffered_wire_fusion_1hop");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -2069,7 +2066,7 @@ TEST(AsioServerTest,
      FusedBindExecuteSyncHandlesErrorsFragmentedReadsAndStreamingFallback) {
   ScopedTempDir tmp("buffered_wire_fusion_edges");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -2361,7 +2358,7 @@ TEST(AsioServerTest,
 TEST(AsioServerTest, PgServerLazyIdleTimerShrinkAndSlide) {
   ScopedTempDir tmp("lazy_idle_timer_shrink_and_slide");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -2790,7 +2787,7 @@ FdGuard BindUnixSocket(std::string_view sock_path, bool listen_socket) {
 TEST(AsioServerTest, PgServerIoThreadsResolution) {
   ScopedTempDir tmp("io_threads_resolution");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -2831,7 +2828,7 @@ TEST(AsioServerTest, PgServerIoThreadsResolution) {
 TEST(AsioServerTest, PgServerMultiReactorConcurrentQueriesAndStats) {
   ScopedTempDir tmp("multi_reactor_concurrent_stats");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3065,7 +3062,7 @@ TEST(AsioServerTest, PgServerMultiReactorConcurrentQueriesAndStats) {
 TEST(AsioServerTest, PgServerMultiReactorStopRaceChurn) {
   ScopedTempDir tmp("multi_reactor_stop_race_churn");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3132,7 +3129,7 @@ TEST(AsioServerTest, PgServerUnixSocketQueriesAndCleanup) {
             sizeof(sockaddr_un::sun_path));
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3230,7 +3227,7 @@ TEST(AsioServerTest, PgServerUnixSocketStaleLiveAndNonSocketSafety) {
   ScopedShortUnixDir short_dir("uds_safe");
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3357,12 +3354,12 @@ TEST(AsioServerTest, PgServerUnixSocketStaleLiveAndNonSocketSafety) {
 
 TEST(AsioServerTest, PgServerUnixSocketSunPathOverflowRollback) {
   ScopedTempDir tmp("uds_sun_path_overflow");
-  const fs::path long_dir = tmp.path / std::string(110, 'u');
+  const fs::path long_dir = tmp.dir.path() / std::string(110, 'u');
   ASSERT_TRUE(fs::create_directories(long_dir));
   ASSERT_GT(long_dir.string().size(), 110u);
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3433,7 +3430,7 @@ bool WaitReadableWithinMs(int fd, int timeout_ms) {
 TEST(AsioServerTest, ListenNotifyIdleAsyncPushWithoutClientTraffic) {
   ScopedTempDir tmp("listen_notify_idle_push");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3488,7 +3485,7 @@ TEST(AsioServerTest,
      ListenNotifyInTransactionDefersUntilCommitBeforeReadyForQuery) {
   ScopedTempDir tmp("listen_notify_in_txn_defer");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3555,7 +3552,7 @@ TEST(AsioServerTest,
 TEST(AsioServerTest, ListenNotifyConcurrentOversizedQueryNoWireDesync) {
   ScopedTempDir tmp("listen_notify_oversized_concurrent");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3657,7 +3654,7 @@ TEST(AsioServerTest, ListenNotifyConcurrentOversizedQueryNoWireDesync) {
 TEST(AsioServerTest, ListenNotifyConcurrentPublishDuringDisconnectDoesNotUaf) {
   ScopedTempDir tmp("listen_notify_disconnect_gate");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3772,7 +3769,7 @@ TEST(AsioServerTest,
      CopyWireTextCsvJsonlAndBinaryXlsxRoundTripWithOversizedFrames) {
   ScopedTempDir tmp("copy_wire_roundtrip");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3900,7 +3897,7 @@ TEST(AsioServerTest,
 TEST(AsioServerTest, CopyWireInErrorDrainsRemainingDataAndCopyFailRollbacks) {
   ScopedTempDir tmp("copy_wire_error_drain");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3991,7 +3988,7 @@ TEST(AsioServerTest,
      CopyWireOutStreamingMidStreamErrorAndMultiStmtSimpleQuery) {
   ScopedTempDir tmp("copy_wire_multistmt");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -4074,7 +4071,7 @@ TEST(AsioServerTest,
 TEST(AsioServerTest, CopyWireExtendedQueryWithPipelinedFlushAndSync) {
   ScopedTempDir tmp("copy_wire_extended");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -4186,7 +4183,7 @@ TEST(AsioServerTest,
      CopyWireEdgeCasesSyncInCopyStrayFramesExtendedErrorAndWideRowSplit) {
   ScopedTempDir tmp("copy_wire_edges");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;

@@ -27,32 +27,12 @@
 #include "execution/runtime_filter.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class TempDbDir {
- public:
-  explicit TempDbDir(std::string_view prefix) {
-    const auto tag = std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + tag);
-    std::filesystem::remove_all(path_);
-  }
-
-  ~TempDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
- private:
-  std::filesystem::path path_;
-};
+using TempDbDir = test::ScopedTempDir;
 
 std::vector<std::vector<Value>> ExecRows(Session* sess, std::string_view sql) {
   auto res = sess->Execute(sql);
@@ -116,7 +96,7 @@ void ExpectRowsEqual(std::string_view label,
 
 TEST(RangeAsOfJoinRfTest,
      RangeJoinSingleIneqIntervalEquiBandSpillAndParallelParity) {
-  TempDbDir dir("rocksql_p55b_range_join");
+  TempDbDir dir("rocksql_range_asof_range_join");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);
@@ -357,7 +337,7 @@ TEST(RangeAsOfJoinRfTest,
 
 TEST(RangeAsOfJoinRfTest,
      AsOfJoinLateralAllOpsTieBreakersSortElimAndSpillParity) {
-  TempDbDir dir("rocksql_p55b_asof_join");
+  TempDbDir dir("rocksql_range_asof_asof_join");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);
@@ -736,7 +716,7 @@ TEST(RangeAsOfJoinRfTest,
 
   // 5. SQL `PhysicalIndexScan` exact IN-list point-lookup tightening on PK /
   //    UNIQUE index vs safe range-only tightening on non-unique secondary index.
-  TempDbDir dir("rocksql_p55b_rf_idx");
+  TempDbDir dir("rocksql_range_asof_rf_idx");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);
@@ -801,7 +781,7 @@ TEST(RangeAsOfJoinRfTest,
 
 TEST(RangeAsOfJoinRfTest,
      TransitiveRuntimeFilterPushdownJoinsAggsWindowAndCompositeSql) {
-  TempDbDir dir("rocksql_p55b_transitive_rf");
+  TempDbDir dir("rocksql_range_asof_transitive_rf");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);
@@ -963,7 +943,7 @@ TEST(RangeAsOfJoinRfTest,
 
 TEST(RangeAsOfJoinRfTest,
      ExplainAnalyzeBuffersCpuIoLockCacheMultiGetAndSpillRatio) {
-  TempDbDir dir("rocksql_p55b_explain_buffers");
+  TempDbDir dir("rocksql_range_asof_explain_buffers");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);
@@ -1139,7 +1119,7 @@ TEST(RangeAsOfJoinRfTest,
 // ============================================================================
 
 TEST(RangeAsOfJoinRfTest, WholeBranchReviewFindingsRegressions) {
-  TempDbDir dir("rocksql_p55b_review_regressions");
+  TempDbDir dir("rocksql_range_asof_review_regressions");
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
   auto db_res = Database::Open(cfg);

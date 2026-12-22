@@ -43,34 +43,29 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
 struct P14TestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit P14TestDb(std::string_view suffix) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_p1_4_test_" + std::string(suffix));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    db = Database::Open(cfg).value();
-    session = db->CreateSession();
+  explicit P14TestDb(std::string_view suffix)
+      : dir("rocksql_subquery_plan_test_" + std::string(suffix)) {
+    db = test::OpenTestDb(dir);
+    EXPECT_NE(db, nullptr);
+    if (db != nullptr) {
+      session = db->CreateSession();
+    }
   }
 
   ~P14TestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 

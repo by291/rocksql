@@ -44,6 +44,7 @@
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -52,14 +53,12 @@ namespace {
 // tables `t(id INT4 PK, val TEXT)`, `u(id INT4 PK, v INT4)`, and keyless
 // `keyless_t(val INT4)` for Binder/Planner/Optimizer ColumnBinding tests.
 struct ColumnBindingTestEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<RocksEngine> engine;
   std::unique_ptr<Catalog> catalog;
 
   explicit ColumnBindingTestEnv(const std::string& name)
-      : dir(std::filesystem::temp_directory_path() /
-            ("rocksql_cb_test_" + name)) {
-    std::filesystem::remove_all(dir);
+      : dir("rocksql_cb_test_" + name) {
     engine = RocksEngine::Open(dir.string()).value();
     catalog = Catalog::Load(engine.get(), /*sync_wal=*/false).value();
 
@@ -94,8 +93,6 @@ struct ColumnBindingTestEnv {
   ~ColumnBindingTestEnv() {
     catalog.reset();
     engine.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   Result<std::unique_ptr<BoundStatement>> BindSql(std::string_view sql) const {
@@ -663,9 +660,7 @@ TEST(ColumnBindingTest, PhysicalPlanFailsFastOnDuplicateOutputBinding) {
 }
 
 TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_cb_test_where_false";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_cb_test_where_false");
 
   DbConfig cfg;
   cfg.data_dir = tmp.string();
@@ -729,13 +724,10 @@ TEST(ColumnBindingTest, WhereFalseShortCircuitPreservesBindings) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
-  auto tmp = std::filesystem::temp_directory_path() /
-             "rocksql_cb_test_multilevel_corr";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_cb_test_multilevel_corr");
 
   DbConfig cfg;
   cfg.data_dir = tmp.string();
@@ -966,13 +958,10 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_cb_test_keyless_lock";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_cb_test_keyless_lock");
 
   DbConfig cfg;
   cfg.data_dir = tmp.string();
@@ -1068,7 +1057,6 @@ TEST(ColumnBindingTest, KeylessForUpdateOrderByLimitAndEpq) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 void AssertExprSlotsUnsetRecursive(const BoundExpr* expr);
@@ -1300,9 +1288,7 @@ TEST(ColumnBindingTest, LogicalIrStrictlyLeavesPhysicalSlotsUnset) {
 }
 
 TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_cb_test_proj_pruning";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_cb_test_proj_pruning");
 
   DbConfig cfg;
   cfg.data_dir = tmp.string();
@@ -1583,7 +1569,6 @@ TEST(ColumnBindingTest, ProjectionPruningDropsPureUnusedExprsAndKeepsUnsafe) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 }  // namespace

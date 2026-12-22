@@ -46,6 +46,7 @@
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -452,16 +453,6 @@ bool IsPrefixFreeRelativeToBounds(std::string_view lo, std::string_view hi,
   return true;
 }
 
-std::filesystem::path MakeTempTestDir(const std::string& tag) {
-  static std::atomic<uint64_t> seq{0};
-  const auto dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p54b_" + tag + "_" + std::to_string(seq.fetch_add(1)));
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
-
 }  // namespace
 
 TEST(RadixDagGatherParallelTest, ComputeMidpointKeyPrefixFreeAndEdgeCases) {
@@ -668,7 +659,8 @@ TEST(RadixDagGatherParallelTest,
 
 TEST(RadixDagGatherParallelTest,
      ParallelSeqScanAndIndexScanDynamicSplitPrefixFreeParity) {
-  const auto dir = MakeTempTestDir("scan_split_parity");
+  test::ScopedTempDir dir("rocksql_radix_dag_scan_split_parity");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
 
@@ -753,7 +745,6 @@ TEST(RadixDagGatherParallelTest,
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   sess_opt.reset();
   db.reset();
-  std::filesystem::remove_all(dir);
 }
 
 // -----------------------------------------------------------------------------
@@ -762,7 +753,8 @@ TEST(RadixDagGatherParallelTest,
 
 TEST(RadixDagGatherParallelTest,
      HashAggRadixParallelFinalizeInMemorySpilledAndG1Bypass) {
-  const auto spill_dir = MakeTempTestDir("hashagg_radix_finalize");
+  test::ScopedTempDir spill_dir("rocksql_radix_dag_hashagg_radix_finalize");
+  ASSERT_TRUE(spill_dir.CreateDir());
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   CooperativeScheduler pool(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
@@ -990,18 +982,19 @@ TEST(RadixDagGatherParallelTest,
 
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   size_t leftover_spills = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+  for (const auto& entry :
+       std::filesystem::directory_iterator(spill_dir.path())) {
     if (entry.path().extension() == ".spill") {
       ++leftover_spills;
     }
   }
   EXPECT_EQ(leftover_spills, 0u);
-  std::filesystem::remove_all(spill_dir);
 }
 
 TEST(RadixDagGatherParallelTest,
      SortRadixParallelFinalizeZeroCopySkewStabilityAndSpill) {
-  const auto spill_dir = MakeTempTestDir("sort_radix_finalize");
+  test::ScopedTempDir spill_dir("rocksql_radix_dag_sort_radix_finalize");
+  ASSERT_TRUE(spill_dir.CreateDir());
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   CooperativeScheduler pool(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
@@ -1242,13 +1235,13 @@ TEST(RadixDagGatherParallelTest,
 
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   size_t leftover_spills = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+  for (const auto& entry :
+       std::filesystem::directory_iterator(spill_dir.path())) {
     if (entry.path().extension() == ".spill") {
       ++leftover_spills;
     }
   }
   EXPECT_EQ(leftover_spills, 0u);
-  std::filesystem::remove_all(spill_dir);
 }
 
 // -----------------------------------------------------------------------------
@@ -1257,7 +1250,8 @@ TEST(RadixDagGatherParallelTest,
 
 TEST(RadixDagGatherParallelTest,
      HashJoinRadixParallelBuildAllEightTypesRfAndSpill) {
-  const auto spill_dir = MakeTempTestDir("hashjoin_radix_build");
+  test::ScopedTempDir spill_dir("rocksql_radix_dag_hashjoin_radix_build");
+  ASSERT_TRUE(spill_dir.CreateDir());
   RootMemoryPool mgr(64ULL * 1024ULL * 1024ULL);
   CooperativeScheduler pool(CooperativeSchedulerConfig{
       .compute_cores = 4, .olap_max_cores = 4, .lazy_start = false});
@@ -1575,13 +1569,13 @@ TEST(RadixDagGatherParallelTest,
 
   EXPECT_EQ(mgr.QueryCurrentBytes(), 0u);
   size_t leftover_spills = 0;
-  for (const auto& entry : std::filesystem::directory_iterator(spill_dir)) {
+  for (const auto& entry :
+       std::filesystem::directory_iterator(spill_dir.path())) {
     if (entry.path().extension() == ".spill") {
       ++leftover_spills;
     }
   }
   EXPECT_EQ(leftover_spills, 0u);
-  std::filesystem::remove_all(spill_dir);
 }
 
 // -----------------------------------------------------------------------------
@@ -1918,12 +1912,7 @@ TEST(RadixDagGatherParallelTest,
 
 TEST(RadixDagGatherParallelTest,
      SqlStarJoinSnowflakeRfUnionAndIndependentCtesDagExecution) {
-  const std::filesystem::path db_dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p54b_dag_sql_" +
-       std::to_string(
-           std::chrono::steady_clock::now().time_since_epoch().count()));
-  std::filesystem::remove_all(db_dir);
+  test::ScopedTempDir db_dir("rocksql_radix_dag_dag_sql");
 
   DbConfig cfg;
   cfg.data_dir = db_dir.string();
@@ -2109,7 +2098,6 @@ TEST(RadixDagGatherParallelTest,
 
   sess_opt.reset();
   db.reset();
-  std::filesystem::remove_all(db_dir);
 }
 
 // -----------------------------------------------------------------------------
@@ -2448,12 +2436,7 @@ TEST(RadixDagGatherParallelTest,
 
 TEST(RadixDagGatherParallelTest,
      AdaptiveHashJoinParallelPartitionedBuildDoesNotFalseEmptySkip) {
-  const std::filesystem::path db_dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p54b_aqe3_reg_" +
-       std::to_string(
-           std::chrono::steady_clock::now().time_since_epoch().count()));
-  std::filesystem::remove_all(db_dir);
+  test::ScopedTempDir db_dir("rocksql_radix_dag_aqe3_reg");
 
   DbConfig cfg;
   cfg.data_dir = db_dir.string();
@@ -2512,7 +2495,6 @@ TEST(RadixDagGatherParallelTest,
   EXPECT_EQ(db->memory_pool()->QueryCurrentBytes(), 0u);
   sess_opt.reset();
   db.reset();
-  std::filesystem::remove_all(db_dir);
 }
 
 }  // namespace

@@ -39,6 +39,7 @@
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -308,25 +309,18 @@ TEST(DphypParetoJoinOrderTest,
 
 class Phase44bDb {
  public:
-  explicit Phase44bDb(std::string_view tag) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_p44b_" + std::string(tag) + "_" + std::to_string(ts));
-    std::filesystem::remove_all(dir_);
-
+  explicit Phase44bDb(std::string_view tag)
+      : dir_("rocksql_dphyp_pareto_" + std::string(tag)) {
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
-    auto open_res = Database::Open(cfg);
-    EXPECT_TRUE(open_res.ok()) << open_res.status().message();
-    db_ = std::move(open_res).value();
-    sess_ = db_->CreateSession();
+    db_ = test::OpenTestDb(dir_, cfg);
+    if (db_ != nullptr) {
+      sess_ = db_->CreateSession();
+    }
   }
 
   ~Phase44bDb() {
     sess_.reset();
     db_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   QueryResult MustExec(std::string_view sql) {
@@ -385,7 +379,7 @@ class Phase44bDb {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_;
   std::unique_ptr<Database> db_;
   std::unique_ptr<Session> sess_;
 };

@@ -52,6 +52,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/mvcc_gc.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -60,24 +61,15 @@ namespace {
 
 class TempDirGuard {
  public:
-  explicit TempDirGuard(const std::string& tag) {
-    const auto now =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            ("rocksql_p6_1_" + tag + "_" + std::to_string(now));
-    std::filesystem::remove_all(path_);
-    std::filesystem::create_directories(path_);
+  explicit TempDirGuard(const std::string& tag)
+      : dir_("rocksql_htap_iso_" + tag) {
+    EXPECT_TRUE(dir_.CreateDir());
   }
 
-  ~TempDirGuard() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string Path() const { return path_.string(); }
+  [[nodiscard]] std::string Path() const { return dir_.string(); }
 
  private:
-  std::filesystem::path path_;
+  test::ScopedTempDir dir_;
 };
 
 // Restores an environment variable to its prior value on scope exit so CLI

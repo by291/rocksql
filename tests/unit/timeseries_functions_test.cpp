@@ -14,34 +14,29 @@
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 struct TimeSeriesFuncEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit TimeSeriesFuncEnv(const std::string& name) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_ts_func_" + name + "_" + std::to_string(::getpid()));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+  explicit TimeSeriesFuncEnv(const std::string& name)
+      : dir("rocksql_ts_func_" + name) {
     DbConfig cfg;
-    cfg.data_dir = dir.string();
-    auto db_res = Database::Open(cfg);
-    EXPECT_TRUE(db_res.ok()) << db_res.status().message();
-    db = std::move(db_res).value();
-    session = db->CreateSession();
-    EXPECT_TRUE(session->Execute("SET TimeZone = 'UTC'").ok());
+    db = test::OpenTestDb(dir, cfg);
+    if (db != nullptr) {
+      session = db->CreateSession();
+      EXPECT_TRUE(session->Execute("SET TimeZone = 'UTC'").ok());
+    }
   }
 
   ~TimeSeriesFuncEnv() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 

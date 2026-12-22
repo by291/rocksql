@@ -43,6 +43,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/mvcc_gc.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -50,16 +51,7 @@ using namespace rocksql;
 
 namespace {
 
-struct TempDir {
-  std::filesystem::path path;
-
-  explicit TempDir(std::string_view name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~TempDir() { std::filesystem::remove_all(path); }
-};
+using TempDir = test::ScopedTempDir;
 
 struct CfSstStats {
   uint64_t num_entries = 0;
@@ -102,7 +94,7 @@ TEST(MvccGcTest,
      PreservesPinnedSnapshotAndReclaimsObsoleteVersionsAndTombstones) {
   TempDir tmp("rocksql_mvcc_gc_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   EXPECT_EQ(cfg.gc_interval_ms, 30000u);
   cfg.gc_interval_ms = 0;  // deterministic manual GC
   auto db = Database::Open(cfg).value();
@@ -173,7 +165,7 @@ TEST(MvccGcTest,
 TEST(MvccGcTest, RetainsVersionsAboveSafeTsAndSingleLiveBaseline) {
   TempDir tmp("rocksql_mvcc_gc_baseline");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   auto db = Database::Open(cfg).value();
   auto* mgr = db->txn_manager();
@@ -247,7 +239,7 @@ TEST(MvccGcTest,
      ReclaimsMultiTombstoneHistoryAndRestartRecoversFullHistoryTsLow) {
   TempDir tmp("rocksql_mvcc_gc_multi_tombstone_restart");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
 
   const std::string k = MakeRowKey(2, 42);
@@ -326,7 +318,7 @@ TEST(MvccGcTest,
 TEST(MvccGcTest, SafeGcTsZeroAndEmptyDbPreserveAllCommittedVersions) {
   TempDir tmp("rocksql_mvcc_gc_zero");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   auto db = Database::Open(cfg).value();
   auto* mgr = db->txn_manager();
@@ -370,7 +362,7 @@ TEST(MvccGcTest, SafeGcTsZeroAndEmptyDbPreserveAllCommittedVersions) {
 TEST(MvccGcTest, ReclaimsAcrossBothCfDataAndCfIndexAndDeferredDropDeleteRange) {
   TempDir tmp("rocksql_mvcc_gc_batch_and_drop");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   auto db = Database::Open(cfg).value();
   auto* mgr = db->txn_manager();
@@ -493,7 +485,7 @@ TEST(MvccGcTest, BackgroundGcWorkerReclaimsAndWakesPromptlyOnShutdown) {
   {
     TempDir tmp("rocksql_mvcc_gc_bg");
     DbConfig cfg;
-    cfg.data_dir = tmp.path.string();
+    cfg.data_dir = tmp.string();
     cfg.gc_interval_ms = 10;
     auto db = Database::Open(cfg).value();
     auto* mgr = db->txn_manager();
@@ -542,7 +534,7 @@ TEST(MvccGcTest, BackgroundGcWorkerReclaimsAndWakesPromptlyOnShutdown) {
   {
     TempDir tmp("rocksql_mvcc_gc_bg_stop");
     DbConfig cfg;
-    cfg.data_dir = tmp.path.string();
+    cfg.data_dir = tmp.string();
     cfg.gc_interval_ms = 60000;
     auto db = Database::Open(cfg).value();
     const auto start = std::chrono::steady_clock::now();
@@ -558,7 +550,7 @@ TEST(MvccGcTest, MultiLevelSstZombieResurrectionSafety) {
   // preventing zombie resurrection until full bottommost compaction drops both.
   TempDir tmp("rocksql_mvcc_gc_zombie_resurrection");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   auto db = Database::Open(cfg).value();
   auto* mgr = db->txn_manager();
@@ -674,7 +666,7 @@ TEST(
     BackgroundGcLoopIsZeroIoWhenIdleAndWakesOnWriteSnapshotReleaseOrDropTable) {
   TempDir tmp("rocksql_mvcc_gc_idle_wakeup");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 10;
   cfg.sync_wal = false;
   auto db = Database::Open(cfg).value();
@@ -780,7 +772,7 @@ TEST(MvccGcTest,
      CompactKeyRangesRoutesAllThreeColumnFamiliesAndSupportsCancel) {
   TempDir tmp("rocksql_mvcc_gc_targeted_cf_routing");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   cfg.sync_wal = false;
   auto db = Database::Open(cfg).value();

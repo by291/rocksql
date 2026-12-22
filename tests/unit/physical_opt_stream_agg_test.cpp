@@ -47,21 +47,10 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_p44a_" + name + "_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
 
 const AggregateFunction* MustLookupAgg(const std::string& name) {
   const AggregateFunction* fn =
@@ -105,7 +94,8 @@ void AppendRow(DataChunk* chunk, const std::vector<Value>& row) {
 
 TEST(PhysicalOptStreamAggTest,
      StreamAggOperatorAllTypesFilterDistinctSpillAndDrain) {
-  const auto spill_dir = MakeFreshDir("stream_agg_spill");
+  test::ScopedTempDir spill_dir("rocksql_stream_agg_stream_agg_spill");
+  ASSERT_TRUE(spill_dir.CreateDir());
   const LogicalType kInt4{TypeId::INT4};
   const LogicalType kInt8{TypeId::INT8};
   const LogicalType kFloat8{TypeId::FLOAT8};
@@ -403,9 +393,6 @@ TEST(PhysicalOptStreamAggTest,
     EXPECT_EQ(out_rows[1][0].GetInt4(), 2);
     EXPECT_EQ(out_rows[1][1].GetInt8(), 5);
   }
-
-  std::error_code ec;
-  std::filesystem::remove_all(spill_dir, ec);
 }
 
 TEST(PhysicalOptStreamAggTest,
@@ -591,7 +578,8 @@ std::vector<std::string> SortedRowText(const QueryResult& qr) {
 
 TEST(PhysicalOptStreamAggTest,
      StreamAggAndSortedDistinctCostBasedSelectionAndOrderElimination) {
-  const auto dir = MakeFreshDir("task3_stream_agg_selection");
+  test::ScopedTempDir dir("rocksql_stream_agg_task3_stream_agg_selection");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -816,9 +804,6 @@ TEST(PhysicalOptStreamAggTest,
         << const_ord_plan;
     verify_equiv(const_ord_sql);
   }
-
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 // =============================================================================
@@ -843,7 +828,8 @@ std::string ExplainAnalyzeText(Session& sess, const std::string& sql) {
 
 TEST(PhysicalOptStreamAggTest,
      IndexOnlyMinMaxSingleSeekNullExclusionCompositeAndSafety) {
-  const auto dir = MakeFreshDir("task4_index_minmax");
+  test::ScopedTempDir dir("rocksql_stream_agg_task4_index_minmax");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -1062,9 +1048,6 @@ TEST(PhysicalOptStreamAggTest,
     EXPECT_EQ(off_plan.find("Limit (limit=1)"), std::string::npos) << off_plan;
     ExecOk(*sess, "SET enable_indexscan = on");
   }
-
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 // =============================================================================
@@ -1167,7 +1150,8 @@ std::unique_ptr<LogicalPlanNode> CompileLogicalPlan(Database& db,
 }  // namespace
 
 TEST(PhysicalOptUnifiedTest, PureLogicalIrAndUnifiedLeafLowering) {
-  const auto dir = MakeFreshDir("unified_leaf_ir");
+  test::ScopedTempDir dir("rocksql_stream_agg_unified_leaf_ir");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   auto db_res = Database::Open(cfg);
@@ -1353,13 +1337,11 @@ TEST(PhysicalOptUnifiedTest, PureLogicalIrAndUnifiedLeafLowering) {
     EXPECT_EQ(wide_scan->projected_col_indices.size(), 15U);
     EXPECT_LT(narrow_scan->estimated_cost, wide_scan->estimated_cost);
   }
-
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(PhysicalOptUnifiedTest, FiveWayJoinCompetitionAndNativeRfCosting) {
-  const auto dir = MakeFreshDir("unified_join_5way");
+  test::ScopedTempDir dir("rocksql_stream_agg_unified_join_5way");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   auto db_res = Database::Open(cfg);
@@ -1515,9 +1497,6 @@ TEST(PhysicalOptUnifiedTest, FiveWayJoinCompetitionAndNativeRfCosting) {
            "zero-sort MergeJoin even without Optimizer::Optimize / DPhyp:\n"
         << Planner::FormatExplain(*phys_rf_on.value());
   }
-
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace

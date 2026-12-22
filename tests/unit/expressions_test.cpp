@@ -30,22 +30,15 @@
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
-namespace {
-
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
-}  // namespace
+namespace {}  // namespace
 
 TEST(ExpressionsTest,
      NumericExactArithmeticCaseCoalesceLikeDistinctAndBuiltins) {
-  auto tmp = FreshTestDir("rocksql_m3_expr_test");
+  test::ScopedTempDir tmp("rocksql_expr_expr_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -97,7 +90,6 @@ TEST(ExpressionsTest,
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
@@ -171,7 +163,7 @@ TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
 
   // Unknown function names are validated in Binder (not Parser) -> 42883
   {
-    auto tmp = FreshTestDir("rocksql_m3_unknown_fn_bind");
+    test::ScopedTempDir tmp("rocksql_expr_unknown_fn_bind");
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
     auto parsed = Parser::Parse("SELECT STDDEV(1)");
@@ -191,7 +183,6 @@ TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
     EXPECT_EQ(ord_bound.status().sql_state(), SqlState::WRONG_OBJECT_TYPE);
     cat.reset();
     eng.reset();
-    std::filesystem::remove_all(tmp);
   }
 
   // Invalid NUMERIC precision/scale -> 22003
@@ -211,7 +202,7 @@ TEST(ExpressionsTest, ParserTypeNamesAndNewExpressionNodes) {
 }
 
 TEST(ExpressionsTest, NumericArithmeticPrecisionOverflowAndDateOps) {
-  auto tmp = FreshTestDir("rocksql_m3_num_date_ops");
+  test::ScopedTempDir tmp("rocksql_expr_num_date_ops");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -319,11 +310,10 @@ TEST(ExpressionsTest, NumericArithmeticPrecisionOverflowAndDateOps) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(ExpressionsTest, CaseShortCircuitCoalesceNullifLikeDistinctAndBuiltins) {
-  auto tmp = FreshTestDir("rocksql_m3_expr_edge_test");
+  test::ScopedTempDir tmp("rocksql_expr_expr_edge_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -491,11 +481,10 @@ TEST(ExpressionsTest, CaseShortCircuitCoalesceNullifLikeDistinctAndBuiltins) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
-  auto tmp = FreshTestDir("rocksql_m3_fold_prune_test");
+  test::ScopedTempDir tmp("rocksql_expr_fold_prune_test");
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
 
@@ -587,5 +576,4 @@ TEST(ExpressionsTest, PlannerConstantFoldingAndColumnPruningOverM3Exprs) {
 
   cat.reset();
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }

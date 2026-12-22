@@ -43,32 +43,13 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-class ScopedTestTempDir {
- public:
-  explicit ScopedTestTempDir(const std::string& suffix) {
-    path_ = fs::temp_directory_path() / ("rocksql_p5_1a_unit_" + suffix);
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_, ec);
-  }
-
-  ~ScopedTestTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string path() const { return path_.string(); }
-
- private:
-  fs::path path_;
-};
 
 // Lightweight in-memory source emitting `row_count` `(INT4, TEXT)` rows with
 // highly repetitive text payloads for exercising compressed vs raw spilling.
@@ -175,7 +156,8 @@ TEST(ExecHardeningTelemetryTest, MemoryPoolRecordsUncompressedBytes) {
 }
 
 TEST(ExecHardeningTelemetryTest, SortSpillRespectsSpillCompressionCodec) {
-  ScopedTestTempDir tmp("sort_compress_guc");
+  test::ScopedTempDir tmp("rocksql_exec_hardening_sort_compress_guc");
+  ASSERT_TRUE(tmp.CreateDir());
 
   auto run_sort = [&](bool enable_compression, uint64_t* out_disk_bytes,
                       uint64_t* out_raw_bytes) {
@@ -183,7 +165,7 @@ TEST(ExecHardeningTelemetryTest, SortSpillRespectsSpillCompressionCodec) {
     ExecContext ctx;
     ctx.services.memory_pool = &mgr;
     ctx.config.work_mem_bytes = 32u * 1024u;
-    ctx.config.spill_dir = tmp.path();
+    ctx.config.spill_dir = tmp.string();
     ctx.config.spill_compression = enable_compression
                                        ? SpillCompressionCodec::LZ4
                                        : SpillCompressionCodec::NONE;
@@ -571,9 +553,10 @@ TEST(ExecHardeningTelemetryTest,
 
 TEST(ExecHardeningTelemetryTest,
      ParallelLeftJoinAllNullBuildShortCircuitStillDrains) {
-  ScopedTestTempDir tmp("par_left_null_rf");
+  test::ScopedTempDir tmp("rocksql_exec_hardening_par_left_null_rf");
+  ASSERT_TRUE(tmp.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = tmp.path();
+  cfg.data_dir = tmp.string();
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   auto db = std::move(db_res).value();

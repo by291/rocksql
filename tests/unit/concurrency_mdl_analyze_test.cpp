@@ -65,6 +65,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/active_txn_registry.hpp"
 #include "txn/commit_watermark_tracker.hpp"
 #include "txn/lock_manager.hpp"
@@ -78,14 +79,6 @@ namespace {
 std::string MakeRowKey(uint32_t table_id, int32_t pk) {
   return KeyCodec::EncodeTableLogicalKey(
       table_id, std::vector<Value>{Value::MakeInt4(pk)});
-}
-
-std::filesystem::path FreshUnitDir(const std::string& suffix) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p6_4a_unit_" + suffix);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
 }
 
 void WaitUntilLockCount(
@@ -904,7 +897,8 @@ TEST(ConcurrencyMdlAnalyzeTest,
 
 TEST(ConcurrencyMdlAnalyzeTest,
      TwoPhaseAnalyzeExactParityAndImmediateSnapshotUnpin) {
-  const auto dir = FreshUnitDir("two_phase_analyze");
+  test::ScopedTempDir dir("rocksql_concurrency_two_phase_analyze");
+  ASSERT_TRUE(dir.CreateDir());
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -1014,8 +1008,6 @@ TEST(ConcurrencyMdlAnalyzeTest,
                 baseline.extended_stats[i].mcv.size());
     }
   }
-
-  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

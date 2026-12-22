@@ -25,22 +25,13 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
-void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-}
+using test::ExecOk;
 
 std::unique_ptr<LogicalPlanNode> OptimizeSql(Database& db, std::string_view sql,
                                              const OptimizerContext& ctx) {
@@ -132,7 +123,7 @@ TEST(OptimizerContextRewriteLoopTest,
 
 TEST(OptimizerContextRewriteLoopTest,
      CostParametersAndScanTogglesControlAccessPaths) {
-  auto dir = FreshTestDir("rocksql_opt_ctx_scan_toggles");
+  test::ScopedTempDir dir("rocksql_opt_ctx_scan_toggles");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -237,7 +228,7 @@ TEST(OptimizerContextRewriteLoopTest,
 
 TEST(OptimizerContextRewriteLoopTest,
      JoinTogglesEnforceThreeWayDisableCostAndInljBaseline) {
-  auto dir = FreshTestDir("rocksql_opt_ctx_join_toggles");
+  test::ScopedTempDir dir("rocksql_opt_ctx_join_toggles");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -348,7 +339,7 @@ TEST(OptimizerContextRewriteLoopTest,
 
 TEST(OptimizerContextRewriteLoopTest,
      BoundedRewriteLoopUnlocksMultiPassOuterJoinSimplificationAndConverges) {
-  auto dir = FreshTestDir("rocksql_opt_ctx_rewrite_loop");
+  test::ScopedTempDir dir("rocksql_opt_ctx_rewrite_loop");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -426,7 +417,7 @@ TEST(OptimizerContextRewriteLoopTest,
 
 TEST(OptimizerContextRewriteLoopTest,
      RewriteLoopIdempotencyAcrossExpressionCastConstantProjectionsAndWindows) {
-  auto dir = FreshTestDir("rocksql_opt_ctx_idempotency");
+  test::ScopedTempDir dir("rocksql_opt_ctx_idempotency");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -499,7 +490,7 @@ TEST(OptimizerContextRewriteLoopTest,
 
 TEST(ReviewFindingsRegressionSuite,
      DisableSeqScanEnforcedInLogicalCostModelAndMergeJoinProbing) {
-  auto dir = FreshTestDir("rocksql_opt_review_seqscan_join");
+  test::ScopedTempDir dir("rocksql_opt_review_seqscan_join");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -655,7 +646,7 @@ TEST(OptimizerContextRewriteLoopTest, LogicalPlanVisitorAndSharedHelpers) {
 
 TEST(OptimizerContextRewriteLoopTest,
      PreJoinOrderLargeInPreservesSiblingPkIndexAndReordersGlobally) {
-  auto dir = FreshTestDir("rocksql_pre_join_large_in");
+  test::ScopedTempDir dir("rocksql_pre_join_large_in");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

@@ -27,6 +27,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
@@ -34,13 +35,6 @@
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshReverseDir(const std::string& suffix) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p3_2b_rev_" + suffix);
-  std::filesystem::remove_all(dir);
-  return dir;
-}
 
 using KvList = std::vector<std::pair<std::string, std::string>>;
 
@@ -65,8 +59,8 @@ KvList Reversed(KvList list) {
 
 TEST(ReverseScanUnitTest,
      SortedSpillFileAndMergeCursorBackwardExactMirrorIncludingOversizedBlock) {
-  const auto dir = FreshReverseDir("spill_store");
-  std::filesystem::create_directories(dir);
+  test::ScopedTempDir dir("rocksql_reverse_scan_spill_store");
+  ASSERT_TRUE(dir.CreateDir());
 
   SortedSpillFile store(dir.string(), "rev_test");
 
@@ -206,7 +200,6 @@ TEST(ReverseScanUnitTest,
   }
 
   store.Reset();
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -215,13 +208,13 @@ TEST(ReverseScanUnitTest,
 
 TEST(ReverseScanUnitTest,
      TxnIteratorBackwardMvccVersionsTombstonesSpilledRyowAndSsiConflict) {
-  const auto dir = FreshReverseDir("txn_iter_mvcc");
-  std::filesystem::create_directories(dir / "tmp");
+  test::ScopedTempDir dir("rocksql_reverse_scan_txn_iter_mvcc");
+  std::filesystem::create_directories(dir.path() / "tmp");
 
   auto engine = RocksEngine::Open(dir.string()).value();
   TxnBufferConfig spill_cfg;
   spill_cfg.spill_bytes = 2048;
-  spill_cfg.spill_dir = (dir / "tmp").string();
+  spill_cfg.spill_dir = (dir.path() / "tmp").string();
   TxnManager txn_mgr(engine.get(), /*sync_wal=*/false, GroupCommitConfig{},
                      spill_cfg);
 
@@ -343,7 +336,6 @@ TEST(ReverseScanUnitTest,
   EXPECT_EQ(s2_commit.sql_state(), SqlState::SERIALIZATION_FAILURE);
 
   engine.reset();
-  std::filesystem::remove_all(dir);
 }
 
 // =============================================================================
@@ -353,7 +345,7 @@ TEST(ReverseScanUnitTest,
 
 TEST(ReverseScanUnitTest,
      PhysicalIndexScanBackwardFullUniqueNullPartitionsAndFullSelectivity) {
-  const auto dir = FreshReverseDir("index_scan_bwd");
+  test::ScopedTempDir dir("rocksql_reverse_scan_index_scan_bwd");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -493,7 +485,6 @@ TEST(ReverseScanUnitTest,
 
   sess.reset();
   db.reset();
-  std::filesystem::remove_all(dir);
 }
 
 }  // namespace

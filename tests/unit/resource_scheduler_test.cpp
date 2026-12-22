@@ -35,6 +35,7 @@
 #include "server/database.hpp"
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -42,18 +43,14 @@ namespace {
 namespace fs = std::filesystem;
 
 struct ScopedTempDir {
-  fs::path path;
+  test::ScopedTempDir dir;
 
   explicit ScopedTempDir(const std::string& suffix)
-      : path(fs::temp_directory_path() / ("rocksql_rs_test_" + suffix)) {
-    fs::remove_all(path);
-    fs::create_directories(path);
+      : dir("rocksql_rs_test_" + suffix) {
+    EXPECT_TRUE(dir.CreateDir());
   }
 
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
+  [[nodiscard]] const fs::path& path() const noexcept { return dir.path(); }
 };
 
 template <typename Pred>
@@ -309,7 +306,7 @@ TEST(ResourceSchedulerTest,
   // 1. Explicit `worker_threads` and `olap_max_cores`.
   {
     DbConfig cfg;
-    cfg.data_dir = (tmp.path / "explicit").string();
+    cfg.data_dir = (tmp.dir.path() / "explicit").string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
     cfg.worker_threads = 6;
@@ -352,7 +349,7 @@ TEST(ResourceSchedulerTest,
   // 2. Default (`0`) auto-resolved `olap_max_cores` and `worker_threads`.
   {
     DbConfig cfg;
-    cfg.data_dir = (tmp.path / "auto").string();
+    cfg.data_dir = (tmp.dir.path() / "auto").string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
     cfg.worker_threads = 8;

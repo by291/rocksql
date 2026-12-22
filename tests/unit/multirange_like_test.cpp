@@ -23,31 +23,25 @@
 #include "common/base/text_utils.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 class P23TestDb {
  public:
-  explicit P23TestDb(std::string_view tag) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir_ = std::filesystem::temp_directory_path() /
-           ("rocksql_p23_mr_" + std::string(tag) + "_" + std::to_string(ts));
-    std::filesystem::remove_all(dir_);
-
+  explicit P23TestDb(std::string_view tag)
+      : dir_("rocksql_multirange_" + std::string(tag)) {
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
-    auto open_res = Database::Open(cfg);
-    EXPECT_TRUE(open_res.ok()) << open_res.status().message();
-    db_ = std::move(open_res).value();
-    sess_ = db_->CreateSession();
+    db_ = test::OpenTestDb(dir_, cfg);
+    if (db_ != nullptr) {
+      sess_ = db_->CreateSession();
+    }
   }
 
   ~P23TestDb() {
     sess_.reset();
     db_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir_, ec);
   }
 
   QueryResult MustExec(std::string_view sql) {
@@ -95,7 +89,7 @@ class P23TestDb {
     return sess_->ExecutePortal("", 0);
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_;
   std::unique_ptr<Database> db_;
   std::unique_ptr<Session> sess_;
 };

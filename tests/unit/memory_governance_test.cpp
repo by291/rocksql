@@ -49,6 +49,7 @@
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
@@ -61,28 +62,18 @@ constexpr uint64_t kMiB = 1024ULL * 1024ULL;
 
 class ScopedUnitTempDir {
  public:
-  explicit ScopedUnitTempDir(std::string_view tag) {
-    static std::atomic<uint64_t> seq{1};
-    path_ = std::filesystem::temp_directory_path() /
-            ("rocksql_mem_unit_" + std::string(tag) + "_" +
-             std::to_string(seq.fetch_add(1, std::memory_order_relaxed)));
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
+  explicit ScopedUnitTempDir(std::string_view tag)
+      : dir_("rocksql_mem_unit_" + std::string(tag)) {
+    EXPECT_TRUE(dir_.CreateDir());
   }
 
-  ~ScopedUnitTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string Path() const { return path_.string(); }
+  [[nodiscard]] std::string Path() const { return dir_.string(); }
 
   [[nodiscard]] size_t CountSpillFiles() const {
     size_t n = 0;
     std::error_code ec;
     for (const auto& entry :
-         std::filesystem::recursive_directory_iterator(path_, ec)) {
+         std::filesystem::recursive_directory_iterator(dir_.path(), ec)) {
       if (entry.is_regular_file() &&
           entry.path().filename().string().ends_with(".spill")) {
         ++n;
@@ -92,7 +83,7 @@ class ScopedUnitTempDir {
   }
 
  private:
-  std::filesystem::path path_;
+  test::ScopedTempDir dir_;
 };
 
 TEST(MemoryGovernanceTest,
@@ -289,23 +280,15 @@ namespace {
 
 class TempDirGuard63 {
  public:
-  explicit TempDirGuard63(std::string_view tag) {
-    const auto ts = std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            ("rocksql_p63_" + std::string(tag) + "_" + std::to_string(ts));
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-    std::filesystem::create_directories(path_, ec);
+  explicit TempDirGuard63(std::string_view tag)
+      : dir_("rocksql_mem_gov_" + std::string(tag)) {
+    EXPECT_TRUE(dir_.CreateDir());
   }
-  ~TempDirGuard63() noexcept {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-  [[nodiscard]] std::string Path() const { return path_.string(); }
+  [[nodiscard]] std::string Path() const { return dir_.string(); }
 
   [[nodiscard]] size_t CountSpillFiles() const {
     size_t n = 0;
-    const auto tmp = path_ / "tmp";
+    const auto tmp = dir_.path() / "tmp";
     std::error_code ec;
     if (!std::filesystem::exists(tmp, ec)) {
       return 0;
@@ -319,7 +302,7 @@ class TempDirGuard63 {
   }
 
  private:
-  std::filesystem::path path_;
+  test::ScopedTempDir dir_;
 };
 
 }  // namespace

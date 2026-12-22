@@ -40,33 +40,29 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
 struct P12TestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
   explicit P12TestDb(const std::string& name)
-      : dir(std::filesystem::temp_directory_path() /
-            ("rocksql_p1_2_test_" + name)) {
-    std::filesystem::remove_all(dir);
-
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    db = Database::Open(cfg).value();
-    session = db->CreateSession();
+      : dir("rocksql_expr_bounds_test_" + name) {
+    db = test::OpenTestDb(dir);
+    EXPECT_NE(db, nullptr);
+    if (db != nullptr) {
+      session = db->CreateSession();
+    }
   }
 
   ~P12TestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   // Runs a parameterized SQL statement through `Session::Parse -> Bind ->

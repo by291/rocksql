@@ -45,6 +45,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/change_stream.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn.hpp"
@@ -57,27 +58,18 @@ namespace fs = std::filesystem;
 
 class TempDirGuard {
  public:
-  explicit TempDirGuard(const std::string& prefix) {
-    static std::atomic<uint64_t> counter{0};
-    path_ = fs::temp_directory_path() /
-            (prefix + "_" + std::to_string(++counter) + "_" +
-             std::to_string(static_cast<uint64_t>(::getpid())));
-    fs::create_directories(path_);
+  explicit TempDirGuard(const std::string& prefix) : dir_(prefix) {
+    EXPECT_TRUE(dir_.CreateDir());
   }
 
-  ~TempDirGuard() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string Dir() const { return path_.string(); }
+  [[nodiscard]] std::string Dir() const { return dir_.string(); }
 
   [[nodiscard]] std::string File(const std::string& name) const {
-    return (path_ / name).string();
+    return (dir_.path() / name).string();
   }
 
  private:
-  fs::path path_;
+  test::ScopedTempDir dir_;
 };
 
 // Helper creating a `PushedColumnPredicate` with validated MemComparable bounds.

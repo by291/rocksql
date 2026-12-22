@@ -55,6 +55,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"
 
@@ -63,24 +64,15 @@ namespace {
 
 class TempDirGuard {
  public:
-  explicit TempDirGuard(std::string_view tag) {
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            ("rocksql_p6_2_" + std::string(tag) + "_" + std::to_string(nonce));
-    std::filesystem::remove_all(path_);
-    std::filesystem::create_directories(path_);
+  explicit TempDirGuard(std::string_view tag)
+      : dir_("rocksql_oltp_fast_path_" + std::string(tag)) {
+    EXPECT_TRUE(dir_.CreateDir());
   }
 
-  ~TempDirGuard() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string Path() const { return path_.string(); }
+  [[nodiscard]] std::string Path() const { return dir_.string(); }
 
  private:
-  std::filesystem::path path_;
+  test::ScopedTempDir dir_;
 };
 
 std::string ExplainText(Session* sess, std::string_view sql,

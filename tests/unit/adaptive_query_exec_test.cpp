@@ -25,28 +25,32 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::unique_ptr<Database> OpenFreshDb(std::string_view dir_name,
-                                      uint32_t max_parallel_workers = 4) {
-  auto tmp = std::filesystem::temp_directory_path() / std::string(dir_name);
-  std::error_code ec;
-  std::filesystem::remove_all(tmp, ec);
+struct TestDbHandle {
+  std::unique_ptr<test::ScopedTempDir> dir;
+  std::unique_ptr<Database> db;
+
+  Database& operator*() const noexcept { return *db; }
+  Database* operator->() const noexcept { return db.get(); }
+  Database* get() const noexcept { return db.get(); }
+  explicit operator bool() const noexcept { return db != nullptr; }
+};
+
+TestDbHandle OpenFreshDb(std::string_view dir_name,
+                         uint32_t max_parallel_workers = 4) {
+  TestDbHandle h;
+  h.dir = std::make_unique<test::ScopedTempDir>(dir_name);
   DbConfig cfg;
-  cfg.data_dir = tmp.string();
   cfg.max_parallel_workers_per_gather = max_parallel_workers;
-  auto res = Database::Open(cfg);
-  EXPECT_TRUE(res.ok()) << res.status().message();
-  return res.ok() ? std::move(res).value() : nullptr;
+  h.db = test::OpenTestDb(*h.dir, cfg);
+  return h;
 }
 
-void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-}
+using test::ExecOk;
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
@@ -87,8 +91,8 @@ std::string ExplainText(Session& sess, std::string_view sql,
 
 TEST(AdaptiveQueryExecTest,
      AqeAndPspGucsSetShowResetAndLocalTransactionRollback) {
-  auto db = OpenFreshDb("rocksql_p45b_gucs");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_aqe_gucs");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   for (const std::string guc : {"enable_aqe", "enable_psp_cache"}) {
@@ -118,8 +122,8 @@ TEST(AdaptiveQueryExecTest,
 
 TEST(AdaptiveQueryExecTest,
      EmptyBuildShortCircuitSkipsProbeAndPreservesSafetyGates) {
-  auto db = OpenFreshDb("rocksql_p45b_aqe1");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_aqe_aqe1");
+  ASSERT_TRUE(db);
   Session s1(db.get());
   Session s2(db.get());
 
@@ -241,8 +245,8 @@ TEST(AdaptiveQueryExecTest,
 
 TEST(AdaptiveQueryExecTest,
      DynamicDopDowngradesSmallMaterializedCteAndScalesLarge) {
-  auto db = OpenFreshDb("rocksql_p45b_aqe4", /*max_parallel_workers=*/4);
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_aqe_aqe4", /*max_parallel_workers=*/4);
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE TABLE cte_src (id INT PRIMARY KEY, v INT NOT NULL)");
@@ -320,8 +324,8 @@ static std::vector<std::vector<std::string>> NormalizeRows(
 
 TEST(AdaptiveQueryExecTest,
      AdaptiveInljSwitchesToHashJoinAcrossJoinTypesAndGucs) {
-  auto db = OpenFreshDb("rocksql_p45b_aqe2");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_aqe_aqe2");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -486,7 +490,7 @@ TEST(AdaptiveQueryExecTest,
 TEST(AdaptiveQueryExecTest,
      HashJoinPreservesParallelExecutionAndSelectsBuildSideFromOnlineStats) {
   auto db = OpenFreshDb("rocksql_hj_online_stats_par");
-  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -681,7 +685,7 @@ TEST(AdaptiveQueryExecTest,
 
 TEST(AdaptiveQueryExecTest, Aqe2SwitchesCompositePkPrefixInljToHashJoin) {
   auto db = OpenFreshDb("rocksql_aqe2_composite_pk_prefix");
-  ASSERT_NE(db, nullptr);
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,

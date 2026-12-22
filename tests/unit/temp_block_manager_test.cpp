@@ -18,32 +18,14 @@
 #include "runtime/spill_engine.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
 
-class TempDirGuard {
- public:
-  explicit TempDirGuard(std::string prefix) {
-    static std::atomic<uint64_t> seq{1};
-    path_ = fs::temp_directory_path() /
-            (prefix + "_" + std::to_string(seq.fetch_add(1)));
-    fs::create_directories(path_);
-  }
-
-  ~TempDirGuard() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const fs::path& path() const noexcept { return path_; }
-  [[nodiscard]] std::string string() const { return path_.string(); }
-
- private:
-  fs::path path_;
-};
+using TempDirGuard = test::ScopedTempDir;
 
 size_t CountSpillFiles(const fs::path& dir) {
   size_t count = 0;
@@ -92,6 +74,7 @@ TEST(TempBlockManagerTest, CodecParsingAndRoundTripNoneLz4ZstdAndRawFallback) {
   EXPECT_EQ(bad.status().sql_state(), SqlState::INVALID_PARAMETER_VALUE);
 
   TempDirGuard dir("rocksql_tbm_codecs");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine mgr(dir.string());
 
   const std::vector<uint8_t> compressible = MakeCompressiblePayload(32768, 7);
@@ -166,6 +149,7 @@ TEST(TempBlockManagerTest, CodecParsingAndRoundTripNoneLz4ZstdAndRawFallback) {
 TEST(TempBlockManagerTest,
      PerPoolLruEvictionAndTwoPinProgressUnderTightBudget) {
   TempDirGuard dir("rocksql_tbm_lru");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine mgr(dir.string());
 
   // Budget of 10 KiB with 8 KiB blocks: at most 1 block fits cleanly via
@@ -243,6 +227,7 @@ TEST(TempBlockManagerTest,
 
 TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
   TempDirGuard dir("rocksql_tbm_guc_alter");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -314,6 +299,7 @@ TEST(TempBlockManagerTest, SpillCompressionGucSyncAndAlterTableZstdSpill) {
 
 TEST(TempBlockManagerTest, ConcurrentPinReloadAndEvictRaceSafety) {
   TempDirGuard dir("rocksql_tbm_conc_pin_evict");
+  ASSERT_TRUE(dir.CreateDir());
   SpillEngine mgr(dir.path().string());
 
   constexpr size_t kBlockSize = 64 * 1024;

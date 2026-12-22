@@ -18,18 +18,12 @@
 #include "server/mdl_extractor.hpp"
 #include "storage/rocks_engine.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace {
 
 using namespace rocksql;
-
-std::filesystem::path FreshTestDir(const std::string& name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 std::unique_ptr<ast::Statement> ParseOne(std::string_view sql) {
   auto res = Parser::Parse(sql);
@@ -107,7 +101,8 @@ TEST(MdlExtractorTest, SelectJoinsSubqueriesAndUnionExtractShareTargets) {
 }
 
 TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
-  auto tmp = FreshTestDir("rocksql_mdl_cte_test");
+  test::ScopedTempDir tmp("rocksql_mdl_cte_test");
+  ASSERT_TRUE(tmp.CreateDir());
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), eng.get(),
@@ -173,12 +168,11 @@ TEST(MdlExtractorTest, CteShadowingAndNestedCteScopes) {
     };
     EXPECT_EQ(targets, expected);
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
-  auto tmp = FreshTestDir("rocksql_mdl_dml_ddl_test");
+  test::ScopedTempDir tmp("rocksql_mdl_dml_ddl_test");
+  ASSERT_TRUE(tmp.CreateDir());
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
   TxnManager txn_mgr(eng.get(), false);
@@ -338,12 +332,11 @@ TEST(MdlExtractorTest, DmlExplainAnalyzeDdlAndUtilityStatements) {
     auto stmt = ParseOne(sql);
     EXPECT_TRUE(ExtractMdlTargets(*stmt, cat->View()).empty()) << sql;
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
-  auto tmp = FreshTestDir("rocksql_mdl_virtual_bypass_test");
+  test::ScopedTempDir tmp("rocksql_mdl_virtual_bypass_test");
+  ASSERT_TRUE(tmp.CreateDir());
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -408,8 +401,6 @@ TEST(MdlExtractorTest, PgCatalogBypassVsInformationSchemaAndShadowing) {
     auto sel_explicit = ParseOne("SELECT * FROM pg_catalog.pg_class");
     EXPECT_TRUE(ExtractMdlTargets(*sel_explicit, cat->View()).empty());
   }
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(MdlExtractorTest, DeduplicationExclusiveMergeAndCanonicalSorting) {
@@ -451,7 +442,8 @@ TEST(MdlExtractorTest, DeduplicationExclusiveMergeAndCanonicalSorting) {
 }
 
 TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
-  auto tmp = FreshTestDir("rocksql_mdl_p22a_seq_test");
+  test::ScopedTempDir tmp("rocksql_mdl_seq_test");
+  ASSERT_TRUE(tmp.CreateDir());
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -494,8 +486,6 @@ TEST(MdlExtractorTest, P22aSequenceAndOwnedMdlOrdering) {
   EXPECT_EQ(nv_targets[0].domain, MdlObjectDomain::SEQUENCE);
   EXPECT_EQ(nv_targets[0].name, "orders_id_seq");
   EXPECT_EQ(nv_targets[0].mode, RowLockMode::SHARE);
-
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(MdlExtractorTest, P22bAlterTruncateCtasAndForeignKeyParentExclusiveMdl) {
@@ -649,7 +639,8 @@ TEST(MdlExtractorTest, SchemaAndViewMdlOrdering) {
   //    lock `t2` / `uq` in `t`'s actual schema (`public`), NOT in the first
   //    creation schema `s1`.
   {
-    auto tmp = FreshTestDir("rocksql_mdl_p22c_alter_schema_test");
+    test::ScopedTempDir tmp("rocksql_mdl_alter_schema_test");
+    ASSERT_TRUE(tmp.CreateDir());
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), false).value();
 
@@ -684,7 +675,6 @@ TEST(MdlExtractorTest, SchemaAndViewMdlOrdering) {
 
     cat.reset();
     eng.reset();
-    std::filesystem::remove_all(tmp);
   }
 }
 
@@ -713,9 +703,7 @@ TEST(MdlExtractorTest, StaticQualifiedNameUsesCanonicalSqlIdentParser) {
 
 TEST(MdlExtractorTest,
      ExtractsGraphIndexAccessShareLocksForTvfsScalarsAndLateral) {
-  const auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_mdl_graph_index_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_mdl_graph_index_test");
 
   auto eng = RocksEngine::Open(tmp.string()).value();
   auto cat = Catalog::Load(eng.get(), /*sync_wal=*/false).value();
@@ -843,7 +831,6 @@ TEST(MdlExtractorTest,
 
   cat.reset();
   eng.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 }  // namespace

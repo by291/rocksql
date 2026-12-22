@@ -43,6 +43,7 @@
 #include "server/cli_config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/change_stream.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
@@ -207,21 +208,15 @@ class ScopedClearRocksqlEnv {
 // RAII helper creating and cleaning up a unique temporary directory per test.
 class ScopedTempDir {
  public:
-  explicit ScopedTempDir(const std::string& suffix) {
-    path_ = fs::temp_directory_path() / ("rocksql_p0_test_" + suffix);
-    fs::remove_all(path_);
-    fs::create_directories(path_);
+  explicit ScopedTempDir(const std::string& suffix)
+      : dir_("rocksql_logging_cli_" + suffix) {
+    EXPECT_TRUE(dir_.CreateDir());
   }
 
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  const fs::path& path() const { return path_; }
+  const fs::path& path() const { return dir_.path(); }
 
  private:
-  fs::path path_;
+  test::ScopedTempDir dir_;
 };
 
 CliParseResult RunCli(const std::vector<std::string>& args, DbConfig* cfg) {

@@ -28,22 +28,13 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
-
-void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-}
+using test::ExecOk;
 
 std::unique_ptr<LogicalPlanNode> BuildLogicalSql(Database& db,
                                                  std::string_view sql) {
@@ -90,7 +81,7 @@ size_t CountNodes(const LogicalPlanNode* node) {
 }
 
 TEST(LogicalPropertiesTest, BaseScanIndexScanMvccVisibilityAndZeroRowStats) {
-  auto dir = FreshTestDir("rocksql_lp_base_mvcc");
+  test::ScopedTempDir dir("rocksql_lp_base_mvcc");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -215,7 +206,7 @@ TEST(LogicalPropertiesTest, BaseScanIndexScanMvccVisibilityAndZeroRowStats) {
 }
 
 TEST(LogicalPropertiesTest, FilterProjectionFdExactTypesAndClosure) {
-  auto dir = FreshTestDir("rocksql_lp_filter_proj_fd");
+  test::ScopedTempDir dir("rocksql_lp_filter_proj_fd");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -300,7 +291,7 @@ TEST(LogicalPropertiesTest, FilterProjectionFdExactTypesAndClosure) {
 
 TEST(LogicalPropertiesTest,
      AllJoinTypesCompositeNullsDistinctAndInljIsolation) {
-  auto dir = FreshTestDir("rocksql_lp_joins");
+  test::ScopedTempDir dir("rocksql_lp_joins");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -425,7 +416,7 @@ TEST(LogicalPropertiesTest,
 }
 
 TEST(LogicalPropertiesTest, AggregateRollupWindowNtileDistinctUnionSetOpLimit) {
-  auto dir = FreshTestDir("rocksql_lp_ops");
+  test::ScopedTempDir dir("rocksql_lp_ops");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -531,7 +522,7 @@ TEST(LogicalPropertiesTest, AggregateRollupWindowNtileDistinctUnionSetOpLimit) {
 }
 
 TEST(LogicalPropertiesTest, CteRecursiveCtePropagationAndLinearCaching) {
-  auto dir = FreshTestDir("rocksql_lp_cte_cache");
+  test::ScopedTempDir dir("rocksql_lp_cte_cache");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -633,7 +624,7 @@ TEST(LogicalPropertiesTest, CteRecursiveCtePropagationAndLinearCaching) {
 }
 
 TEST(ReviewFindingsRegressionSuite, ValuesAndUnionUsePgSemanticEquality) {
-  auto dir = FreshTestDir("rocksql_lp_rev_pg_eq");
+  test::ScopedTempDir dir("rocksql_lp_rev_pg_eq");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -703,7 +694,7 @@ TEST(ReviewFindingsRegressionSuite, ValuesAndUnionUsePgSemanticEquality) {
 
 TEST(ReviewFindingsRegressionSuite,
      LimitKnownEmptyAlignmentLogicalAndPhysical) {
-  auto dir = FreshTestDir("rocksql_lp_rev_limit_empty");
+  test::ScopedTempDir dir("rocksql_lp_rev_limit_empty");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -750,7 +741,7 @@ TEST(ReviewFindingsRegressionSuite,
 
 TEST(ReviewFindingsRegressionSuite,
      PhysicalIndexScanNullConstantBoundYieldsZeroRows) {
-  auto dir = FreshTestDir("rocksql_lp_rev_idx_null");
+  test::ScopedTempDir dir("rocksql_lp_rev_idx_null");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -799,7 +790,7 @@ TEST(ReviewFindingsRegressionSuite,
 
 TEST(ReviewFindingsRegressionSuite,
      SpecEdgeCasesJoinsVolatilityNestingAndPhysicalParity) {
-  auto dir = FreshTestDir("rocksql_lp_rev_edges");
+  test::ScopedTempDir dir("rocksql_lp_rev_edges");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -1081,7 +1072,7 @@ TEST(ReviewFindingsRegressionSuite,
 
 TEST(LogicalPropertiesTest,
      PhysicalCostingDrivenDirectlyByLogicalPropertiesWithoutPostHocPatching) {
-  auto dir = FreshTestDir("rocksql_lp_phys_cost_parity");
+  test::ScopedTempDir dir("rocksql_lp_phys_cost_parity");
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

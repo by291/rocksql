@@ -38,6 +38,7 @@
 #include "plan/plan_types.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -424,13 +425,7 @@ TEST(PhysicalExprTest, ForEachPhysicalNodeExprVisitsAggAndWindowSpecs) {
 }
 
 TEST(PhysicalExprTest, AdaptiveInljCostSpecHonorsCustomOptimizerConfig) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_phys_expr_inlj_cost_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
+  test::ScopedTempDir dir("rocksql_phys_expr_inlj_cost");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -506,17 +501,10 @@ TEST(PhysicalExprTest, AdaptiveInljCostSpecHonorsCustomOptimizerConfig) {
 
   session.reset();
   db.reset();
-  std::filesystem::remove_all(dir, ec);
 }
 
 TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
-  const auto nonce =
-      std::chrono::steady_clock::now().time_since_epoch().count();
-  const std::filesystem::path dir =
-      std::filesystem::temp_directory_path() /
-      ("rocksql_phys_expr_fk_cascade_" + std::to_string(nonce));
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
+  test::ScopedTempDir dir("rocksql_phys_expr_fk_cascade");
 
   DbConfig cfg;
   cfg.data_dir = dir.string();
@@ -573,7 +561,6 @@ TEST(PhysicalExprTest, FkCascadeExprMapEnforcesSetDefaultAndCheckConstraints) {
 
   session.reset();
   db.reset();
-  std::filesystem::remove_all(dir, ec);
 }
 
 }  // namespace

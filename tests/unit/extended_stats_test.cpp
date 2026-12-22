@@ -45,28 +45,14 @@
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path MakeFreshDir(const std::string& name) {
-  std::filesystem::path dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p43a_" + name);
-  std::error_code ec;
-  std::filesystem::remove_all(dir, ec);
-  std::filesystem::create_directories(dir, ec);
-  return dir;
-}
-
 QueryResult ExecOk(Session& sess, const std::string& sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 // =============================================================================
@@ -74,14 +60,15 @@ QueryResult ExecOk(Session& sess, const std::string& sql) {
 // =============================================================================
 
 TEST(ExtendedStatsTest, CatalogOverlayPersistenceSavepointsAndPgCatalogViews) {
-  const std::filesystem::path dir = MakeFreshDir("catalog_overlay_persist");
+  test::ScopedTempDir dir("rocksql_ext_stats_catalog_overlay_persist");
+  ASSERT_TRUE(dir.CreateDir());
   uint32_t table_id = 0;
   uint32_t stat1_id = 0;
   uint32_t stat2_id = 0;
 
   {
     DbConfig cfg;
-    cfg.data_dir = dir;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
 
@@ -277,7 +264,7 @@ TEST(ExtendedStatsTest, CatalogOverlayPersistenceSavepointsAndPgCatalogViews) {
   //    `stat2_id` from persisted `stats:<tid>`, and monotonic `next_stat_id`.
   {
     DbConfig cfg;
-    cfg.data_dir = dir;
+    cfg.data_dir = dir.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
 
@@ -323,8 +310,10 @@ TEST(ExtendedStatsTest, CatalogOverlayPersistenceSavepointsAndPgCatalogViews) {
 // =============================================================================
 
 TEST(ExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
+  test::ScopedTempDir dir("rocksql_ext_stats_ddl_lifecycle");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("ddl_lifecycle");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -478,8 +467,10 @@ TEST(ExtendedStatsTest, DdlParserBinderValidationAndCascadeLifecycle) {
 // =============================================================================
 
 TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
+  test::ScopedTempDir dir("rocksql_ext_stats_analyze_collect");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("analyze_collect");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -712,8 +703,10 @@ TEST(ExtendedStatsTest, AnalyzeCollectsNdistinctDependenciesAndMcv) {
 
 TEST(ExtendedStatsTest,
      MultiColSelectivityMcvDepsBackoffSplitIndexAndSelfJoin) {
+  test::ScopedTempDir dir("rocksql_ext_stats_multi_col_selectivity");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
-  cfg.data_dir = MakeFreshDir("multi_col_selectivity");
+  cfg.data_dir = dir.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -1020,7 +1013,8 @@ TEST(ExtendedStatsTest,
 }
 
 TEST(ExtendedStatsTest, MultiColGroupByAndDistinctNdistinctLogicalAndPhysical) {
-  auto dir = MakeFreshDir("task5_groupby_distinct");
+  test::ScopedTempDir dir("rocksql_ext_stats_task5_groupby_distinct");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;
@@ -1196,7 +1190,8 @@ TEST(ExtendedStatsTest, MultiColGroupByAndDistinctNdistinctLogicalAndPhysical) {
 }
 
 TEST(ExtendedStatsTest, ReviewHardeningRegressions) {
-  auto dir = MakeFreshDir("review_hardening");
+  test::ScopedTempDir dir("rocksql_ext_stats_review_hardening");
+  ASSERT_TRUE(dir.CreateDir());
   DbConfig cfg;
   cfg.data_dir = dir.string();
   cfg.sync_wal = false;

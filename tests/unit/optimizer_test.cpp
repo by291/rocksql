@@ -33,16 +33,11 @@
 #include "plan/explain.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 using namespace rocksql;
 
 namespace {
-
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
 
 const PhysicalPlanNode* FindNodeKind(const PhysicalPlanNode* node,
                                      PhysicalPlanKind kind) {
@@ -76,7 +71,7 @@ void CollectNodesKind(const PhysicalPlanNode* node, PhysicalPlanKind kind,
 }  // namespace
 
 TEST(OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering) {
-  auto tmp = FreshTestDir("rocksql_m3_opt_test");
+  test::ScopedTempDir tmp("rocksql_opt_opt_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -185,11 +180,10 @@ TEST(OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
-  auto tmp = FreshTestDir("rocksql_m3_join_pushdown_test");
+  test::ScopedTempDir tmp("rocksql_opt_join_pushdown_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -314,12 +308,11 @@ TEST(OptimizerTest, JoinPushdownAcrossAllJoinTypesAndCrossUpgrade) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(OptimizerTest,
      DpJoinOrderingPicksOptimalBuildSideAndGreedyHandlesTenTables) {
-  auto tmp = FreshTestDir("rocksql_m3_dp_join_test");
+  test::ScopedTempDir tmp("rocksql_opt_dp_join_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -632,11 +625,10 @@ TEST(OptimizerTest,
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
-  auto tmp = FreshTestDir("rocksql_m3_cost_bool_test");
+  test::ScopedTempDir tmp("rocksql_opt_cost_bool_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -759,11 +751,10 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
-  auto tmp = FreshTestDir("rocksql_m3_agg_explain_test");
+  test::ScopedTempDir tmp("rocksql_opt_agg_explain_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
@@ -904,7 +895,6 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
 
   s.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(OptimizerTest, PhysicalSeqScanPreserveOrderAndSecondaryIndexWidthCost) {
@@ -1060,8 +1050,7 @@ TEST(OptimizerTest, DphypIndexScanParallelEligibilityAndPartitionedTopNCost) {
   // 2. Verify DPhyp treats an unordered parallel-eligible PK range `IndexScan`
   //    leaf consistently with `PhysicalIndexScan::SupportsParallel()` inside a
   //    multi-table join under `max_parallel_workers = 4`.
-  auto tmp = std::filesystem::temp_directory_path() / "rocksql_dphyp_idx_par";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_dphyp_idx_par");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.max_parallel_workers_per_gather = 4;
@@ -1118,13 +1107,10 @@ TEST(OptimizerTest, DphypIndexScanParallelEligibilityAndPartitionedTopNCost) {
 
   sess.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
-  auto tmp =
-      std::filesystem::temp_directory_path() / "rocksql_subquery_memo_test";
-  std::filesystem::remove_all(tmp);
+  test::ScopedTempDir tmp("rocksql_subquery_memo_test");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   auto db = Database::Open(cfg).value();
@@ -1329,7 +1315,6 @@ TEST(OptimizerTest, BoundSubqueryExprCompilationMemoizationHitsAndMisses) {
 
   sess.reset();
   db.reset();
-  std::filesystem::remove_all(tmp);
 }
 
 TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
@@ -1501,7 +1486,7 @@ TEST(OptimizerTest, RuntimeFilterPushdownThroughIndexNestedLoopJoin) {
 }
 
 TEST(OptimizerTest, DualPathColumnarRoutingPropertiesAndPreDphypColumnPruning) {
-  auto tmp = FreshTestDir("rocksql_dual_path_columnar_opt");
+  test::ScopedTempDir tmp("rocksql_dual_path_columnar_opt");
   DbConfig cfg;
   cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;

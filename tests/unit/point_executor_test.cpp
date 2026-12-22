@@ -54,44 +54,15 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
-class TempDirGuard {
- public:
-  explicit TempDirGuard(std::string_view tag) {
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            ("rocksql_point_exec_" + std::string(tag) + "_" +
-             std::to_string(nonce));
-    std::filesystem::remove_all(path_);
-    std::filesystem::create_directories(path_);
-  }
-
-  ~TempDirGuard() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string Path() const { return path_.string(); }
-
- private:
-  std::filesystem::path path_;
-};
-
-std::unique_ptr<Database> OpenTestDb(const TempDirGuard& dir) {
-  DbConfig cfg;
-  cfg.data_dir = dir.Path();
-  cfg.sync_wal = false;
-  cfg.gc_interval_ms = 0;
-
-  auto db_res = Database::Open(cfg);
-  EXPECT_TRUE(db_res.ok()) << db_res.status().message();
-  return db_res.ok() ? std::move(db_res).value() : nullptr;
+std::unique_ptr<Database> OpenPointDb(const test::ScopedTempDir& dir) {
+  return test::OpenTestDbWith(dir, [](DbConfig& cfg) { cfg.sync_wal = false; });
 }
 
 Result<std::unique_ptr<BoundStatement>> ParseAndBind(
@@ -217,8 +188,9 @@ void ExpectPointAndPipelineParity(
 // =============================================================================
 
 TEST(PointExecutorTest, PkPointSelectAndDifferentialParity) {
-  TempDirGuard dir("pk_parity");
-  auto db = OpenTestDb(dir);
+  test::ScopedTempDir dir("rocksql_point_exec_pk_parity");
+  ASSERT_TRUE(dir.CreateDir());
+  auto db = OpenPointDb(dir);
   ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
@@ -363,8 +335,9 @@ TEST(PointExecutorTest, PkPointSelectAndDifferentialParity) {
 // =============================================================================
 
 TEST(PointExecutorTest, UniqueSecondaryIndexCoveringAndNonCovering) {
-  TempDirGuard dir("unique_idx");
-  auto db = OpenTestDb(dir);
+  test::ScopedTempDir dir("rocksql_point_exec_unique_idx");
+  ASSERT_TRUE(dir.CreateDir());
+  auto db = OpenPointDb(dir);
   ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
@@ -444,8 +417,9 @@ TEST(PointExecutorTest, UniqueSecondaryIndexCoveringAndNonCovering) {
 // =============================================================================
 
 TEST(PointExecutorTest, UniqueIndexVisibilityRespectsSnapshotReadTs) {
-  TempDirGuard dir("idx_mvcc_vis");
-  auto db = OpenTestDb(dir);
+  test::ScopedTempDir dir("rocksql_point_exec_idx_mvcc_vis");
+  ASSERT_TRUE(dir.CreateDir());
+  auto db = OpenPointDb(dir);
   ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
@@ -545,8 +519,9 @@ TEST(PointExecutorTest, UniqueIndexVisibilityRespectsSnapshotReadTs) {
 // =============================================================================
 
 TEST(PointExecutorTest, ResidualFiltersLimitOffsetAndErrorCodes) {
-  TempDirGuard dir("residual_limit");
-  auto db = OpenTestDb(dir);
+  test::ScopedTempDir dir("rocksql_point_exec_residual_limit");
+  ASSERT_TRUE(dir.CreateDir());
+  auto db = OpenPointDb(dir);
   ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
@@ -664,8 +639,9 @@ TEST(PointExecutorTest, ResidualFiltersLimitOffsetAndErrorCodes) {
 // =============================================================================
 
 TEST(PointExecutorTest, RyowAndSerializableSsiParity) {
-  TempDirGuard dir("ryow_ssi");
-  auto db = OpenTestDb(dir);
+  test::ScopedTempDir dir("rocksql_point_exec_ryow_ssi");
+  ASSERT_TRUE(dir.CreateDir());
+  auto db = OpenPointDb(dir);
   ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
@@ -839,8 +815,9 @@ TEST(PointExecutorTest, RyowAndSerializableSsiParity) {
 // =============================================================================
 
 TEST(PointExecutorTest, PointDmlBypassInsertUpdateDelete) {
-  TempDirGuard dir("point_dml");
-  auto db = OpenTestDb(dir);
+  test::ScopedTempDir dir("rocksql_point_exec_point_dml");
+  ASSERT_TRUE(dir.CreateDir());
+  auto db = OpenPointDb(dir);
   ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 
@@ -1068,8 +1045,9 @@ TEST(PointExecutorTest, PointDmlBypassInsertUpdateDelete) {
 // =============================================================================
 
 TEST(PointExecutorTest, NullKeyShortCircuitAndRecursiveNumericParamRescale) {
-  TempDirGuard dir("review_regressions");
-  auto db = OpenTestDb(dir);
+  test::ScopedTempDir dir("rocksql_point_exec_review_regressions");
+  ASSERT_TRUE(dir.CreateDir());
+  auto db = OpenPointDb(dir);
   ASSERT_NE(db, nullptr);
   auto sess = db->CreateSession();
 

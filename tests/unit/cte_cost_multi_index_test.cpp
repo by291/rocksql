@@ -37,26 +37,31 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
 namespace {
 
-std::unique_ptr<Database> OpenFreshDb(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
+struct TestDbHandle {
+  std::unique_ptr<test::ScopedTempDir> dir;
+  std::unique_ptr<Database> db;
+
+  Database& operator*() const noexcept { return *db; }
+  Database* operator->() const noexcept { return db.get(); }
+  Database* get() const noexcept { return db.get(); }
+  explicit operator bool() const noexcept { return db != nullptr; }
+};
+
+TestDbHandle OpenFreshDb(const char* name) {
+  TestDbHandle h;
+  h.dir = std::make_unique<test::ScopedTempDir>(name);
   DbConfig cfg;
-  cfg.data_dir = dir.string();
-  auto db_res = Database::Open(cfg);
-  EXPECT_TRUE(db_res.ok()) << db_res.status().message();
-  return db_res.ok() ? std::move(db_res.value()) : nullptr;
+  h.db = test::OpenTestDb(*h.dir, cfg);
+  return h;
 }
 
-void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  Error: " << res.status().message();
-}
+using test::ExecOk;
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
   auto res = sess.Execute(sql);
@@ -143,8 +148,8 @@ void CollectAllTableIndices(const LogicalPlanNode* node,
 
 TEST(CteCostMultiIndexTest,
      CostBasedCteInlinesSelectiveMultiRefAndMaterializesHeavySharedAgg) {
-  auto db = OpenFreshDb("rocksql_p45a_cte_cbo");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_cte_mi_cte_cbo");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -228,8 +233,8 @@ TEST(CteCostMultiIndexTest,
 
 TEST(CteCostMultiIndexTest,
      CostBasedCteRespectsVolatileRecursiveNestedCteAndCheckCloning) {
-  auto db = OpenFreshDb("rocksql_p45a_cte_guards");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_cte_mi_cte_guards");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE SEQUENCE cte_seq START 1");
@@ -339,8 +344,8 @@ QueryResult AssertMultiIndexMatchesBaseline(Session& sess,
 
 TEST(CteCostMultiIndexTest,
      MultiIndexBitmapOrDedupPkSortElimLikeGuardAndToggle) {
-  auto db = OpenFreshDb("rocksql_p45a_multi_or");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_cte_mi_multi_or");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -399,8 +404,8 @@ TEST(CteCostMultiIndexTest,
 
 TEST(CteCostMultiIndexTest,
      MultiIndexBitmapAndIntersectionCorrelationGuardAndNullShortCircuit) {
-  auto db = OpenFreshDb("rocksql_p45a_multi_and");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_cte_mi_multi_and");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,
@@ -480,8 +485,8 @@ TEST(CteCostMultiIndexTest,
 
 TEST(CteCostMultiIndexTest,
      MultiIndexCountStarPrunedFallbackWorkMemAndPlanCacheMvccGate) {
-  auto db = OpenFreshDb("rocksql_p45a_multi_fallback_mvcc");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_cte_mi_multi_fallback_mvcc");
+  ASSERT_TRUE(db);
   Session s1(db.get());
   Session s2(db.get());
 
@@ -566,8 +571,8 @@ TEST(CteCostMultiIndexTest,
 
 TEST(CteCostMultiIndexTest,
      CteMultiRefLimitDeterminismGuardAndInlinedTopNTelemetry) {
-  auto db = OpenFreshDb("rocksql_p45a_harden_cte");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_cte_mi_harden_cte");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess, "CREATE TABLE lim_t (id INT PRIMARY KEY, v INT NOT NULL)");
@@ -621,8 +626,8 @@ TEST(CteCostMultiIndexTest,
 
 TEST(CteCostMultiIndexTest,
      MultiIndexFaultingBoundShortCircuitAndUnanalyzedTableSelection) {
-  auto db = OpenFreshDb("rocksql_p45a_harden_mi");
-  ASSERT_NE(db, nullptr);
+  auto db = OpenFreshDb("rocksql_cte_mi_harden_mi");
+  ASSERT_TRUE(db);
   Session sess(db.get());
 
   ExecOk(sess,

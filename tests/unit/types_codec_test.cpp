@@ -33,17 +33,12 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
 #include "tests/common/catalog_test_helpers.hpp"
+#include "tests/common/test_temp_dir.hpp"
 #include "wire_test_utils.hpp"
 
 using namespace rocksql;
 
 namespace {
-
-std::filesystem::path FreshTestDir(const char* name) {
-  auto dir = std::filesystem::temp_directory_path() / name;
-  std::filesystem::remove_all(dir);
-  return dir;
-}
 
 void ReadRaw(int fd, void* dst, size_t len) {
   auto* p = static_cast<uint8_t*>(dst);
@@ -422,7 +417,7 @@ TEST(TypesCodecTest, DateAndTimestampCalendarValidationAndRowVectorRoundTrip) {
 }
 
 TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
-  auto tmp = FreshTestDir("rocksql_m3_cat_types_test");
+  test::ScopedTempDir tmp("rocksql_cat_types_test");
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get(), true).value();
@@ -484,7 +479,6 @@ TEST(TypesCodecTest, CatalogJsonPersistenceAndPgWireTypeMetadata) {
     EXPECT_FALSE(cat.ok());
     EXPECT_EQ(cat.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
-  std::filesystem::remove_all(tmp);
 
   // PgWire OID & typlen check for NUMERIC(1700 -> -1), DATE(1082 -> 4), TIMESTAMP(1114 -> 8)
   int fds[2]{-1, -1};

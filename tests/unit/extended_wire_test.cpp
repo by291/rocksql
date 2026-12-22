@@ -41,6 +41,7 @@
 #include "server/wire/pg_server.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/wire_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "wire_test_utils.hpp"
 
 using namespace rocksql;
@@ -71,19 +72,7 @@ struct SocketPairGuard {
   }
 };
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 void WriteRaw(int fd, const void* data, size_t len) {
   const auto* p = static_cast<const uint8_t*>(data);
@@ -446,7 +435,7 @@ TEST(ExtendedWireTest, PgWireExtendedCodecRoundTripsAndValidation) {
 TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
   ScopedTempDir tmp("rocksql_m4_ext_session_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -622,7 +611,7 @@ TEST(ExtendedWireTest, SessionPreparedStatementsBindDescribeAndPortals) {
 TEST(ExtendedWireTest, DdlInvalidationAndExplicitTransactionStateMachine) {
   ScopedTempDir tmp("rocksql_m4_ext_ddl_txn_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -740,7 +729,7 @@ TEST(ExtendedWireTest,
      PgServerExtendedQueryPipelineAndErrorSyncOverSocketPair) {
   ScopedTempDir tmp("rocksql_m4_ext_server_loop_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
