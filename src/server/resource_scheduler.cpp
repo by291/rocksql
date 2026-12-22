@@ -6,6 +6,7 @@
 #include "server/resource_scheduler.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -17,10 +18,31 @@
 namespace rocksql {
 namespace {
 
-// Cap `wait_for` duration to 365 days so extreme interval values near
-// `UINT64_MAX` cannot overflow `steady_clock::duration` inside libc++/libstdc++.
+// Cap wait duration to 365 days so extreme interval values near `UINT64_MAX`
+// cannot overflow `steady_clock::duration` inside libc++/libstdc++.
 constexpr uint64_t kMaxMaintenanceWaitIntervalMs =
     uint64_t{365} * 24 * 3600 * 1000;
+
+struct TaskDescriptor {
+  const char* name;
+  bool dispatch_on_l2_olap;
+};
+
+constexpr std::array<TaskDescriptor,
+                     static_cast<size_t>(MaintenanceTaskId::kCount)>
+    kTaskDescriptors{{
+        {"auto_analyze", true},
+        {"health", false},
+        {"partition_maintenance", true},
+        {"append_only_maintenance", true},
+        {"cagg_refresh", true},
+    }};
+
+std::chrono::milliseconds ClampMaintenanceInterval(
+    uint64_t interval_ms) noexcept {
+  return std::chrono::milliseconds(
+      std::min(interval_ms, kMaxMaintenanceWaitIntervalMs));
+}
 
 CooperativeSchedulerConfig BuildSchedulerConfig(
     const ConcurrencyPolicy& policy) noexcept {
@@ -36,6 +58,38 @@ CooperativeSchedulerConfig BuildSchedulerConfig(
   };
 }
 
+// Emits a per-task throttled warning when an `L2_OLAP` maintenance submission
+// is dropped outside shutdown.
+void LogSubmitDropped(MaintenanceTaskId id,
+                      CooperativeScheduler::SubmitStatus submit_st) {
+  const char* reason =
+      submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL ? "queue_full"
+                                                                  : "rejected";
+  switch (id) {
+    case MaintenanceTaskId::AUTO_ANALYZE:
+      RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "auto_analyze_submit_dropped",
+                          KV("reason", reason));
+      break;
+    case MaintenanceTaskId::PARTITION_MAINT:
+      RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000,
+                          "partition_maintenance_submit_dropped",
+                          KV("reason", reason));
+      break;
+    case MaintenanceTaskId::APPEND_ONLY_MAINT:
+      RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000,
+                          "append_only_maintenance_submit_dropped",
+                          KV("reason", reason));
+      break;
+    case MaintenanceTaskId::CAGG_REFRESH:
+      RSQL_LOG_EVERY_N_MS(GOVERNANCE, WARN, 5000, "cagg_refresh_submit_dropped",
+                          KV("reason", reason));
+      break;
+    case MaintenanceTaskId::HEALTH_SUMMARY:
+    case MaintenanceTaskId::kCount:
+      break;
+  }
+}
+
 }  // namespace
 
 ResourceScheduler::ResourceScheduler(const DbConfig& config,
@@ -43,7 +97,15 @@ ResourceScheduler::ResourceScheduler(const DbConfig& config,
     : config_(config),
       policy_(policy),
       scheduler_(std::make_unique<CooperativeScheduler>(
-          BuildSchedulerConfig(policy_))) {}
+          BuildSchedulerConfig(policy_))) {
+  for (size_t i = 0; i < kPeriodicTaskCount; ++i) {
+    tasks_[i].name = kTaskDescriptors[i].name;
+    tasks_[i].dispatch_on_l2_olap = kTaskDescriptors[i].dispatch_on_l2_olap;
+    if (tasks_[i].dispatch_on_l2_olap && scheduler_ != nullptr) {
+      tasks_[i].fair_key = scheduler_->NextFairKey();
+    }
+  }
+}
 
 ResourceScheduler::~ResourceScheduler() {
   Stop();
@@ -62,47 +124,49 @@ void ResourceScheduler::StartMaintenance(
   }
 
   gc_tick_fn_ = std::move(gc_tick_fn);
-  auto_analyze_tick_fn_ = std::move(auto_analyze_tick_fn);
-  health_tick_fn_ = std::move(health_tick_fn);
-  partition_maint_tick_fn_ = std::move(partition_maint_tick_fn);
-  append_only_maint_tick_fn_ = std::move(append_only_maint_tick_fn);
-  cagg_refresh_tick_fn_ = std::move(cagg_refresh_tick_fn);
   maintenance_started_ = true;
 
   const ConcurrencyPolicy cur_policy = policy();
-  cagg_refresh_interval_ms_.store(cur_policy.cagg_refresh_interval_ms,
-                                  std::memory_order_release);
+  const std::array<uint64_t, kPeriodicTaskCount> intervals{{
+      cur_policy.auto_analyze_interval_ms,
+      config_.health_log_interval_ms,
+      cur_policy.partition_maintenance_interval_ms,
+      cur_policy.append_only_maintenance_interval_ms,
+      cur_policy.cagg_refresh_interval_ms,
+  }};
+  std::array<std::function<void()>, kPeriodicTaskCount> tick_fns{{
+      std::move(auto_analyze_tick_fn),
+      std::move(health_tick_fn),
+      std::move(partition_maint_tick_fn),
+      std::move(append_only_maint_tick_fn),
+      std::move(cagg_refresh_tick_fn),
+  }};
+
+  const auto now = std::chrono::steady_clock::now();
+  bool any_periodic_enabled = false;
+  {
+    std::lock_guard<std::mutex> coord_lk(maint_coord_mu_);
+    for (size_t i = 0; i < kPeriodicTaskCount; ++i) {
+      auto& slot = tasks_[i];
+      slot.tick_fn = std::move(tick_fns[i]);
+      const bool has_fn = static_cast<bool>(slot.tick_fn);
+      slot.has_tick_fn.store(has_fn, std::memory_order_release);
+      slot.interval_ms.store(intervals[i], std::memory_order_release);
+      if (has_fn && intervals[i] > 0) {
+        slot.next_due = now + ClampMaintenanceInterval(intervals[i]);
+        any_periodic_enabled = true;
+      }
+    }
+  }
+
   if (cur_policy.gc_interval_ms > 0 && gc_tick_fn_) {
     gc_thread_running_.store(true, std::memory_order_release);
     gc_thread_ = std::thread([this]() { GcLoop(); });
   }
 
-  if (cur_policy.auto_analyze_interval_ms > 0 && auto_analyze_tick_fn_) {
-    auto_analyze_thread_running_.store(true, std::memory_order_release);
-    auto_analyze_thread_ = std::thread([this]() { AutoAnalyzeLoop(); });
-  }
-
-  if (config_.health_log_interval_ms > 0 && health_tick_fn_) {
-    health_thread_ = std::thread([this]() { HealthLoop(); });
-  }
-
-  if (cur_policy.partition_maintenance_interval_ms > 0 &&
-      partition_maint_tick_fn_) {
-    partition_maint_thread_running_.store(true, std::memory_order_release);
-    partition_maint_thread_ =
-        std::thread([this]() { PartitionMaintenanceLoop(); });
-  }
-
-  if (cur_policy.append_only_maintenance_interval_ms > 0 &&
-      append_only_maint_tick_fn_) {
-    append_only_maint_thread_running_.store(true, std::memory_order_release);
-    append_only_maint_thread_ =
-        std::thread([this]() { AppendOnlyMaintenanceLoop(); });
-  }
-
-  if (cur_policy.cagg_refresh_interval_ms > 0 && cagg_refresh_tick_fn_) {
-    cagg_refresh_thread_running_.store(true, std::memory_order_release);
-    cagg_refresh_thread_ = std::thread([this]() { CaggRefreshLoop(); });
+  if (any_periodic_enabled) {
+    maint_coord_running_.store(true, std::memory_order_release);
+    maint_coord_thread_ = std::thread([this]() { MaintCoordinatorLoop(); });
   }
 }
 
@@ -113,274 +177,16 @@ void ResourceScheduler::RunGcNow() {
   }
 }
 
-void ResourceScheduler::RunAutoAnalyzeNow() {
-  std::unique_lock<std::mutex> lock(auto_analyze_run_mu_);
-  if (!auto_analyze_tick_fn_ ||
-      auto_analyze_stop_.load(std::memory_order_acquire)) {
+void ResourceScheduler::RunNow(MaintenanceTaskId id) {
+  const size_t idx = ToIndex(id);
+  if (idx >= kPeriodicTaskCount) {
     return;
   }
 
-  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
-    return;
-  }
-
-  // Dispatch onto `CooperativeScheduler` at `WorkloadTier::L2_OLAP` so
-  // background `AUTO-ANALYZE` runs strictly inside `olap_max_cores` and yields
-  // cooperatively to waiting `L0_OLTP` queries while keeping
-  // `auto_analyze_thread_` a lightweight periodic timer thread.
-  struct AutoAnalyzeCompletion {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-  };
-  auto completion = std::make_shared<AutoAnalyzeCompletion>();
-  const uint64_t fair_key = scheduler_->NextFairKey();
-
-  const auto submit_st = scheduler_->TrySubmit(
-      WorkloadTier::L2_OLAP,
-      [this, completion]() {
-        struct DoneGuard {
-          std::shared_ptr<AutoAnalyzeCompletion> st;
-          ~DoneGuard() noexcept {
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->done = true;
-            st->cv.notify_all();
-          }
-        } guard{completion};
-
-        if (!auto_analyze_stop_.load(std::memory_order_acquire)) {
-          auto_analyze_tick_fn_();
-        }
-      },
-      fair_key, /*bypass_queue_cap=*/true);
-
-  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-    const bool stopping =
-        auto_analyze_stop_.load(std::memory_order_acquire) ||
-        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
-    lock.unlock();
-    if (!stopping) {
-      RSQL_LOG_EVERY_N_MS(
-          GOVERNANCE, WARN, 5000, "auto_analyze_submit_dropped",
-          KV("reason",
-             submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL
-                 ? "queue_full"
-                 : "rejected"));
-    }
-    return;
-  }
-
-  std::unique_lock<std::mutex> lk(completion->mu);
-  while (!completion->done) {
-    lk.unlock();
-    {
-      ScopedBlockingWait blocking_wait;
-      lk.lock();
-      completion->cv.wait(lk, [&]() { return completion->done; });
-      lk.unlock();
-    }
-    lk.lock();
-  }
-}
-
-void ResourceScheduler::RunPartitionMaintenanceNow() {
-  std::unique_lock<std::mutex> lock(partition_maint_run_mu_);
-  if (!partition_maint_tick_fn_ ||
-      partition_maint_stop_.load(std::memory_order_acquire)) {
-    return;
-  }
-
-  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
-    return;
-  }
-
-  // Dispatch onto `CooperativeScheduler` at `WorkloadTier::L2_OLAP` so
-  // background partition lookahead & TTL reclamation execute strictly within
-  // `olap_max_cores` without starving `L0_OLTP` traffic.
-  struct PartitionMaintCompletion {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-  };
-  auto completion = std::make_shared<PartitionMaintCompletion>();
-  const uint64_t fair_key = scheduler_->NextFairKey();
-
-  const auto submit_st = scheduler_->TrySubmit(
-      WorkloadTier::L2_OLAP,
-      [this, completion]() {
-        struct DoneGuard {
-          std::shared_ptr<PartitionMaintCompletion> st;
-          ~DoneGuard() noexcept {
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->done = true;
-            st->cv.notify_all();
-          }
-        } guard{completion};
-
-        if (!partition_maint_stop_.load(std::memory_order_acquire)) {
-          partition_maint_tick_fn_();
-        }
-      },
-      fair_key, /*bypass_queue_cap=*/true);
-
-  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-    const bool stopping =
-        partition_maint_stop_.load(std::memory_order_acquire) ||
-        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
-    lock.unlock();
-    if (!stopping) {
-      RSQL_LOG_EVERY_N_MS(
-          GOVERNANCE, WARN, 5000, "partition_maintenance_submit_dropped",
-          KV("reason",
-             submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL
-                 ? "queue_full"
-                 : "rejected"));
-    }
-    return;
-  }
-
-  std::unique_lock<std::mutex> lk(completion->mu);
-  while (!completion->done) {
-    lk.unlock();
-    {
-      ScopedBlockingWait blocking_wait;
-      lk.lock();
-      completion->cv.wait(lk, [&]() { return completion->done; });
-      lk.unlock();
-    }
-    lk.lock();
-  }
-}
-
-void ResourceScheduler::RunAppendOnlyMaintenanceNow() {
-  std::unique_lock<std::mutex> lock(append_only_maint_run_mu_);
-  if (!append_only_maint_tick_fn_ ||
-      append_only_maint_stop_.load(std::memory_order_acquire)) {
-    return;
-  }
-
-  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
-    return;
-  }
-
-  struct AppendOnlyMaintCompletion {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-  };
-  auto completion = std::make_shared<AppendOnlyMaintCompletion>();
-  const uint64_t fair_key = scheduler_->NextFairKey();
-
-  const auto submit_st = scheduler_->TrySubmit(
-      WorkloadTier::L2_OLAP,
-      [this, completion]() {
-        struct DoneGuard {
-          std::shared_ptr<AppendOnlyMaintCompletion> st;
-          ~DoneGuard() noexcept {
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->done = true;
-            st->cv.notify_all();
-          }
-        } guard{completion};
-
-        if (!append_only_maint_stop_.load(std::memory_order_acquire)) {
-          append_only_maint_tick_fn_();
-        }
-      },
-      fair_key, /*bypass_queue_cap=*/true);
-
-  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-    const bool stopping =
-        append_only_maint_stop_.load(std::memory_order_acquire) ||
-        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
-    lock.unlock();
-    if (!stopping) {
-      RSQL_LOG_EVERY_N_MS(
-          GOVERNANCE, WARN, 5000, "append_only_maintenance_submit_dropped",
-          KV("reason",
-             submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL
-                 ? "queue_full"
-                 : "rejected"));
-    }
-    return;
-  }
-
-  std::unique_lock<std::mutex> lk(completion->mu);
-  while (!completion->done) {
-    lk.unlock();
-    {
-      ScopedBlockingWait blocking_wait;
-      lk.lock();
-      completion->cv.wait(lk, [&]() { return completion->done; });
-      lk.unlock();
-    }
-    lk.lock();
-  }
-}
-
-void ResourceScheduler::RunCaggRefreshNow() {
-  std::unique_lock<std::mutex> lock(cagg_refresh_run_mu_);
-  if (!cagg_refresh_tick_fn_ ||
-      cagg_refresh_stop_.load(std::memory_order_acquire)) {
-    return;
-  }
-
-  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
-    return;
-  }
-
-  struct CaggRefreshCompletion {
-    std::mutex mu;
-    std::condition_variable cv;
-    bool done = false;
-  };
-  auto completion = std::make_shared<CaggRefreshCompletion>();
-  const uint64_t fair_key = scheduler_->NextFairKey();
-
-  const auto submit_st = scheduler_->TrySubmit(
-      WorkloadTier::L2_OLAP,
-      [this, completion]() {
-        struct DoneGuard {
-          std::shared_ptr<CaggRefreshCompletion> st;
-          ~DoneGuard() noexcept {
-            std::lock_guard<std::mutex> lk(st->mu);
-            st->done = true;
-            st->cv.notify_all();
-          }
-        } guard{completion};
-
-        if (!cagg_refresh_stop_.load(std::memory_order_acquire)) {
-          cagg_refresh_tick_fn_();
-        }
-      },
-      fair_key, /*bypass_queue_cap=*/true);
-
-  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
-    const bool stopping =
-        cagg_refresh_stop_.load(std::memory_order_acquire) ||
-        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
-    lock.unlock();
-    if (!stopping) {
-      RSQL_LOG_EVERY_N_MS(
-          GOVERNANCE, WARN, 5000, "cagg_refresh_submit_dropped",
-          KV("reason",
-             submit_st == CooperativeScheduler::SubmitStatus::QUEUE_FULL
-                 ? "queue_full"
-                 : "rejected"));
-    }
-    return;
-  }
-
-  std::unique_lock<std::mutex> lk(completion->mu);
-  while (!completion->done) {
-    lk.unlock();
-    {
-      ScopedBlockingWait blocking_wait;
-      lk.lock();
-      completion->cv.wait(lk, [&]() { return completion->done; });
-      lk.unlock();
-    }
-    lk.lock();
+  if (tasks_[idx].dispatch_on_l2_olap) {
+    SubmitAndWaitL2(id);
+  } else {
+    RunInlineWithGuard(id);
   }
 }
 
@@ -390,17 +196,24 @@ void ResourceScheduler::SetCaggRefreshIntervalMs(uint64_t interval_ms) {
     std::lock_guard<std::mutex> p_lk(policy_mu_);
     policy_.cagg_refresh_interval_ms = interval_ms;
   }
+
+  auto& slot = tasks_[ToIndex(MaintenanceTaskId::CAGG_REFRESH)];
   {
-    std::lock_guard<std::mutex> cv_lk(cagg_refresh_cv_mu_);
-    cagg_refresh_interval_ms_.store(interval_ms, std::memory_order_release);
-    ++cagg_refresh_interval_gen_;
+    std::lock_guard<std::mutex> coord_lk(maint_coord_mu_);
+    slot.interval_ms.store(interval_ms, std::memory_order_release);
+    if (interval_ms > 0) {
+      slot.next_due = std::chrono::steady_clock::now() +
+                      ClampMaintenanceInterval(interval_ms);
+    }
+    ++maint_coord_gen_;
   }
-  cagg_refresh_cv_.notify_all();
+  maint_coord_cv_.notify_all();
 
   if (interval_ms > 0 && maintenance_started_ && !stopped_ &&
-      cagg_refresh_tick_fn_ && !cagg_refresh_thread_.joinable()) {
-    cagg_refresh_thread_running_.store(true, std::memory_order_release);
-    cagg_refresh_thread_ = std::thread([this]() { CaggRefreshLoop(); });
+      slot.has_tick_fn.load(std::memory_order_acquire) &&
+      !maint_coord_thread_.joinable()) {
+    maint_coord_running_.store(true, std::memory_order_release);
+    maint_coord_thread_ = std::thread([this]() { MaintCoordinatorLoop(); });
   }
 }
 
@@ -430,51 +243,42 @@ void ResourceScheduler::Stop() {
   }
   stopped_ = true;
 
-  // Signal all maintenance threads to cancel/stop upfront so an in-flight
-  // RocksDB compaction, `AUTO-ANALYZE`, and health heartbeat abort concurrently
-  // during shutdown.
+  // Step 1: Signal coordinator, all periodic task stop flags, and GC upfront
+  // so in-flight compactions and `L2_OLAP` maintenance passes abort together.
   {
-    std::lock_guard<std::mutex> aa_lock(auto_analyze_cv_mu_);
-    auto_analyze_stop_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> coord_lk(maint_coord_mu_);
+    maint_stop_ = true;
+    for (auto& slot : tasks_) {
+      slot.stop_flag.store(true, std::memory_order_release);
+    }
   }
   {
     std::lock_guard<std::mutex> gc_lock(gc_cv_mu_);
     gc_stop_ = true;
     gc_cancel_requested_.store(true, std::memory_order_release);
   }
-  {
-    std::lock_guard<std::mutex> h_lock(health_cv_mu_);
-    health_stop_ = true;
-  }
-  {
-    std::lock_guard<std::mutex> pm_lock(partition_maint_cv_mu_);
-    partition_maint_stop_.store(true, std::memory_order_release);
-  }
-  {
-    std::lock_guard<std::mutex> ao_lock(append_only_maint_cv_mu_);
-    append_only_maint_stop_.store(true, std::memory_order_release);
-  }
-  {
-    std::lock_guard<std::mutex> cg_lock(cagg_refresh_cv_mu_);
-    cagg_refresh_stop_.store(true, std::memory_order_release);
-  }
-  auto_analyze_cv_.notify_all();
+  maint_coord_cv_.notify_all();
   gc_cv_.notify_all();
-  health_cv_.notify_all();
-  partition_maint_cv_.notify_all();
-  append_only_maint_cv_.notify_all();
-  cagg_refresh_cv_.notify_all();
 
-  // Join all background maintenance threads strictly BEFORE stopping
-  // `scheduler_` so any active `L2_OLAP` task observes its stop flag and
-  // completes cleanly before worker threads tear down.
-  StopHealthThread();
-  StopCaggRefreshThread();
-  StopAppendOnlyMaintenanceThread();
-  StopPartitionMaintenanceThread();
-  StopAutoAnalyzeThread();
-  StopGcThread();
+  // Step 2: Join `maint_coord_thread_` first so no new async `L2_OLAP` task can
+  // be submitted or increment `active_async_l2_tasks_` after this barrier.
+  if (maint_coord_thread_.joinable()) {
+    maint_coord_thread_.join();
+  }
+  maint_coord_running_.store(false, std::memory_order_release);
 
+  // Step 3: Drain every already-accepted async `L2_OLAP` periodic task before
+  // tearing down `scheduler_`.
+  DrainAsyncL2Tasks();
+
+  // Step 4: Join dedicated GC thread.
+  if (gc_thread_.joinable()) {
+    gc_thread_.join();
+  }
+  gc_thread_running_.store(false, std::memory_order_release);
+
+  // Step 5: Stop `CooperativeScheduler` strictly last so worker threads finish
+  // any pending `DoneGuard` notifications before `*this` can be destroyed.
   if (scheduler_ != nullptr) {
     scheduler_->Stop();
   }
@@ -483,6 +287,13 @@ void ResourceScheduler::Stop() {
 ConcurrencyPolicy ResourceScheduler::policy() const noexcept {
   std::lock_guard<std::mutex> lock(policy_mu_);
   return policy_;
+}
+
+bool ResourceScheduler::IsTaskRunning(MaintenanceTaskId id) const noexcept {
+  const auto& slot = tasks_[ToIndex(id)];
+  return maint_coord_running_.load(std::memory_order_acquire) &&
+         slot.has_tick_fn.load(std::memory_order_acquire) &&
+         slot.interval_ms.load(std::memory_order_acquire) > 0;
 }
 
 ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
@@ -495,19 +306,18 @@ ResourceSchedulerSnapshot ResourceScheduler::GetSnapshot() const noexcept {
 
   snap.gc_thread_running = gc_thread_running_.load(std::memory_order_acquire);
   snap.auto_analyze_thread_running =
-      auto_analyze_thread_running_.load(std::memory_order_acquire);
+      IsTaskRunning(MaintenanceTaskId::AUTO_ANALYZE);
   snap.partition_maintenance_thread_running =
-      partition_maint_thread_running_.load(std::memory_order_acquire);
+      IsTaskRunning(MaintenanceTaskId::PARTITION_MAINT);
   snap.append_only_maintenance_thread_running =
-      append_only_maint_thread_running_.load(std::memory_order_acquire);
+      IsTaskRunning(MaintenanceTaskId::APPEND_ONLY_MAINT);
   snap.cagg_refresh_thread_running =
-      cagg_refresh_thread_running_.load(std::memory_order_acquire);
+      IsTaskRunning(MaintenanceTaskId::CAGG_REFRESH);
   return snap;
 }
 
 void ResourceScheduler::GcLoop() {
-  const auto interval = std::chrono::milliseconds(
-      std::min(policy().gc_interval_ms, kMaxMaintenanceWaitIntervalMs));
+  const auto interval = ClampMaintenanceInterval(policy().gc_interval_ms);
 
   while (true) {
     {
@@ -517,8 +327,8 @@ void ResourceScheduler::GcLoop() {
       }
     }
 
-    // Release `gc_cv_mu_` strictly before acquiring `gc_run_mu_` so
-    // `StopGcThread()` can never deadlock waiting on an active sweep.
+    // Release `gc_cv_mu_` strictly before acquiring `gc_run_mu_` so `Stop()`
+    // can never deadlock waiting on an active sweep.
     try {
       RunGcNow();
     } catch (const std::exception& ex) {
@@ -534,264 +344,291 @@ void ResourceScheduler::GcLoop() {
   gc_thread_running_.store(false, std::memory_order_release);
 }
 
-void ResourceScheduler::AutoAnalyzeLoop() {
-  const auto interval = std::chrono::milliseconds(std::min(
-      policy().auto_analyze_interval_ms, kMaxMaintenanceWaitIntervalMs));
-
+void ResourceScheduler::MaintCoordinatorLoop() {
   while (true) {
+    std::array<bool, kPeriodicTaskCount> due{};
+    bool has_due = false;
+
     {
-      std::unique_lock<std::mutex> lock(auto_analyze_cv_mu_);
-      if (auto_analyze_cv_.wait_for(lock, interval, [this]() {
-            return auto_analyze_stop_.load(std::memory_order_acquire);
-          })) {
+      std::unique_lock<std::mutex> lock(maint_coord_mu_);
+      const uint64_t seen_gen = maint_coord_gen_;
+
+      // Find the earliest deadline across all enabled periodic slots.
+      bool has_enabled = false;
+      std::chrono::steady_clock::time_point earliest_due{};
+      for (size_t i = 0; i < kPeriodicTaskCount; ++i) {
+        const auto& slot = tasks_[i];
+        if (!slot.has_tick_fn.load(std::memory_order_acquire)) {
+          continue;
+        }
+        if (slot.interval_ms.load(std::memory_order_acquire) == 0) {
+          continue;
+        }
+        if (!has_enabled || slot.next_due < earliest_due) {
+          has_enabled = true;
+          earliest_due = slot.next_due;
+        }
+      }
+
+      if (maint_stop_) {
         break;
       }
-    }
 
-    // Release `auto_analyze_cv_mu_` strictly before acquiring
-    // `auto_analyze_run_mu_` so `StopAutoAnalyzeThread()` never deadlocks.
-    try {
-      RunAutoAnalyzeNow();
-    } catch (const std::exception& ex) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "auto_analyze"),
-               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
-    } catch (...) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "auto_analyze"), KV("msg", "unknown exception"));
-    }
-  }
-
-  auto_analyze_thread_running_.store(false, std::memory_order_release);
-}
-
-void ResourceScheduler::HealthLoop() {
-  const auto interval = std::chrono::milliseconds(
-      std::min(config_.health_log_interval_ms, kMaxMaintenanceWaitIntervalMs));
-
-  while (true) {
-    {
-      std::unique_lock<std::mutex> lock(health_cv_mu_);
-      if (health_cv_.wait_for(lock, interval,
-                              [this]() { return health_stop_; })) {
-        break;
-      }
-    }
-
-    try {
-      if (health_tick_fn_) {
-        health_tick_fn_();
-      }
-    } catch (const std::exception& ex) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "health"),
-               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
-    } catch (...) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "health"), KV("msg", "unknown exception"));
-    }
-  }
-}
-
-void ResourceScheduler::StopGcThread() {
-  {
-    std::lock_guard<std::mutex> lock(gc_cv_mu_);
-    gc_stop_ = true;
-    gc_cancel_requested_.store(true, std::memory_order_release);
-  }
-
-  // Wake any sleeping `wait_for` immediately without holding `gc_run_mu_`,
-  // avoiding any lock-order cycle with `GcLoop()` -> `RunGcNow()`.
-  gc_cv_.notify_all();
-
-  if (gc_thread_.joinable()) {
-    gc_thread_.join();
-  }
-  gc_thread_running_.store(false, std::memory_order_release);
-}
-
-void ResourceScheduler::StopAutoAnalyzeThread() {
-  {
-    std::lock_guard<std::mutex> lock(auto_analyze_cv_mu_);
-    auto_analyze_stop_.store(true, std::memory_order_release);
-  }
-
-  auto_analyze_cv_.notify_all();
-
-  if (auto_analyze_thread_.joinable()) {
-    auto_analyze_thread_.join();
-  }
-  auto_analyze_thread_running_.store(false, std::memory_order_release);
-}
-
-void ResourceScheduler::StopHealthThread() {
-  {
-    std::lock_guard<std::mutex> lock(health_cv_mu_);
-    health_stop_ = true;
-  }
-
-  health_cv_.notify_all();
-
-  if (health_thread_.joinable()) {
-    health_thread_.join();
-  }
-}
-
-void ResourceScheduler::PartitionMaintenanceLoop() {
-  const auto interval = std::chrono::milliseconds(std::min(
-      policy().partition_maintenance_interval_ms, kMaxMaintenanceWaitIntervalMs));
-
-  while (true) {
-    {
-      std::unique_lock<std::mutex> lock(partition_maint_cv_mu_);
-      if (partition_maint_cv_.wait_for(lock, interval, [this]() {
-            return partition_maint_stop_.load(std::memory_order_acquire);
-          })) {
-        break;
-      }
-    }
-
-    // Release `partition_maint_cv_mu_` strictly before acquiring
-    // `partition_maint_run_mu_` so `StopPartitionMaintenanceThread()` never
-    // deadlocks.
-    try {
-      RunPartitionMaintenanceNow();
-    } catch (const std::exception& ex) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "partition_maintenance"),
-               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
-    } catch (...) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "partition_maintenance"),
-               KV("msg", "unknown exception"));
-    }
-  }
-
-  partition_maint_thread_running_.store(false, std::memory_order_release);
-}
-
-void ResourceScheduler::StopPartitionMaintenanceThread() {
-  {
-    std::lock_guard<std::mutex> lock(partition_maint_cv_mu_);
-    partition_maint_stop_.store(true, std::memory_order_release);
-  }
-
-  partition_maint_cv_.notify_all();
-
-  if (partition_maint_thread_.joinable()) {
-    partition_maint_thread_.join();
-  }
-  partition_maint_thread_running_.store(false, std::memory_order_release);
-}
-
-void ResourceScheduler::AppendOnlyMaintenanceLoop() {
-  const auto interval = std::chrono::milliseconds(std::min(
-      policy().append_only_maintenance_interval_ms,
-      kMaxMaintenanceWaitIntervalMs));
-
-  while (true) {
-    {
-      std::unique_lock<std::mutex> lock(append_only_maint_cv_mu_);
-      if (append_only_maint_cv_.wait_for(lock, interval, [this]() {
-            return append_only_maint_stop_.load(std::memory_order_acquire);
-          })) {
-        break;
-      }
-    }
-
-    try {
-      RunAppendOnlyMaintenanceNow();
-    } catch (const std::exception& ex) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "append_only_maintenance"),
-               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
-    } catch (...) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "append_only_maintenance"),
-               KV("msg", "unknown exception"));
-    }
-  }
-
-  append_only_maint_thread_running_.store(false, std::memory_order_release);
-}
-
-void ResourceScheduler::StopAppendOnlyMaintenanceThread() {
-  {
-    std::lock_guard<std::mutex> lock(append_only_maint_cv_mu_);
-    append_only_maint_stop_.store(true, std::memory_order_release);
-  }
-
-  append_only_maint_cv_.notify_all();
-
-  if (append_only_maint_thread_.joinable()) {
-    append_only_maint_thread_.join();
-  }
-  append_only_maint_thread_running_.store(false, std::memory_order_release);
-}
-
-void ResourceScheduler::CaggRefreshLoop() {
-  while (true) {
-    bool should_run = false;
-    {
-      std::unique_lock<std::mutex> lock(cagg_refresh_cv_mu_);
-      const uint64_t interval_ms =
-          cagg_refresh_interval_ms_.load(std::memory_order_acquire);
-      const uint64_t seen_gen = cagg_refresh_interval_gen_;
-      if (interval_ms == 0) {
-        cagg_refresh_cv_.wait(lock, [this, seen_gen]() {
-          return cagg_refresh_stop_.load(std::memory_order_acquire) ||
-                 cagg_refresh_interval_gen_ != seen_gen;
+      if (!has_enabled) {
+        maint_coord_cv_.wait(lock, [this, seen_gen]() {
+          return maint_stop_ || maint_coord_gen_ != seen_gen;
         });
-        if (cagg_refresh_stop_.load(std::memory_order_acquire)) {
+        if (maint_stop_) {
           break;
         }
         continue;
       }
 
-      const auto interval = std::chrono::milliseconds(
-          std::min(interval_ms, kMaxMaintenanceWaitIntervalMs));
       const bool woke_early =
-          cagg_refresh_cv_.wait_for(lock, interval, [this, seen_gen]() {
-            return cagg_refresh_stop_.load(std::memory_order_acquire) ||
-                   cagg_refresh_interval_gen_ != seen_gen;
+          maint_coord_cv_.wait_until(lock, earliest_due, [this, seen_gen]() {
+            return maint_stop_ || maint_coord_gen_ != seen_gen;
           });
-      if (cagg_refresh_stop_.load(std::memory_order_acquire)) {
+      if (maint_stop_) {
         break;
       }
-      should_run = !woke_early;
+      if (woke_early) {
+        // A task interval changed dynamically; recompute the earliest deadline.
+        continue;
+      }
+
+      const auto now = std::chrono::steady_clock::now();
+      for (size_t i = 0; i < kPeriodicTaskCount; ++i) {
+        auto& slot = tasks_[i];
+        if (!slot.has_tick_fn.load(std::memory_order_acquire)) {
+          continue;
+        }
+        const uint64_t interval_ms =
+            slot.interval_ms.load(std::memory_order_acquire);
+        if (interval_ms == 0) {
+          continue;
+        }
+        if (slot.next_due <= now) {
+          due[i] = true;
+          has_due = true;
+          slot.next_due = now + ClampMaintenanceInterval(interval_ms);
+        }
+      }
     }
 
-    if (!should_run) {
+    if (!has_due) {
       continue;
     }
 
-    try {
-      RunCaggRefreshNow();
-    } catch (const std::exception& ex) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "cagg_refresh"),
-               KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
-    } catch (...) {
-      RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
-               KV("loop", "cagg_refresh"), KV("msg", "unknown exception"));
+    // Dispatch outside `maint_coord_mu_` so neither `TrySubmit()` nor inline
+    // `HEALTH_SUMMARY` blocks dynamic interval updates or `Stop()`.
+    for (size_t i = 0; i < kPeriodicTaskCount; ++i) {
+      if (!due[i]) {
+        continue;
+      }
+      auto& slot = tasks_[i];
+      if (slot.stop_flag.load(std::memory_order_acquire)) {
+        break;
+      }
+      if (slot.interval_ms.load(std::memory_order_acquire) == 0) {
+        continue;
+      }
+
+      const auto id = static_cast<MaintenanceTaskId>(i);
+      if (slot.dispatch_on_l2_olap) {
+        TryDispatchAsyncL2(id);
+      } else {
+        RunInlineWithGuard(id);
+      }
     }
   }
 
-  cagg_refresh_thread_running_.store(false, std::memory_order_release);
+  maint_coord_running_.store(false, std::memory_order_release);
 }
 
-void ResourceScheduler::StopCaggRefreshThread() {
-  {
-    std::lock_guard<std::mutex> lock(cagg_refresh_cv_mu_);
-    cagg_refresh_stop_.store(true, std::memory_order_release);
+void ResourceScheduler::TryDispatchAsyncL2(MaintenanceTaskId id) {
+  auto& slot = tasks_[ToIndex(id)];
+
+  // Coalesce overlapping timer ticks for the same task slot.
+  if (slot.in_flight.exchange(true, std::memory_order_acq_rel)) {
+    return;
   }
 
-  cagg_refresh_cv_.notify_all();
-
-  if (cagg_refresh_thread_.joinable()) {
-    cagg_refresh_thread_.join();
+  if (slot.stop_flag.load(std::memory_order_acquire) ||
+      !slot.has_tick_fn.load(std::memory_order_acquire) ||
+      scheduler_ == nullptr || scheduler_->IsStopping()) {
+    slot.in_flight.store(false, std::memory_order_release);
+    return;
   }
-  cagg_refresh_thread_running_.store(false, std::memory_order_release);
+
+  active_async_l2_tasks_.fetch_add(1, std::memory_order_acq_rel);
+
+  const auto submit_st = scheduler_->TrySubmit(
+      WorkloadTier::L2_OLAP,
+      [this, id]() {
+        auto& task_slot = tasks_[ToIndex(id)];
+        struct DoneGuard {
+          ResourceScheduler* self;
+          PeriodicTaskSlot* slot;
+          ~DoneGuard() noexcept {
+            // Clear `in_flight` before decrementing `active_async_l2_tasks_`
+            // so `Stop()`'s drain barrier observes both transitions.
+            slot->in_flight.store(false, std::memory_order_release);
+            self->DecrementAsyncL2Task();
+          }
+        } guard{this, &task_slot};
+
+        if (task_slot.stop_flag.load(std::memory_order_acquire)) {
+          return;
+        }
+
+        // Skip non-blockingly when a manual `RunNow()` / `RunSerialized()` call
+        // already owns `run_mu`, preventing an `L2_OLAP` worker from holding a
+        // compute token while waiting behind `SubmitAndWaitL2()`.
+        std::unique_lock<std::mutex> run_lk(task_slot.run_mu, std::try_to_lock);
+        if (!run_lk.owns_lock()) {
+          return;
+        }
+
+        if (task_slot.stop_flag.load(std::memory_order_acquire) ||
+            !task_slot.tick_fn) {
+          return;
+        }
+
+        try {
+          task_slot.tick_fn();
+        } catch (const std::exception& ex) {
+          RSQL_LOG(
+              OPS, ERROR, "maintenance_loop_uncaught_exception",
+              KV("loop", task_slot.name),
+              KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+        } catch (...) {
+          RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+                   KV("loop", task_slot.name), KV("msg", "unknown exception"));
+        }
+      },
+      slot.fair_key, /*bypass_queue_cap=*/true);
+
+  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+    slot.in_flight.store(false, std::memory_order_release);
+    DecrementAsyncL2Task();
+
+    const bool stopping =
+        slot.stop_flag.load(std::memory_order_acquire) ||
+        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
+    if (!stopping) {
+      LogSubmitDropped(id, submit_st);
+    }
+  }
+}
+
+void ResourceScheduler::RunInlineWithGuard(MaintenanceTaskId id) {
+  auto& slot = tasks_[ToIndex(id)];
+  if (!slot.has_tick_fn.load(std::memory_order_acquire) ||
+      slot.stop_flag.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  std::unique_lock<std::mutex> run_lk(slot.run_mu);
+  if (!slot.tick_fn || slot.stop_flag.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  try {
+    slot.tick_fn();
+  } catch (const std::exception& ex) {
+    RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+             KV("loop", slot.name),
+             KV("msg", ex.what() != nullptr ? ex.what() : "std::exception"));
+  } catch (...) {
+    RSQL_LOG(OPS, ERROR, "maintenance_loop_uncaught_exception",
+             KV("loop", slot.name), KV("msg", "unknown exception"));
+  }
+}
+
+void ResourceScheduler::SubmitAndWaitL2(MaintenanceTaskId id) {
+  auto& slot = tasks_[ToIndex(id)];
+  std::unique_lock<std::mutex> lock(slot.run_mu);
+  if (!slot.tick_fn || slot.stop_flag.load(std::memory_order_acquire)) {
+    return;
+  }
+
+  if (scheduler_ == nullptr || scheduler_->IsStopping()) {
+    return;
+  }
+
+  // Dispatch onto `CooperativeScheduler` at `WorkloadTier::L2_OLAP` so
+  // background maintenance executes strictly inside `olap_max_cores` and
+  // yields cooperatively to waiting `L0_OLTP` queries.
+  struct CompletionState {
+    std::mutex mu;
+    std::condition_variable cv;
+    bool done = false;
+  };
+  auto completion = std::make_shared<CompletionState>();
+
+  const auto submit_st = scheduler_->TrySubmit(
+      WorkloadTier::L2_OLAP,
+      [this, id, completion]() {
+        auto& task_slot = tasks_[ToIndex(id)];
+        struct DoneGuard {
+          std::shared_ptr<CompletionState> st;
+          ~DoneGuard() noexcept {
+            std::lock_guard<std::mutex> lk(st->mu);
+            st->done = true;
+            st->cv.notify_all();
+          }
+        } guard{completion};
+
+        if (!task_slot.stop_flag.load(std::memory_order_acquire)) {
+          task_slot.tick_fn();
+        }
+      },
+      slot.fair_key, /*bypass_queue_cap=*/true);
+
+  if (submit_st != CooperativeScheduler::SubmitStatus::ACCEPTED) {
+    const bool stopping =
+        slot.stop_flag.load(std::memory_order_acquire) ||
+        submit_st == CooperativeScheduler::SubmitStatus::STOPPING;
+    lock.unlock();
+    if (!stopping) {
+      LogSubmitDropped(id, submit_st);
+    }
+    return;
+  }
+
+  std::unique_lock<std::mutex> lk(completion->mu);
+  while (!completion->done) {
+    lk.unlock();
+    {
+      ScopedBlockingWait blocking_wait;
+      lk.lock();
+      completion->cv.wait(lk, [&]() { return completion->done; });
+      lk.unlock();
+    }
+    lk.lock();
+  }
+}
+
+void ResourceScheduler::DecrementAsyncL2Task() noexcept {
+  if (active_async_l2_tasks_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+    // Acquire and release `async_drain_mu_` after the `1 -> 0` transition so
+    // `DrainAsyncL2Tasks()` cannot miss a wakeup between checking the predicate
+    // and entering `wait()`, then notify strictly outside `async_drain_mu_`.
+    { std::lock_guard<std::mutex> lk(async_drain_mu_); }
+    async_drain_cv_.notify_all();
+  }
+}
+
+void ResourceScheduler::DrainAsyncL2Tasks() {
+  if (active_async_l2_tasks_.load(std::memory_order_acquire) == 0) {
+    return;
+  }
+
+  ScopedBlockingWait blocking_wait;
+  std::unique_lock<std::mutex> lk(async_drain_mu_);
+  async_drain_cv_.wait(lk, [this]() {
+    return active_async_l2_tasks_.load(std::memory_order_acquire) == 0;
+  });
 }
 
 }  // namespace rocksql

@@ -21,9 +21,11 @@
 
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -347,6 +349,206 @@ TEST(ResourceSchedulerTest,
     ASSERT_TRUE(show_olap.ok()) << show_olap.status().message();
     EXPECT_EQ(show_olap.value().back().rows[0][0].GetText(), "4");
   }
+}
+
+TEST(ResourceSchedulerTest,
+     PeriodicTimerWheelNoHeadOfLineBlockingAndCoalescing) {
+  DbConfig cfg;
+  cfg.worker_threads = 4;
+  cfg.max_worker_threads = 12;
+  cfg.olap_max_cores = 2;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 5;
+  cfg.health_log_interval_ms = 15;
+  cfg.partition_maintenance_interval_ms = 15;
+  cfg.append_only_maintenance_interval_ms = 0;
+  cfg.cagg_refresh_interval_ms = 15;
+
+  ResourceScheduler scheduler(cfg, ConcurrencyPolicy::Resolve(cfg, 4));
+
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool release_gate = false;
+
+  std::atomic<int> aa_entries{0};
+  std::atomic<int> aa_active{0};
+  std::atomic<int> aa_max_active{0};
+  std::atomic<int> health_ticks{0};
+  std::atomic<int> partition_ticks{0};
+  std::atomic<int> cagg_ticks{0};
+
+  scheduler.StartMaintenance(
+      /*gc_tick_fn=*/nullptr,
+      /*auto_analyze_tick_fn=*/
+      [&]() {
+        const int cur = aa_active.fetch_add(1, std::memory_order_acq_rel) + 1;
+        int prev_max = aa_max_active.load(std::memory_order_relaxed);
+        while (cur > prev_max &&
+               !aa_max_active.compare_exchange_weak(prev_max, cur)) {}
+        aa_entries.fetch_add(1, std::memory_order_release);
+
+        std::unique_lock<std::mutex> lk(gate_mu);
+        gate_cv.wait(lk, [&]() { return release_gate; });
+        aa_active.fetch_sub(1, std::memory_order_acq_rel);
+      },
+      /*health_tick_fn=*/
+      [&]() { health_ticks.fetch_add(1, std::memory_order_release); },
+      /*partition_maint_tick_fn=*/
+      [&]() { partition_ticks.fetch_add(1, std::memory_order_release); },
+      /*append_only_maint_tick_fn=*/nullptr,
+      /*cagg_refresh_tick_fn=*/
+      [&]() { cagg_ticks.fetch_add(1, std::memory_order_release); });
+
+  // Wait until `auto_analyze` is actively blocked AND all fast slots keep
+  // firing repeatedly across multiple timer intervals.
+  ASSERT_TRUE(WaitUntil([&]() {
+    return aa_entries.load(std::memory_order_acquire) >= 1 &&
+           health_ticks.load(std::memory_order_acquire) >= 3 &&
+           partition_ticks.load(std::memory_order_acquire) >= 3 &&
+           cagg_ticks.load(std::memory_order_acquire) >= 3;
+  }));
+
+  // Hold the gate closed across several more `auto_analyze` intervals to verify
+  // `in_flight` coalescing prevents duplicate overlapping submissions.
+  std::this_thread::sleep_for(std::chrono::milliseconds(40));
+  EXPECT_EQ(aa_entries.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(aa_max_active.load(std::memory_order_acquire), 1);
+  EXPECT_EQ(aa_active.load(std::memory_order_acquire), 1);
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    release_gate = true;
+  }
+  gate_cv.notify_all();
+
+  // Verify the unified `MaintenanceTaskId` manual triggers serialize cleanly.
+  const int health_before = health_ticks.load(std::memory_order_acquire);
+  scheduler.RunNow(MaintenanceTaskId::HEALTH_SUMMARY);
+  EXPECT_GT(health_ticks.load(std::memory_order_acquire), health_before);
+
+  bool serialized_ran = false;
+  scheduler.RunSerialized(MaintenanceTaskId::CAGG_REFRESH,
+                          [&]() { serialized_ran = true; });
+  EXPECT_TRUE(serialized_ran);
+
+  scheduler.Stop();
+  const ResourceSchedulerSnapshot snap = scheduler.GetSnapshot();
+  EXPECT_FALSE(snap.auto_analyze_thread_running);
+  EXPECT_FALSE(snap.partition_maintenance_thread_running);
+  EXPECT_FALSE(snap.cagg_refresh_thread_running);
+  EXPECT_EQ(snap.scheduler_stats.live_os_threads, 0u);
+}
+
+TEST(ResourceSchedulerTest,
+     StopDrainsInFlightAsyncPeriodicL2TaskBeforeSchedulerStop) {
+  DbConfig cfg;
+  cfg.worker_threads = 2;
+  cfg.max_worker_threads = 8;
+  cfg.olap_max_cores = 1;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 5;
+
+  ResourceScheduler scheduler(cfg, ConcurrencyPolicy::Resolve(cfg, 4));
+
+  std::mutex gate_mu;
+  std::condition_variable gate_cv;
+  bool release_gate = false;
+
+  std::atomic<int> aa_entries{0};
+  std::atomic<bool> task_completed{false};
+  std::atomic<bool> stop_finished{false};
+
+  scheduler.StartMaintenance(/*gc_tick_fn=*/nullptr, [&]() {
+    aa_entries.fetch_add(1, std::memory_order_release);
+    std::unique_lock<std::mutex> lk(gate_mu);
+    gate_cv.wait(lk, [&]() { return release_gate; });
+    task_completed.store(true, std::memory_order_release);
+  });
+
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return aa_entries.load(std::memory_order_acquire) >= 1; }));
+
+  std::thread stop_thread([&]() {
+    scheduler.Stop();
+    stop_finished.store(true, std::memory_order_release);
+  });
+
+  // `Stop()` must block waiting for the in-flight async `L2_OLAP` task to drain
+  // and must NOT call `scheduler_->Stop()` prematurely.
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(stop_finished.load(std::memory_order_acquire));
+  EXPECT_FALSE(scheduler.scheduler()->IsStopping());
+  EXPECT_FALSE(task_completed.load(std::memory_order_acquire));
+
+  {
+    std::lock_guard<std::mutex> lk(gate_mu);
+    release_gate = true;
+  }
+  gate_cv.notify_all();
+
+  stop_thread.join();
+  EXPECT_TRUE(task_completed.load(std::memory_order_acquire));
+  EXPECT_TRUE(stop_finished.load(std::memory_order_acquire));
+  EXPECT_TRUE(scheduler.scheduler()->IsStopping());
+
+  const int entries_after_stop = aa_entries.load(std::memory_order_acquire);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(aa_entries.load(std::memory_order_acquire), entries_after_stop);
+
+  const ResourceSchedulerSnapshot snap = scheduler.GetSnapshot();
+  EXPECT_FALSE(snap.auto_analyze_thread_running);
+  EXPECT_EQ(snap.scheduler_stats.live_os_threads, 0u);
+}
+
+TEST(ResourceSchedulerTest,
+     DynamicCaggIntervalLazySpawnsCoordinatorAndUpdatesSnapshot) {
+  DbConfig cfg;
+  cfg.worker_threads = 2;
+  cfg.max_worker_threads = 8;
+  cfg.olap_max_cores = 1;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+  cfg.health_log_interval_ms = 0;
+  cfg.partition_maintenance_interval_ms = 0;
+  cfg.append_only_maintenance_interval_ms = 0;
+  cfg.cagg_refresh_interval_ms = 0;
+
+  ResourceScheduler scheduler(cfg, ConcurrencyPolicy::Resolve(cfg, 4));
+
+  std::atomic<int> cagg_ticks{0};
+  scheduler.StartMaintenance(
+      /*gc_tick_fn=*/nullptr, /*auto_analyze_tick_fn=*/nullptr,
+      /*health_tick_fn=*/nullptr, /*partition_maint_tick_fn=*/nullptr,
+      /*append_only_maint_tick_fn=*/nullptr,
+      /*cagg_refresh_tick_fn=*/
+      [&]() { cagg_ticks.fetch_add(1, std::memory_order_release); });
+
+  // All intervals are `0`, so coordinator is not spawned and scheduler stays
+  // completely idle with zero OS threads.
+  const ResourceSchedulerSnapshot idle_snap = scheduler.GetSnapshot();
+  EXPECT_FALSE(idle_snap.cagg_refresh_thread_running);
+  EXPECT_EQ(idle_snap.scheduler_stats.live_os_threads, 0u);
+  std::this_thread::sleep_for(std::chrono::milliseconds(30));
+  EXPECT_EQ(cagg_ticks.load(std::memory_order_acquire), 0);
+
+  // Enabling CAGG refresh lazily spawns the coordinator thread and fires ticks.
+  scheduler.SetCaggRefreshIntervalMs(20);
+  EXPECT_TRUE(scheduler.GetSnapshot().cagg_refresh_thread_running);
+  ASSERT_TRUE(WaitUntil(
+      [&]() { return cagg_ticks.load(std::memory_order_acquire) >= 1; }));
+
+  // Pausing CAGG refresh clears the snapshot flag and stops subsequent ticks.
+  scheduler.SetCaggRefreshIntervalMs(0);
+  EXPECT_FALSE(scheduler.GetSnapshot().cagg_refresh_thread_running);
+  // Allow any single tick racing with the pause transition to drain.
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const int ticks_after_pause = cagg_ticks.load(std::memory_order_acquire);
+  std::this_thread::sleep_for(std::chrono::milliseconds(80));
+  EXPECT_EQ(cagg_ticks.load(std::memory_order_acquire), ticks_after_pause);
+
+  scheduler.Stop();
+  EXPECT_FALSE(scheduler.GetSnapshot().cagg_refresh_thread_running);
+  EXPECT_EQ(scheduler.GetSnapshot().scheduler_stats.live_os_threads, 0u);
 }
 
 }  // namespace
