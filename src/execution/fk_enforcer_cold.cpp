@@ -18,6 +18,7 @@
 // =============================================================================
 
 #include "execution/fk_enforcer.hpp"
+#include "execution/fk_enforcer_internal.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -43,19 +44,6 @@
 
 namespace rocksql {
 namespace {
-
-// Matches `FkEnforcer::MakeRowToken` encoding `(table_id_be32 || pk_key)` for
-// global intra-statement delete deduplication & cycle termination.
-std::string MakeColdRowToken(uint32_t table_id, std::string_view pk_key) {
-  std::string tok;
-  tok.reserve(sizeof(uint32_t) + pk_key.size());
-  tok.push_back(static_cast<char>((table_id >> 24) & 0xFF));
-  tok.push_back(static_cast<char>((table_id >> 16) & 0xFF));
-  tok.push_back(static_cast<char>((table_id >> 8) & 0xFF));
-  tok.push_back(static_cast<char>(table_id & 0xFF));
-  tok.append(pk_key.data(), pk_key.size());
-  return tok;
-}
 
 // Estimates memory footprint of a `Value` vector for `TrackedReservation`.
 [[nodiscard]] uint64_t EstimateColdRowBytes(
@@ -240,7 +228,7 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
         const std::string pk_key =
             detail::EncodePkFromRowValues(child_table, row_vals, &pk_vals);
         if (deleted_row_tokens_.contains(
-                MakeColdRowToken(child_table.table_id, pk_key))) {
+                fk_detail::MakeRowToken(child_table.table_id, pk_key))) {
           continue;
         }
         auto [it, inserted] =
@@ -310,7 +298,7 @@ FkEnforcer::FindMatchingColdChildRows(const TableCatalogEntry& child_table,
         }
 
         if (deleted_row_tokens_.contains(
-                MakeColdRowToken(child_table.table_id, key_str))) {
+                fk_detail::MakeRowToken(child_table.table_id, key_str))) {
           return true;
         }
 

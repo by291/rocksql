@@ -444,6 +444,8 @@ add_library(rocksql_execution STATIC
   src/execution/expr/subquery_executor.cpp
   src/execution/expr/vector_cast.cpp
   src/execution/fk_enforcer.cpp
+  src/execution/fk_enforcer_cascade.cpp
+  src/execution/fk_enforcer_check.cpp
   src/execution/fk_enforcer_cold.cpp
   src/execution/perf_profiler.cpp
   src/execution/pipeline.cpp
