@@ -2,7 +2,7 @@
 // tests/unit/jsonpath_test.cpp — SQL/JSON Path Unit Tests
 // =============================================================================
 //
-// Exercises Stage 3 Tier-1/Tier-2 building blocks:
+// Exercises JSONPath Tier-1/Tier-2 building blocks:
 //   - SQL/JSON SQLSTATE codes (`22030`..`2203G`)
 //   - RE2-backed `CompiledPosixRegex::CompileJsonPathRegex` flags (`i/m/s/q/x`)
 //   - Shared PG datetime template parser & ISO auto-recognition (`datetime_fmt`)

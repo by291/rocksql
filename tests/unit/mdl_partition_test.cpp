@@ -2,7 +2,7 @@
 // tests/unit/mdl_partition_test.cpp — Partitioning Closure MDL Unit Tests
 // =============================================================================
 //
-// Verifies every row of Stage 1A Spec Section 4.4:
+// Verifies partitioning closure MDL lock modes and ordering:
 //   - Canonical `(MdlObjectDomain, schema, name)` ordering & `MergeLockMode`
 //   - `CREATE TABLE child PARTITION OF parent`: parent `SHARE_UPDATE_EXCLUSIVE`,
 //     child `ACCESS_EXCLUSIVE`, existing `DEFAULT` sibling `ACCESS_SHARE`,

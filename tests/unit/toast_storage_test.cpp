@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/toast_storage_test.cpp — Stage 5 TOAST & cf_blob Storage Unit Tests
+// tests/unit/toast_storage_test.cpp — TOAST & cf_blob Storage Unit Tests
 // =============================================================================
 
 #include <gtest/gtest.h>

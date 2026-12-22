@@ -1,9 +1,9 @@
 // =============================================================================
-// tests/integration/partition_lifecycle_test.cpp — Stage 1C Lifecycle Tests
+// tests/integration/partition_lifecycle_test.cpp — Partition Lifecycle Tests
 // =============================================================================
 //
 // End-to-end integration, deadlock, concurrency, and restart persistence tests
-// for Partitioning Stage 1C:
+// for Partition Lifecycle Management:
 //   - On-demand auto-partition creation (`INSERT`, `COPY FROM`, `ON CONFLICT
 //     DO UPDATE` cross-partition move, `UPDATE` cross-partition move)
 //   - Explicit `BEGIN ... COMMIT` + `REPEATABLE READ` multi-partition RYOW,

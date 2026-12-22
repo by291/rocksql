@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/geometry_ops_sql_test.cpp — End-to-End Stage 1B Spatial Suite
+// tests/integration/geometry_ops_sql_test.cpp — End-to-End Spatial Ops Suite
 // =============================================================================
 //
-// End-to-end SQL integration tests verifying Stage 1B Spatial Compute across
+// End-to-end SQL integration tests verifying Spatial Compute across
 // the full parser -> binder -> planner -> optimizer -> execution pipeline:
 //   1. Multi-chunk `PreparedGeometry` filter & symmetry (`10,000` rows, 10
 //      `DataChunk`s): `ST_Contains`, `ST_Within`, `ST_Covers`, `ST_CoveredBy`,
@@ -18,7 +18,7 @@
 //      mixed SRID).
 //   4. Measurements, centroid, `GENERATED ALWAYS AS (...) STORED`, views,
 //      `CHECK (g && ...)` constraints, reopen persistence, and mixed-SRID
-//      `22023` rejection across all Stage 1B binary predicates and distances.
+//      `22023` rejection across all binary spatial predicates and distances.
 //   5. `ST_Extent` parallel & spilled `HashAgg`: multi-group `GROUP BY` across
 //      normal (`64MB`) vs tight (`64kB`) `work_mem` and `workers={0, 4}`,
 //      verifying `HashAgg` spill telemetry, all-`NULL`/all-`EMPTY` -> `NULL`,

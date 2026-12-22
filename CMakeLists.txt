@@ -1065,12 +1065,12 @@ if(BUILD_TESTING)
     tests/integration/concurrency_mdl_analyze_integration_test.cpp
     tests/integration/columnar_ddl_test.cpp
     tests/integration/columnar_replica_integration_test.cpp
-    tests/integration/columnar_stage2a_test.cpp
-    tests/integration/columnar_stage2b_test.cpp
-    tests/integration/columnar_stage2c_test.cpp
-    tests/integration/timeseries_stage3a_test.cpp
-    tests/integration/timeseries_stage3b_test.cpp
-    tests/integration/timeseries_stage3c_test.cpp
+    tests/integration/columnar_clustering_ledger_test.cpp
+    tests/integration/columnar_tiered_storage_test.cpp
+    tests/integration/columnar_append_only_pax_test.cpp
+    tests/integration/timeseries_gapfill_aggs_test.cpp
+    tests/integration/timeseries_pax_codecs_test.cpp
+    tests/integration/timeseries_continuous_agg_test.cpp
     tests/integration/kv_engine_integration_test.cpp
     tests/integration/graph_index_lifecycle_integration_test.cpp
     tests/integration/graph_sql_query_integration_test.cpp

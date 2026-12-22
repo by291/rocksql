@@ -2,7 +2,7 @@
 // tests/integration/spatial_pax_cbo_integration_test.cpp
 // =============================================================================
 //
-// End-to-end HTAP SQL integration suite for Spatial Stage 3A:
+// End-to-end HTAP SQL integration suite for Spatial PAX Pruning and CBO:
 //   1. `PaxTwoLevelSpatialPruningRowGroupAndMiniBlock`:
 //      Validates RowGroup-level (`row_groups_pruned_zonemap > 0`) and
 //      intra-RowGroup Mini-Block-level (`mini_blocks_skipped_late_mat > 0`)

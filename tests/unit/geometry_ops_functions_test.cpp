@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/geometry_ops_functions_test.cpp — Stage 1B Spatial Ops Unit Tests
+// tests/unit/geometry_ops_functions_test.cpp — Spatial Ops Unit Tests
 // =============================================================================
 //
-// Verifies all 19 Stage 1B scalar spatial functions (`src/function/builtins/
+// Verifies all 19 scalar spatial functions (`src/function/builtins/
 // geometry_ops.cpp`), the `st_extent` aggregate (`src/function/builtins/
 // agg_geometry.cpp`), and `ExpressionState::prepared_geom_cache` ->
 // `FunctionContext::prepared_geom_cache` wiring:

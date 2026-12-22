@@ -2,7 +2,7 @@
 // tests/integration/spatial_index_lifecycle_test.cpp
 // =============================================================================
 //
-// End-to-end Stage 2A integration tests for RockSQL persistent native STR-Tree
+// End-to-end integration tests for RockSQL persistent native STR-Tree
 // spatial indexes (`USING gist`):
 //   1. DDL (`USING gist`, `USING gist ... WITH (node_capacity = 8)`,
 //      rejection of removed `USING rtree` with `0A000`,

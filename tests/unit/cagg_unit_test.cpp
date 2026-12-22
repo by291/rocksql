@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/cagg_unit_test.cpp — Unit Tests for Stage 3C Continuous Aggregates
+// tests/unit/cagg_unit_test.cpp — Unit Tests for Continuous Aggregates
 // =============================================================================
 //
 // Focused unit coverage for:

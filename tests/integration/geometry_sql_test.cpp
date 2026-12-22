@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/integration/geometry_sql_test.cpp — End-to-End Stage 1A Spatial Suite
+// tests/integration/geometry_sql_test.cpp — End-to-End Spatial Type Suite
 // =============================================================================
 //
-// End-to-end SQL integration tests verifying Stage 1A `TypeId::GEOMETRY`:
+// End-to-end SQL integration tests verifying `TypeId::GEOMETRY`:
 //   1. DDL typmods (`GEOMETRY`, `GEOMETRY(Point, 4326)`, `GEOMETRY(Polygon,
 //      4326)`, `GEOMETRY[]`), `GENERATED ALWAYS AS (ST_Point(...)) STORED`,
 //      and live `pg_catalog` introspection (`pg_type`, `pg_attribute`,

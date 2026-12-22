@@ -1,8 +1,8 @@
 // =============================================================================
-// tests/unit/geometry_functions_test.cpp — Stage 1A Spatial Functions Tests
+// tests/unit/geometry_functions_test.cpp — Spatial Functions Unit Tests
 // =============================================================================
 //
-// Verifies all 24 Stage 1A built-in scalar spatial functions (`src/function/
+// Verifies all 24 built-in scalar spatial functions (`src/function/
 // builtins/geometry.cpp`) end-to-end through Parser -> Binder -> Optimizer ->
 // Planner -> ExpressionExecutor / PipelineBuilder:
 //   1. Registry metadata, `IMMUTABLE` volatility (`GENERATED ALWAYS AS ...

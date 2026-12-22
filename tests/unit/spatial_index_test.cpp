@@ -2,7 +2,7 @@
 // tests/unit/spatial_index_test.cpp — Spatial Segment, Delta & Index Tests
 // =============================================================================
 //
-// Unit tests for Stage 2A Task 3 (`src/spatial_index/`):
+// Unit tests for persistent spatial index primitives (`src/spatial_index/`):
 //   1. `CombineSridSummary` algebraic transitions.
 //   2. Review Focus #1: `SpatialSegment` `.rtree` binary save/load round-trip
 //      (0, 1, 5,000 items, mixed SRID `-1`, `empty_count > 0`), single-bit flip

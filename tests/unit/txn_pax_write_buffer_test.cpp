@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/txn_pax_write_buffer_test.cpp — Stage 2A TxnPaxWriteBuffer &
+// tests/unit/txn_pax_write_buffer_test.cpp — TxnPaxWriteBuffer &
 //                                            Three-Path Commit Hook Tests
 // =============================================================================
 

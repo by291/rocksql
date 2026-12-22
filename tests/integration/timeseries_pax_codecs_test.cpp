@@ -1,6 +1,6 @@
 // =============================================================================
-// tests/integration/timeseries_stage3b_test.cpp — End-to-End Integration Tests
-//                                                 for Stage 3B PAX TS Codecs
+// tests/integration/timeseries_pax_codecs_test.cpp — End-to-End Integration Tests
+//                                                    for PAX Time-Series Codecs
 // =============================================================================
 //
 // End-to-end SQL verification covering:
@@ -12,7 +12,7 @@
 //      verified via `pg_catalog.rocksql_pax_encoding_stats`, compression-ratio
 //      gates, and exact SQL parity (including `-0.0`, `NaN`, `±Infinity`,
 //      `NULL`).
-//   3. Mixed legacy (`0..4`) + Stage 3B (`5..7`) segment coexistence, restart
+//   3. Mixed legacy (`0..4`) + time-series (`5..7`) segment coexistence, restart
 //      recovery, and compaction with zero data loss.
 // =============================================================================
 
@@ -38,14 +38,14 @@ namespace {
 
 namespace fs = std::filesystem;
 
-struct Stage3BEnv {
+struct PaxCodecsEnv {
   fs::path dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit Stage3BEnv(const std::string& tag, bool enable_ts_codecs = true) {
+  explicit PaxCodecsEnv(const std::string& tag, bool enable_ts_codecs = true) {
     dir = fs::temp_directory_path() /
-          ("rocksql_ts3b_" + tag + "_" + std::to_string(getpid()));
+          ("rocksql_ts_codecs_" + tag + "_" + std::to_string(getpid()));
     std::error_code ec;
     fs::remove_all(dir, ec);
     Open(enable_ts_codecs);
@@ -64,7 +64,7 @@ struct Stage3BEnv {
     session = db->CreateSession();
   }
 
-  ~Stage3BEnv() {
+  ~PaxCodecsEnv() {
     session.reset();
     db.reset();
     std::error_code ec;
@@ -120,8 +120,8 @@ std::unordered_map<std::string, std::vector<EncStatRow>> QueryEncodingStats(
 // 1. `GLOBAL_ADMIN` GUC `rocksql.pax_enable_ts_codecs` Lifecycle
 // =============================================================================
 
-TEST(TimeSeriesStage3BIntegrationTest, GlobalAdminGucLifecycleAcrossSessions) {
-  Stage3BEnv env("guc_lifecycle");
+TEST(TimeSeriesPaxCodecsTest, GlobalAdminGucLifecycleAcrossSessions) {
+  PaxCodecsEnv env("guc_lifecycle");
   auto s1 = env.db->CreateSession();
   auto s2 = env.db->CreateSession();
 
@@ -170,9 +170,9 @@ TEST(TimeSeriesStage3BIntegrationTest, GlobalAdminGucLifecycleAcrossSessions) {
 //    Compression-Ratio Gates & Bit-Exact SQL Parity
 // =============================================================================
 
-TEST(TimeSeriesStage3BIntegrationTest,
+TEST(TimeSeriesPaxCodecsTest,
      ThreeModesEncodingSelectionCompressionRatiosAndBitExactParity) {
-  Stage3BEnv env("three_modes");
+  PaxCodecsEnv env("three_modes");
   Session* sess = env.session.get();
 
   // Force Direct-to-PAX on every insert so `APPEND_ONLY` tables land directly
@@ -357,13 +357,13 @@ TEST(TimeSeriesStage3BIntegrationTest,
 }
 
 // =============================================================================
-// 3. Mixed Legacy (`0..4`) + Stage 3B (`5..7`) Segments, Special IEEE-754
+// 3. Mixed Legacy (`0..4`) + Time-Series (`5..7`) Segments, Special IEEE-754
 //    Values & Restart Recovery
 // =============================================================================
 
-TEST(TimeSeriesStage3BIntegrationTest,
+TEST(TimeSeriesPaxCodecsTest,
      MixedLegacyAndNewSegmentsSpecialFloatsAndRestartRecovery) {
-  Stage3BEnv env("mixed_restart");
+  PaxCodecsEnv env("mixed_restart");
   Session* sess = env.session.get();
 
   MustExec(sess, "SET rocksql.pax_direct_write_min_rows = 1");
@@ -386,7 +386,7 @@ TEST(TimeSeriesStage3BIntegrationTest,
            "precision) / 1000003.0 "
            "FROM generate_series(0, 4095) AS g");
 
-  // Segment 2: written with `pax_enable_ts_codecs = on` (Stage 3B encodings),
+  // Segment 2: written with `pax_enable_ts_codecs = on` (TS encodings),
   // including special IEEE-754 values (`-0.0`, `NaN`, `Infinity`, `-Infinity`,
   // `NULL`).
   MustExec(sess, "SET rocksql.pax_enable_ts_codecs = on");
@@ -411,7 +411,7 @@ TEST(TimeSeriesStage3BIntegrationTest,
            "       END "
            "FROM generate_series(0, 4095) AS g");
 
-  // Verify BOTH legacy (`DELTA_BITPACK`) and Stage 3B (`DELTA_OF_DELTA`, `ALP`,
+  // Verify BOTH legacy (`DELTA_BITPACK`) and TS (`DELTA_OF_DELTA`, `ALP`,
   // `CHIMP128`) coexist cleanly on `mixed_ts`.
   auto mixed_stats = QueryEncodingStats(sess, "mixed_ts");
   EXPECT_EQ(mixed_stats["ts"].size(), 2u);

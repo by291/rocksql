@@ -2,7 +2,7 @@
 // tests/integration/partition_execution_dml_test.cpp — Partition Exec & DML
 // =============================================================================
 //
-// End-to-end integration tests for Partitioning Stage 1B:
+// End-to-end integration tests for Partitioned Table Execution and DML:
 //   - Static & dynamic (`$1` generic plan + HashJoin RuntimeFilter) pruning
 //   - N-way streaming parallel `PhysicalPartitionAppendSource`, ordered `RANGE`
 //     sort elimination, streaming `LIMIT`, heterogeneous PAX/Row/Index child

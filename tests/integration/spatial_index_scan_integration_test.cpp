@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // End-to-end SQL integration, differential fuzzing, fault parity, and HTAP
-// concurrency verification suite for Spatial Stage 2B (`SpatialIndexScan`):
+// concurrency verification suite for `SpatialIndexScan`:
 //   1. Differential fuzzing across all 12 predicates, AND/OR DNF, TOASTed
 //      polygons, EMPTY/NULLs, GENERATED STORED columns (`USING gist`), and
 //      Euclidean KNN (`<->` / `ST_Distance`).

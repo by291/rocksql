@@ -1,9 +1,9 @@
 // =============================================================================
-// tests/integration/columnar_stage2b_test.cpp — Columnar Storage Stage 2B
-//                                               Integration & SIGKILL Suite
+// tests/integration/columnar_tiered_storage_test.cpp — Tiered Hot/Cold Storage
+//                                                      Integration & SIGKILL Suite
 // =============================================================================
 //
-// End-to-end verification of Stage 2B (`TIERED` Hot/Cold Storage Engine):
+// End-to-end verification of the `TIERED` Hot/Cold Storage Engine:
 //   1. `TIERED` DDL lifecycle, mode transitions (`NONE`/`REPLICA` <-> `TIERED`),
 //      `ATTACH`/`DETACH`, `TRUNCATE`, `DROP`, `25001` in-txn tier-switch guard,
 //      row-rewrite `0A000` guard vs O(1) metadata DDL on `COLD`, GUCs,
@@ -78,10 +78,10 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr const char* kEnvStage2BChild = "ROCKSQL_STAGE2B_SIGKILL_CHILD";
-constexpr const char* kEnvStage2BDir = "ROCKSQL_STAGE2B_SIGKILL_DIR";
-constexpr const char* kEnvStage2BPipeFd = "ROCKSQL_STAGE2B_SIGKILL_PIPE_FD";
-constexpr const char* kEnvStage2BStage = "ROCKSQL_STAGE2B_SIGKILL_STAGE";
+constexpr const char* kEnvTieredChild = "ROCKSQL_TIERED_SIGKILL_CHILD";
+constexpr const char* kEnvTieredDir = "ROCKSQL_TIERED_SIGKILL_DIR";
+constexpr const char* kEnvTieredPipeFd = "ROCKSQL_TIERED_SIGKILL_PIPE_FD";
+constexpr const char* kEnvTieredStage = "ROCKSQL_TIERED_SIGKILL_STAGE";
 constexpr const char* kEnvCrashPoint = "ROCKSQL_TEST_TIERED_CRASH_POINT";
 
 std::string MakeUniqueDir(const char* prefix) {
@@ -214,7 +214,7 @@ size_t CountPaxFilesUnder(const std::string& root_dir) {
 // Test 1: Tiered DDL, Mode Transitions, ATTACH/DETACH, TRUNCATE, DROP & Views
 // =============================================================================
 
-TEST(ColumnarStage2BTest,
+TEST(ColumnarTieredStorageTest,
      TieredDdlModeTransitionsAttachDetachTruncateDropAndTelemetry) {
   ScopedTempDir dir("stage2b_ddl_lifecycle");
   DbConfig cfg;
@@ -460,7 +460,7 @@ TEST(ColumnarStage2BTest,
 // Test 2: Cold DML, TOAST, PointSelect, ANALYZE, VACUUM, Thaw & Oracle Parity
 // =============================================================================
 
-TEST(ColumnarStage2BTest,
+TEST(ColumnarTieredStorageTest,
      ColdPartitionDmlPointSelectToastAnalyzeCheckAndOracleEquivalence) {
   ScopedTempDir dir("stage2b_cold_dml_oracle");
   DbConfig cfg;
@@ -685,7 +685,7 @@ TEST(ColumnarStage2BTest,
 // Test 3: Outgoing Foreign Key Cascades, SI, EPQ & Streaming Patch Fallback
 // =============================================================================
 
-TEST(ColumnarStage2BTest,
+TEST(ColumnarTieredStorageTest,
      OutgoingForeignKeyCascadesSnapshotIsolationEpqAndStreamingPatchFallback) {
   ScopedTempDir dir("stage2b_fk_si_epq_stream");
   DbConfig cfg;
@@ -982,7 +982,7 @@ TEST(ColumnarStage2BTest,
 // Test 4: Phase 3 Deterministic Clock Auto-Tiering & Auto Patch Compaction
 // =============================================================================
 
-TEST(ColumnarStage2BTest,
+TEST(ColumnarTieredStorageTest,
      AutoTieringDeterministicClockAndPatchCompactionThreshold) {
   ScopedTempDir dir("stage2b_auto_tiering_phase3");
   DbConfig cfg;
@@ -1107,8 +1107,8 @@ TEST(ColumnarStage2BTest,
 // Test 5: Real `fork() + execve()` `SIGKILL` Crash-Recovery Across All 4 Points
 // =============================================================================
 
-void RunStage2BSigkillChild(const std::string& data_dir, int pipe_fd,
-                            const std::string& stage) {
+void RunTieredSigkillChild(const std::string& data_dir, int pipe_fd,
+                           const std::string& stage) {
   DbConfig cfg;
   cfg.data_dir = data_dir;
   cfg.sync_wal = true;
@@ -1197,16 +1197,17 @@ void RunStage2BSigkillChild(const std::string& data_dir, int pipe_fd,
   ::_exit(99);
 }
 
-TEST(ColumnarStage2BTest, SigkillCrashRecoverySealPatchAndThawStagingCleanup) {
-  if (const char* is_child = std::getenv(kEnvStage2BChild);
+TEST(ColumnarTieredStorageTest,
+     SigkillCrashRecoverySealPatchAndThawStagingCleanup) {
+  if (const char* is_child = std::getenv(kEnvTieredChild);
       is_child != nullptr && std::strcmp(is_child, "1") == 0) {
-    const char* dir_env = std::getenv(kEnvStage2BDir);
-    const char* fd_env = std::getenv(kEnvStage2BPipeFd);
-    const char* stage_env = std::getenv(kEnvStage2BStage);
+    const char* dir_env = std::getenv(kEnvTieredDir);
+    const char* fd_env = std::getenv(kEnvTieredPipeFd);
+    const char* stage_env = std::getenv(kEnvTieredStage);
     if (dir_env == nullptr || fd_env == nullptr || stage_env == nullptr) {
       ::_exit(2);
     }
-    RunStage2BSigkillChild(dir_env, std::atoi(fd_env), stage_env);
+    RunTieredSigkillChild(dir_env, std::atoi(fd_env), stage_env);
     ::_exit(3);
   }
 
@@ -1221,7 +1222,7 @@ TEST(ColumnarStage2BTest, SigkillCrashRecoverySealPatchAndThawStagingCleanup) {
 
     std::vector<std::string> arg_storage = {
         exe,
-        "--gtest_filter=ColumnarStage2BTest."
+        "--gtest_filter=ColumnarTieredStorageTest."
         "SigkillCrashRecoverySealPatchAndThawStagingCleanup",
     };
     std::vector<char*> argv;
@@ -1234,21 +1235,21 @@ TEST(ColumnarStage2BTest, SigkillCrashRecoverySealPatchAndThawStagingCleanup) {
     if (char** env = CurrentEnviron(); env != nullptr) {
       for (char** p = env; *p != nullptr; ++p) {
         const std::string_view e(*p);
-        if (e.starts_with(std::string(kEnvStage2BChild) + "=") ||
-            e.starts_with(std::string(kEnvStage2BDir) + "=") ||
-            e.starts_with(std::string(kEnvStage2BPipeFd) + "=") ||
-            e.starts_with(std::string(kEnvStage2BStage) + "=") ||
+        if (e.starts_with(std::string(kEnvTieredChild) + "=") ||
+            e.starts_with(std::string(kEnvTieredDir) + "=") ||
+            e.starts_with(std::string(kEnvTieredPipeFd) + "=") ||
+            e.starts_with(std::string(kEnvTieredStage) + "=") ||
             e.starts_with(std::string(kEnvCrashPoint) + "=")) {
           continue;
         }
         env_storage.emplace_back(e);
       }
     }
-    env_storage.push_back(std::string(kEnvStage2BChild) + "=1");
-    env_storage.push_back(std::string(kEnvStage2BDir) + "=" + dir.path);
-    env_storage.push_back(std::string(kEnvStage2BPipeFd) + "=" +
+    env_storage.push_back(std::string(kEnvTieredChild) + "=1");
+    env_storage.push_back(std::string(kEnvTieredDir) + "=" + dir.path);
+    env_storage.push_back(std::string(kEnvTieredPipeFd) + "=" +
                           std::to_string(fds[1]));
-    env_storage.push_back(std::string(kEnvStage2BStage) + "=" + stage);
+    env_storage.push_back(std::string(kEnvTieredStage) + "=" + stage);
 
     std::vector<char*> envp;
     for (std::string& kv : env_storage) {
@@ -1397,7 +1398,8 @@ TEST(ColumnarStage2BTest, SigkillCrashRecoverySealPatchAndThawStagingCleanup) {
 //         Zero TOAST Blob Leaks, Direct-Child Mode Guard, and GLOBAL_ADMIN GUCs
 // =============================================================================
 
-TEST(ColumnarStage2BTest, OnlineConcurrentTailDeltasToastAndDirectChildGuard) {
+TEST(ColumnarTieredStorageTest,
+     OnlineConcurrentTailDeltasToastAndDirectChildGuard) {
   ScopedTempDir dir("stage2b_online_tail_deltas");
   DbConfig cfg;
   cfg.data_dir = dir.path;

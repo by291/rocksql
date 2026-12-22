@@ -2,7 +2,7 @@
 // tests/integration/toast_storage_test.cpp — End-to-End TOAST Storage Tests
 // =============================================================================
 //
-// End-to-end SQL integration tests verifying Stage 5 Large-Document & Out-of-
+// End-to-end SQL integration tests verifying Large-Document & Out-of-
 // Line Value Storage Separation (per-column TOAST + `cf_blob` Integrated BlobDB):
 //   1. `JSONB` / `TEXT` / `BYTEA` round-trip across inline, `INLINE_COMPRESSED`,
 //      and `EXTERNAL_POINTER` tiers (`LZ4`, `ZSTD`, `NONE`, `toast_threshold=0`),

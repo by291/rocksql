@@ -2,7 +2,7 @@
 // tests/unit/partition_pruning_test.cpp — Static Pruning & PointPlanner Tests
 // =============================================================================
 //
-// Verifies Stage 1B static partition pruning (`RANGE`, `LIST`, `HASH`,
+// Verifies static partition pruning (`RANGE`, `LIST`, `HASH`,
 // `DEFAULT`, multi-column lexicographic bounds, gap-free `DEFAULT` pruning,
 // bounded `OR` disjunctions, `$1` dynamic predicate extraction), post-pruning
 // `LogicalPropertyDeriver` cardinality, and `PointPlanner` partition routing.

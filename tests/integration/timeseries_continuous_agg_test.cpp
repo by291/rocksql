@@ -1,7 +1,7 @@
 // =============================================================================
-// tests/integration/timeseries_stage3c_test.cpp — End-to-End Integration Tests
-//                                                 for Stage 3C Continuous
-//                                                 Aggregates
+// tests/integration/timeseries_continuous_agg_test.cpp — End-to-End Integration
+//                                                        Tests for Continuous
+//                                                        Aggregates
 // =============================================================================
 //
 // End-to-end SQL & lifecycle verification covering:
@@ -57,14 +57,14 @@ namespace {
 
 namespace fs = std::filesystem;
 
-struct Stage3CEnv {
+struct ContinuousAggEnv {
   fs::path dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit Stage3CEnv(const std::string& tag, int64_t bg_cagg_ms = 0) {
+  explicit ContinuousAggEnv(const std::string& tag, int64_t bg_cagg_ms = 0) {
     dir = fs::temp_directory_path() /
-          ("rocksql_ts3c_" + tag + "_" + std::to_string(getpid()));
+          ("rocksql_ts_cagg_" + tag + "_" + std::to_string(getpid()));
     std::error_code ec;
     fs::remove_all(dir, ec);
     Open(bg_cagg_ms);
@@ -84,7 +84,7 @@ struct Stage3CEnv {
     session = db->CreateSession();
   }
 
-  ~Stage3CEnv() {
+  ~ContinuousAggEnv() {
     session.reset();
     db.reset();
     std::error_code ec;
@@ -132,8 +132,8 @@ int64_t ParsePgTimestampUtc(std::string_view iso) {
   return res.ok() ? res.value().GetTimestamp() : 0;
 }
 
-TEST(TimeSeriesStage3CTest, LifecycleRealtimeToggleAndViewsOverMatview) {
-  Stage3CEnv env("lifecycle");
+TEST(TimeSeriesContinuousAggTest, LifecycleRealtimeToggleAndViewsOverMatview) {
+  ContinuousAggEnv env("lifecycle");
   std::atomic<int64_t> fake_clock{ParsePgTimestampUtc("2025-01-01 01:30:00")};
   env.db->SetPartitionClockForTest(
       [&]() { return fake_clock.load(std::memory_order_acquire); });
@@ -239,8 +239,8 @@ TEST(TimeSeriesStage3CTest, LifecycleRealtimeToggleAndViewsOverMatview) {
   env.db->SetPartitionClockForTest(nullptr);
 }
 
-TEST(TimeSeriesStage3CTest, AllEightWritePathsAndCopyFromDirtyTracking) {
-  Stage3CEnv env("all_write_paths");
+TEST(TimeSeriesContinuousAggTest, AllEightWritePathsAndCopyFromDirtyTracking) {
+  ContinuousAggEnv env("all_write_paths");
 
   // Parent & partitioned child table (covering INSERT, ON CONFLICT, UPDATE,
   // DELETE, cross-partition UPDATE, FK CASCADE, ATTACH PARTITION with column
@@ -380,8 +380,9 @@ TEST(TimeSeriesStage3CTest, AllEightWritePathsAndCopyFromDirtyTracking) {
       QueryToLines(env.session.get(), "SELECT * FROM mv_events").empty());
 }
 
-TEST(TimeSeriesStage3CTest, AllFourSourceStorageModesAppendOnlyAndReplica) {
-  Stage3CEnv env("storage_modes");
+TEST(TimeSeriesContinuousAggTest,
+     AllFourSourceStorageModesAppendOnlyAndReplica) {
+  ContinuousAggEnv env("storage_modes");
 
   // Mode 1: APPEND_ONLY (`USING pax`) exercising BOTH `S_stage` buffering and
   // Direct-to-PAX (`pax_direct_write_min_rows = 2`).
@@ -441,8 +442,9 @@ TEST(TimeSeriesStage3CTest, AllFourSourceStorageModesAppendOnlyAndReplica) {
                     "FROM rep_metrics GROUP BY 1 ORDER BY 1");
 }
 
-TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
-  Stage3CEnv env("dst_int8_window");
+TEST(TimeSeriesContinuousAggTest,
+     DstTimezoneInt8DateBinAndRefreshWindowGuards) {
+  ContinuousAggEnv env("dst_int8_window");
 
   // 1. `TIMESTAMPTZ` across `America/New_York` 2025-03-09 spring-forward DST!
   MustExec(env.session.get(),
@@ -550,8 +552,9 @@ TEST(TimeSeriesStage3CTest, DstTimezoneInt8DateBinAndRefreshWindowGuards) {
            "SET SESSION CHARACTERISTICS AS TRANSACTION READ WRITE");
 }
 
-TEST(TimeSeriesStage3CTest, RawTtlClampingTieredRollupSealingAndCatalogViews) {
-  Stage3CEnv env("ttl_sealing_telemetry");
+TEST(TimeSeriesContinuousAggTest,
+     RawTtlClampingTieredRollupSealingAndCatalogViews) {
+  ContinuousAggEnv env("ttl_sealing_telemetry");
 
   std::atomic<int64_t> fake_clock{ParsePgTimestampUtc("2025-01-03 12:00:00")};
   env.db->SetPartitionClockForTest(
@@ -648,8 +651,8 @@ TEST(TimeSeriesStage3CTest, RawTtlClampingTieredRollupSealingAndCatalogViews) {
   env.db->SetPartitionClockForTest(nullptr);
 }
 
-TEST(TimeSeriesStage3CTest, SourceTableDdlGuardsAndCascadeTeardown) {
-  Stage3CEnv env("ddl_guards");
+TEST(TimeSeriesContinuousAggTest, SourceTableDdlGuardsAndCascadeTeardown) {
+  ContinuousAggEnv env("ddl_guards");
   MustExec(env.session.get(), "CREATE SCHEMA s_ts");
   MustExec(env.session.get(),
            "CREATE TABLE s_ts.src ("
@@ -708,8 +711,8 @@ TEST(TimeSeriesStage3CTest, SourceTableDdlGuardsAndCascadeTeardown) {
           .empty());
 }
 
-TEST(TimeSeriesStage3CTest, GucBackgroundWorkerAndConcurrentOltpStress) {
-  Stage3CEnv env("bg_and_stress");
+TEST(TimeSeriesContinuousAggTest, GucBackgroundWorkerAndConcurrentOltpStress) {
+  ContinuousAggEnv env("bg_and_stress");
 
   // 1. Verify `GLOBAL_ADMIN` GUC `rocksql.cagg_refresh_interval_ms`.
   EXPECT_EQ(
@@ -834,8 +837,8 @@ TEST(TimeSeriesStage3CTest, GucBackgroundWorkerAndConcurrentOltpStress) {
 //    - Non-orderable GROUP BY key (JSONB) cold PAX sealing.
 //    - REPEATABLE READ concurrent DROP TABLE vs CREATE MATERIALIZED VIEW RI.
 // -----------------------------------------------------------------------------
-TEST(TimeSeriesStage3CTest, ReviewFixRegressions) {
-  Stage3CEnv env("review_regressions");
+TEST(TimeSeriesContinuousAggTest, ReviewFixRegressions) {
+  ContinuousAggEnv env("review_regressions");
 
   // 8a. Full-resync Chunk 0 auto-partition creation must NOT self-deadlock
   //     when `TRUNCATE` is followed by inserts at a brand-new partition date.

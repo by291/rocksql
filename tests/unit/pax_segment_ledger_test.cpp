@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/pax_segment_ledger_test.cpp — Stage 2A cf_sys PaxSegmentLedger,
+// tests/unit/pax_segment_ledger_test.cpp — cf_sys PaxSegmentLedger,
 //                                          Allocator, SSI & GC Unit Tests
 // =============================================================================
 

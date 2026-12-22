@@ -1,5 +1,6 @@
 // =============================================================================
-// tests/integration/timeseries_stage3a_test.cpp — Time-Series Stage 3A E2E
+// tests/integration/timeseries_gapfill_aggs_test.cpp — Time-Series Gapfill &
+//                                                      Window Aggregates E2E
 // =============================================================================
 //
 // End-to-end integration tests verifying:
@@ -31,14 +32,14 @@
 namespace rocksql {
 namespace {
 
-struct Stage3AEnv {
+struct GapfillAggsEnv {
   std::filesystem::path dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit Stage3AEnv(const std::string& name) {
+  explicit GapfillAggsEnv(const std::string& name) {
     dir = std::filesystem::temp_directory_path() /
-          ("rocksql_ts3a_" + name + "_" + std::to_string(::getpid()));
+          ("rocksql_ts_gapfill_" + name + "_" + std::to_string(::getpid()));
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
     DbConfig cfg;
@@ -51,7 +52,7 @@ struct Stage3AEnv {
     EXPECT_TRUE(session->Execute("SET TimeZone = 'UTC'").ok());
   }
 
-  ~Stage3AEnv() {
+  ~GapfillAggsEnv() {
     session.reset();
     db.reset();
     std::error_code ec;
@@ -67,9 +68,9 @@ std::string CollectExplain(const QueryResult& qr) {
   return out;
 }
 
-TEST(TimeSeriesStage3AIntegrationTest,
+TEST(TimeSeriesGapfillAggsTest,
      PartitionAndPaxZoneMapPruningViaTimeBucketPushdown) {
-  Stage3AEnv env("pax_pruning");
+  GapfillAggsEnv env("pax_pruning");
 
   auto ddl_res = env.session->Execute(
       "CREATE TABLE iot_metrics ("
@@ -157,9 +158,9 @@ TEST(TimeSeriesStage3AIntegrationTest,
   EXPECT_EQ(q_res.value()[0].rows[1][1].GetInt8(), 24);
 }
 
-TEST(TimeSeriesStage3AIntegrationTest,
+TEST(TimeSeriesGapfillAggsTest,
      GapfillLocfInterpolateCoalesceHavingAndOracleEquivalence) {
-  Stage3AEnv env("gapfill_oracle");
+  GapfillAggsEnv env("gapfill_oracle");
 
   ASSERT_TRUE(env.session
                   ->Execute("CREATE TABLE sensors ("
@@ -271,9 +272,9 @@ TEST(TimeSeriesStage3AIntegrationTest,
   EXPECT_EQ(hav.value()[0].rows.size(), 6u);
 }
 
-TEST(TimeSeriesStage3AIntegrationTest,
+TEST(TimeSeriesGapfillAggsTest,
      EmptyUngroupedSparseStreamingMaxBucketsPreparedParamsAndNumericInterp) {
-  Stage3AEnv env("gapfill_edges");
+  GapfillAggsEnv env("gapfill_edges");
 
   ASSERT_TRUE(env.session
                   ->Execute("CREATE TABLE sparse ("
@@ -398,8 +399,8 @@ TEST(TimeSeriesStage3AIntegrationTest,
   EXPECT_EQ(int_res.value()[0].rows[3][1].GetInt4(), 40);
 }
 
-TEST(TimeSeriesStage3AIntegrationTest, AdversarialReviewRegressions) {
-  Stage3AEnv env("review_regressions");
+TEST(TimeSeriesGapfillAggsTest, AdversarialReviewRegressions) {
+  GapfillAggsEnv env("review_regressions");
 
   ASSERT_TRUE(env.session
                   ->Execute("CREATE TABLE adv ("

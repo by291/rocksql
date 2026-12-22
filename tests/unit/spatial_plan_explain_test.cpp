@@ -1,5 +1,5 @@
 // =============================================================================
-// Unit tests for Spatial Stage 2B Plan IR, Telemetry, EXPLAIN & Cost Model:
+// Unit tests for Spatial Index Plan IR, Telemetry, EXPLAIN & Cost Model:
 //   - `PhysicalSpatialIndexScanNode` construction, `SpatialPredicateAtom::Clone`,
 //     and `ForEachPhysicalNodeExpr` expression visitor coverage
 //   - `FormatExplainTree` rendering for `PREDICATE_FILTER` and `KNN_TOPK`

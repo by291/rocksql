@@ -1,14 +1,14 @@
 // =============================================================================
-// tests/integration/columnar_stage2c_test.cpp — Columnar Storage Stage 2C
-//                                               Integration & SIGKILL Suite
+// tests/integration/columnar_append_only_pax_test.cpp — Append-Only Direct-to-PAX
+//                                                       Integration & SIGKILL Suite
 // =============================================================================
 //
-// End-to-end verification of Stage 2C (`APPEND_ONLY` / `USING pax` Direct-to-
-// PAX Storage Engine):
+// End-to-end verification of the `APPEND_ONLY` / `USING pax` Direct-to-
+// PAX Storage Engine:
 //   1. DDL lifecycle, standalone & partitioned `USING pax` / `columnar_mode =
 //      'append_only'`, auto-interval creation + TTL `retention`, zero-copy
 //      `ATTACH`/`DETACH`, O(1) schema/reloption evolution, `TRUNCATE`, `DROP`,
-//      all `0A000`/`22023` rejections, 5 Stage 2C GUCs, `pg_am`, `pg_class`,
+//      all `0A000`/`22023` rejections, 5 append-only GUCs, `pg_am`, `pg_class`,
 //      and `pg_catalog.rocksql_columnar_tables`.
 //   2. Adaptive dual-path write oracle equivalence (`S_stage` < 4096 vs Direct-
 //      to-PAX >= 4096 with zero `0x01[S_stage]` RocksDB writes), `COPY FROM/TO`,
@@ -75,10 +75,11 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr const char* kEnvStage2CChild = "ROCKSQL_STAGE2C_SIGKILL_CHILD";
-constexpr const char* kEnvStage2CDir = "ROCKSQL_STAGE2C_SIGKILL_DIR";
-constexpr const char* kEnvStage2CPipeFd = "ROCKSQL_STAGE2C_SIGKILL_PIPE_FD";
-constexpr const char* kEnvStage2CStage = "ROCKSQL_STAGE2C_SIGKILL_STAGE";
+constexpr const char* kEnvAppendOnlyChild = "ROCKSQL_APPEND_ONLY_SIGKILL_CHILD";
+constexpr const char* kEnvAppendOnlyDir = "ROCKSQL_APPEND_ONLY_SIGKILL_DIR";
+constexpr const char* kEnvAppendOnlyPipeFd =
+    "ROCKSQL_APPEND_ONLY_SIGKILL_PIPE_FD";
+constexpr const char* kEnvAppendOnlyStage = "ROCKSQL_APPEND_ONLY_SIGKILL_STAGE";
 constexpr const char* kEnvCrashPoint = "ROCKSQL_TEST_APPEND_ONLY_CRASH_POINT";
 
 std::string MakeUniqueDir(const char* prefix) {
@@ -252,7 +253,7 @@ bool ReadExactFdWithTimeout(int fd, void* data, size_t len, int timeout_ms) {
 //         Metadata Evolution, GUCs & Telemetry
 // =============================================================================
 
-TEST(ColumnarStage2CTest,
+TEST(ColumnarAppendOnlyPaxTest,
      AppendOnlyDdlLifecyclePartitioningAttachDetachMetadataAndTelemetry) {
   ScopedTempDir dir("stage2c_ddl_lifecycle");
   DbConfig cfg;
@@ -527,7 +528,7 @@ TEST(ColumnarStage2CTest,
 //         Halloween, SAVEPOINT Orphan Unlink, Same-Txn TRUNCATE & Cross-Table ACID
 // =============================================================================
 
-TEST(ColumnarStage2CTest,
+TEST(ColumnarAppendOnlyPaxTest,
      DualPathWriteOracleEquivalenceCopyToastHalloweenSavepointAndTruncate) {
   ScopedTempDir dir("stage2c_dual_path_oracle");
   ScopedTempDir copy_dir("stage2c_copy_io");
@@ -737,7 +738,7 @@ TEST(ColumnarStage2CTest,
 //         Non-Empty SSI Phantom Detection, and Phase-1 Tail/Compaction Hooks
 // =============================================================================
 
-TEST(ColumnarStage2CTest,
+TEST(ColumnarAppendOnlyPaxTest,
      ConcurrentStagingFlushNo40001CrossSwapRyowSsiAndCompaction) {
   ScopedTempDir dir("stage2c_concurrency_ssi");
   DbConfig cfg;
@@ -908,7 +909,7 @@ TEST(ColumnarStage2CTest,
 //         Selective L2 Compaction & Targeted `VACUUM [schema.]table;`
 // =============================================================================
 
-TEST(ColumnarStage2CTest,
+TEST(ColumnarAppendOnlyPaxTest,
      DeterministicBackgroundStagingFlushCompactionAndTargetedVacuum) {
   ScopedTempDir dir("stage2c_bg_maint_vacuum");
   DbConfig cfg;
@@ -1117,8 +1118,8 @@ TEST(ColumnarStage2CTest,
 // Test 5: Real `fork() + execve()` `SIGKILL` Crash-Recovery Harness (4 Stages)
 // =============================================================================
 
-void RunStage2CSigkillChild(const std::string& data_dir, int stage,
-                            int pipe_fd) {
+void RunAppendOnlySigkillChild(const std::string& data_dir, int stage,
+                               int pipe_fd) {
   DbConfig cfg;
   cfg.data_dir = data_dir;
   cfg.sync_wal = true;
@@ -1129,7 +1130,7 @@ void RunStage2CSigkillChild(const std::string& data_dir, int stage,
 
   auto db_res = Database::Open(cfg);
   if (!db_res.ok()) {
-    std::fprintf(stderr, "stage2c child Database::Open failed: %s\n",
+    std::fprintf(stderr, "append_only_pax child Database::Open failed: %s\n",
                  db_res.status().message().c_str());
     ::_exit(2);
   }
@@ -1209,11 +1210,11 @@ void SpawnAndExpectSigkill(const std::string& data_dir, int stage,
     for (char** e = CurrentEnviron(); e != nullptr && *e != nullptr; ++e) {
       env_strs.emplace_back(*e);
     }
-    env_strs.push_back(std::string(kEnvStage2CChild) + "=1");
-    env_strs.push_back(std::string(kEnvStage2CDir) + "=" + data_dir);
-    env_strs.push_back(std::string(kEnvStage2CStage) + "=" +
+    env_strs.push_back(std::string(kEnvAppendOnlyChild) + "=1");
+    env_strs.push_back(std::string(kEnvAppendOnlyDir) + "=" + data_dir);
+    env_strs.push_back(std::string(kEnvAppendOnlyStage) + "=" +
                        std::to_string(stage));
-    env_strs.push_back(std::string(kEnvStage2CPipeFd) + "=" +
+    env_strs.push_back(std::string(kEnvAppendOnlyPipeFd) + "=" +
                        std::to_string(pipe_fds[1]));
 
     std::vector<char*> envp;
@@ -1224,7 +1225,7 @@ void SpawnAndExpectSigkill(const std::string& data_dir, int stage,
     envp.push_back(nullptr);
 
     std::string filter_arg =
-        "--gtest_filter=ColumnarStage2CTest."
+        "--gtest_filter=ColumnarAppendOnlyPaxTest."
         "SigkillCrashRecoveryDirectPaxStageFlushAndCompaction";
     char* argv[] = {const_cast<char*>(exe.c_str()),
                     const_cast<char*>(filter_arg.c_str()), nullptr};
@@ -1251,17 +1252,18 @@ void SpawnAndExpectSigkill(const std::string& data_dir, int stage,
       << "Expected SIGKILL on stage " << stage << ", got status=" << status;
 }
 
-TEST(ColumnarStage2CTest,
+TEST(ColumnarAppendOnlyPaxTest,
      SigkillCrashRecoveryDirectPaxStageFlushAndCompaction) {
-  if (const char* child_flag = std::getenv(kEnvStage2CChild);
+  if (const char* child_flag = std::getenv(kEnvAppendOnlyChild);
       child_flag != nullptr && std::string_view(child_flag) == "1") {
-    const char* dir_env = std::getenv(kEnvStage2CDir);
-    const char* stage_env = std::getenv(kEnvStage2CStage);
-    const char* pipe_env = std::getenv(kEnvStage2CPipeFd);
+    const char* dir_env = std::getenv(kEnvAppendOnlyDir);
+    const char* stage_env = std::getenv(kEnvAppendOnlyStage);
+    const char* pipe_env = std::getenv(kEnvAppendOnlyPipeFd);
     ASSERT_NE(dir_env, nullptr);
     ASSERT_NE(stage_env, nullptr);
     ASSERT_NE(pipe_env, nullptr);
-    RunStage2CSigkillChild(dir_env, std::atoi(stage_env), std::atoi(pipe_env));
+    RunAppendOnlySigkillChild(dir_env, std::atoi(stage_env),
+                              std::atoi(pipe_env));
     return;
   }
 

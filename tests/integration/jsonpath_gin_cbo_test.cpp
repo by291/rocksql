@@ -2,7 +2,7 @@
 // tests/integration/jsonpath_gin_cbo_test.cpp — JSONPath GIN & CBO Integration
 // =============================================================================
 //
-// End-to-end integration tests for Stage 3 native GIN pushdown and CBO:
+// End-to-end integration tests for native GIN pushdown and CBO:
 //   - Differential `GinIndexScan` vs `SeqScan` (`enable_indexscan = off`)
 //     parity across `jsonb_ops` and `jsonb_path_ops`, including `lax` array
 //     auto-unwrap (`{"a":"x"}` vs `{"a":["x"]}`), nested filters, `AND`/`OR`,

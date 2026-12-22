@@ -2,7 +2,7 @@
 // tests/unit/sql_json_test.cpp — SQL/JSON Codec & Value/Query Conversion Tests
 // =============================================================================
 //
-// Unit tests for Stage 4 Part 4A common-layer primitives:
+// Unit tests for SQL/JSON common-layer primitives:
 //   - Unique-key JSON text parsing (`ParseTextToBinary(sv, true)`)
 //   - UTF-8 & embedded-NUL validation (`ValidateUtf8Bytes`)
 //   - Zero-DOM binary builders (`BuildBinaryJsonbObject`, `BuildBinaryJsonbArray`)

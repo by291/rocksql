@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/pax_clustering_sorter_test.cpp — Stage 2A PAX Footer Extensions,
+// tests/unit/pax_clustering_sorter_test.cpp — PAX Footer Extensions,
 //                                             uses_ledger_commit_ts, Segment
 //                                             Pruning & Spillable Clustering
 // =============================================================================

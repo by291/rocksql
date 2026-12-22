@@ -1,9 +1,9 @@
 // =============================================================================
-// tests/integration/columnar_stage2a_test.cpp — Columnar Storage Stage 2A
-//                                               Integration & SIGKILL Suite
+// tests/integration/columnar_clustering_ledger_test.cpp — Columnar Clustering
+//                                                         & Ledger SIGKILL Suite
 // =============================================================================
 //
-// End-to-end verification of Stage 2A:
+// End-to-end verification of columnar clustering, ledger scans, and crash recovery:
 //   1. `columnar_order_by` DDL, online O(1) `ALTER TABLE SET/RESET` inside
 //      explicit transactions, partitioned parent inheritance & propagation,
 //      `DROP COLUMN` `2BP01` dependency guard, `pg_class.reloptions`, and
@@ -71,10 +71,14 @@ namespace {
 
 namespace fs = std::filesystem;
 
-constexpr const char* kEnvStage2AChild = "ROCKSQL_STAGE2A_SIGKILL_CHILD";
-constexpr const char* kEnvStage2ADir = "ROCKSQL_STAGE2A_SIGKILL_DIR";
-constexpr const char* kEnvStage2APipeFd = "ROCKSQL_STAGE2A_SIGKILL_PIPE_FD";
-constexpr const char* kEnvStage2AStage = "ROCKSQL_STAGE2A_SIGKILL_STAGE";
+constexpr const char* kEnvClusteringLedgerChild =
+    "ROCKSQL_CLUSTERING_LEDGER_SIGKILL_CHILD";
+constexpr const char* kEnvClusteringLedgerDir =
+    "ROCKSQL_CLUSTERING_LEDGER_SIGKILL_DIR";
+constexpr const char* kEnvClusteringLedgerPipeFd =
+    "ROCKSQL_CLUSTERING_LEDGER_SIGKILL_PIPE_FD";
+constexpr const char* kEnvClusteringLedgerStage =
+    "ROCKSQL_CLUSTERING_LEDGER_SIGKILL_STAGE";
 
 std::string MakeUniqueDir(const char* prefix) {
   static std::atomic<uint64_t> seq{0};
@@ -323,7 +327,7 @@ RunLedgerScanCollectIds(ColumnarManager* col_mgr,
 // Test 1: `columnar_order_by` DDL, Online ALTER, Partitions & DROP Guard
 // =============================================================================
 
-TEST(ColumnarStage2ATest,
+TEST(ColumnarClusteringLedgerTest,
      ColumnarOrderByDdlOnlineAlterPartitionInheritanceAndDropGuard) {
   ScopedTempDir dir("stage2a_ddl");
   DbConfig cfg;
@@ -492,7 +496,7 @@ TEST(ColumnarStage2ATest,
 //         Segment-Level Pruning
 // =============================================================================
 
-TEST(ColumnarStage2ATest,
+TEST(ColumnarClusteringLedgerTest,
      SortedReplicaFlushCompactionMidFlightDeletesAndSegmentPruning) {
   ScopedTempDir dir("stage2a_replica_sort");
   DbConfig cfg;
@@ -635,7 +639,7 @@ TEST(ColumnarStage2ATest,
 //         After Online ALTER, RYOW, `uses_ledger_commit_ts` & Fail-Closed
 // =============================================================================
 
-TEST(ColumnarStage2ATest,
+TEST(ColumnarClusteringLedgerTest,
      AuthoritativeLedgerScanRyowUsesLedgerCommitTsAndFailClosedCorruption) {
   ScopedTempDir dir("stage2a_ledger_scan");
   DbConfig cfg;
@@ -860,15 +864,15 @@ TEST(ColumnarStage2ATest,
 // Test 4: Real `fork() + execve()` `SIGKILL` Crash-Recovery Suite
 // =============================================================================
 
-int RunStage2ASigkillChild(const std::string& data_dir, int pipe_fd,
-                           const std::string& stage) {
+int RunClusteringLedgerSigkillChild(const std::string& data_dir, int pipe_fd,
+                                    const std::string& stage) {
   DbConfig cfg;
   cfg.data_dir = data_dir;
   cfg.sync_wal = true;
 
   auto db_res = Database::Open(cfg);
   if (!db_res.ok()) {
-    std::fprintf(stderr, "[stage2a_child] Open failed: %s\n",
+    std::fprintf(stderr, "[clustering_ledger_child] Open failed: %s\n",
                  db_res.status().message().c_str());
     return 41;
   }
@@ -1023,15 +1027,15 @@ int RunStage2ASigkillChild(const std::string& data_dir, int pipe_fd,
   return 70;
 }
 
-TEST(ColumnarStage2ATest,
+TEST(ColumnarClusteringLedgerTest,
      SigkillCrashRecoveryPreWalOrphanPostWalGroupCommitAndBarrierCompaction) {
   // Child re-exec entry point.
-  if (const char* flag = std::getenv(kEnvStage2AChild);
+  if (const char* flag = std::getenv(kEnvClusteringLedgerChild);
       flag != nullptr && std::strcmp(flag, "1") == 0) {
-    const char* dir = std::getenv(kEnvStage2ADir);
-    const char* fd_str = std::getenv(kEnvStage2APipeFd);
-    const char* stage = std::getenv(kEnvStage2AStage);
-    const int rc = RunStage2ASigkillChild(
+    const char* dir = std::getenv(kEnvClusteringLedgerDir);
+    const char* fd_str = std::getenv(kEnvClusteringLedgerPipeFd);
+    const char* stage = std::getenv(kEnvClusteringLedgerStage);
+    const int rc = RunClusteringLedgerSigkillChild(
         dir != nullptr ? dir : "", fd_str != nullptr ? std::atoi(fd_str) : -1,
         stage != nullptr ? stage : "");
     ::_exit(rc);
@@ -1051,7 +1055,7 @@ TEST(ColumnarStage2ATest,
 
     std::vector<std::string> argv_storage = {
         exe,
-        "--gtest_filter=ColumnarStage2ATest."
+        "--gtest_filter=ColumnarClusteringLedgerTest."
         "SigkillCrashRecoveryPreWalOrphanPostWalGroupCommitAndBarrierCompactio"
         "n",
         "--gtest_brief=1",
@@ -1066,20 +1070,21 @@ TEST(ColumnarStage2ATest,
     if (char** env = CurrentEnviron(); env != nullptr) {
       for (char** p = env; *p != nullptr; ++p) {
         const std::string_view e(*p);
-        if (e.starts_with(std::string(kEnvStage2AChild) + "=") ||
-            e.starts_with(std::string(kEnvStage2ADir) + "=") ||
-            e.starts_with(std::string(kEnvStage2APipeFd) + "=") ||
-            e.starts_with(std::string(kEnvStage2AStage) + "=")) {
+        if (e.starts_with(std::string(kEnvClusteringLedgerChild) + "=") ||
+            e.starts_with(std::string(kEnvClusteringLedgerDir) + "=") ||
+            e.starts_with(std::string(kEnvClusteringLedgerPipeFd) + "=") ||
+            e.starts_with(std::string(kEnvClusteringLedgerStage) + "=")) {
           continue;
         }
         env_storage.emplace_back(e);
       }
     }
-    env_storage.push_back(std::string(kEnvStage2AChild) + "=1");
-    env_storage.push_back(std::string(kEnvStage2ADir) + "=" + dir.path);
-    env_storage.push_back(std::string(kEnvStage2APipeFd) + "=" +
+    env_storage.push_back(std::string(kEnvClusteringLedgerChild) + "=1");
+    env_storage.push_back(std::string(kEnvClusteringLedgerDir) + "=" +
+                          dir.path);
+    env_storage.push_back(std::string(kEnvClusteringLedgerPipeFd) + "=" +
                           std::to_string(fds[1]));
-    env_storage.push_back(std::string(kEnvStage2AStage) + "=" + stage);
+    env_storage.push_back(std::string(kEnvClusteringLedgerStage) + "=" + stage);
 
     std::vector<char*> envp;
     for (std::string& kv : env_storage) {

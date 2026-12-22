@@ -2,7 +2,7 @@
 // tests/integration/spatial_join_integration_test.cpp
 // =============================================================================
 //
-// End-to-end HTAP SQL integration suite for Spatial Stage 3B (`SPATIAL_JOIN`):
+// End-to-end HTAP SQL integration suite for `SPATIAL_JOIN`:
 //   1. `DifferentialParityAllPredicatesJoinTypesToastAndPax`:
 //      Runs all 12 spatial predicates across all 6 relational join types
 //      (`INNER`, `LEFT`, `RIGHT`, `FULL`, `SEMI`, `ANTI`) on PAX tables

@@ -1,9 +1,9 @@
 // =============================================================================
 // tests/unit/pax_ts_codecs_test.cpp — Exhaustive Unit, Adversarial Bit-Exact &
-//                                     Fuzz Tests for Stage 3B PAX Codecs
+//                                     Fuzz Tests for PAX Time-Series Codecs
 // =============================================================================
 //
-// Verifies every Stage 3B time-series lossless encoding (`DELTA_OF_DELTA`,
+// Verifies every time-series lossless encoding (`DELTA_OF_DELTA`,
 // `ALP`, `CHIMP128`) under full scan, NULL bitmaps, prefix `SelectionVector`
 // (`is_identity == true` with `sel_count < row_count`), sparse `SelectionVector`
 // scatter, adversarial IEEE-754 bit patterns (`-0.0`, distinct `NaN` payloads,

@@ -3,7 +3,7 @@
 // =============================================================================
 //
 // Covers:
-//   1. `catalog.proto` round-trip serialization & validation for all Stage 1A
+//   1. `catalog.proto` round-trip serialization & validation for all
 //      partitioning, cascading index (`parent_index_id`), inherited constraint
 //      (`is_inherited`), clustering `order_by`, lifecycle policy, and 3-mode
 //      columnar storage fields — plus legacy upgrade normalization.
