@@ -414,10 +414,11 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
   new_tbl->RefreshEvolutionLayouts();
 
   // Logical partitioned parents hold ZERO physical rows, `cf_index` keys,
-  // sidecar index artifacts, or columnar replicas (template metadata only).
-  // Keep parent `index_id`s stable so every concrete child's `parent_index_id`
-  // remains valid across `ALTER TABLE parent ALTER COLUMN ... TYPE ...`, and
-  // keep `sidecar_artifact_id = 0` and `columnar_replica->replica_id = 0`.
+  // sidecar index artifacts, or live columnar replicas (retaining
+  // `columnar_options` only as child template metadata). Keep parent
+  // `index_id`s stable so every concrete child's `parent_index_id` remains
+  // valid across `ALTER TABLE parent ALTER COLUMN ... TYPE ...`, keep
+  // `sidecar_artifact_id = 0`, and ensure `columnar_replica = std::nullopt`.
   if (new_tbl->IsPartitionedParent()) {
     for (IndexCatalogEntry& idx : new_tbl->indexes) {
       idx.table_id = new_tbl->table_id;
@@ -427,10 +428,7 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
       }
     }
     PopulateNewConstraintFlags(old_tbl, new_tbl, flags);
-    if (new_tbl->columnar_replica.has_value()) {
-      new_tbl->columnar_replica->replica_id = 0;
-      new_tbl->columnar_replica->state = ColumnarReplicaState::READY;
-    }
+    new_tbl->columnar_replica.reset();
     return Status::Ok();
   }
 
