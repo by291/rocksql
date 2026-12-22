@@ -55,7 +55,7 @@ constexpr size_t kCancelCheckStride = 1024;
   if (engine != nullptr && !engine->spill_dir().empty()) {
     return true;
   }
-  return !ctx->config.spill_dir.empty();
+  return !ctx->config.effective_spill_dir().empty();
 }
 
 }  // namespace
@@ -79,7 +79,9 @@ NestedLoopJoinState::NestedLoopJoinState(const ExecContext* ctx,
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}) {}
+      spill_dir((ctx != nullptr)
+                    ? std::string(ctx->config.effective_spill_dir())
+                    : std::string{}) {}
 
 NestedLoopJoinState::~NestedLoopJoinState() noexcept {
   Cleanup();
@@ -132,7 +134,7 @@ Status NestedLoopJoinState::SpillProbeOutputToDisk() {
                         ? engine->spill_dir()
                         : spill_dir;
   if (dir.empty() && exec_ctx != nullptr) {
-    dir = exec_ctx->config.spill_dir;
+    dir = exec_ctx->config.effective_spill_dir();
   }
   if (dir.empty()) {
     return Status::Error(

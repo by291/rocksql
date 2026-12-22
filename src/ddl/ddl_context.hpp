@@ -150,7 +150,9 @@ struct DdlContext {
   if (effective_ctx.services.spill_engine == nullptr) {
     effective_ctx.services.spill_engine = ctx.services.spill_engine;
   }
-  if (effective_ctx.config.spill_dir.empty() && !ctx.spill_dir.empty()) {
+  if (effective_ctx.config.spill_dir.empty() &&
+      effective_ctx.config.immutable_spill_dir == nullptr &&
+      !ctx.spill_dir.empty()) {
     effective_ctx.config.spill_dir = std::string(ctx.spill_dir);
   }
   if (allow_parallel && effective_ctx.services.scheduler == nullptr) {

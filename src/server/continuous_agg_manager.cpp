@@ -497,17 +497,18 @@ ExecContext BuildInternalExecContext(Database* db, Transaction* txn,
   // Wire autonomous Stage 1C auto-interval partition creation so chunk inserts
   // automatically materialize new `pg_rocksql_internal.__cagg_<mv_id>_p_*`
   // `TIERED` child partitions seamlessly inside the chunk transaction.
-  ctx.callbacks.ensure_auto_partition =
-      [db, session_pid, lock_timeout_ms, activity](
-          uint32_t parent_tid, std::span<const Value> key_vals,
-          Transaction* caller_txn) -> Result<uint32_t> {
-    if (db->partition_lifecycle_manager() == nullptr) {
-      return uint32_t{0};
-    }
-    return db->partition_lifecycle_manager()->EnsureAutoPartitionForRow(
-        parent_tid, key_vals, caller_txn, session_pid, lock_timeout_ms,
-        activity);
-  };
+  if (db->partition_lifecycle_manager() != nullptr) {
+    ctx.callbacks.ensure_auto_partition_fn =
+        [](void* cb_ctx, uint32_t parent_tid, std::span<const Value> key_vals,
+           Transaction* caller_txn, uint32_t cb_pid, uint64_t cb_timeout_ms,
+           SessionActivity* cb_activity) -> Result<uint32_t> {
+      return static_cast<PartitionLifecycleManager*>(cb_ctx)
+          ->EnsureAutoPartitionForRow(parent_tid, key_vals, caller_txn, cb_pid,
+                                      cb_timeout_ms, cb_activity);
+    };
+    ctx.callbacks.ensure_auto_partition_ctx = db->partition_lifecycle_manager();
+    ctx.callbacks.ensure_auto_partition_session_pid = session_pid;
+  }
   return ctx;
 }
 

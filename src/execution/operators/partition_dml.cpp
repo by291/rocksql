@@ -261,9 +261,10 @@ Result<uint32_t> PhysicalPartitionInsert::RouteKeyValues(
   // attach a missing partition on demand (or adopt a post-snapshot partition)
   // before raising `23514`.
   if (dest_tid == 0 && exec_ctx_ != nullptr &&
-      exec_ctx_->callbacks.ensure_auto_partition) {
-    auto auto_res = exec_ctx_->callbacks.ensure_auto_partition(
-        parent_table_->table_id, key_vals, txn_);
+      exec_ctx_->callbacks.HasEnsureAutoPartition()) {
+    auto auto_res = exec_ctx_->callbacks.EnsureAutoPartition(
+        parent_table_->table_id, key_vals, txn_,
+        exec_ctx_->config.lock_timeout_ms, exec_ctx_->services.activity);
     if (!auto_res.ok()) {
       return auto_res.status();
     }

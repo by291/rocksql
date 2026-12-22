@@ -380,8 +380,9 @@ void LockManager::TransferSingleFastPathSlotLocked(TxnShard& txn_shard,
                                                    uint64_t txn_id,
                                                    size_t fp_idx,
                                                    KeyShard& key_shard) {
-  FastPathSlot slot = std::move(txn.fp_slots_[fp_idx]);
-  txn.EraseFastPathSlot(fp_idx);
+  FastPathSlot slot;
+  txn.EraseFastPathSlotAndPatchUndo(fp_idx, /*materialize_removed=*/true,
+                                    &slot);
 
   auto [bucket_it, inserted] = key_shard.table.try_emplace(
       slot.key, LockBucket{slot.table_id, slot.kind, {}, {}});
@@ -481,7 +482,7 @@ void LockManager::RestoreTableDataIntentLocked(
   if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
       fp_idx.has_value()) {
     if (target_mask == 0) {
-      txn.EraseFastPathSlot(*fp_idx);
+      txn.EraseFastPathSlotAndPatchUndo(*fp_idx, /*materialize_removed=*/true);
     } else {
       txn.fp_slots_[*fp_idx].mode_mask = target_mask;
     }
@@ -559,7 +560,7 @@ void LockManager::ReleaseEscalatedTableLockLocked(
     txn.held_locks.erase(held_it);
   } else if (auto fp_idx = txn.FindFastPathSlotIndex(table_data_key);
              fp_idx.has_value()) {
-    txn.EraseFastPathSlot(*fp_idx);
+    txn.EraseFastPathSlotAndPatchUndo(*fp_idx, /*materialize_removed=*/true);
   }
 
   {
@@ -780,12 +781,17 @@ void LockManager::UndoEntryLocked(State& state, TxnShard& txn_shard,
 
   // Fast-path weak lock unwind: still lives in `txn.fp_slots_` (never
   // transferred to `KeyShard`), so unwind directly under `TxnShard::mu` with
-  // ZERO `KeyShard::mu` locks!
-  if (auto fp_idx = txn.FindFastPathSlotIndex(entry.key); fp_idx.has_value()) {
+  // ZERO `KeyShard::mu` locks! Entries recorded in Phase 0 carry
+  // `fp_slot_idx` directly for O(1) lookup with zero key copy.
+  const std::optional<size_t> fp_idx =
+      (entry.fp_slot_idx != kNoFastPathSlot)
+          ? std::optional<size_t>{entry.fp_slot_idx}
+          : txn.FindFastPathSlotIndex(entry.key);
+  if (fp_idx.has_value()) {
     if (entry.prev_mask != 0) {
       txn.fp_slots_[*fp_idx].mode_mask = entry.prev_mask;
     } else {
-      txn.EraseFastPathSlot(*fp_idx);
+      txn.EraseFastPathSlotAndPatchUndo(*fp_idx, /*materialize_removed=*/true);
     }
   } else {
     const size_t shard_idx = KeyShardIndex(entry.key);
@@ -1343,8 +1349,8 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
             slot.mode_mask = static_cast<uint8_t>(prev_mask | req_bit);
             if (record_undo) {
               LockUndoEntry undo;
-              undo.key.assign(logical_key);
               undo.prev_mask = prev_mask;
+              undo.fp_slot_idx = static_cast<uint8_t>(*fp_idx);
               txn.undo_log.push_back(std::move(undo));
             }
           }
@@ -1353,12 +1359,13 @@ Result<LockAcquireOutcome> LockManager::AcquireInternal(
         }
 
         if (txn.fp_count_ < kFastPathSlots) {
-          txn.fp_slots_[txn.fp_count_++] =
+          const uint8_t slot_idx = txn.fp_count_++;
+          txn.fp_slots_[slot_idx] =
               FastPathSlot{std::string(logical_key), table_id, kind, req_bit};
           if (record_undo) {
             LockUndoEntry undo;
-            undo.key.assign(logical_key);
             undo.prev_mask = 0;
+            undo.fp_slot_idx = slot_idx;
             txn.undo_log.push_back(std::move(undo));
           }
           AddShardStatLocked(txn_shard.stat_fast_path_acquires, 1);
@@ -1982,7 +1989,7 @@ void LockManager::RollbackUncommittedLock(uint64_t txn_id,
     TxnLockState& txn = it->second;
     if (!txn.undo_log.empty() && txn.undo_log.size() > txn.stmt_undo_mark &&
         !txn.undo_log.back().skipped &&
-        txn.undo_log.back().key == logical_key) {
+        txn.UndoEntryKey(txn.undo_log.back()) == logical_key) {
       LockUndoEntry rec = std::move(txn.undo_log.back());
       txn.undo_log.pop_back();
       UndoEntryLocked(*state_, txn_shard, txn, txn_id, rec, &contended_keys,

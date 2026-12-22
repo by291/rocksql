@@ -105,9 +105,12 @@ Result<CopyStartInfo> SessionCopyCoordinator::StartPortalCopy(
                           "portal \"{}\" does not exist", portal_name)));
   }
 
+  const std::string_view portal_sql = portal->meta != nullptr
+                                          ? std::string_view{portal->meta->sql}
+                                          : std::string_view{};
   if (session->txn_state() == Session::TxnState::FAILED_TXN) {
     return fail_early(
-        portal->sql,
+        portal_sql,
         Status::Error(SqlState::IN_FAILED_SQL_TRANSACTION,
                       "current transaction is aborted, commands ignored until "
                       "end of transaction block"));
@@ -115,14 +118,16 @@ Result<CopyStartInfo> SessionCopyCoordinator::StartPortalCopy(
 
   if (portal->is_empty || portal->parsed_ast == nullptr ||
       portal->parsed_ast->kind != ast::StmtKind::COPY) {
-    return fail_early(portal->sql, session->FailInTxn(Status::Error(
-                                       SqlState::PROTOCOL_VIOLATION,
-                                       "portal is not a COPY statement")));
+    return fail_early(portal_sql, session->FailInTxn(Status::Error(
+                                      SqlState::PROTOCOL_VIOLATION,
+                                      "portal is not a COPY statement")));
   }
 
   const auto& copy_stmt =
       static_cast<const ast::CopyStmt&>(*portal->parsed_ast);
-  const std::string sql = portal->sql;
+  const std::shared_ptr<const ExtendedQueryRegistry::PreparedStatementMeta>
+      portal_meta = portal->meta;
+  const std::string& sql = portal_meta->sql;
   const auto started_at = std::chrono::steady_clock::now();
 
   session->extended_reg_.ArmPortalExecActivity(sql);

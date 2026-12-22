@@ -104,7 +104,9 @@ RangeJoinState::RangeJoinState(const ExecContext* ctx,
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}) {
+      spill_dir((ctx != nullptr)
+                    ? std::string(ctx->config.effective_spill_dir())
+                    : std::string{}) {
   const uint64_t eff_wm =
       std::max<uint64_t>(kMinWorkMemBytes, tracker.WorkMemBytes());
   block_budget_bytes = std::max<uint64_t>(kMinWorkMemBytes / 4, eff_wm / 4);

@@ -330,7 +330,7 @@ namespace {
   if (engine != nullptr && !engine->spill_dir().empty()) {
     return true;
   }
-  return !ctx->config.spill_dir.empty();
+  return !ctx->config.effective_spill_dir().empty();
 }
 
 }  // namespace
@@ -401,7 +401,7 @@ Status UnionState::SpillBranchToDisk(BranchBuffer* buf) {
   if (exec_ctx != nullptr) {
     dir = (engine != nullptr && !engine->spill_dir().empty())
               ? engine->spill_dir()
-              : exec_ctx->config.spill_dir;
+              : std::string(exec_ctx->config.effective_spill_dir());
     codec = exec_ctx->config.spill_compression;
   }
 

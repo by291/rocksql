@@ -116,9 +116,12 @@ struct PlanDependencySet {
 };
 
 // Canonicalized statement MDL target list cached per prepared statement and
-// validated via `PlanDependencySet` + `search_path`.
+// validated via `PlanDependencySet` + `search_path`. Pre-encoded
+// `encoded_keys` match `targets` 1:1 to eliminate per-query MDL key formatting
+// and string heap allocations on cache hits.
 struct CachedStmtMdl {
   std::vector<MdlLockTarget> targets;
+  std::vector<std::string> encoded_keys;
   PlanDependencySet deps;
   std::vector<std::string> search_path;
 };

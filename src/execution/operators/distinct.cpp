@@ -83,7 +83,9 @@ DistinctState::DistinctState(const ExecContext* ctx,
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
+      spill_dir((ctx != nullptr)
+                    ? std::string(ctx->config.effective_spill_dir())
+                    : std::string{}),
       ht(&tracker) {}
 
 DistinctState::~DistinctState() noexcept {

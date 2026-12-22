@@ -148,8 +148,14 @@ CompileAnalyzeIndexSpecs(const TableCatalogEntry& table,
 struct PointDirectSink {
   ResultBatchSink* sink = nullptr;
   uint64_t* rows_fetched_out = nullptr;
+  // Optional expected output schema from the caller's immutable prepared
+  // metadata; when non-null and equal to `point_plan->output_schema`, sets
+  // `columns_matched = true` and skips copying `output_schema` into
+  // `columns_out`.
+  const std::vector<ColumnSchema>* expected_columns = nullptr;
   std::vector<ColumnSchema>* columns_out = nullptr;
   std::string* command_tag_out = nullptr;
+  bool columns_matched = false;
   bool executed = false;
 };
 

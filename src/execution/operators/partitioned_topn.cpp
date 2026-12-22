@@ -608,8 +608,8 @@ Result<SinkResult> PartitionedTopNSink::Consume(const DataChunk& chunk) {
   const std::span<const Vector> all_vecs(all_vecs_);
   const std::span<const Vector> part_vecs(all_vecs_.data(), P);
   const std::span<const Vector> order_vecs(all_vecs_.data() + P, O);
-  const bool can_spill =
-      (exec_ctx_ != nullptr && !exec_ctx_->config.spill_dir.empty());
+  const bool can_spill = (exec_ctx_ != nullptr &&
+                          !exec_ctx_->config.effective_spill_dir().empty());
 
   const RowNumberMaxHeapLess heap_comp{&state_->layout, P, state_->order_specs};
 

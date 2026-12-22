@@ -108,7 +108,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
             (lm != nullptr) ? lm->CaptureUndoMark(owner_id) : 0;
 
         if (Status acq_st = session->txn_ctrl_.mdl_planner().AcquireMdlTargets(
-                owner_id, cached.targets, mdl_ctx);
+                owner_id, cached.targets, mdl_ctx, &cached.encoded_keys);
             !acq_st.ok()) {
           return acq_st;
         }
@@ -157,8 +157,15 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
               stmt, locked_targets, cat_view);
           deps.has_value() && deps->validated_ddl_epoch == pre_lock_ddl_epoch &&
           cat_view.ddl_epoch() == pre_lock_ddl_epoch) {
+        std::vector<std::string> encoded_keys;
+        encoded_keys.reserve(locked_targets.size());
+        for (const MdlLockTarget& target : locked_targets) {
+          encoded_keys.push_back(
+              MetadataLockPlanner::EncodeMdlTargetKey(target));
+        }
         opts.plan_cache->cached_stmt_mdl = CachedStmtMdl{
             std::move(locked_targets),
+            std::move(encoded_keys),
             std::move(*deps),
             cur_search_path,
         };

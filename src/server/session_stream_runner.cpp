@@ -181,7 +181,11 @@ QueryStreamRunner::OpenStreamingQuery(
       if (point_direct->rows_fetched_out != nullptr) {
         *point_direct->rows_fetched_out = found ? 1u : 0u;
       }
-      if (point_direct->columns_out != nullptr) {
+      if (point_direct->expected_columns != nullptr &&
+          *point_direct->expected_columns ==
+              prepared.point_plan->output_schema) {
+        point_direct->columns_matched = true;
+      } else if (point_direct->columns_out != nullptr) {
         *point_direct->columns_out = prepared.point_plan->output_schema;
       }
       if (point_direct->command_tag_out != nullptr) {

@@ -174,7 +174,7 @@ struct PhysicalPartitionUpdate::CrossPartitionMoveBuffer {
     if (exec_ctx_ != nullptr) {
       spill_dir = (engine != nullptr && !engine->spill_dir().empty())
                       ? engine->spill_dir()
-                      : exec_ctx_->config.spill_dir;
+                      : std::string(exec_ctx_->config.effective_spill_dir());
       codec = exec_ctx_->config.spill_compression;
     }
     if (spill_dir.empty() && txn_ != nullptr) {
@@ -691,9 +691,10 @@ Result<uint32_t> PhysicalPartitionUpdate::RouteKeyValues(
       (*cached_dir != nullptr) ? (*cached_dir)->RouteRow(enc_views) : 0u;
 
   if (dest_tid == 0 && exec_ctx_ != nullptr &&
-      exec_ctx_->callbacks.ensure_auto_partition) {
-    auto auto_res = exec_ctx_->callbacks.ensure_auto_partition(
-        parent_table_->table_id, key_vals, txn_);
+      exec_ctx_->callbacks.HasEnsureAutoPartition()) {
+    auto auto_res = exec_ctx_->callbacks.EnsureAutoPartition(
+        parent_table_->table_id, key_vals, txn_,
+        exec_ctx_->config.lock_timeout_ms, exec_ctx_->services.activity);
     if (!auto_res.ok()) {
       return auto_res.status();
     }

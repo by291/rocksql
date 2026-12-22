@@ -75,6 +75,7 @@
 
 #include <array>
 #include <atomic>
+#include <cassert>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -316,13 +317,84 @@ class LockManager {
     size_t stmt_escalation_base_mark = 0;
   };
 
+  static constexpr uint8_t kNoFastPathSlot = UINT8_MAX;
+  static constexpr size_t kInlineUndoCap = 4;
+
   struct LockUndoEntry {
     std::string key;
     uint8_t prev_mask = 0;  // 0 => newly acquired lock; non-zero => downgrade
-    bool skipped = false;   // Marked in-place when replaced by escalation
+    uint8_t fp_slot_idx =
+        kNoFastPathSlot;   // Non-sentinel => key aliases `fp_slots_[idx].key`
+    bool skipped = false;  // Marked in-place when replaced by escalation
     uint32_t tuple_table_id = 0;   // Non-zero for TUPLE row-lock entries
     uint32_t intent_table_id = 0;  // Table whose intent changed on acquire
     uint8_t prev_intent_mask = 0;  // Prior `TableRowLockInfo::intent_mask`
+  };
+
+  // Inline-buffered undo log eliminating heap allocations for autocommit and
+  // small OLTP transactions holding `<= 4` locks (`SCHEMA` + `TABLE` MDL, etc.)
+  // while spilling transparently to `std::vector` for larger transactions.
+  struct SmallUndoLog {
+    std::array<LockUndoEntry, kInlineUndoCap> inline_entries{};
+    std::vector<LockUndoEntry> overflow;
+    uint8_t inline_size = 0;
+
+    [[nodiscard]] size_t size() const noexcept {
+      return static_cast<size_t>(inline_size) + overflow.size();
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+      return inline_size == 0 && overflow.empty();
+    }
+
+    [[nodiscard]] LockUndoEntry& operator[](size_t idx) noexcept {
+      assert(idx < size());
+      return (idx < kInlineUndoCap) ? inline_entries[idx]
+                                    : overflow[idx - kInlineUndoCap];
+    }
+
+    [[nodiscard]] const LockUndoEntry& operator[](size_t idx) const noexcept {
+      assert(idx < size());
+      return (idx < kInlineUndoCap) ? inline_entries[idx]
+                                    : overflow[idx - kInlineUndoCap];
+    }
+
+    [[nodiscard]] LockUndoEntry& back() noexcept {
+      assert(!empty());
+      return !overflow.empty() ? overflow.back()
+                               : inline_entries[inline_size - 1];
+    }
+
+    [[nodiscard]] const LockUndoEntry& back() const noexcept {
+      assert(!empty());
+      return !overflow.empty() ? overflow.back()
+                               : inline_entries[inline_size - 1];
+    }
+
+    void push_back(LockUndoEntry&& entry) {
+      if (inline_size < kInlineUndoCap) {
+        inline_entries[inline_size++] = std::move(entry);
+      } else {
+        overflow.push_back(std::move(entry));
+      }
+    }
+
+    void pop_back() noexcept {
+      assert(!empty());
+      if (!overflow.empty()) {
+        overflow.pop_back();
+      } else {
+        inline_entries[--inline_size] = LockUndoEntry{};
+      }
+    }
+
+    void clear() noexcept {
+      for (uint8_t i = 0; i < inline_size; ++i) {
+        inline_entries[i] = LockUndoEntry{};
+      }
+      inline_size = 0;
+      overflow.clear();
+    }
   };
 
   struct TxnLockState {
@@ -334,7 +406,7 @@ class LockManager {
     uint8_t fp_count_ = 0;
     ankerl::unordered_dense::map<size_t, uint32_t> strong_bucket_counts;
     ankerl::unordered_dense::map<uint32_t, TableRowLockInfo> row_locks_by_table;
-    std::vector<LockUndoEntry> undo_log;
+    SmallUndoLog undo_log;
     size_t stmt_undo_mark = 0;
     std::vector<size_t> savepoint_undo_marks;
 
@@ -343,6 +415,15 @@ class LockManager {
     // `KeyShard::table` buckets.
     std::string waiting_key;
     RowLockMode waiting_mode = RowLockMode::ACCESS_SHARE;
+
+    [[nodiscard]] std::string_view UndoEntryKey(
+        const LockUndoEntry& entry) const noexcept {
+      if (entry.fp_slot_idx != kNoFastPathSlot) {
+        assert(entry.fp_slot_idx < fp_count_);
+        return fp_slots_[entry.fp_slot_idx].key;
+      }
+      return entry.key;
+    }
 
     [[nodiscard]] std::optional<size_t> FindFastPathSlotIndex(
         std::string_view key) const noexcept {
@@ -354,11 +435,37 @@ class LockManager {
       return std::nullopt;
     }
 
-    void EraseFastPathSlot(size_t idx) noexcept {
-      if (idx + 1 < fp_count_) {
-        fp_slots_[idx] = std::move(fp_slots_[fp_count_ - 1]);
+    // Erases `fp_slots_[idx]` via swap-with-last while keeping every
+    // `LockUndoEntry::fp_slot_idx` in `undo_log` valid: entries referencing
+    // `idx` materialize their key string before `fp_slots_[idx]` is moved out,
+    // and entries referencing the swapped tail slot are rewritten to `idx`.
+    void EraseFastPathSlotAndPatchUndo(size_t idx, bool materialize_removed,
+                                       FastPathSlot* out_removed = nullptr) {
+      assert(idx < fp_count_);
+      const size_t last_idx = static_cast<size_t>(fp_count_ - 1);
+      if (materialize_removed) {
+        const std::string& removed_key = fp_slots_[idx].key;
+        for (size_t i = 0; i < undo_log.size(); ++i) {
+          LockUndoEntry& ue = undo_log[i];
+          if (ue.fp_slot_idx == idx) {
+            ue.key = removed_key;
+            ue.fp_slot_idx = kNoFastPathSlot;
+          }
+        }
       }
-      fp_slots_[fp_count_ - 1] = FastPathSlot{};
+      if (out_removed != nullptr) {
+        *out_removed = std::move(fp_slots_[idx]);
+      }
+      if (idx != last_idx) {
+        fp_slots_[idx] = std::move(fp_slots_[last_idx]);
+        for (size_t i = 0; i < undo_log.size(); ++i) {
+          LockUndoEntry& ue = undo_log[i];
+          if (ue.fp_slot_idx == last_idx) {
+            ue.fp_slot_idx = static_cast<uint8_t>(idx);
+          }
+        }
+      }
+      fp_slots_[last_idx] = FastPathSlot{};
       --fp_count_;
     }
 

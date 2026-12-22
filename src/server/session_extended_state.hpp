@@ -41,6 +41,7 @@
 #include <string_view>
 #include <vector>
 
+#include "common/base/hash_utils.hpp"
 #include "common/base/status.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
@@ -74,14 +75,22 @@ class ExtendedQueryRegistry {
       std::span<const LogicalType> param_types, size_t result_column_count,
       const TimeZoneSpec* tz)>;
 
-  struct PreparedStatement {
+  // Immutable metadata shared across `PreparedStatement`, every `Portal` bound
+  // from it, `Describe*`, and `ExecutePortalWithSink` so Bind and Execute do
+  // zero deep copies of `sql`, `param_types`, or `columns`. Never mutate after
+  // construction; runtime schema overrides live on `Portal::columns_override`.
+  struct PreparedStatementMeta {
     std::string sql;
+    std::vector<LogicalType> param_types;
+    std::vector<ColumnSchema> columns;
+  };
+
+  struct PreparedStatement {
+    std::shared_ptr<const PreparedStatementMeta> meta;
     std::shared_ptr<const ast::Statement> parsed_ast;
     std::shared_ptr<PlanCacheState> plan_cache;
     std::shared_ptr<const KvDirectPlan> kv_plan;
     std::vector<uint32_t> param_oids;
-    std::vector<LogicalType> param_types;
-    std::vector<ColumnSchema> columns;
     bool is_empty = false;
     bool returns_rows = false;
     bool is_txn_end = false;
@@ -104,12 +113,13 @@ class ExtendedQueryRegistry {
     Portal& operator=(const Portal&) = delete;
 
     std::string stmt_name;
-    std::string sql;
+    std::shared_ptr<const PreparedStatementMeta> meta;
     std::shared_ptr<const ast::Statement> parsed_ast;
     std::shared_ptr<PlanCacheState> plan_cache;
     std::shared_ptr<const KvDirectPlan> kv_plan;
-    std::vector<LogicalType> param_types;
-    std::vector<ColumnSchema> columns;
+    // Copy-on-write override populated strictly when runtime execution yields a
+    // column schema distinct from immutable `meta->columns`.
+    std::optional<std::vector<ColumnSchema>> columns_override;
     std::vector<Value> bound_params;
     bool is_empty = false;
     bool returns_rows = false;
@@ -120,6 +130,23 @@ class ExtendedQueryRegistry {
     std::optional<Status> failed_status;
     std::unique_ptr<StreamingQueryState> stream;
     std::vector<ColumnSchema> materialized_columns;
+
+    [[nodiscard]] const std::vector<ColumnSchema>& effective_columns()
+        const noexcept {
+      return columns_override.has_value() ? *columns_override : meta->columns;
+    }
+
+    void MaybeOverrideColumns(const std::vector<ColumnSchema>& runtime_cols) {
+      if (effective_columns() != runtime_cols) {
+        columns_override = runtime_cols;
+      }
+    }
+
+    void MaybeOverrideColumns(std::vector<ColumnSchema>&& runtime_cols) {
+      if (effective_columns() != runtime_cols) {
+        columns_override = std::move(runtime_cols);
+      }
+    }
 
     // Non-spillable query & operator pool accounting for `materialized_chunks`
     // while this portal is suspended; released immediately at EOF
@@ -272,12 +299,15 @@ class ExtendedQueryRegistry {
   void EvictPlanCacheLruIfNeeded(std::string_view protect_stmt_name) noexcept;
 
   Session* session_ = nullptr;
-  ankerl::unordered_dense::map<std::string, PreparedStatement>
+  ankerl::unordered_dense::map<std::string, PreparedStatement,
+                               TransparentStringHash, std::equal_to<>>
       prepared_statements_;
   std::list<std::string> plan_cache_lru_;
   uint64_t plan_cache_bytes_ = 0;
 
-  ankerl::unordered_dense::map<std::string, Portal> portals_;
+  ankerl::unordered_dense::map<std::string, Portal, TransparentStringHash,
+                               std::equal_to<>>
+      portals_;
   std::chrono::steady_clock::time_point active_portal_exec_started_at_;
   bool active_portal_exec_armed_ = false;
 };

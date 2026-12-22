@@ -85,11 +85,19 @@ class MetadataLockPlanner {
   MetadataLockPlanner(Catalog* catalog, LockManager* lock_manager) noexcept
       : catalog_(catalog), lock_manager_(lock_manager) {}
 
+  // Encodes the canonical `LockManager` key for one MDL target (used both on
+  // uncached acquisition and when pre-populating `CachedStmtMdl::encoded_keys`).
+  [[nodiscard]] static std::string EncodeMdlTargetKey(
+      const MdlLockTarget& target);
+
   // Acquires an already-canonicalized list of MDL targets under `owner_id`,
-  // rolling back to the pre-call undo mark on any failure.
+  // rolling back to the pre-call undo mark on any failure. When
+  // `preencoded_keys` is supplied and matches `targets.size()`, avoids
+  // formatting/allocating MDL key strings on the hot path.
   [[nodiscard]] Status AcquireMdlTargets(
       uint64_t owner_id, const std::vector<MdlLockTarget>& targets,
-      const MdlExecContext& ctx) const;
+      const MdlExecContext& ctx,
+      const std::vector<std::string>* preencoded_keys = nullptr) const;
 
   // Bounded peek-sort-lock-verify loop acquiring the full transitive MDL
   // closure computed by `compute_targets`. When `out_verified_ddl_epoch` is

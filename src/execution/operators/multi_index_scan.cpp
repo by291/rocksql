@@ -71,9 +71,9 @@ constexpr size_t kCancelCheckStride = 1024;
     }
     return engine;
   }
-  if (!ctx->config.spill_dir.empty()) {
+  if (!ctx->config.effective_spill_dir().empty()) {
     if (out_dir != nullptr) {
-      *out_dir = ctx->config.spill_dir;
+      *out_dir = ctx->config.effective_spill_dir();
     }
     return engine;
   }

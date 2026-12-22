@@ -174,7 +174,9 @@ SetOpState::SetOpState(SetOpKind set_op, std::vector<LogicalType> out_types,
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
+      spill_dir((ctx != nullptr)
+                    ? std::string(ctx->config.effective_spill_dir())
+                    : std::string{}),
       op(set_op),
       output_types(std::move(out_types)),
       row_layout(output_types),

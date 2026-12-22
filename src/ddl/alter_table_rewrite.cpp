@@ -226,8 +226,9 @@ class SpillableRowStream {
                                    : kDefaultWorkMemBytes) > 0)),
         spill_scratch_pool_(MakeOperatorPool(exec_ctx, /*work_mem_bytes=*/0,
                                              /*is_spillable=*/false)),
-        spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
-                                         : std::string{}),
+        spill_dir_((exec_ctx != nullptr)
+                       ? std::string(exec_ctx->config.effective_spill_dir())
+                       : std::string{}),
         codec_((exec_ctx != nullptr) ? exec_ctx->config.spill_compression
                                      : SpillCompressionCodec::LZ4),
         spill_engine_(SpillEngineForExec(exec_ctx)) {}

@@ -167,9 +167,22 @@ struct QueryConfig {
   // Active session `work_mem` byte budget, temporary spill directory
   // (`<data_dir>/tmp`), and spill compression codec (`LZ4` default, `ZSTD`
   // level 1, or `NONE`).
+  //
+  // `immutable_spill_dir` points to a database-lifetime `std::string` (set by
+  // `Session::BuildExecContext()` to avoid per-query heap copies of
+  // `Database::spill_dir()`). Standalone callers/tests continue assigning
+  // temporary strings to `spill_dir`.
   uint64_t work_mem_bytes = kDefaultWorkMemBytes;
   std::string spill_dir;
+  const std::string* immutable_spill_dir = nullptr;
   SpillCompressionCodec spill_compression = SpillCompressionCodec::LZ4;
+
+  [[nodiscard]] std::string_view effective_spill_dir() const noexcept {
+    if (immutable_spill_dir != nullptr) {
+      return *immutable_spill_dir;
+    }
+    return spill_dir;
+  }
 
   // Intra-query parallelism and runtime optimization knobs.
   uint32_t max_parallel_workers = 0;
@@ -266,13 +279,38 @@ struct QueryState {
 // on-demand auto-interval partition creation) without violating the
 // `execution -> server/ddl` compile firewall.
 struct ExecCallbacks {
-  // Optional Stage 1C hook: resolves or creates an auto-interval child
-  // partition for `(parent_table_id, key_values, caller_txn)`, adopting the
-  // partition into `caller_txn` (`ROW_EXCLUSIVE` MDL + RYOW overlay) before
-  // returning the destination child `table_id`.
-  std::function<Result<uint32_t>(uint32_t, std::span<const Value>,
-                                 Transaction*)>
-      ensure_auto_partition;
+  // Zero-allocation function-pointer callback for Stage 1C on-demand
+  // auto-interval partition creation: resolves or creates a child partition
+  // for `(parent_table_id, key_values, caller_txn)`, adopting it into
+  // `caller_txn` (`ROW_EXCLUSIVE` MDL + RYOW overlay) before returning the
+  // destination child `table_id`.
+  //
+  // Using a plain function pointer + opaque `void* ctx` avoids libc++'s
+  // 24-byte `std::function` SBO heap allocation on every SQL query (including
+  // read-only `SELECT`s) while remaining trivially copyable across suspended
+  // portals and parallel worker threads (capturing only database-lifetime
+  // handles, never `Session*`).
+  using EnsureAutoPartitionFn = Result<uint32_t> (*)(
+      void* ctx, uint32_t parent_table_id, std::span<const Value> key_vals,
+      Transaction* caller_txn, uint32_t session_pid, uint64_t lock_timeout_ms,
+      SessionActivity* activity);
+
+  EnsureAutoPartitionFn ensure_auto_partition_fn = nullptr;
+  void* ensure_auto_partition_ctx = nullptr;
+  uint32_t ensure_auto_partition_session_pid = 0;
+
+  [[nodiscard]] bool HasEnsureAutoPartition() const noexcept {
+    return ensure_auto_partition_fn != nullptr;
+  }
+
+  [[nodiscard]] Result<uint32_t> EnsureAutoPartition(
+      uint32_t parent_table_id, std::span<const Value> key_vals,
+      Transaction* caller_txn, uint64_t lock_timeout_ms,
+      SessionActivity* activity) const {
+    return ensure_auto_partition_fn(
+        ensure_auto_partition_ctx, parent_table_id, key_vals, caller_txn,
+        ensure_auto_partition_session_pid, lock_timeout_ms, activity);
+  }
 };
 
 // Per-execution runtime state threaded into `PipelineBuilder`, physical

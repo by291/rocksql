@@ -462,8 +462,8 @@ Result<SinkResult> TopNSink::Consume(const DataChunk& chunk) {
   const std::span<const SortOrderSpec> specs(state_->order_specs);
   const TopNMaxHeapLess heap_comp{&state_->layout, specs, &state_->slots};
 
-  const bool can_spill =
-      (exec_ctx_ != nullptr && !exec_ctx_->config.spill_dir.empty());
+  const bool can_spill = (exec_ctx_ != nullptr &&
+                          !exec_ctx_->config.effective_spill_dir().empty());
 
   for (size_t r = 0; r < row_count; ++r) {
     if ((r % kCancelCheckStride) == 0 && exec_ctx_ != nullptr) {
@@ -695,8 +695,8 @@ Status TopNSink::CombineTypedWorkers(std::span<TopNSink*> worker_sinks) {
   // `work_mem` is exceeded on wide rows).
   const TopNMaxHeapLess heap_comp{&state_->layout, state_->order_specs,
                                   &state_->slots};
-  const bool can_spill =
-      (exec_ctx_ != nullptr && !exec_ctx_->config.spill_dir.empty());
+  const bool can_spill = (exec_ctx_ != nullptr &&
+                          !exec_ctx_->config.effective_spill_dir().empty());
 
   for (TopNSink* w : worker_sinks) {
     if (w->state_ == nullptr) {

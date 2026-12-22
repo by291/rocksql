@@ -127,8 +127,9 @@ PhysicalWindowOperator::PhysicalWindowOperator(
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
-                                       : std::string{}),
+      spill_dir_((exec_ctx != nullptr)
+                     ? std::string(exec_ctx->config.effective_spill_dir())
+                     : std::string{}),
       partition_by_(std::move(partition_by)),
       order_by_(std::move(order_by)),
       windows_(std::move(windows)),

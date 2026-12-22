@@ -80,8 +80,9 @@ PhysicalStreamAgg::PhysicalStreamAgg(
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
-                                       : std::string{}),
+      spill_dir_((exec_ctx != nullptr)
+                     ? std::string(exec_ctx->config.effective_spill_dir())
+                     : std::string{}),
       group_by_(std::move(group_by)),
       aggregates_(std::move(aggregates)),
       output_types_(std::move(output_types)),

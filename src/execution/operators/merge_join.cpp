@@ -219,8 +219,9 @@ MergeJoinSource::MergeJoinSource(
       telemetry_(telemetry),
       plan_node_(plan_node),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
-                                       : std::string{}),
+      spill_dir_((exec_ctx != nullptr)
+                     ? std::string(exec_ctx->config.effective_spill_dir())
+                     : std::string{}),
       join_type_(join_type),
       left_types_(std::move(left_types)),
       right_types_(std::move(right_types)),

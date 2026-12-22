@@ -292,9 +292,10 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
   if (effective_ctx.services.spill_engine == nullptr && db_ != nullptr) {
     effective_ctx.services.spill_engine = db_->spill_engine();
   }
-  if (effective_ctx.config.spill_dir.empty() && db_ != nullptr &&
+  if (effective_ctx.config.spill_dir.empty() &&
+      effective_ctx.config.immutable_spill_dir == nullptr && db_ != nullptr &&
       !db_->spill_dir().empty()) {
-    effective_ctx.config.spill_dir = db_->spill_dir();
+    effective_ctx.config.immutable_spill_dir = &db_->spill_dir();
   }
   if (effective_ctx.services.scheduler == nullptr && db_ != nullptr) {
     effective_ctx.services.scheduler = db_->scheduler();
@@ -347,23 +348,25 @@ ExecContext Session::BuildExecContext(const ExecContext* base_ctx,
 
   // Inject Stage 1C autonomous on-demand partition creation callback via
   // `ExecCallbacks` (preserving the strict `execution -> server/ddl` compile
-  // firewall). Capture value handles only (never `Session*`).
-  if (!effective_ctx.callbacks.ensure_auto_partition && db_ != nullptr &&
+  // firewall). Stores only database-lifetime `PartitionLifecycleManager*` +
+  // session PID (never `Session*`) with zero heap allocation on every query.
+  if (!effective_ctx.callbacks.HasEnsureAutoPartition() && db_ != nullptr &&
       db_->partition_lifecycle_manager() != nullptr) {
-    PartitionLifecycleManager* plm = db_->partition_lifecycle_manager();
-    const uint32_t session_pid = (effective_ctx.services.activity != nullptr)
-                                     ? effective_ctx.services.activity->pid()
-                                     : 0u;
-    const uint64_t lock_timeout_ms = effective_ctx.config.lock_timeout_ms;
-    SessionActivity* activity = effective_ctx.services.activity;
-    effective_ctx.callbacks.ensure_auto_partition =
-        [plm, session_pid, lock_timeout_ms, activity](
-            uint32_t parent_table_id, std::span<const Value> key_vals,
-            Transaction* caller_txn) -> Result<uint32_t> {
-      return plm->EnsureAutoPartitionForRow(parent_table_id, key_vals,
-                                            caller_txn, session_pid,
-                                            lock_timeout_ms, activity);
+    effective_ctx.callbacks.ensure_auto_partition_fn =
+        [](void* ctx, uint32_t parent_table_id, std::span<const Value> key_vals,
+           Transaction* caller_txn, uint32_t session_pid,
+           uint64_t lock_timeout_ms,
+           SessionActivity* activity) -> Result<uint32_t> {
+      return static_cast<PartitionLifecycleManager*>(ctx)
+          ->EnsureAutoPartitionForRow(parent_table_id, key_vals, caller_txn,
+                                      session_pid, lock_timeout_ms, activity);
     };
+    effective_ctx.callbacks.ensure_auto_partition_ctx =
+        db_->partition_lifecycle_manager();
+    effective_ctx.callbacks.ensure_auto_partition_session_pid =
+        (effective_ctx.services.activity != nullptr)
+            ? effective_ctx.services.activity->pid()
+            : 0u;
   }
   return effective_ctx;
 }

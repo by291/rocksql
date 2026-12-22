@@ -1510,9 +1510,9 @@ Result<PreparedExecutionPlan> PlanCacheManager::PreparePlan(
       config.effective().search_path;
   const std::string& cur_timezone = config.effective().timezone;
   const OptimizerConfig& cur_opt_config = config.effective().optimizer;
-  const std::vector<LogicalType> cur_param_types =
-      (param_type_hints != nullptr) ? *param_type_hints
-                                    : std::vector<LogicalType>{};
+  static const std::vector<LogicalType> kEmptyParamTypes{};
+  const std::vector<LogicalType>& cur_param_types =
+      (param_type_hints != nullptr) ? *param_type_hints : kEmptyParamTypes;
 
   // Query `Catalog::GetTableStatsVersion(table_id)` at most once per unique
   // `table_id` across `generic_plan`, `warmup_tracked`, and `psp_variants`.

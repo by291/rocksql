@@ -433,9 +433,32 @@ void AppendHistoricalRenamedTableMdl(const CatalogView& cat_view,
 
 }  // namespace
 
+std::string MetadataLockPlanner::EncodeMdlTargetKey(
+    const MdlLockTarget& target) {
+  const std::string_view schema_sv =
+      target.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
+                            : std::string_view{target.schema};
+  switch (target.domain) {
+    case MdlObjectDomain::SCHEMA:
+      return LockManager::EncodeSchemaMdlKey(schema_sv);
+    case MdlObjectDomain::TABLE:
+      return LockManager::EncodeTableMdlKey(schema_sv, target.name);
+    case MdlObjectDomain::INDEX:
+      return LockManager::EncodeIndexMdlKey(schema_sv, target.name);
+    case MdlObjectDomain::TYPE:
+      return LockManager::EncodeTypeMdlKey(schema_sv, target.name);
+    case MdlObjectDomain::STATISTIC:
+      return LockManager::EncodeStatisticMdlKey(schema_sv, target.name);
+    case MdlObjectDomain::SEQUENCE:
+      return LockManager::EncodeSequenceMdlKey(schema_sv, target.name);
+  }
+  return LockManager::EncodeSequenceMdlKey(schema_sv, target.name);
+}
+
 Status MetadataLockPlanner::AcquireMdlTargets(
     uint64_t owner_id, const std::vector<MdlLockTarget>& targets,
-    const MdlExecContext& ctx) const {
+    const MdlExecContext& ctx,
+    const std::vector<std::string>* preencoded_keys) const {
   if (targets.empty()) {
     if (ctx.activity != nullptr) {
       if (Status st = ctx.activity->CheckCancelled(); !st.ok()) {
@@ -458,16 +481,15 @@ Status MetadataLockPlanner::AcquireMdlTargets(
 
   const CatalogView cat_view =
       ctx.catalog_view ? ctx.catalog_view : catalog_->View();
-  for (const MdlLockTarget& target : targets) {
+  std::string encoded_buf;
+  for (size_t i = 0; i < targets.size(); ++i) {
+    const MdlLockTarget& target = targets[i];
     const std::string_view schema_sv =
         target.schema.empty() ? std::string_view{Catalog::kDefaultSchema}
                               : std::string_view{target.schema};
 
     uint32_t table_id = 0;
-    std::string mdl_key;
-    if (target.domain == MdlObjectDomain::SCHEMA) {
-      mdl_key = LockManager::EncodeSchemaMdlKey(schema_sv);
-    } else if (target.domain == MdlObjectDomain::TABLE) {
+    if (target.domain == MdlObjectDomain::TABLE) {
       if (auto tbl_res = cat_view.GetTable(schema_sv, target.name);
           tbl_res.ok()) {
         table_id = tbl_res.value()->table_id;
@@ -475,19 +497,20 @@ Status MetadataLockPlanner::AcquireMdlTargets(
                  latest_res.ok()) {
         table_id = latest_res.value()->table_id;
       }
-      mdl_key = LockManager::EncodeTableMdlKey(schema_sv, target.name);
     } else if (target.domain == MdlObjectDomain::INDEX) {
       if (auto idx_res = cat_view.GetIndex(schema_sv, target.name);
           idx_res.ok()) {
         table_id = idx_res.value().table_id;
       }
-      mdl_key = LockManager::EncodeIndexMdlKey(schema_sv, target.name);
-    } else if (target.domain == MdlObjectDomain::TYPE) {
-      mdl_key = LockManager::EncodeTypeMdlKey(schema_sv, target.name);
-    } else if (target.domain == MdlObjectDomain::STATISTIC) {
-      mdl_key = LockManager::EncodeStatisticMdlKey(schema_sv, target.name);
+    }
+
+    std::string_view mdl_key;
+    if (preencoded_keys != nullptr && i < preencoded_keys->size() &&
+        !(*preencoded_keys)[i].empty()) {
+      mdl_key = (*preencoded_keys)[i];
     } else {
-      mdl_key = LockManager::EncodeSequenceMdlKey(schema_sv, target.name);
+      encoded_buf = EncodeMdlTargetKey(target);
+      mdl_key = encoded_buf;
     }
 
     auto acq_res = lock_manager_->Acquire(

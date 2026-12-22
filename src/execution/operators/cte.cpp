@@ -50,7 +50,9 @@ CteMaterializeState::CteMaterializeState(std::vector<LogicalType> types,
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
+      spill_dir((ctx != nullptr)
+                    ? std::string(ctx->config.effective_spill_dir())
+                    : std::string{}),
       layout(std::move(types)) {
   in_mem_tuples = std::make_unique<TupleDataCollection>(layout, &tracker);
 }
@@ -746,7 +748,9 @@ WorkingTableState::WorkingTableState(std::vector<LogicalType> types,
       telemetry(tel),
       plan_node(node),
       exec_ctx(ctx),
-      spill_dir((ctx != nullptr) ? ctx->config.spill_dir : std::string{}),
+      spill_dir((ctx != nullptr)
+                    ? std::string(ctx->config.effective_spill_dir())
+                    : std::string{}),
       layout(std::move(types)) {
   if (external_tracker != nullptr) {
     tracker = external_tracker;
@@ -1097,8 +1101,9 @@ RecursiveUnionSource::RecursiveUnionSource(
       catalog_(catalog),
       telemetry_(tel),
       exec_ctx_(exec_ctx),
-      spill_dir_((exec_ctx != nullptr) ? exec_ctx->config.spill_dir
-                                       : std::string{}),
+      spill_dir_((exec_ctx != nullptr)
+                     ? std::string(exec_ctx->config.effective_spill_dir())
+                     : std::string{}),
       seen_ht_(&tracker_) {
   if (!union_all_) {
     in_mem_seen_ = std::make_unique<TupleDataCollection>(layout_, &tracker_);

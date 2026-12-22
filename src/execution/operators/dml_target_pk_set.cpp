@@ -60,8 +60,9 @@ struct DmlTargetPkSet::Impl {
 
   static std::string ResolveSpillDir(const ExecContext* exec_ctx,
                                      const Transaction* txn) {
-    if (exec_ctx != nullptr && !exec_ctx->config.spill_dir.empty()) {
-      return exec_ctx->config.spill_dir;
+    if (exec_ctx != nullptr &&
+        !exec_ctx->config.effective_spill_dir().empty()) {
+      return std::string(exec_ctx->config.effective_spill_dir());
     }
     if (txn != nullptr && !txn->spill_config().spill_dir.empty()) {
       return txn->spill_config().spill_dir;
