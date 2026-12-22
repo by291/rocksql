@@ -108,7 +108,7 @@ add_custom_target(rocksql_protos DEPENDS
 # =============================================================================
 # Coarse 7-Library Acyclic Static Build DAG (0 SCCs)
 # =============================================================================
-# Fine-grained 23-module `#include` and third-party isolation boundaries are
+# Fine-grained 24-module `#include` and third-party isolation boundaries are
 # enforced by `scripts/check_layer_deps.py`; CMake static libraries align with
 # real link, test, and third-party isolation boundaries:
 #
@@ -118,9 +118,9 @@ add_custom_target(rocksql_protos DEPENDS
 #                            PRIVATE: spdlog, simdjson, re2, geos, lz4, zstd)
 #     └── rocksql_storage   (src/storage/ + src/txn/ + src/catalog/;
 #                            PRIVATE: RocksDB, protobuf, lz4, zstd)
-#           ├── rocksql_sidecars  (src/columnar/ + src/vector_index/ +
-#           │                      src/text_index/ + src/graph_index/ +
-#           │                      src/spatial_index/;
+#           ├── rocksql_sidecars  (src/sidecar/ + src/columnar/ +
+#           │                      src/vector_index/ + src/text_index/ +
+#           │                      src/graph_index/ + src/spatial_index/;
 #           │                      PRIVATE: protobuf, lz4, zstd)
 #           └── rocksql_core      (src/function/ + src/plan/)
 #                 ├── rocksql_execution (src/execution/;
@@ -353,11 +353,14 @@ target_link_libraries(rocksql_core
     rocksql_storage
 )
 
-# 4. `rocksql_sidecars`: Native PAX columnar replica engine (`src/columnar/`)
-#    and auxiliary index sidecars (`src/vector_index/`, `src/text_index/`,
-#    `src/graph_index/`, `src/spatial_index/`). Zero `function/`, `plan/`,
-#    `parser/`, `binder/`, `optimizer/`, or `execution/` dependencies.
+# 4. `rocksql_sidecars`: Shared sidecar primitives (`src/sidecar/`), native PAX
+#    columnar replica engine (`src/columnar/`), and auxiliary index sidecars
+#    (`src/vector_index/`, `src/text_index/`, `src/graph_index/`,
+#    `src/spatial_index/`). Zero `function/`, `plan/`, `parser/`, `binder/`,
+#    `optimizer/`, or `execution/` dependencies.
 add_library(rocksql_sidecars STATIC
+  # sidecar (shared primitives)
+  src/sidecar/sidecar_binary_frame.cpp
   # columnar
   "${COLUMNAR_PROTO_PB_CC}"
   src/columnar/columnar_manager.cpp
@@ -791,6 +794,7 @@ if(BUILD_TESTING)
     tests/unit/agg_radix_sort_test.cpp
     tests/unit/table_func_ext_test.cpp
     tests/unit/native_parallel_exec_test.cpp
+    tests/unit/sidecar_primitives_test.cpp
     tests/unit/sidecar_scan_helper_test.cpp
     tests/unit/graph_csr_test.cpp
     tests/unit/graph_algorithms_test.cpp

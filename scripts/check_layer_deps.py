@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Declarative architecture guard for RockSQL's 7-library, 23-module DAG.
+"""Declarative architecture guard for RockSQL's 7-library, 24-module DAG.
 
 Scans `src/**/*.{hpp,cpp}` and unit-test targets in `CMakeLists.txt` to enforce
-header fan-in ceilings, the 23-module DAG matrix, third-party confinement,
+header fan-in ceilings, the 24-module DAG matrix, third-party confinement,
 convention-based `*_internal.hpp` privacy, unit-test isolation, core C++
 hygiene, zero module SCCs, and a non-blocking TU-size advisory (`> 2,500` LOC).
 """
@@ -39,7 +39,14 @@ COMMON_TIERS: frozenset[str] = frozenset({"base", "types", "obs", "vector"})
 COMMON_ALL: frozenset[str] = frozenset(f"common/{t}" for t in COMMON_TIERS)
 STORAGE_STACK: frozenset[str] = COMMON_ALL | {"runtime", "storage", "txn", "catalog"}
 SIDECAR_MODS: frozenset[str] = frozenset(
-    {"columnar", "vector_index", "text_index", "graph_index", "spatial_index"}
+    {
+        "sidecar",
+        "columnar",
+        "vector_index",
+        "text_index",
+        "graph_index",
+        "spatial_index",
+    }
 )
 ENGINE_LOWER: frozenset[str] = STORAGE_STACK | SIDECAR_MODS | {
     "notify", "text", "function", "plan", "parser", "binder", "optimizer", "execution",
@@ -61,11 +68,12 @@ MODULE_ALLOWED_DEPS: dict[str, set[str]] = {
     "txn": set(COMMON_ALL) | {"runtime", "storage"},
     "catalog": set(COMMON_ALL) | {"runtime", "storage", "txn"},
     # 3. rocksql_sidecars
-    "columnar": set(STORAGE_STACK),
-    "vector_index": set(STORAGE_STACK),
-    "text_index": set(STORAGE_STACK) | {"text"},
-    "graph_index": set(STORAGE_STACK),
-    "spatial_index": set(STORAGE_STACK),
+    "sidecar": set(STORAGE_STACK),
+    "columnar": set(STORAGE_STACK) | {"sidecar"},
+    "vector_index": set(STORAGE_STACK) | {"sidecar"},
+    "text_index": set(STORAGE_STACK) | {"text", "sidecar"},
+    "graph_index": set(STORAGE_STACK) | {"sidecar"},
+    "spatial_index": set(STORAGE_STACK) | {"sidecar"},
     # 4. rocksql_core
     "function": set(STORAGE_STACK) | {"notify", "text"},
     "plan": set(STORAGE_STACK) | {"notify", "text", "function"},
@@ -383,7 +391,7 @@ def check_module_dag(
         if src_root is not None and (src_root / "common").is_dir()
         else []
     )
-    _report(not dag_leaks, f"23-module 7-library DAG enforced ({len(MODULE_ALLOWED_DEPS)} modules)", f"Module DAG violations: {dag_leaks}", failures)
+    _report(not dag_leaks, f"24-module 7-library DAG enforced ({len(MODULE_ALLOWED_DEPS)} modules)", f"Module DAG violations: {dag_leaks}", failures)
     _report(not common_bad, "src/common/ zero-root 4-tier leaf enforced (base -> types -> obs -> vector)", f"Unexpected src/common/ entries: {common_bad}", failures)
     _report(not stats_leaks, "src/execution/stats/ has zero optimizer/ or server/ transitive includes", f"execution/stats/ leaks: {stats_leaks}", failures)
     _report(not wire_leaks, "server/wire/* strictly isolated to src/server/wire/ and src/main.cpp", f"server/wire/ leaks: {wire_leaks}", failures)
