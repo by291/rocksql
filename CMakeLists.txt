@@ -804,6 +804,8 @@ if(BUILD_TESTING)
     tests/unit/vector_kernels_test.cpp
     tests/unit/hash_join_swisstable_test.cpp
     tests/unit/agg_radix_sort_test.cpp
+    tests/unit/agg_numeric_bounded_spill_test.cpp
+    tests/unit/agg_partitioned_spill_test.cpp
     tests/unit/table_func_ext_test.cpp
     tests/unit/native_parallel_exec_test.cpp
     tests/unit/sidecar_primitives_test.cpp
