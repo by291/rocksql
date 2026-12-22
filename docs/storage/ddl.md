@@ -5,8 +5,11 @@ Every DDL statement in RockSQL executes transactionally through `TxnWriteBuffer`
 Related documentation:
 - [Transactional Catalog](./catalog.md)
 - [RocksDB Row Store](./row-store.md)
+- [Declarative Partitioning & Automated Lifecycle](./partitioning.md)
 - [MVCC Transaction Engine](./transactions.md)
 - [Unified Sidecar Framework](../architecture/sidecar-framework.md)
+- [Spatial HTAP Architecture](../indexes/spatial-htap.md)
+- [Time-Series & Continuous Aggregates](../query/timeseries-cagg.md)
 - [SQL Reference](../query/sql-reference.md)
 
 ---
@@ -15,9 +18,11 @@ Related documentation:
 
 `DdlContext` embeds `EngineServices` directly (rather than duplicating raw service pointers) alongside the active `Transaction*`, `ExecContext*`, and optional RAII `std::optional<PrebuiltSidecarBackfill> prebuilt_sidecar_backfill`. All streaming DDL loops check `ExecContext::CheckCancelled()` every `ddl::kDdlCancelCheckStride = 256` rows.
 
-`ddl::ExecuteDdlStatement()` executes:
-- `CREATE/DROP TABLE` and `CREATE TABLE AS` (CTAS)
-- `CREATE/DROP INDEX` across all four access methods (`btree`, `hnsw`, `bm25`, `trigram`) via `IndexAmDescriptor`
+`ddl::ExecuteDdlStatement()` and `ddl::ExecuteCreatePartitionChildInTxn()` (`src/ddl/ddl_partition_executor.{hpp,cpp}`) execute:
+- `CREATE/DROP TABLE`, `CREATE TABLE ... USING pax` (`APPEND_ONLY`), `CREATE TABLE ... PARTITION BY RANGE|LIST|HASH`, and `CREATE TABLE AS` (CTAS)
+- `CREATE TABLE child PARTITION OF parent`, `ALTER TABLE parent ATTACH PARTITION`, `ALTER TABLE parent DETACH PARTITION`, and parent reloption propagation (`ExecuteAlterParentRelOptionsInTxn`)
+- `CREATE/DROP INDEX` across all **7** access methods (`btree`, `hnsw`, `bm25`, `trigram`, `graph`, `gin`, `gist`) via `IndexAmDescriptor`, including cascading parent-to-child partition indexes
+- `CREATE MATERIALIZED VIEW ... WITH (continuous = on, ...)`, `ALTER MATERIALIZED VIEW ... SET (...)`, and `DROP MATERIALIZED VIEW` (hidden `pg_rocksql_internal.__cagg_<id>` `TIERED` backing table, `relkind = 'm'`)
 - `CREATE/ALTER/DROP SEQUENCE`, `CREATE/ALTER/DROP SCHEMA`, `CREATE/DROP/ALTER VIEW`, `CREATE/DROP TYPE`, `CREATE/DROP STATISTICS`
 - `TRUNCATE TABLE` and `ANALYZE`
 
@@ -34,8 +39,8 @@ Both autocommit DDL statements (wrapped in an implicit `READ_COMMITTED` transact
 Each row encoded in `cf_data` carries a 2-byte `schema_version`. `TableCatalogEntry` retains up to `kMaxSchemaHistoryVersions = 256` historical layouts in `schema_history[]` (`{schema_version, physical_col_ids[]}`). `RefreshEvolutionLayouts()` builds a sorted, zero-allocation `evolution_layouts[]` table mapping each historical `schema_version` to `{physical_slot | kAbsentSlot, type, default_value}` in `O(V * C)`, enabling `O(log V)` binary-search decoding (`FindEvolutionLayout()`) with zero per-row heap allocations.
 
 - **O(1) `ADD COLUMN`**: Applies when `!is_primary_key && !is_serial && identity == NONE && schema_version < UINT16_MAX && schema_history.size() < 256` and the `DEFAULT` expression is `NULL`, immutable, or `STABLE` (not volatile). Evaluates the default **once**, freezes it into `ColumnDef::missing_default_value` (kept separate from `default_expr_sql` so later `SET/DROP DEFAULT` never alters historical rows), appends the prior layout to `schema_history`, and performs zero `cf_data` writes (`NOT NULL` uses an `O(1)` `HasAnyLiveRow` seek; single-column `CHECK` evaluates once; inline `UNIQUE` runs a streaming index-only backfill).
-- **O(1) `DROP COLUMN`**: Applies when the column is not in an explicit PK and `schema_version < UINT16_MAX && schema_history.size() < 256`. Appends the prior layout to `schema_history`, enqueues **only** dropped-column indexes (including any HNSW/BM25/Trigram/Graph sidecar indexes referencing the column; `USING graph` rejects dropping `src`/`dst`/`weight_col`/`label_col` without `CASCADE` with `2BP01`) into `DeferredDropQueue`, and decrements `col_idx` on surviving indexes without rebuilding them.
-- **Other metadata-only actions**: `RENAME TO` (freezes `pk_constraint_name`), `RENAME COLUMN` (rewrites `CHECK` SQL expressions), `SET/DROP DEFAULT`, `SET/DROP NOT NULL` (`SET NOT NULL` streams read-only -> `23502`), `ADD CHECK` (`23514`), `ADD UNIQUE` (index-only backfill -> `23505`), `ADD FOREIGN KEY` (`23503`), and `DROP CONSTRAINT` (for `CHECK`/`FK`/`UNIQUE`).
+- **O(1) `DROP COLUMN`**: Applies when the column is not in an explicit PK and `schema_version < UINT16_MAX && schema_history.size() < 256`. Rejects dropping columns referenced by `columnar_order_by` (requiring `RESET (columnar_order_by)` first) or `USING graph` (`src`/`dst`/`weight_col`/`label_col` without `CASCADE`, `2BP01`). Appends the prior layout to `schema_history`, enqueues dropped-column indexes (including sidecar indexes) and `[0x04][storage_id][col_id]` TOAST ranges (`TableOverlayMutationFlags::dropped_blob_col_ids`) into `DeferredDropQueue`, and decrements `col_idx` on surviving indexes without rebuilding them.
+- **Other metadata-only actions**: `RENAME TO` (freezes `pk_constraint_name`), `RENAME COLUMN` (rewrites `CHECK` SQL expressions and invokes `IndexAmSpec::WithRenamedColumn`), `SET/DROP DEFAULT`, `SET/DROP NOT NULL` (`SET NOT NULL` streams read-only -> `23502`), `ADD CHECK` (`23514`), `ADD UNIQUE` (index-only backfill -> `23505`), `ADD FOREIGN KEY` (`23503`), `DROP CONSTRAINT` (rejects dropping `is_inherited = true` child constraints directly), and `SET/RESET (columnar_mode, columnar_compression, columnar_row_group_rows, columnar_order_by, columnar_hot_replica, toast_threshold, toast_compression, ...)`. Cross-family transitions to/from `'append_only'` (`USING pax`) are rejected; `ALTER COLUMN TYPE` is rejected when `columnar_order_by` depends on the column.
 
 ### 2.2 The 5 Full-Table Streaming Rewrite Paths
 
@@ -56,21 +61,21 @@ When a row's physical encoding or primary-key bytes must change—or when the 25
 `CatalogStore::TruncateTableInTxn()` (`src/catalog/catalog_store.cpp`) executes `TRUNCATE TABLE` in `O(1)` without scanning or tombstoning individual rows:
 1. Allocates a fresh monotonic `new_storage_id` (via `SequenceManager::AllocateTableId()`) while keeping logical `table_id` immutable.
 2. Clears `schema_history` and `missing_default_value` on the new empty generation and calls `RefreshEvolutionLayouts()`.
-3. If `old_storage_id` was committed on disk: prunes obsolete `storage_history` entries `<= FullHistoryTsLow()`, appends `{old_storage_id, replaced_commit_ts = 0, pending_commit_ts_stamp = true}` (stamped to `effective_commit_ts` at commit), and enqueues `[old_storage_id data + index ranges]` plus all committed sidecar artifact IDs (columnar replica, HNSW, BM25, Trigram, Graph) into `DeferredDropQueue`.
-4. Rotates `columnar_replica->replica_id` and every sidecar index's `sidecar_artifact_id`, records `SidecarDdlOp` transitions in `TxnDdlJournal`, clears stats, and records `RecordTruncatedTable(table_id)` (causing `TxnManager` to emit a whole-table SSI write and a `ChangeOp::TRUNCATE` event).
+3. If `old_storage_id` was committed on disk: prunes obsolete `storage_history` entries `<= FullHistoryTsLow()`, appends `{old_storage_id, replaced_commit_ts = 0, pending_commit_ts_stamp = true}` (stamped to `effective_commit_ts` at commit), and enqueues `[old_storage_id data + index + 0x04 blob ranges]` plus all committed sidecar artifact IDs (`COLUMNAR_REPLICA`, `VECTOR_INDEX`, `TEXT_INDEX`, `GRAPH_INDEX`, `SPATIAL_INDEX`) into `DeferredDropQueue`.
+4. Rotates `columnar_replica->replica_id`, `pax_ledger_artifact_id` (retiring all active `.pax` segments via `PaxSegmentLedger::BuildRetireAllOpsForArtifact()`), and every sidecar index's `sidecar_artifact_id` via `AllocateSidecarArtifactId()`, records `SidecarDdlOp` transitions in `TxnDdlJournal`, clears stats, records `RecordTruncatedTable(table_id)` (emitting a whole-table SSI write and `ChangeOp::TRUNCATE`), and enqueues `CaggDirtyEntry::full_resync` for any attached Continuous Aggregates.
 5. Concurrent older `REPEATABLE READ` / `SERIALIZABLE` snapshots continue reading `old_storage_id` seamlessly via `effective_storage_id_for_read_ts(read_ts)` until they finish and GC reclaims `old_storage_id`.
 
 ---
 
-## 4. Online Non-Blocking Sidecar Backfills
+## 4. Online Non-Blocking Sidecar Backfills & `online_storage_ops`
 
-Sidecar creation statements that run outside explicit transaction blocks (`ALTER TABLE ... SET (columnar_replica = on)` and online `CREATE INDEX ... USING hnsw | bm25 | trigram`) avoid holding `ACCESS_EXCLUSIVE` across potentially long full-table scans:
+Sidecar creation and storage-tier transitions that run outside explicit transaction blocks (`ALTER TABLE ... SET (columnar_mode = 'replica' | 'tiered')`, `ALTER TABLE <child> SET (columnar_tier = 'cold' | 'hot')`, and online `CREATE INDEX ... USING hnsw | bm25 | trigram | graph | gist`) avoid holding `ACCESS_EXCLUSIVE` across potentially long full-table scans:
 
-1. **Pre-Validation & Artifact Allocation**: Validates options via `IndexAmDescriptor` or reloptions parser (rejecting `ALTER TABLE SET/RESET (columnar_replica ...)` inside explicit `BEGIN` with `25001`) and allocates a fresh monotonic `artifact_id`.
+1. **Pre-Validation & Artifact Allocation**: Validates options via `IndexAmDescriptor` or reloptions parser (rejecting `ALTER TABLE SET/RESET (columnar_mode ...)` / `(columnar_tier ...)` inside explicit `BEGIN` with `25001`) and allocates a fresh monotonic `artifact_id` via `AllocateSidecarArtifactId()`.
 2. **Dekker-Ordered ChangeStream Subscription & Snapshot Pin**: Subscribes `{table_id}` on `ChangeStream` **strictly before** opening a fresh `REPEATABLE_READ READ_ONLY` backfill transaction `backfill_txn`, guaranteeing `backfill_read_ts >= attached_visible_ts` while pinning `OldestActiveReadTs` against MVCC GC.
-3. **Cooperative Out-of-Lock Staging**: Streams committed rows at `backfill_read_ts` into a staging directory (`<data_dir>/{columnar/r_<id>, vector_index/v_<id>, text_index/t_<id>}`) using `kOlapScanReadOptions` (`fill_cache = false`) with cooperative cancellation checks every 256 rows, then closes `backfill_txn`.
+3. **Cooperative Out-of-Lock Staging**: Streams committed rows at `backfill_read_ts` into a staging directory (`<data_dir>/{columnar/r_<id>, vector_index/v_<id>, text_index/t_<id>, graph_index/g_<id>, spatial_index/s_<id>}`) using `kOlapScanReadOptions` (`fill_cache = false`) with cooperative cancellation checks every 256 rows, then closes `backfill_txn`. For `TIERED`/`APPEND_ONLY` transitions, `online_storage_ops` (`src/server/online_storage_ops.{hpp,cpp}`) coordinates `BuildPhase1MdlTargets` (`SUE`) → `BuildPhase2MdlTargets` (`AE`) with `ReencodeTailRowForTargetStorage()`, `BuildOldStorageDropRanges()` (`0x01` + `0x04`), and `UnlinkBuiltSegments()` on abort.
 4. **Atomic Metadata Flip & RAII Handoff**:
-   - Stages catalog metadata (with `flags.replica_only = true` and `flags.prebuilt_columnar_replica_activated = true` for columnar replicas so `schema_epoch` does not bump and concurrent `REPEATABLE READ` / `SERIALIZABLE` OLTP writers never abort with `40001`).
+   - Stages catalog metadata (with `flags.replica_only = true` and `flags.prebuilt_columnar_replica_activated = true` for async replicas so `schema_epoch` does not bump and concurrent `REPEATABLE READ` / `SERIALIZABLE` OLTP writers never abort with `40001`).
    - Attaches RAII `ddl::PrebuiltSidecarBackfill` onto `DdlContext::prebuilt_sidecar_backfill` (automatically deleting the staging directory if the transaction aborts).
    - Immediately after commit, `Session::ExecuteDdl` hands the prebuilt artifact to `SidecarCoordinator::ActivatePrebuiltBackfill()`, which mounts the artifact live and catches up any tail commits that arrived during backfill.
 
@@ -109,10 +114,13 @@ Sidecar creation statements that run outside explicit transaction blocks (`ALTER
 | `23503` | `FOREIGN_KEY_VIOLATION` | Missing parent key on `INSERT`/`UPDATE`, `RESTRICT`/`NO ACTION` violation on parent `DELETE`/`UPDATE`, or `ADD FOREIGN KEY` validation failure |
 | `23505` | `UNIQUE_VIOLATION` | Duplicate key during `CREATE UNIQUE INDEX`, `ADD PRIMARY KEY`, `ADD UNIQUE`, `ALTER COLUMN TYPE`, or cascaded child update |
 | `23514` | `CHECK_VIOLATION` | Existing row fails `ADD CHECK` / `ADD COLUMN ... CHECK`, or cascaded child row violates child `CHECK` |
-| `25001` | `ACTIVE_SQL_TRANSACTION` | `ALTER TABLE SET/RESET (columnar_replica ...)` invoked inside an explicit `BEGIN` transaction block |
+| `25001` | `ACTIVE_SQL_TRANSACTION` | `ALTER TABLE SET/RESET (columnar_mode ...)` or `(columnar_tier ...)` invoked inside an explicit `BEGIN` transaction block |
 | `25006` | `READ_ONLY_SQL_TRANSACTION` | Any DDL mutation or `TRUNCATE` attempted inside a `READ ONLY` transaction |
-| `2BP01` | `DEPENDENT_OBJECTS_STILL_EXIST` | `DROP` / `ALTER` blocked by dependent views, FKs, owned sequences, composite-type columns, or `DROP INDEX` on a constraint-backed unique index |
+| `2BP01` | `DEPENDENT_OBJECTS_STILL_EXIST` | `DROP` / `ALTER` blocked by dependent views, Continuous Aggregates, FKs, owned sequences, composite-type columns, `columnar_order_by`, inherited partition indexes (`parent_index_id != 0`), or constraint-backed unique indexes |
 | `3F000` | `INVALID_SCHEMA_NAME` | Target schema absent or unqualified `CREATE` with empty `search_path = ''` |
 | `40001` | `SERIALIZATION_FAILURE` | Concurrent schema change detected by `CheckTableWriteCompatible()`, `CheckTableSnapshotCompatible()`, `ValidateStageAndCommitDdl()`, or FK post-lock freshness verification |
+| `40P01` | `DEADLOCK_DETECTED` | Cross-owner cycle detected via `delegating_owner_id` during autonomous partition creation |
 | `42P01` | `UNDEFINED_TABLE` | Missing relation or dropped sequence/table observed during execution |
+| `42P17` | `INVALID_OBJECT_DEFINITION` | Invalid partition definition (e.g., `DEFAULT` on `HASH`, overlapping bounds, empty `RANGE`) |
 | `54001` | `STATEMENT_TOO_COMPLEX` | Recursive FK cascade depth exceeds `FkEnforcer::kMaxFkCascadeDepth` (`64`) |
+| `55000` | `OBJECT_NOT_IN_PREREQUISITE_STATE` | Self-conflict during autonomous partition creation |

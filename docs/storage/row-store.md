@@ -7,36 +7,39 @@ Related documentation:
 - [Compile-Time Architecture Firewalls](../architecture/compile-firewalls.md)
 - [MVCC Transaction Engine](./transactions.md)
 - [Transactional Catalog](./catalog.md)
-- [Native PAX Columnar Replicas](../indexes/columnar-pax.md)
+- [Declarative Partitioning & Automated Lifecycle](./partitioning.md)
+- [Low-Latency Non-MVCC KV Engine (`cf_kv`)](./kv-engine.md)
+- [Native PAX Columnar Storage](../indexes/columnar-pax.md)
+- [Spatial HTAP Architecture](../indexes/spatial-htap.md)
 - [Document Database Stack (`JSONB`, Inline `GIN`, `JSONPath`, `SQL/JSON` & `TOAST`)](../indexes/document-jsonb-gin.md)
 
 ---
 
-## 1. RocksDB 5-Column-Family Architecture (3 UDT + 2 Non-UDT)
+## 1. RocksDB 6-Active-Column-Family Architecture (3 UDT + 3 Non-UDT)
 
-A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **5 active Column Families** alongside RocksDB's required sentinel `default` CF (`src/storage/rocks_engine.hpp`, `src/storage/rocks_engine.cpp`):
+A RockSQL `0.2.0` data directory (`<data_dir>`) contains one RocksDB instance configured with **7 Column Family descriptors** — RocksDB's required sentinel `default` CF plus **6 active Column Families** (`src/storage/rocks_engine.hpp`, `src/storage/rocks_engine.cpp`):
 
 ```text
                         RocksEngine (Pimpl: RocksEngine::Impl)
-  ┌──────────────────────────────────────────────────────────────────────────────────────────┐
-  │ Shared LRU Block Cache (default 128 MiB, elastic via RootMemoryPool)                     │
-  │  • 25% High-Priority Pool: index + Bloom filter blocks (L0 pinned)                       │
-  │  • 75% Standard Pool:      hot OLTP data blocks (OLAP scans bypass cache)                │
-  ├──────────────────────────────────────────────────────────────────────────────────────────┤
-  │ Independent Stalling WriteBufferManager (default 64 MiB, cache = nullptr)                │
-  │  • Bounds MemTable RAM across all CFs without evicting hot OLTP read cache               │
-  └──────────────┬─────────────────┬─────────────────┬─────────────────┬─────────────────────┘
-                 ▼                 ▼                 ▼                 ▼                 ▼
-         ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐
-         │   cf_data    │  │   cf_index   │  │   cf_meta    │  │    cf_sys    │  │   cf_blob    │
-         │  Prefix 0x01 │  │  Prefix 0x02 │  │  Prefix 0x03 │  │  ASCII keys  │  │  Prefix 0x04 │
-         │  UDT u64 Ts  │  │  UDT u64 Ts  │  │  UDT u64 Ts  │  │   Non-UDT    │  │ Non-UDT Blob │
-         │  16 KiB blk  │  │   4 KiB blk  │  │   4 KiB blk  │  │   4 KiB blk  │  │  16 KiB blk  │
-         │  6B Prefix + │  │  9B Prefix + │  │  10b Whole-  │  │  10b Whole-  │  │  Integrated  │
-         │  10b Bloom   │  │  14b Bloom   │  │  Key Bloom   │  │  Key Bloom   │  │  BlobDB + BF │
-         │  L0/L1 LZ4   │  │  All LZ4     │  │  All LZ4     │  │  LZ4         │  │  App LZ4/ZSTD│
-         │  L2..L6 ZSTD │  │ (B-Tree+GIN) │  │              │  │ (+blob_gc:*) │  │ (TOAST Blobs)│
-         └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘
+  ┌───────────────────────────────────────────────────────────────────────────────────────────────┐
+  │ Shared LRU Block Cache (default 128 MiB, elastic via RootMemoryPool)                          │
+  │  • 25% High-Priority Pool: index + Bloom filter blocks (L0 pinned)                            │
+  │  • 75% Standard Pool:      hot OLTP data blocks (OLAP scans bypass cache)                     │
+  ├───────────────────────────────────────────────────────────────────────────────────────────────┤
+  │ Independent Stalling WriteBufferManager (default 64 MiB, cache = nullptr)                     │
+  │  • Bounds MemTable RAM across all CFs without evicting hot OLTP read cache                    │
+  └──────────┬────────────────┬────────────────┬────────────────┬────────────────┬────────────────┘
+             ▼                ▼                ▼                ▼                ▼                ▼
+     ┌──────────────┐ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐ ┌──────────────┐
+     │   cf_data    │ │   cf_index   │ │   cf_meta    │ │    cf_sys    │ │   cf_blob    │ │    cf_kv     │
+     │ Prefix 0x01  │ │ Prefix 0x02  │ │ Prefix 0x03  │ │  ASCII keys  │ │ Prefix 0x04  │ │ [len][ns]\0  │
+     │ UDT u64 Ts   │ │ UDT u64 Ts   │ │ UDT u64 Ts   │ │   Non-UDT    │ │ Non-UDT Blob │ │   Non-UDT    │
+     │ 16 KiB blk   │ │  4 KiB blk   │ │  4 KiB blk   │ │  4 KiB blk   │ │  4 KiB blk   │ │  4 KiB blk   │
+     │ 6B Prefix +  │ │ 9B Prefix +  │ │ 10b Whole-   │ │ 10b Whole-   │ │ 9B Prefix +  │ │ Ns Prefix +  │
+     │ 10b Bloom    │ │ 14b Bloom    │ │ Key Bloom    │ │ Key Bloom    │ │ 10b Bloom    │ │ 14b Bloom    │
+     │ L0/L1 LZ4    │ │ All LZ4      │ │ All LZ4      │ │ LZ4          │ │ All LZ4 SST  │ │ All LZ4 +    │
+     │ L2..L6 ZSTD  │ │ (B-Tree+GIN) │ │ (+kind 'M')  │ │ (+pax/cagg)  │ │ BlobDB NoCmp │ │ TTL Filter   │
+     └──────────────┘ └──────────────┘ └──────────────┘ └──────────────┘ └──────────────┘ └──────────────┘
 ```
 
 ### Exact Column Family Configuration Matrix
@@ -47,10 +50,18 @@ A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **5 a
 | `cf_index` | `0x02` | `BytewiseComparatorWithU64Ts` (`persist_user_defined_timestamps = true`, 7 levels) | `4 KiB` | `FixedPrefixTransform(9)` (`[0x02][sid:4B][iid:4B]`) | 14-bit Full Filter | All 7 levels & bottommost: `LZ4` | `clamp(wbm/4, 4 MiB, 64 MiB)` × 4 |
 | `cf_meta` | `0x03` | `BytewiseComparatorWithU64Ts` (`persist_user_defined_timestamps = true`, 7 levels) | `4 KiB` | None | 10-bit Full Filter | All 7 levels & bottommost: `LZ4` | `clamp(wbm/16, 1 MiB, 4 MiB)` × 2 |
 | `cf_sys` | ASCII keys | None (plain bytewise) | `4 KiB` | None | 10-bit Full Filter | `LZ4` | `clamp(wbm/16, 1 MiB, 4 MiB)` × 2 |
-| `cf_blob` | `0x04` | None (plain bytewise, **Integrated BlobDB**: `enable_blob_files = true`, `min_blob_size = 2048`, `enable_blob_garbage_collection = true`) | `16 KiB` | None | 10-bit Full Filter | RocksDB `NoCompression` (TOAST payloads carry per-table `LZ4`/`ZSTD`/`NONE` headers) | `clamp(wbm/8, 4 MiB, 32 MiB)` × 3 |
-| `default` | *(unused)* | None | Default | None | None | `LZ4` | `1 MiB` × 2 |
+| `cf_blob` | `0x04` | None (plain bytewise, **Integrated BlobDB**: `enable_blob_files = true`, `min_blob_size = 1024`, `blob_file_size = 256 MiB` default / `4 GiB` max, `blob_cache = nullptr`, `enable_blob_garbage_collection = true`, `age_cutoff = 0.25`, `force_threshold = 0.50`, `enable_blob_direct_write = false`) | `4 KiB` | `FixedPrefixTransform(9)` (`[0x04][sid:4B][cid:4B]`) | 10-bit Full Filter | Index SSTs: all 7 levels `LZ4`<br>Blob files: `kNoCompression` (per-table `ToastCodec` applies `LZ4`/`ZSTD`/`NONE`) | `clamp(wbm/4, 4 MiB, 64 MiB)` × 4 |
+| `cf_kv` | `[ns_len:4B BE][ns][0x00]` | None (plain bytewise + `KvTtlCompactionFilterFactory`) | `4 KiB` | `KvNamespacePrefixTransform` (variable-length) | 14-bit Full Filter | All 7 levels & bottommost: `LZ4` | `clamp(wbm/4, 4 MiB, 64 MiB)` × 4 |
+| `default` | *(unused sentinel)* | None | Default | None | None | `LZ4` | `1 MiB` × 2 |
 
-> **Why `cf_blob` is Non-UDT with Atomic `cf_sys["blob_gc:*"]` Reclamation**: RocksDB's Integrated BlobDB stores immutable `.blob` records outside SSTs while bottommost UDT compaction zeros timestamps `< full_history_ts_low` in SST keys. Keeping `cf_blob` non-UDT with monotonically unique `[0x04][storage_id:4B][blob_id:8B]` keys eliminates timestamp mismatch hazards completely; obsolete blobs from `UPDATE`/`DELETE` are retired atomically via `cf_sys["blob_gc:<retire_ts_BE><blob_key>"]` and reclaimed by `MvccGc::ReclaimRetiredBlobs()` once `retire_ts < safe_gc_ts` (see [Document Database Stack](../indexes/document-jsonb-gin.md#5-toast--cf_blob-integrated-blobdb-srcstoragetoast_codec)).
+> **Why `cf_blob` is Non-UDT with Atomic `cf_sys["blob_gc:*"]` Reclamation**: RocksDB's Integrated BlobDB stores immutable `.blob` records outside SSTs while bottommost UDT compaction zeros timestamps `< full_history_ts_low` in SST keys (which otherwise triggers `Key mismatch when reading blob`). Keeping `cf_blob` non-UDT with globally unique 17-byte `[0x04][storage_id:4B BE][col_id:4B BE][blob_id:8B BE]` keys eliminates timestamp mismatch hazards completely. Obsolete blobs from `UPDATE`/`DELETE` are retired atomically via `cf_sys["blob_gc:<retire_ts_BE><blob_key>"]` inside the exact same `WriteBatch` and physically deleted by `RocksEngine::ReclaimRetiredBlobs(safe_gc_ts)` once `retire_ts <= safe_gc_ts` (see [Section 4.1](#41-toast-architecture-srcstoragetoast_codechppcpp)).
+
+### On-Disk Format v2 (`meta:format_version = "2"`) & Strict Compatibility Guard
+
+RockSQL `0.2.0` enforces a strict On-Disk Format v2 contract inside `RocksEngine::Open()` (`src/storage/rocks_engine.cpp`):
+1. **Fresh vs. Existing Detection**: Before calling `DB::Open()`, checks `std::filesystem::exists(<data_dir>/CURRENT)`. Sets `db_options.create_missing_column_families = !db_existed_before_open` so pre-`0.2.0` directories missing `cf_blob` or `cf_kv` fail fast without silent CF auto-creation.
+2. **Version Validation on Existing Directories**: Immediately after opening handles, reads `cf_sys["meta:format_version"]`. Missing key or any value other than `"2"` (`kCurrentOnDiskFormatVersion`) closes handles and returns `INTERNAL_ERROR` (`"RockSQL 0.2.0 requires format version 2 (fresh data directory)"`) **before** any metadata or `full_history_ts_low` mutation runs.
+3. **Atomic Fresh Initialization**: On a brand-new directory, writes both `cf_sys["meta:format_version"] = "2"` and the initial `cf_sys["blob_id:next_lease"]` (`kBlobIdLeaseStride = 65536`) together in one atomic `WriteBatch` so a `SIGKILL` can never leave `CURRENT` on disk without its format marker.
 
 ### Shared Storage Budgets, Compaction & Lifecycle Invariants (`RocksEngine::Open`)
 
@@ -62,9 +73,9 @@ A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **5 a
   - `bytes_per_sync = 1 MiB`, `wal_bytes_per_sync = 1 MiB` to smooth OS page-cache writeback latency.
   - Optional background write rate limiter (`rocksdb_rate_limit_bytes_per_sec`, up to `10 GiB/s`): `NewGenericRateLimiter(..., refill_period_us = 100'000, fairness = 10, Mode::kWritesOnly, auto_tuned = true)`.
 - **Compression Capability Check**: `RocksEngine::Open` verifies at startup via `rocksdb::GetSupportedCompressions()` that both `kLZ4Compression` and `kZSTD` are compiled in.
-- **Diagnostics Bridge**: `RocksEngine::Open` attaches `RocksSpdlogLogger` (bridging `WARN`/`ERROR`/`FATAL` into `LogComp::STORAGE`) and `RocksEventListener` (bridging write stalls, background errors, flushes, and compactions; see [Observability](../operations/observability.md)).
+- **Diagnostics Bridge**: `RocksEngine::Open` wraps RocksDB's native rotating `<data_dir>/LOG` logger (`10 MiB × 5` files) inside **`TeeRocksLogger`**, matching `WARN_LEVEL`, `ERROR_LEVEL`, and `FATAL_LEVEL` explicitly (crucial because RocksDB's `HEADER_LEVEL == 5 > FATAL_LEVEL == 4`) and mirroring them into `LogComp::STORAGE`, alongside `RocksEventListener` (bridging write stalls, background errors, flushes, and compactions; see [Observability](../operations/observability.md)).
 - **Teardown & `full_history_ts_low` Harmonization**:
-  - `RocksEngine::Impl::~Impl()` destroys every `ColumnFamilyHandle*` (`cf_sys`, `cf_index`, `cf_data`, `cf_meta`, `cf_default`) strictly before calling `db->Close()` and destroying `db`, and declares `block_cache`, `write_buffer_manager`, and `statistics` before `db` so C++ reverse member destruction keeps them alive until `db` closes.
+  - `RocksEngine::Impl::~Impl()` destroys every `ColumnFamilyHandle*` (`cf_kv`, `cf_blob`, `cf_sys`, `cf_index`, `cf_data`, `cf_meta`, `cf_default`) strictly before calling `db->Close()` and destroying `db`, and declares `block_cache`, `write_buffer_manager`, `statistics`, `kv_clock`, and `kv_ttl_compacted_keys` before `db` so C++ reverse member destruction keeps them alive until `db` closes.
   - On `Open()`, RocksDB's MANIFEST-persisted `full_history_ts_low` is loaded from `cf_data`, `cf_index`, and `cf_meta`. If a prior crash occurred mid-advancement, `recovered_ts_low = max(data_ts_low, index_ts_low, meta_ts_low)` is harmonized across all three UDT CFs.
 
 ---
@@ -74,10 +85,10 @@ A RockSQL data directory (`<data_dir>`) contains one RocksDB instance with **5 a
 To keep `<rocksdb/...>` transitive fan-in `<= 2.5%`, `src/storage/` exposes four RocksDB-free abstractions:
 
 1. **`StorageAccess` (`src/storage/storage_access.hpp`)**: Narrow virtual interface implemented by `RocksEngine` (`StorageFormat::ROW_ROCKSDB`) exposing `data_dir()`, `FullHistoryTsLow()`, `NewStorageIterator(...)`, `CollectTableSplitKeys(...)`, `CollectRangeSplitKeys(...)`, `EstimateRangesApproximateBytes(...)`, `PlanTableSampleRanges(...)`, `ForEachRawDataDeltaInRange(...)`, and `NotifyDataRangeDeleted()`. `src/execution/`, `src/columnar/`, `src/vector_index/`, and `src/text_index/` depend exclusively on `StorageAccess`, never `RocksEngine`.
-2. **`StorageWriteBatch` (`src/storage/rocks_engine.hpp`)**: Opaque atomic write batch with automatic key-prefix CF routing (`0x01 -> cf_data`, `0x02 -> cf_index`, `0x03 -> cf_meta`):
-   - `PutUdt(logical_key, ts, value)` / `DeleteUdt(logical_key, ts)` / `DeleteRangeUdt(start, end, ts)` encode 8-byte UDT timestamps via `rocksdb::EncodeU64Ts`.
-   - `PutSys(key, value)` / `DeleteSys(key)` target non-UDT `cf_sys`.
-   - `AppendFrom(other)` replays buffered records from another batch on the same engine via a `rocksdb::WriteBatch::Handler` (`ReplayHandler`), stripping and re-attaching the trailing 8-byte UDT timestamp on UDT CFs so chunked DDL commits can merge staged `cf_meta` + `cf_sys` mutations atomically into the final UDT data chunk.
+2. **`StorageWriteBatch` (`src/storage/rocks_engine.hpp`)**: Opaque atomic write batch with automatic key-prefix CF routing (`0x01 -> cf_data`, `0x02 -> cf_index`, `0x03 -> cf_meta`, `0x04 -> cf_blob`):
+   - `PutUdt(logical_key, ts, value)` / `DeleteUdt(logical_key, ts)` / `DeleteRangeUdt(start, end, ts)` encode 8-byte UDT timestamps via `rocksdb::EncodeU64Ts` on UDT CFs. For `0x04` (`cf_blob`), `PutUdt` writes directly to non-UDT `cf_blob` (dropping `ts`), `DeleteUdt` atomically writes `cf_sys["blob_gc:<retire_ts_BE><blob_key>"]` to defer physical blob deletion until `safe_gc_ts >= ts`, and `DeleteRangeUdt` emits a plain `cf_blob` `DeleteRange`.
+   - `PutSys(key, value)` / `DeleteSys(key)` target non-UDT `cf_sys`; `PutKv(encoded_key, encoded_value)` / `DeleteKv(encoded_key)` target non-UDT `cf_kv`; `DeleteBlobImmediate(blob_key)` targets `cf_blob` strictly for rolling back uncommitted orphan blobs in `RollbackPendingLargeTxn`.
+   - `AppendFrom(other)` replays buffered records from another batch on the same engine via a `rocksdb::WriteBatch::Handler` (`ReplayHandler`), preserving CF handles and UDT timestamps so chunked DDL commits can merge staged `cf_meta` + `cf_sys` mutations atomically into the final UDT data chunk.
    - `SetSavePoint()` / `RollbackToSavePoint()` / `PopSavePoint()` isolate per-transaction write-write conflicts during single-pass Group Commit staging.
 3. **UDT Point & Batched Reads (`RocksEngine`)**:
    - `GetAtTimestamp(logical_key, read_ts, value_out, commit_ts_out, read_opts)`: Direct `DB::Get` with `PinnableSlice` (zero iterator allocation, probes Whole-Key Full Bloom Filters).
@@ -86,8 +97,8 @@ To keep `<rocksdb/...>` transitive fan-in `<= 2.5%`, `src/storage/` exposes four
 4. **`StorageIterator` (`RocksStorageIterator` / `RocksPlainStorageIterator`)**:
    - **Buffer Lifetime Invariant**: `ts_buf_`, `lower_bound_buf_`, `upper_bound_buf_`, and their `rocksdb::Slice` views are declared strictly before `std::unique_ptr<rocksdb::Iterator> iter_` so `iter_` is destroyed before any `ReadOptions` backing string is freed.
    - **Prefix-Bloom vs. Total-Order Seek (`ShouldUsePrefixSeek`)**: Enables `prefix_same_as_start = true, total_order_seek = false` strictly for `ScanDirection::FORWARD` scans on `cf_data` (`prefix_len = 6`) or `cf_index` (`prefix_len = 9`) when `lower_bound.size() >= prefix_len`, `upper_bound` is non-empty, and `upper_bound` either starts with `lower_prefix` or equals `KeyCodec::PrefixUpperBound(lower_prefix)`. Backward scans (`SeekToLast()`/`Prev()`), unbounded scans, and cross-prefix spans always use `total_order_seek = true`.
-5. **Telemetry Bridges (`RocksStorageStats` & `storage_perf.{hpp,cpp}`)**:
-   - `RocksEngine::GetStorageStats()` collects shared block-cache capacity/usage/hits/misses, write-buffer capacity/usage, total L0 file count, pending compaction bytes, write-stop/delayed-write flags, total SST bytes, and active MemTable bytes across all 4 active CFs.
+5. **Telemetry Bridges (`RocksStorageStats`, `KvCfStorageStats` & `storage_perf.{hpp,cpp}`)**:
+   - `RocksEngine::GetStorageStats()` collects shared block-cache capacity/usage/hits/misses, write-buffer capacity/usage, total L0 file count, pending compaction bytes, write-stop/delayed-write flags, total SST bytes, and active MemTable bytes across all 6 active CFs (`cf_kv` also exposes dedicated `GetKvCfStats()`).
    - `EnterStoragePerfTiming()` / `ReadStoragePerfCounters()` / `RestoreStoragePerfLevel()` isolate `<rocksdb/perf_context.h>` to surface thread-local `block_read_time_ns`, `block_cache_hit_count`, `block_read_count`, and `logical_read_bytes` (`get + multiget + iter`) for `EXPLAIN (ANALYZE, BUFFERS)`.
 
 ---
@@ -105,22 +116,30 @@ To keep `<rocksdb/...>` transitive fan-in `<= 2.5%`, `src/storage/` exposes four
 | `cf_index` (non-unique) | `0x02` (`kIndexPrefix`) | `[0x02][storage_id: 4B BE][index_id: 4B BE][idx_cols (ASC/DESC)...][pk_cols (ASC)...]` *(9-byte prefix)* | `""` (0-byte empty payload) |
 | `cf_index` (unique, all non-NULL) | `0x02` (`kIndexPrefix`) | `[0x02][storage_id: 4B BE][index_id: 4B BE][0x01][idx_cols (ASC/DESC)...]` *(PK omitted so duplicate non-NULLs collide for `23505`)* | `[pk_cols (ASC)...]` |
 | `cf_index` (unique, any NULL) | `0x02` (`kIndexPrefix`) | `[0x02][storage_id: 4B BE][index_id: 4B BE][0x00][idx_cols (ASC/DESC)...][pk_cols (ASC)...]` *(PG semantics: multiple NULLs are distinct)* | `""` (0-byte empty payload) |
-| `cf_meta` | `0x03` (`kMetaPrefix`) | `[0x03][kind: 1B][object_id: 4B BE]` *(fixed 6 bytes; `kind` in `{'T'=Table, 'S'=Schema, 'V'=View, 'Y'=Type, 'Q'=Sequence}`)* | Protobuf `catalog.proto` message (UDT-versioned for transactional DDL) |
+| `cf_meta` | `0x03` (`kMetaPrefix`) | `[0x03][kind: 1B][object_id: 4B BE]` *(fixed 6 bytes; `kind` in `{'T'=Table, 'S'=Schema, 'V'=View, 'Y'=Type, 'Q'=Sequence, 'M'=Matview/CAGG}`)* | Protobuf `catalog.proto` message (UDT-versioned for transactional DDL) |
+| `cf_blob` | `0x04` (`kBlobPrefix`) | `[0x04][storage_id: 4B BE][col_id: 4B BE][blob_id: 8B BE]` *(fixed 17 bytes; 5B table prefix, 9B column prefix)* | Immutable TOAST blob payload (compressed per table `ToastCompression`) |
+| `cf_kv` | `[ns_len:4B BE][ns][0x00]` | `[ns_len: 4B BE][ns (1..255B)][0x00][user_key (<= 64 KiB)]` | `[ver=0x01:1B][flags=0x00:1B][expire_at_us:8B LE][payload <= 16 MiB]` (see [KV Engine](./kv-engine.md)) |
 
 #### Non-UDT `cf_sys` Keys
 
 | `cf_sys` Key Pattern | Owner | Value Content |
 |---|---|---|
+| `meta:format_version` | `RocksEngine` | ASCII `"2"` (RockSQL `0.2.0` On-Disk Format v2 marker) |
 | `meta:last_commit_ts` | `TxnManager` | 8-byte BE highest committed global timestamp |
 | `pending_large_txn:<commit_ts>:<chunk_idx>` | `TxnManager` | Crash-recovery journal for in-flight chunked pre-write commits |
 | `meta:schemas_initialized` | `CatalogStore` | `"1"` bootstrap sentinel once `public` (`schema_id = 1`) exists |
+| `blob_id:next_lease` | `RocksEngine` | 8-byte LE durable `blob_id` lease ceiling (`kBlobIdLeaseStride = 65536`) |
+| `blob_gc:<retire_ts:8B BE><blob_key:17B>` | `RocksEngine` | Empty marker deferring `cf_blob` deletion until `retire_ts <= safe_gc_ts` |
 | `seq:next_{table,index,seq,schema,view,type,stat}_id` | `SequenceManager` | ASCII decimal high-water marks for monotonic object IDs |
+| `seq:next_sidecar_artifact_id` | `CatalogStore` | Monotonic `uint64_t` allocator watermark for all sidecar artifact / replica / PAX ledger IDs (`AllocateSidecarArtifactId()`) |
 | `seq:rowid:<table_id>` | `SequenceManager` | ASCII decimal `_rowid` lease high-water mark (leased in `1024`-ID chunks) |
 | `seq_val:<seq_id>` | `SequenceManager` | Protobuf sequence runtime state `(last_value, is_called)` (leased in `>= 256`-step chunks) |
-| `next_columnar_replica_id` | `CatalogStore` | Monotonic `uint64_t` allocator watermark for sidecar artifact / replica IDs |
-| `stats:<table_id>` | `StatsManager` | Protobuf table/column/extended statistics (`ANALYZE` / `AUTO-ANALYZE`) |
-| `stats_mut:<table_id>` | `StatsManager` | Sharded committed mutation counter deltas driving `AUTO-ANALYZE` |
-| `gc_drop:<20-digit zero-padded drop_id>` | `DeferredDropQueue` | Protobuf deferred physical drop entry (storage key ranges + retired columnar/vector/text sidecar artifact IDs) |
+| `pax_seg:<20-digit aid>:<20-digit sid>` | `PaxSegmentLedger` | Protobuf `PaxLedgerEntryPb` authoritative `.pax` segment metadata |
+| `cagg_dirty:<cagg_id:4B BE>:<commit_ts:8B BE>` | `TxnManager` / `ContinuousAggManager` | 17B `[flags:1B][min_ts:8B LE][max_ts:8B LE]` dirty-bucket range (`0x01` = `full_resync`) |
+| `ttl_dropped_upper:<parent_tid:4B BE>` | `PartitionLifecycleManager` | 9B `[tag:1B][upper:8B LE]` TTL high-water mark blocking historical auto-partition recreation |
+| `stats:<table_id>` | `StatsManager` | Protobuf table/column/extended/index statistics (`ANALYZE` / `AUTO-ANALYZE`) |
+| `stats_mut:<table_id>` | `StatsManager` | 24B LE committed mutation counter record driving `AUTO-ANALYZE` |
+| `gc_drop:<20-digit zero-padded drop_id>` | `DeferredDropQueue` | Protobuf `DeferredDropEntryPb` (storage/blob key ranges + `RetiredSidecarArtifactPb[]`) |
 
 ### 3.2 MemComparable Per-Type Encoding
 
@@ -181,19 +200,50 @@ Every column cell begins with a **1-byte nullability prefix**:
 
 ---
 
-## 4. `RowCodec` v2 & O(1) Schema Evolution
+## 4. `RowCodec` v2, TOAST Metadata & O(1) Schema Evolution
 
 `RowCodec` (`src/storage/row_codec.hpp`, `src/storage/row_codec.cpp`) stores live MVCC row payloads in `cf_data` without any live/tombstone tag byte (deletions use native RocksDB UDT `WriteBatch::Delete`):
 
 ```text
-Byte Offset
+Compact Row (bit 15 == 0, zero TOAST overhead):
  0          2          4                 4 + B                       4 + B + 4*N              End
 ┌──────────┬──────────┬─────────────────┬───────────────────────────┬──────────────────────────┐
 │ schema_  │ col_     │ null_bitmap     │ col_offsets[0 .. N-1]     │ contiguous non-NULL      │
 │ version  │ count N  │ ceil(N / 8) B   │ N × uint32 LE             │ column payloads          │
-│ (u16 LE) │ (u16 LE) │ bit i = 1: NULL │ cumulative end offsets    │ cell_i = [off_{i-1},     │
-└──────────┴──────────┴─────────────────┴───────────────────────────┴────────── off_i) ────────┘
+│ (u16 LE) │ (u16 LE) │ bit i = 1: NULL │ cumulative end offsets    │                          │
+└──────────┴──────────┴─────────────────┴───────────────────────────┴──────────────────────────┘
+
+TOAST-Bearing Row (bit 15 == 1, kRowFlagHasToastMeta = 0x8000):
+ 0               2          4                 4 + B             4 + 2*B                End
+┌───────────────┬──────────┬─────────────────┬─────────────────┬──────────────────────┬────────┐
+│ ver | 0x8000  │ col_     │ null_bitmap     │ toast_bitmap    │ col_offsets[0..N-1]  │ cells  │
+│ (u16 LE)      │ count N  │ ceil(N / 8) B   │ ceil(N / 8) B   │ N × uint32 LE        │        │
+└───────────────┴──────────┴─────────────────┴─────────────────┴──────────────────────┴────────┘
+
+Cold-Tier Patch Tombstone (`RowCodec::kColdPatchTombstoneBytes`):
+┌──────┬──────┐  2-byte `{0x00, 0x00}` written into a `TIERED` `COLD` partition's `S_patch`
+│ 0x00 │ 0x00 │  overlay (`cf_data`) to mask a deleted row in immutable `.pax` segments.
+└──────┴──────┘  Disjoint from all live rows (`len >= 4`, `(schema_version & 0x7FFF) >= 1`).
 ```
+
+Rows with zero TOAST-encoded cells omit `toast_bitmap` and clear bit 15 (`LiveRowBuilder::Finish()` compacts out any reserved unused `toast_bitmap` automatically), keeping small OLTP rows strictly compact.
+
+### 4.1 TOAST Architecture (`src/storage/toast_codec.{hpp,cpp}`)
+
+`ToastCodec` applies PostgreSQL-style per-column compression and out-of-line `cf_blob` externalization for `IsToastEligibleType`: **`JSONB`**, **`TEXT`**, **`BYTEA`**, and **`GEOMETRY`**:
+
+- **Per-Table Options (`ToastStorageOptions`, `WITH (toast_threshold=..., toast_compression=...)`)**:
+  - `toast_threshold`: default `kDefaultToastThreshold = 4096` bytes (`0` disables externalization while keeping inline compression; valid non-zero range `[256, 16 MiB]`).
+  - `inline_compress_min`: default `kDefaultInlineCompressMin = 1024` bytes (internally clamped to `toast_threshold` when `0 < toast_threshold < 1024`).
+  - `compression`: `ToastCompression::LZ4` (default), `ZSTD`, or `NONE`.
+- **Two Wire Formats (marked by `toast_bitmap` bit `i == 1`)**:
+  - **`INLINE_COMPRESSED` (`tag = 0x01`, `6 + N` bytes)**: `[tag=0x01: 1B][codec: 1B][raw_size: 4B LE][compressed_bytes: N B]`. Self-contained inside `cf_data`; decompresses with zero `cf_blob` I/O even when `ToastResolver* == nullptr`.
+  - **`EXTERNAL_POINTER` (`tag = 0x02`, fixed `28` bytes)**: `[tag=0x02: 1B][codec: 1B][reserved=0: 2B][raw_size: 4B LE][stored_size: 4B LE][storage_id: 4B LE][col_id: 4B LE][blob_id: 8B LE]`. Reconstructs the exact 17-byte `cf_blob` key `[0x04][storage_id: 4B BE][col_id: 4B BE][blob_id: 8B BE]` across arbitrary schema evolutions. Maximum decompressed payload is capped at `kMaxDecompressedBytes = 256 MiB`.
+- **Resolvers (`ToastResolver`)**:
+  - **`TxnToastResolver`**: Transaction-scoped resolver checking uncommitted `TxnWriteBuffer` (`cf_blob` RYOW writes) before falling through to `RocksEngine::GetBlobAtTimestamp` / `MultiGetBlobsAtTimestamp`.
+  - **`SnapshotToastResolver`**: Fixed-timestamp snapshot resolver reading directly from `StorageAccess` (`ANALYZE`, background HTAP/sidecar flush, and post-snapshot `READ COMMITTED` visibility checks).
+- **Zero-Amplification DML (`PreservedToastCell`)**: `RowCodec::ReadRawCellWithEvolution()` inspects unmodified cells in `O(1)` without detoasting; `ToastCodec::EncodeRowWithToast()` copies unchanged `INLINE_COMPRESSED` cells and 28-byte `EXTERNAL_POINTER`s verbatim into the updated row with zero `cf_blob` reads or writes.
+- **Single-Owner Reclamation & Sidecar Recovery**: Every `blob_id` is leased monotonically via `cf_sys["blob_id:next_lease"]` (`kBlobIdLeaseStride = 65536`) and owned by a single `0x01` row version. Replaced or deleted rows extract pointers via `ToastCodec::ExtractExternalToastPointers()` and emit `DeleteUdt(blob_key, commit_ts)` -> `cf_sys["blob_gc:<retire_ts_BE><blob_key>"]`. Async sidecar replay treats `ToastCodec::IsMissingBlobError(st)` as a signal to rebuild cleanly from a fresh snapshot after GC.
 
 ### Per-Column Cell Payload Representation (`src/common/types/composite_codec.hpp`)
 

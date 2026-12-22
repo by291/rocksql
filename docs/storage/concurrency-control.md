@@ -8,8 +8,12 @@ RockSQL enforces transactional isolation and schema-vs-DML safety through two or
 Related documentation:
 - [MVCC Transaction Engine](./transactions.md)
 - [Transactional Catalog](./catalog.md)
+- [Declarative Partitioning & Automated Lifecycle](./partitioning.md)
+- [Low-Latency Non-MVCC KV Engine (`cf_kv`)](./kv-engine.md)
 - [Engineering Conventions](../development/conventions.md) (Global Engine Lock Hierarchy DAG)
 - [Operational Runbooks](../operations/runbooks.md)
+
+> **Non-MVCC `cf_kv` Bypass**: Operations on `KvStore` (`cf_kv`) never acquire `LockManager` row/MDL locks or `SsiManager` `SIRead` predicates; per-key linearizability is enforced inside `KvStore` via 1,024 cache-line-aligned RMW stripe mutexes (see [Low-Latency Non-MVCC KV Engine](./kv-engine.md)).
 
 ---
 
@@ -61,8 +65,18 @@ Wait policies (`LockWaitPolicy`):
 - **`NOWAIT`**: Fails immediately on contention with SQLSTATE `55P03` (`LOCK_NOT_AVAILABLE`).
 - **`SKIP_LOCKED`**: Returns `LockAcquireOutcome::SKIPPED` immediately on contention without modifying locks or waiting.
 - **`BLOCK`**: Computes `direct_blockers` (all conflicting holders plus, for non-upgrades, earlier conflicting waiters) and runs iterative DFS `HasCycleLocked()` over `state.wait_for` under `wfg_mu`. Any cross-layer `RowLock <-> MDL` cycle immediately rejects the arriving waiter with SQLSTATE `40P01` (`DEADLOCK_DETECTED`). Otherwise the waiter sleeps on its target `KeyShard::cv` with `ScopedWaitCancelCallback` registered strictly outside all `LockManager` mutexes, honoring `lock_timeout_ms` (`55P03`), `statement_timeout` (`57014`), and admin termination (`57P01`).
+- **Delegated WFG Cycle Detection (`delegating_owner_id`)**: When an autonomous short DDL transaction (`auto_txn`, e.g., `PartitionLifecycleManager::EnsureAutoPartitionForRow()`) acquires MDL on behalf of `caller_txn`, it passes `delegating_owner_id = caller_txn->txn_id()`. `HasCycleLocked()` treats the synchronous delegation edge `delegating_owner_id -> txn_id` as active during DFS, detecting both direct self-conflicts (`55000`) and cross-owner FIFO cycles (`40P01`).
+- **Atomic `DowngradeAndCoGrant()` Handoff**: Before committing an autonomously created child partition, `LockManager::DowngradeAndCoGrant()` atomically downgrades `AE(child_new)`, releases `SUE(parent)`, and grants `RE(child_new)` to `caller_txn` with zero lock gap and zero AB-BA deadlock risk.
 
-### 1.4 Non-Blocking Row-to-Table Lock Escalation & Non-Destructive Undo
+### 1.4 Partition & CAGG Canonical MDL Closures (`online_storage_ops`)
+
+Multi-table partition DDL, autonomous partition creation, `TIERED`/`APPEND_ONLY` online transitions, and Continuous Aggregate refreshes all acquire MDL locks in strict canonical order (`SCHEMA < TABLE < INDEX < SEQUENCE`, sorted by `(domain, schema, name)` and coalesced via `MergeLockMode`) via `online_storage_ops::AcquireCanonicalMdlTargets()` (`src/server/online_storage_ops.{hpp,cpp}`):
+- **Phase-1 out-of-lock `.pax` build** (`BuildPhase1MdlTargets`): `SCHEMA(AS)` + `TABLE(table, SUE)`.
+- **Phase-2 atomic catalog flip** (`BuildPhase2MdlTargets`): `TABLE(table, AE)` + optional `TABLE(parent, SUE)` + covering `SCHEMA(AS)`.
+- **Autonomous partition creation** (`BuildAutoCreateMdlTargets`): `SCHEMA(AS)` + `TABLE(parent, SUE)` + `TABLE(child_new, AE)` + `TABLE(fk_ref, SRE)` + parent index locks (with `delegating_owner_id`).
+- **Continuous Aggregate refresh**: Acquires `ACCESS_SHARE` on the source relation and `SHARE_UPDATE_EXCLUSIVE` / `ROW_EXCLUSIVE` on the hidden `pg_rocksql_internal.__cagg_<id>` backing table inside `ResourceScheduler`'s `L2_OLAP` task without nesting `CatalogStore` or `PaxSegmentLedger` locks.
+
+### 1.5 Non-Blocking Row-to-Table Lock Escalation & Non-Destructive Undo
 
 To bound lock-table memory during bulk `UPDATE`/`DELETE`/`SELECT ... FOR UPDATE` scans:
 - Every `TUPLE` lock on `table_id != 0` pairs with an internal table data-lock intent (`ACCESS_SHARE` or `ROW_EXCLUSIVE`) on `EncodeTableDataLockKey(table_id)` (`"\x00row:tbl:" + 4B BE table_id`), recorded via the fast path once per `(txn, table)`.
