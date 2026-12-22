@@ -407,8 +407,8 @@ TEST(DmlIndexParserBinderTest, TransactionControlParsingAndRejections) {
   // 5. Unsupported PG transaction / 2PC variants -> 0A000.
   const char* unsupported_sqls[] = {
       "SET TRANSACTION ISOLATION LEVEL READ UNCOMMITTED",
-      "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ "
-      "UNCOMMITTED",
+      ("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL READ "
+       "UNCOMMITTED"),
       "SET LOCAL TRANSACTION READ ONLY",
       "SET TRANSACTION SNAPSHOT '000003A1-1'",
       "PREPARE TRANSACTION 'tx1'",
@@ -877,8 +877,8 @@ TEST(DmlIndexParserBinderTest,
       "SELECT * FROM t1 RIGHT JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1",
       "SELECT * FROM t1 FULL JOIN t2 ON t1.id = t2.id FOR UPDATE OF t1",
       "SELECT * FROM t1 FULL JOIN t2 ON t1.id = t2.id FOR SHARE OF t2",
-      "SELECT * FROM (t1 LEFT JOIN t2 ON t1.id = t2.id) JOIN t3 ON t1.id = "
-      "t3.id FOR UPDATE OF t2",
+      ("SELECT * FROM (t1 LEFT JOIN t2 ON t1.id = t2.id) JOIN t3 ON t1.id = "
+       "t3.id FOR UPDATE OF t2"),
       "SELECT id FROM t1 GROUP BY id FOR UPDATE",
       "SELECT id FROM t1 GROUP BY id HAVING id > 0 FOR UPDATE",
       "SELECT COUNT(*) FROM t1 FOR UPDATE",

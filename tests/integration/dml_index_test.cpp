@@ -70,16 +70,24 @@ TEST(DmlIndexTest, IndexMaintenanceDescScanCoveringScanAndHalloweenUpdate) {
                   {2, "code", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          cat.get(), &mgr,
-          {"public", "idx_score_desc", "items", false, false, {{1, true}}})
-          .ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          cat.get(), &mgr,
-          {"public", "idx_code_uniq", "items", true, false, {{2, false}}})
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_score_desc",
+                                     .table_name = "items",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{1, true}}})
+                  .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_code_uniq",
+                                     .table_name = "items",
+                                     .is_unique = true,
+                                     .if_not_exists = false,
+                                     .key_columns = {{2, false}}})
+                  .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
     auto stmts = Parser::Parse(sql);
@@ -184,21 +192,23 @@ TEST(DmlIndexTest, RangeBoundEdgeCasesNullExclusionCompositeUniqueAndCovering) {
       {6, "note", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"tenant", "seq"};
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
-  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr,
-                                            {"public",
-                                             "idx_grp_score_desc",
-                                             "events",
-                                             false,
-                                             false,
-                                             {{2, false}, {3, true}}})
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_grp_score_desc",
+                                     .table_name = "events",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{2, false}, {3, true}}})
                   .ok());
-  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr,
-                                            {"public",
-                                             "idx_u1_u2",
-                                             "events",
-                                             true,
-                                             false,
-                                             {{4, false}, {5, false}}})
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_u1_u2",
+                                     .table_name = "events",
+                                     .is_unique = true,
+                                     .if_not_exists = false,
+                                     .key_columns = {{4, false}, {5, false}}})
                   .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
@@ -350,11 +360,15 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
                   {2, "name", {TypeId::TEXT}, false}};
   treq.pk_column_names = {"id"};
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, treq).ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          cat.get(), &mgr,
-          {"public", "idx_rank_uniq", "users", true, false, {{1, false}}})
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_rank_uniq",
+                                     .table_name = "users",
+                                     .is_unique = true,
+                                     .if_not_exists = false,
+                                     .key_columns = {{1, false}}})
+                  .ok());
 
   // Hidden-_rowid table with secondary index.
   CreateTableRequest lreq;
@@ -364,7 +378,12 @@ TEST(DmlIndexTest, UpdateUniqueShiftEmbeddedPkRefreshNotNullAndHiddenRowId) {
   ASSERT_TRUE(test_helpers::TestCreateTable(cat.get(), &mgr, lreq).ok());
   ASSERT_TRUE(test_helpers::TestCreateIndex(
                   cat.get(), &mgr,
-                  {"public", "idx_tag", "logs", false, false, {{0, false}}})
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_tag",
+                                     .table_name = "logs",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{0, false}}})
                   .ok());
 
   auto run_dml = [&](const char* sql) -> Status {
@@ -546,13 +565,14 @@ TEST(DmlIndexTest, CoveringScanSkipsBaseLookupAndConcurrentWriteConflicts) {
                   {2, "payload", {TypeId::TEXT}, true}};
   treq.pk_column_names = {"id"};
   auto tbl = test_helpers::TestCreateTable(cat.get(), &mgr, treq).value();
-  ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr,
-                                            {"public",
-                                             "idx_tag_desc_uniq",
-                                             "cov_items",
-                                             true,
-                                             false,
-                                             {{1, true}}})
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  cat.get(), &mgr,
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_tag_desc_uniq",
+                                     .table_name = "cov_items",
+                                     .is_unique = true,
+                                     .if_not_exists = false,
+                                     .key_columns = {{1, true}}})
                   .ok());
 
   auto exec_in_txn =

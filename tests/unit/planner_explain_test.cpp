@@ -186,24 +186,32 @@ TEST(PlannerExplainTest,
       test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
           .ok());
 
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          env.catalog.get(), env.txn_mgr.get(),
-          {"public", "idx_email_uniq", "orders", true, false, {{2, false}}})
-          .ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          env.catalog.get(), env.txn_mgr.get(),
-          {"public", "idx_status", "orders", false, false, {{3, false}}})
-          .ok());
-  ASSERT_TRUE(test_helpers::TestCreateIndex(env.catalog.get(),
-                                            env.txn_mgr.get(),
-                                            {"public",
-                                             "idx_status_score_desc",
-                                             "orders",
-                                             false,
-                                             false,
-                                             {{3, false}, {4, true}}})
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_email_uniq",
+                                     .table_name = "orders",
+                                     .is_unique = true,
+                                     .if_not_exists = false,
+                                     .key_columns = {{2, false}}})
+                  .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_status",
+                                     .table_name = "orders",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{3, false}}})
+                  .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_status_score_desc",
+                                     .table_name = "orders",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{3, false}, {4, true}}})
                   .ok());
 
   // 1. Full PK point lookup beats full unique index point lookup
@@ -314,11 +322,15 @@ TEST(PlannerExplainTest,
   ASSERT_TRUE(
       test_helpers::TestCreateTable(env.catalog.get(), env.txn_mgr.get(), treq)
           .ok());
-  ASSERT_TRUE(
-      test_helpers::TestCreateIndex(
-          env.catalog.get(), env.txn_mgr.get(),
-          {"public", "idx_ab", "items", false, false, {{1, false}, {2, false}}})
-          .ok());
+  ASSERT_TRUE(test_helpers::TestCreateIndex(
+                  env.catalog.get(), env.txn_mgr.get(),
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_ab",
+                                     .table_name = "items",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{1, false}, {2, false}}})
+                  .ok());
 
   // 1. NULL comparison MUST NEVER use an index bound or be dropped
   for (const char* null_sql : {
@@ -406,7 +418,12 @@ TEST(PlannerExplainTest,
           .ok());
   ASSERT_TRUE(test_helpers::TestCreateIndex(
                   env.catalog.get(), env.txn_mgr.get(),
-                  {"public", "idx_age", "users", false, false, {{1, false}}})
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_age",
+                                     .table_name = "users",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{1, false}}})
                   .ok());
 
   // UPDATE with PK point lookup preserves ALL columns and folds SET RHS
@@ -463,7 +480,12 @@ TEST(PlannerExplainTest,
           .ok());
   ASSERT_TRUE(test_helpers::TestCreateIndex(
                   env.catalog.get(), env.txn_mgr.get(),
-                  {"public", "idx_tag", "logs", false, false, {{0, false}}})
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_tag",
+                                     .table_name = "logs",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{0, false}}})
                   .ok());
 
   // Secondary index under UPDATE preserves `_rowid` (col 2) as well as all user cols
@@ -558,7 +580,12 @@ TEST(PlannerExplainTest,
           .ok());
   ASSERT_TRUE(test_helpers::TestCreateIndex(
                   env.catalog.get(), env.txn_mgr.get(),
-                  {"public", "idx_age", "acct", false, false, {{1, false}}})
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_age",
+                                     .table_name = "acct",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{1, false}}})
                   .ok());
 
   CreateTableRequest lreq;
@@ -754,10 +781,14 @@ TEST(PlannerExplainTest,
 
     auto big_entry = env.catalog->GetTable("public", "big_tbl").value();
     auto small_entry = env.catalog->GetTable("public", "small_tbl").value();
-    ASSERT_TRUE(
-        env.catalog->UpdateTableStats({big_entry->table_id, 10000, {}}).ok());
-    ASSERT_TRUE(
-        env.catalog->UpdateTableStats({small_entry->table_id, 10, {}}).ok());
+    ASSERT_TRUE(env.catalog
+                    ->UpdateTableStats(TableStats{
+                        .table_id = big_entry->table_id, .row_count = 10000})
+                    .ok());
+    ASSERT_TRUE(env.catalog
+                    ->UpdateTableStats(TableStats{
+                        .table_id = small_entry->table_id, .row_count = 10})
+                    .ok());
 
     auto stmts = Parser::Parse(
                      "SELECT big_tbl.v, small_tbl.w "
@@ -823,10 +854,14 @@ TEST(PlannerExplainTest, CostDrivenRightSemiRightAntiAndExplainResidual) {
 
   auto small_entry = env.catalog->GetTable("public", "small_o").value();
   auto big_entry = env.catalog->GetTable("public", "big_l").value();
-  ASSERT_TRUE(
-      env.catalog->UpdateTableStats({small_entry->table_id, 100, {}}).ok());
-  ASSERT_TRUE(
-      env.catalog->UpdateTableStats({big_entry->table_id, 100000, {}}).ok());
+  ASSERT_TRUE(env.catalog
+                  ->UpdateTableStats(TableStats{
+                      .table_id = small_entry->table_id, .row_count = 100})
+                  .ok());
+  ASSERT_TRUE(env.catalog
+                  ->UpdateTableStats(TableStats{.table_id = big_entry->table_id,
+                                                .row_count = 100000})
+                  .ok());
 
   auto plan_with_stats = [&](const char* sql) {
     auto stmts = Parser::Parse(sql);

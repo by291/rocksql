@@ -409,13 +409,21 @@ TEST(StatsAnalyzeTest, CatalogApiListDropPurgeOrphanAndCorruptJsonSafety) {
     TableStats s1;
     s1.table_id = t1_id;
     s1.row_count = 7;
-    s1.column_stats = {{0, 0.0, 7, Value::MakeInt4(1), Value::MakeInt4(7)}};
+    s1.column_stats = {ColumnStats{.col_id = 0,
+                                   .null_frac = 0.0,
+                                   .ndv = 7,
+                                   .min_val = Value::MakeInt4(1),
+                                   .max_val = Value::MakeInt4(7)}};
     ASSERT_TRUE(cat->UpdateTableStats(s1).ok());
 
     TableStats s2;
     s2.table_id = t2_id;
     s2.row_count = 3;
-    s2.column_stats = {{0, 0.0, 3, Value::MakeInt4(10), Value::MakeInt4(30)}};
+    s2.column_stats = {ColumnStats{.col_id = 0,
+                                   .null_frac = 0.0,
+                                   .ndv = 3,
+                                   .min_val = Value::MakeInt4(10),
+                                   .max_val = Value::MakeInt4(30)}};
     ASSERT_TRUE(cat->UpdateTableStats(s2).ok());
 
     ASSERT_TRUE(

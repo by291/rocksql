@@ -518,17 +518,32 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
 
     t1_idx1 = test_helpers::TestCreateIndex(
                   cat.get(), &mgr,
-                  {"public", "idx_t1_a", "t1", false, false, {{1, false}}})
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_t1_a",
+                                     .table_name = "t1",
+                                     .is_unique = false,
+                                     .if_not_exists = false,
+                                     .key_columns = {{1, false}}})
                   .value()
                   .index_id;
     t1_idx2 = test_helpers::TestCreateIndex(
                   cat.get(), &mgr,
-                  {"public", "idx_t1_b", "t1", true, false, {{2, false}}})
+                  CreateIndexRequest{.schema_name = "public",
+                                     .index_name = "idx_t1_b",
+                                     .table_name = "t1",
+                                     .is_unique = true,
+                                     .if_not_exists = false,
+                                     .key_columns = {{2, false}}})
                   .value()
                   .index_id;
     t2_idx = test_helpers::TestCreateIndex(
                  cat.get(), &mgr,
-                 {"public", "idx_t2_a", "t2", false, false, {{1, false}}})
+                 CreateIndexRequest{.schema_name = "public",
+                                    .index_name = "idx_t2_a",
+                                    .table_name = "t2",
+                                    .is_unique = false,
+                                    .if_not_exists = false,
+                                    .key_columns = {{1, false}}})
                  .value()
                  .index_id;
 
@@ -587,7 +602,12 @@ TEST(CatalogIndexTest, DropTablePurgesSecondaryIndexesAndNeverReusesIndexIds) {
 
     auto reused_name = test_helpers::TestCreateIndex(
         cat.get(), &mgr,
-        {"public", "idx_t1_a", "t2", false, false, {{0, false}}});
+        CreateIndexRequest{.schema_name = "public",
+                           .index_name = "idx_t1_a",
+                           .table_name = "t2",
+                           .is_unique = false,
+                           .if_not_exists = false,
+                           .key_columns = {{0, false}}});
     ASSERT_TRUE(reused_name.ok()) << reused_name.status().message();
     EXPECT_GT(reused_name.value().index_id, t2_idx);
     EXPECT_GT(reused_name.value().index_id, t1_idx2);
@@ -629,7 +649,12 @@ TEST(CatalogIndexTest, ProtobufTableWithoutIndexesAndCorruptPayloadRejected) {
 
     auto idx = test_helpers::TestCreateIndex(
         cat.value().get(), &mgr,
-        {"public", "idx_no_idx_v", "no_idx", false, false, {{1, false}}});
+        CreateIndexRequest{.schema_name = "public",
+                           .index_name = "idx_no_idx_v",
+                           .table_name = "no_idx",
+                           .is_unique = false,
+                           .if_not_exists = false,
+                           .key_columns = {{1, false}}});
     ASSERT_TRUE(idx.ok()) << idx.status().message();
     EXPECT_EQ(idx.value().index_id, 1u);
   }

@@ -287,14 +287,20 @@ TEST(JoinExecTest, ResidualFiltersCboBuildFlipEmptyTablesAndSpecialKeys) {
   // (`children[1]`), setting `output_build_first == false` on LEFT/RIGHT/FULL!
   auto big_t = db->catalog()->GetTable("public", "big_l").value();
   auto small_t = db->catalog()->GetTable("public", "small_r").value();
-  ASSERT_TRUE(
-      db->catalog()
-          ->UpdateTableStats({big_t->table_id, 1000, {{0, 0.0, 1000, {}, {}}}})
-          .ok());
-  ASSERT_TRUE(
-      db->catalog()
-          ->UpdateTableStats({small_t->table_id, 4, {{0, 0.0, 4, {}, {}}}})
-          .ok());
+  ASSERT_TRUE(db->catalog()
+                  ->UpdateTableStats(TableStats{
+                      .table_id = big_t->table_id,
+                      .row_count = 1000,
+                      .column_stats = {ColumnStats{
+                          .col_id = 0, .null_frac = 0.0, .ndv = 1000}}})
+                  .ok());
+  ASSERT_TRUE(db->catalog()
+                  ->UpdateTableStats(
+                      TableStats{.table_id = small_t->table_id,
+                                 .row_count = 4,
+                                 .column_stats = {ColumnStats{
+                                     .col_id = 0, .null_frac = 0.0, .ndv = 4}}})
+                  .ok());
 
   // 1. Swapped LEFT JOIN (`output_build_first == false`, phys `RIGHT`) with
   //    residual filter `big_l.id < small_r.id`:

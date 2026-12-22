@@ -681,8 +681,8 @@ TEST(ParserTest, P22bAlterTableTruncateCtasForeignKeyAndDropCascade) {
   const char* unsup_22b[] = {
       "CREATE TABLE c (id INT REFERENCES p(id) MATCH FULL)",
       "CREATE TABLE c (id INT REFERENCES p(id) DEFERRABLE)",
-      "ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id) NOT "
-      "VALID",
+      ("ALTER TABLE c ADD CONSTRAINT fk FOREIGN KEY (id) REFERENCES p(id) NOT "
+       "VALID"),
       "CREATE UNLOGGED MATERIALIZED VIEW mv AS SELECT 1",
       "SELECT 1 INTO new_t",
       "ALTER TABLE t SET LOGGED",

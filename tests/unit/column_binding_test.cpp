@@ -581,10 +581,16 @@ TEST(ColumnBindingTest, CostModelLogicalBindingSelectivity) {
   TableStats stats;
   stats.table_id = tbl->table_id;
   stats.row_count = 1000;
-  stats.column_stats.push_back(
-      ColumnStats{0, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000)});
-  stats.column_stats.push_back(
-      ColumnStats{1, 0.0, 10, Value::MakeInt4(0), Value::MakeInt4(100)});
+  stats.column_stats.push_back(ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 1000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(1000)});
+  stats.column_stats.push_back(ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 10,
+                                           .min_val = Value::MakeInt4(0),
+                                           .max_val = Value::MakeInt4(100)});
   ASSERT_TRUE(env.catalog->UpdateTableStats(stats).ok());
 
   auto bound_res = env.BindSql("SELECT u.id FROM u WHERE u.v = 50");
@@ -766,33 +772,82 @@ TEST(ColumnBindingTest, MultiLevelCorrelatedSubqueryWithJoinReorderAndPruning) {
   auto small_t = db->catalog()->GetTable("public", "small").value();
   ASSERT_TRUE(
       db->catalog()
-          ->UpdateTableStats(
-              {big_t->table_id,
-               50000,
-               {{0, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
-                {1, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
-                {2, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
-                {3, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)}}})
+          ->UpdateTableStats(TableStats{
+              .table_id = big_t->table_id,
+              .row_count = 50000,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 50000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(50000)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 50000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(50000)},
+                               ColumnStats{.col_id = 2,
+                                           .null_frac = 0.0,
+                                           .ndv = 50000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(50000)},
+                               ColumnStats{.col_id = 3,
+                                           .null_frac = 0.0,
+                                           .ndv = 100,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(100)}}})
           .ok());
   ASSERT_TRUE(
       db->catalog()
-          ->UpdateTableStats(
-              {med_t->table_id,
-               500,
-               {{0, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-                {1, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-                {2, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-                {3, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)}}})
+          ->UpdateTableStats(TableStats{
+              .table_id = med_t->table_id,
+              .row_count = 500,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 500,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(500)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 500,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(500)},
+                               ColumnStats{.col_id = 2,
+                                           .null_frac = 0.0,
+                                           .ndv = 500,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(500)},
+                               ColumnStats{.col_id = 3,
+                                           .null_frac = 0.0,
+                                           .ndv = 500,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(500)}}})
           .ok());
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {small_t->table_id,
-                       10,
-                       {{0, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
-                        {1, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
-                        {2, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
-                        {3, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)}}})
-                  .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(TableStats{
+              .table_id = small_t->table_id,
+              .row_count = 10,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 10,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 10,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10)},
+                               ColumnStats{.col_id = 2,
+                                           .null_frac = 0.0,
+                                           .ndv = 10,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10)},
+                               ColumnStats{.col_id = 3,
+                                           .null_frac = 0.0,
+                                           .ndv = 10,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10)}}})
+          .ok());
 
   ASSERT_TRUE(
       s->Execute("INSERT INTO big VALUES (1, 901, 10, 7), (2, 902, 20, 8)")

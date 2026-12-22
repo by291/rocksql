@@ -459,7 +459,9 @@ TEST(SubqueryDecorrelateBasicTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
 TEST(SubqueryDecorrelateBasicTest,
      MultiBatchSemiAntiDuplicateKeysAndNestedLoopFallback) {
   ScopedTempDir tmp("rocksql_m4_decorrelate_multibatch_test");
-  auto db = Database::Open(DbConfig{tmp.path.string(), 0}).value();
+  auto db = Database::Open(
+                DbConfig{.data_dir = tmp.path.string(), .gc_interval_ms = 0})
+                .value();
   auto s = db->CreateSession();
 
   ASSERT_TRUE(s->Execute("CREATE TABLE big_outer (k INT, thresh INT)").ok());

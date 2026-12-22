@@ -99,28 +99,57 @@ TEST(OptimizerTest, OuterJoinPushdownSoundnessAndCboAccessPathAndJoinOrdering) {
   auto tiny_t = db->catalog()->GetTable("public", "tiny").value();
   ASSERT_TRUE(
       db->catalog()
-          ->UpdateTableStats(
-              {big_t->table_id,
-               10000,
-               {{0, 0.0, 10000, Value::MakeInt4(1), Value::MakeInt4(10000)},
-                {1, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)},
-                {2, 0.0, 2, Value::MakeInt4(0), Value::MakeInt4(1)}}})
+          ->UpdateTableStats(TableStats{
+              .table_id = big_t->table_id,
+              .row_count = 10000,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 10000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10000)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 100,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(100)},
+                               ColumnStats{.col_id = 2,
+                                           .null_frac = 0.0,
+                                           .ndv = 2,
+                                           .min_val = Value::MakeInt4(0),
+                                           .max_val = Value::MakeInt4(1)}}})
           .ok());
   ASSERT_TRUE(
       db->catalog()
-          ->UpdateTableStats(
-              {small_t->table_id,
-               100,
-               {{0, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)},
-                {1, 0.0, 100, Value::MakeInt4(1), Value::MakeInt4(100)}}})
+          ->UpdateTableStats(TableStats{
+              .table_id = small_t->table_id,
+              .row_count = 100,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 100,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(100)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 100,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(100)}}})
           .ok());
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {tiny_t->table_id,
-                       5,
-                       {{0, 0.0, 5, Value::MakeInt4(1), Value::MakeInt4(5)},
-                        {1, 0.0, 5, Value::MakeInt4(1), Value::MakeInt4(5)}}})
-                  .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(TableStats{
+              .table_id = tiny_t->table_id,
+              .row_count = 5,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 5,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(5)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 5,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(5)}}})
+          .ok());
 
   auto plan_str = [&](const char* sql) {
     auto stmts = Parser::Parse(sql).value();
@@ -308,28 +337,57 @@ TEST(OptimizerTest,
   auto small_t = db->catalog()->GetTable("public", "small").value();
   ASSERT_TRUE(
       db->catalog()
-          ->UpdateTableStats(
-              {big_t->table_id,
-               50000,
-               {{0, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)},
-                {1, 0.0, 50000, Value::MakeInt4(1), Value::MakeInt4(50000)}}})
+          ->UpdateTableStats(TableStats{
+              .table_id = big_t->table_id,
+              .row_count = 50000,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 50000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(50000)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 50000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(50000)}}})
           .ok());
   ASSERT_TRUE(
       db->catalog()
-          ->UpdateTableStats(
-              {med_t->table_id,
-               500,
-               {{0, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-                {1, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-                {2, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)}}})
+          ->UpdateTableStats(TableStats{
+              .table_id = med_t->table_id,
+              .row_count = 500,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 500,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(500)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 500,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(500)},
+                               ColumnStats{.col_id = 2,
+                                           .null_frac = 0.0,
+                                           .ndv = 500,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(500)}}})
           .ok());
-  ASSERT_TRUE(db->catalog()
-                  ->UpdateTableStats(
-                      {small_t->table_id,
-                       10,
-                       {{0, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)},
-                        {1, 0.0, 10, Value::MakeInt4(1), Value::MakeInt4(10)}}})
-                  .ok());
+  ASSERT_TRUE(
+      db->catalog()
+          ->UpdateTableStats(TableStats{
+              .table_id = small_t->table_id,
+              .row_count = 10,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 10,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 10,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10)}}})
+          .ok());
 
   // 1. Optimal join order for `big JOIN med JOIN small` must join `small` and
   //    `med` BEFORE `big`, and swap `build` to the smaller input at both joins!
@@ -532,15 +590,24 @@ TEST(OptimizerTest,
       auto tbl =
           db->catalog()->GetTable("public", "t" + std::to_string(i)).value();
       uint64_t rc = static_cast<uint64_t>((10 - i) * 100);
-      ASSERT_TRUE(db->catalog()
-                      ->UpdateTableStats(
-                          {tbl->table_id,
-                           rc,
-                           {{0, 0.0, rc, Value::MakeInt4(1),
-                             Value::MakeInt4(static_cast<int32_t>(rc))},
-                            {1, 0.0, rc, Value::MakeInt4(1),
-                             Value::MakeInt4(static_cast<int32_t>(rc))}}})
-                      .ok());
+      ASSERT_TRUE(
+          db->catalog()
+              ->UpdateTableStats(TableStats{
+                  .table_id = tbl->table_id,
+                  .row_count = rc,
+                  .column_stats = {ColumnStats{.col_id = 0,
+                                               .null_frac = 0.0,
+                                               .ndv = rc,
+                                               .min_val = Value::MakeInt4(1),
+                                               .max_val = Value::MakeInt4(
+                                                   static_cast<int32_t>(rc))},
+                                   ColumnStats{.col_id = 1,
+                                               .null_frac = 0.0,
+                                               .ndv = rc,
+                                               .min_val = Value::MakeInt4(1),
+                                               .max_val = Value::MakeInt4(
+                                                   static_cast<int32_t>(rc))}}})
+              .ok());
     }
 
     auto stmts =
@@ -585,12 +652,24 @@ TEST(OptimizerTest, StatsAccessPathRangeCostingAndBoolSimplification) {
   auto ev_t = db->catalog()->GetTable("public", "events").value();
   ASSERT_TRUE(
       db->catalog()
-          ->UpdateTableStats(
-              {ev_t->table_id,
-               10000,
-               {{0, 0.0, 10000, Value::MakeInt4(1), Value::MakeInt4(10000)},
-                {1, 0.0, 1000, Value::MakeInt4(1), Value::MakeInt4(1000)},
-                {2, 0.1, 50, Value::MakeText("a"), Value::MakeText("z")}}})
+          ->UpdateTableStats(TableStats{
+              .table_id = ev_t->table_id,
+              .row_count = 10000,
+              .column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 10000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(10000)},
+                               ColumnStats{.col_id = 1,
+                                           .null_frac = 0.0,
+                                           .ndv = 1000,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(1000)},
+                               ColumnStats{.col_id = 2,
+                                           .null_frac = 0.1,
+                                           .ndv = 50,
+                                           .min_val = Value::MakeText("a"),
+                                           .max_val = Value::MakeText("z")}}})
           .ok());
 
   auto plan_phys = [&](const char* sql) {
@@ -784,9 +863,11 @@ TEST(OptimizerTest, AggHavingDistinctOrderByLimitLoweringAndExplainTelemetry) {
 
   // Verify EXPLAIN cost + OperatorTelemetry rendering.
   std::vector<OperatorTelemetry> stats{
-      {phys.get(), 4, 0.25},
-      {agg, 12, 2.00},
-      {hj, 50, 3.75},
+      OperatorTelemetry{
+          .plan_node = phys.get(), .actual_rows = 4, .elapsed_ms = 0.25},
+      OperatorTelemetry{
+          .plan_node = agg, .actual_rows = 12, .elapsed_ms = 2.00},
+      OperatorTelemetry{.plan_node = hj, .actual_rows = 50, .elapsed_ms = 3.75},
   };
   std::string exp_an = Planner::FormatExplain(*phys, &stats);
   EXPECT_NE(exp_an.find("TopN"), std::string::npos) << exp_an;

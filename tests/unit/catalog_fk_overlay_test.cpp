@@ -196,9 +196,12 @@ TEST_F(CatalogFkOverlayTest,
   const auto parent_tbl = parent_res.value();
 
   // Add a unique index on parents(code).
-  CreateIndexRequest uq_req{"public",  "parents_code_key",
-                            "parents", true,
-                            false,     {IndexColumnDef{1, false}}};
+  CreateIndexRequest uq_req{.schema_name = "public",
+                            .index_name = "parents_code_key",
+                            .table_name = "parents",
+                            .is_unique = true,
+                            .if_not_exists = false,
+                            .key_columns = {IndexColumnDef{1, false}}};
   auto uq_res =
       test_helpers::TestCreateIndex(catalog_.get(), txn_mgr_.get(), uq_req);
   ASSERT_TRUE(uq_res.ok()) << uq_res.status().message();

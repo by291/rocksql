@@ -989,18 +989,30 @@ TEST(CatalogTest, CommitFiltersStaleWritesForSameTxnDroppedObjects) {
   const uint32_t keep_tid =
       test_helpers::TestCreateTable(cat.get(), &mgr, r_keep).value()->table_id;
 
-  CreateIndexRequest ir1{"public", "idx_t_drop", "t_drop",
-                         false,    false,        {{1, false}}};
+  CreateIndexRequest ir1{.schema_name = "public",
+                         .index_name = "idx_t_drop",
+                         .table_name = "t_drop",
+                         .is_unique = false,
+                         .if_not_exists = false,
+                         .key_columns = {{1, false}}};
   const uint32_t drop_tbl_iid =
       test_helpers::TestCreateIndex(cat.get(), &mgr, ir1).value().index_id;
 
-  CreateIndexRequest ir2{"public", "idx_drop", "t_keep",
-                         false,    false,      {{1, false}}};
+  CreateIndexRequest ir2{.schema_name = "public",
+                         .index_name = "idx_drop",
+                         .table_name = "t_keep",
+                         .is_unique = false,
+                         .if_not_exists = false,
+                         .key_columns = {{1, false}}};
   const uint32_t drop_iid =
       test_helpers::TestCreateIndex(cat.get(), &mgr, ir2).value().index_id;
 
-  CreateIndexRequest ir3{"public", "idx_keep", "t_keep",
-                         false,    false,      {{1, false}}};
+  CreateIndexRequest ir3{.schema_name = "public",
+                         .index_name = "idx_keep",
+                         .table_name = "t_keep",
+                         .is_unique = false,
+                         .if_not_exists = false,
+                         .key_columns = {{1, false}}};
   const uint32_t keep_iid =
       test_helpers::TestCreateIndex(cat.get(), &mgr, ir3).value().index_id;
 
@@ -1148,15 +1160,23 @@ TEST(CatalogTest,
     tid2 = res2.value()->table_id;
     EXPECT_EQ(tid2, 2u);
 
-    CreateIndexRequest ireq1{"public", "idx_t1_v", "t1",
-                             false,    false,      {{1, false}}};
+    CreateIndexRequest ireq1{.schema_name = "public",
+                             .index_name = "idx_t1_v",
+                             .table_name = "t1",
+                             .is_unique = false,
+                             .if_not_exists = false,
+                             .key_columns = {{1, false}}};
     auto idx1 = cat->CreateIndexInTxn(ireq1, t1.get());
     ASSERT_TRUE(idx1.ok()) << idx1.status().message();
     iid1 = idx1.value().index_id;
     EXPECT_EQ(iid1, 1u);
 
-    CreateIndexRequest ireq2{"public", "idx_t2_v", "t2",
-                             false,    false,      {{1, false}}};
+    CreateIndexRequest ireq2{.schema_name = "public",
+                             .index_name = "idx_t2_v",
+                             .table_name = "t2",
+                             .is_unique = false,
+                             .if_not_exists = false,
+                             .key_columns = {{1, false}}};
     auto idx2 = cat->CreateIndexInTxn(ireq2, t2.get());
     ASSERT_TRUE(idx2.ok()) << idx2.status().message();
     iid2 = idx2.value().index_id;
@@ -1237,8 +1257,12 @@ TEST(CatalogTest,
     ASSERT_TRUE(t3.ok()) << t3.status().message();
     EXPECT_GT(t3.value()->table_id, tid2);
 
-    CreateIndexRequest ireq3{"public", "idx_t3_v", "t3",
-                             false,    false,      {{1, false}}};
+    CreateIndexRequest ireq3{.schema_name = "public",
+                             .index_name = "idx_t3_v",
+                             .table_name = "t3",
+                             .is_unique = false,
+                             .if_not_exists = false,
+                             .key_columns = {{1, false}}};
     auto idx3 = test_helpers::TestCreateIndex(cat.get(), &mgr, ireq3);
     ASSERT_TRUE(idx3.ok()) << idx3.status().message();
     EXPECT_GT(idx3.value().index_id, iid2);
@@ -1330,8 +1354,12 @@ TEST(CatalogTest, IndexCreatedCommitTsProtoRoundTripAndOptimizerVisibility) {
     const uint64_t older_read_ts = mgr.CurrentTimestamp();
     ASSERT_GE(older_read_ts, 2u);
 
-    CreateIndexRequest ireq{"public", "idx_items_v", "items",
-                            false,    false,         {{1, false}}};
+    CreateIndexRequest ireq{.schema_name = "public",
+                            .index_name = "idx_items_v",
+                            .table_name = "items",
+                            .is_unique = false,
+                            .if_not_exists = false,
+                            .key_columns = {{1, false}}};
     auto idx_res = test_helpers::TestCreateIndex(cat.get(), &mgr, ireq);
     ASSERT_TRUE(idx_res.ok()) << idx_res.status().message();
     stamped_ts = mgr.CurrentTimestamp();
@@ -1409,8 +1437,12 @@ TEST(CatalogTest, DeferredDropPersistsAcrossRestartAndReclaimsAtWatermark) {
       ASSERT_TRUE(mgr.Commit(setup.get()).ok());
     }
 
-    CreateIndexRequest ireq{"public", "idx_drop_me_v", "drop_me",
-                            false,    false,           {{1, false}}};
+    CreateIndexRequest ireq{.schema_name = "public",
+                            .index_name = "idx_drop_me_v",
+                            .table_name = "drop_me",
+                            .is_unique = false,
+                            .if_not_exists = false,
+                            .key_columns = {{1, false}}};
     drop_iid =
         test_helpers::TestCreateIndex(cat.get(), &mgr, ireq).value().index_id;
 
@@ -1519,44 +1551,48 @@ TEST(CatalogTest, ProtobufBinaryDeferredDropStatsAndCompositeTypeRoundTrip) {
   stats.table_id = 12;
   stats.row_count = 100;
   stats.column_stats = {
-      ColumnStats{0,
-                  0.0,
-                  100,
-                  Value::MakeTimestampTz(1'700'000'000'123'456LL),
-                  Value::MakeTimestampTz(1'700'000'999'654'321LL),
-                  {},
-                  {},
-                  8},
-      ColumnStats{1,
-                  0.1,
-                  50,
-                  Value::MakeBytea(std::string("\x00\xfe\x80\xff", 4)),
-                  Value::MakeBytea(std::string("\xff\x01", 2)),
-                  {},
-                  {},
-                  6},
+      ColumnStats{.col_id = 0,
+                  .null_frac = 0.0,
+                  .ndv = 100,
+                  .min_val = Value::MakeTimestampTz(1'700'000'000'123'456LL),
+                  .max_val = Value::MakeTimestampTz(1'700'000'999'654'321LL),
+                  .mcv = {},
+                  .histogram_bounds = {},
+                  .avg_width = 8},
       ColumnStats{
-          2,
-          0.0,
-          20,
-          Value::ParseFromText(LogicalType::Numeric(12, 3), "-12.345").value(),
-          Value::ParseFromText(LogicalType::Numeric(12, 3), "98765.432")
-              .value(),
-          {},
-          {},
-          16},
-      ColumnStats{
-          3,
-          0.2,
-          10,
-          Value::MakeArray(LogicalType::Array(LogicalType{TypeId::INT4}),
-                           {Value::MakeInt4(1), Value::Null(TypeId::INT4),
-                            Value::MakeInt4(3)}),
-          Value::MakeArray(LogicalType::Array(LogicalType{TypeId::INT4}),
-                           {Value::MakeInt4(9)}),
-          {},
-          {},
-          24},
+          .col_id = 1,
+          .null_frac = 0.1,
+          .ndv = 50,
+          .min_val = Value::MakeBytea(std::string("\x00\xfe\x80\xff", 4)),
+          .max_val = Value::MakeBytea(std::string("\xff\x01", 2)),
+          .mcv = {},
+          .histogram_bounds = {},
+          .avg_width = 6},
+      ColumnStats{.col_id = 2,
+                  .null_frac = 0.0,
+                  .ndv = 20,
+                  .min_val = Value::ParseFromText(LogicalType::Numeric(12, 3),
+                                                  "-12.345")
+                                 .value(),
+                  .max_val = Value::ParseFromText(LogicalType::Numeric(12, 3),
+                                                  "98765.432")
+                                 .value(),
+                  .mcv = {},
+                  .histogram_bounds = {},
+                  .avg_width = 16},
+      ColumnStats{.col_id = 3,
+                  .null_frac = 0.2,
+                  .ndv = 10,
+                  .min_val = Value::MakeArray(
+                      LogicalType::Array(LogicalType{TypeId::INT4}),
+                      {Value::MakeInt4(1), Value::Null(TypeId::INT4),
+                       Value::MakeInt4(3)}),
+                  .max_val = Value::MakeArray(
+                      LogicalType::Array(LogicalType{TypeId::INT4}),
+                      {Value::MakeInt4(9)}),
+                  .mcv = {},
+                  .histogram_bounds = {},
+                  .avg_width = 24},
   };
 
   auto stats_pb = catalog_detail::SerializeTableStatsProto(stats);
@@ -1646,8 +1682,12 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
     drop_tid =
         test_helpers::TestCreateTable(cat.get(), &mgr, req).value()->table_id;
 
-    CreateIndexRequest ireq{"public", "idx_t_gc_v", "t_gc",
-                            false,    false,        {{1, false}}};
+    CreateIndexRequest ireq{.schema_name = "public",
+                            .index_name = "idx_t_gc_v",
+                            .table_name = "t_gc",
+                            .is_unique = false,
+                            .if_not_exists = false,
+                            .key_columns = {{1, false}}};
     ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr, ireq).ok());
     ASSERT_TRUE(
         test_helpers::TestDropTable(cat.get(), &mgr, "public", "t_gc", false)
@@ -1665,8 +1705,11 @@ TEST(CatalogTest, MvccCatalogOptionBUdtGcAndMixedSavepoints) {
     TableStats keep_stats;
     keep_stats.table_id = keep_tid;
     keep_stats.row_count = 42;
-    keep_stats.column_stats = {
-        {0, 0.0, 42, Value::MakeInt4(1), Value::MakeInt4(42)}};
+    keep_stats.column_stats = {ColumnStats{.col_id = 0,
+                                           .null_frac = 0.0,
+                                           .ndv = 42,
+                                           .min_val = Value::MakeInt4(1),
+                                           .max_val = Value::MakeInt4(42)}};
     ASSERT_TRUE(cat->UpdateTableStats(keep_stats).ok());
 
     // 2. Mixed DML + DDL + DROP TABLE + ClearTableStats + CREATE SEQUENCE
@@ -1787,8 +1830,12 @@ TEST(CatalogTest, CreateIndexInTxnBoundedSpillUniqueDetectionAndCancellation) {
   // 1. Spilled UNIQUE backfill must detect duplicate at row #115 (`23505`).
   {
     auto txn = mgr.Begin();
-    CreateIndexRequest ireq{"public", "idx_big_u_k", "big_u",
-                            true,     false,         {{1, false}}};
+    CreateIndexRequest ireq{.schema_name = "public",
+                            .index_name = "idx_big_u_k",
+                            .table_name = "big_u",
+                            .is_unique = true,
+                            .if_not_exists = false,
+                            .key_columns = {{1, false}}};
     auto res = cat->CreateIndexInTxn(ireq, txn.get());
     ASSERT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::UNIQUE_VIOLATION);
@@ -1825,8 +1872,12 @@ TEST(CatalogTest, CreateIndexInTxnBoundedSpillUniqueDetectionAndCancellation) {
     activity.RequestCancel();
 
     auto txn = mgr.Begin();
-    CreateIndexRequest ireq{"public", "idx_cancel", "cancel_t",
-                            false,    false,        {{1, false}}};
+    CreateIndexRequest ireq{.schema_name = "public",
+                            .index_name = "idx_cancel",
+                            .table_name = "cancel_t",
+                            .is_unique = false,
+                            .if_not_exists = false,
+                            .key_columns = {{1, false}}};
     auto res = cat->CreateIndexInTxn(ireq, txn.get(), &activity);
     ASSERT_FALSE(res.ok());
     EXPECT_EQ(res.status().sql_state(), SqlState::QUERY_CANCELED);
@@ -2394,8 +2445,12 @@ TEST(CatalogTest,
   uint32_t idx_id = 0;
   {
     auto txn = mgr.Begin();
-    CreateIndexRequest ireq{"public", "idx_merge_u_k", "merge_u",
-                            true,     false,           {{1, false}}};
+    CreateIndexRequest ireq{.schema_name = "public",
+                            .index_name = "idx_merge_u_k",
+                            .table_name = "merge_u",
+                            .is_unique = true,
+                            .if_not_exists = false,
+                            .key_columns = {{1, false}}};
     auto res = cat->CreateIndexInTxn(ireq, txn.get());
     ASSERT_TRUE(res.ok()) << res.status().message();
     idx_id = res.value().index_id;
@@ -2535,8 +2590,12 @@ TEST(CatalogTest, IncrementalDerivedIndexDeltaMatchesFullRebuildParity) {
       ASSERT_TRUE(cres.ok()) << cres.status().message();
       child_tid = cres.value()->table_id;
 
-      CreateIndexRequest ireq{"app", "idx_child_tag", "child_t",
-                              false, false,           {{2, false}}};
+      CreateIndexRequest ireq{.schema_name = "app",
+                              .index_name = "idx_child_tag",
+                              .table_name = "child_t",
+                              .is_unique = false,
+                              .if_not_exists = false,
+                              .key_columns = {{2, false}}};
       ASSERT_TRUE(cat->CreateIndexInTxn(ireq, txn.get()).ok());
 
       CreateExtendedStatRequest esreq;
@@ -2675,10 +2734,18 @@ TEST(CatalogTest, IncrementalDerivedIndexDeltaMatchesFullRebuildParity) {
       // must fail at commit time with `40001 SERIALIZATION_FAILURE`.
       auto t1 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
       auto t2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
-      CreateIndexRequest ireq1{"public", "idx_race_1", "idx_race_tbl",
-                               false,    false,        {{1, false}}};
-      CreateIndexRequest ireq2{"public", "idx_race_2", "idx_race_tbl",
-                               false,    false,        {{1, false}}};
+      CreateIndexRequest ireq1{.schema_name = "public",
+                               .index_name = "idx_race_1",
+                               .table_name = "idx_race_tbl",
+                               .is_unique = false,
+                               .if_not_exists = false,
+                               .key_columns = {{1, false}}};
+      CreateIndexRequest ireq2{.schema_name = "public",
+                               .index_name = "idx_race_2",
+                               .table_name = "idx_race_tbl",
+                               .is_unique = false,
+                               .if_not_exists = false,
+                               .key_columns = {{1, false}}};
       ASSERT_TRUE(cat->CreateIndexInTxn(ireq1, t1.get()).ok());
       ASSERT_TRUE(cat->CreateIndexInTxn(ireq2, t2.get()).ok());
       ASSERT_TRUE(mgr.Commit(t1.get(), cat.get()).ok());
@@ -2699,12 +2766,18 @@ TEST(CatalogTest, IncrementalDerivedIndexDeltaMatchesFullRebuildParity) {
 
       auto ti1 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
       auto ti2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
-      CreateIndexRequest idup1{"public",       "shared_idx_name",
-                               "idx_race_tbl", false,
-                               false,          {{1, false}}};
-      CreateIndexRequest idup2{"public",        "shared_idx_name",
-                               "idx_race_tbl2", false,
-                               false,           {{1, false}}};
+      CreateIndexRequest idup1{.schema_name = "public",
+                               .index_name = "shared_idx_name",
+                               .table_name = "idx_race_tbl",
+                               .is_unique = false,
+                               .if_not_exists = false,
+                               .key_columns = {{1, false}}};
+      CreateIndexRequest idup2{.schema_name = "public",
+                               .index_name = "shared_idx_name",
+                               .table_name = "idx_race_tbl2",
+                               .is_unique = false,
+                               .if_not_exists = false,
+                               .key_columns = {{1, false}}};
       ASSERT_TRUE(cat->CreateIndexInTxn(idup1, ti1.get()).ok());
       ASSERT_TRUE(cat->CreateIndexInTxn(idup2, ti2.get()).ok());
       ASSERT_TRUE(mgr.Commit(ti1.get(), cat.get()).ok());
@@ -3068,8 +3141,12 @@ TEST(CatalogTest, RepeatableReadCrossObjectAndSchemaReferentialGuards) {
       }
 
       auto rr_stale = mgr.Begin(IsolationLevel::REPEATABLE_READ);
-      CreateIndexRequest ireq{"public", "idx_st_compat_x", "st_compat_t", false,
-                              false,    {{1, false}}};
+      CreateIndexRequest ireq{.schema_name = "public",
+                              .index_name = "idx_st_compat_x",
+                              .table_name = "st_compat_t",
+                              .is_unique = false,
+                              .if_not_exists = false,
+                              .key_columns = {{1, false}}};
       ASSERT_TRUE(test_helpers::TestCreateIndex(cat.get(), &mgr, ireq).ok());
 
       CreateExtendedStatRequest new_st;
@@ -3274,8 +3351,16 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
     stats.table_id = tid;
     stats.row_count = 500;
     stats.column_stats = {
-        ColumnStats{0, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
-        ColumnStats{1, 0.0, 500, Value::MakeInt4(1), Value::MakeInt4(500)},
+        ColumnStats{.col_id = 0,
+                    .null_frac = 0.0,
+                    .ndv = 500,
+                    .min_val = Value::MakeInt4(1),
+                    .max_val = Value::MakeInt4(500)},
+        ColumnStats{.col_id = 1,
+                    .null_frac = 0.0,
+                    .ndv = 500,
+                    .min_val = Value::MakeInt4(1),
+                    .max_val = Value::MakeInt4(500)},
     };
     ASSERT_TRUE(cat->UpdateTableStats(stats).ok());
 

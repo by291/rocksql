@@ -949,11 +949,18 @@ TEST(StorageCodecTest, KeyBuilderAndForEachKeyCellBitForBitParity) {
             case TypeId::JSONB:
               EXPECT_EQ(cell.bytes_val, vals[col].GetJsonb());
               break;
+            case TypeId::VECTOR:
+              EXPECT_EQ(cell.bytes_val, vals[col].GetVectorBytes());
+              break;
+            case TypeId::GEOMETRY:
+              EXPECT_EQ(cell.bytes_val, vals[col].GetGeometryBytes());
+              break;
             case TypeId::ARRAY:
             case TypeId::STRUCT:
               ASSERT_NE(cell.composite_val, nullptr);
               EXPECT_EQ(*cell.composite_val, vals[col]);
               break;
+            case TypeId::JSONPATH:
             case TypeId::SQL_NULL:
             case TypeId::INVALID:
               FAIL();

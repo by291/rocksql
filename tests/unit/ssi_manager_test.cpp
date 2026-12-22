@@ -1332,6 +1332,7 @@ TEST(SsiManagerTest, SameBatchTwoTxnWriteSkewRejectsSecondAndPreservesFirst) {
       MakeWriteSet(10, {ky}),
       std::move(prep1),
       /*dropped_table_ids=*/{},
+      /*escalated_write_tables=*/{},
   });
   ssi.FinalizeCommitBatch(std::move(batch));
 
@@ -1377,10 +1378,10 @@ TEST(SsiManagerTest, SameBatchThreeTxnCyclePatternARejectsPivot) {
   ASSERT_TRUE(ssi.ValidateCommit(1, 7, MakeWriteSet(10, {kx}), &prep1).ok());
 
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(
-      SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kz}), std::move(prep3), {}});
-  batch.push_back(
-      SsiBatchCommitItem{1, 7, MakeWriteSet(10, {kx}), std::move(prep1), {}});
+  batch.push_back(SsiBatchCommitItem{
+      3, 6, MakeWriteSet(10, {kz}), std::move(prep3), {}, {}});
+  batch.push_back(SsiBatchCommitItem{
+      1, 7, MakeWriteSet(10, {kx}), std::move(prep1), {}, {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1423,10 +1424,10 @@ TEST(SsiManagerTest, SameBatchPatternCDoomsAndRejectsThirdTxnInSameBatch) {
 
   ssi.OnAbort(kT0);
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(
-      SsiBatchCommitItem{kT1, 6, MakeWriteSet(10, {ka}), std::move(prep1), {}});
-  batch.push_back(
-      SsiBatchCommitItem{kT2, 7, MakeWriteSet(10, {kb}), std::move(prep2), {}});
+  batch.push_back(SsiBatchCommitItem{
+      kT1, 6, MakeWriteSet(10, {ka}), std::move(prep1), {}, {}});
+  batch.push_back(SsiBatchCommitItem{
+      kT2, 7, MakeWriteSet(10, {kb}), std::move(prep2), {}, {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1463,8 +1464,8 @@ TEST(SsiManagerTest,
 
   ssi.OnAbort(1);
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(
-      SsiBatchCommitItem{2, 6, MakeWriteSet(10, {k2}), std::move(prep2), {}});
+  batch.push_back(SsiBatchCommitItem{
+      2, 6, MakeWriteSet(10, {k2}), std::move(prep2), {}, {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1503,10 +1504,10 @@ TEST(SsiManagerTest, ReadOnlyCommitCatchesFeketeAcrossSameBatchPendingChain) {
   ASSERT_TRUE(ssi.OnReadOnlyCommit(11, /*current_global_ts=*/6).ok());
 
   std::vector<SsiBatchCommitItem> batch;
-  batch.push_back(
-      SsiBatchCommitItem{3, 6, MakeWriteSet(10, {kx}), std::move(prep3), {}});
-  batch.push_back(
-      SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}), std::move(prep2), {}});
+  batch.push_back(SsiBatchCommitItem{
+      3, 6, MakeWriteSet(10, {kx}), std::move(prep3), {}, {}});
+  batch.push_back(SsiBatchCommitItem{
+      2, 7, MakeWriteSet(10, {ky}), std::move(prep2), {}, {}});
   ssi.FinalizeCommitBatch(std::move(batch));
   EXPECT_EQ(ssi.TrackedTxnCount(), 0u);
 }
@@ -1545,12 +1546,12 @@ TEST(SsiManagerTest, FinalizeCommitBatchCommitsInOrderAndPrunesOnce) {
     // Pass items unsorted by commit_ts to verify FinalizeCommitBatch sorts in
     // ascending commit_ts order before calling FinalizeCommitLocked.
     std::vector<SsiBatchCommitItem> batch;
-    batch.push_back(
-        SsiBatchCommitItem{3, 8, MakeWriteSet(10, {kb}), std::move(prep3), {}});
-    batch.push_back(
-        SsiBatchCommitItem{1, 6, MakeWriteSet(10, {kx}), std::move(prep1), {}});
-    batch.push_back(
-        SsiBatchCommitItem{2, 7, MakeWriteSet(10, {ky}), std::move(prep2), {}});
+    batch.push_back(SsiBatchCommitItem{
+        3, 8, MakeWriteSet(10, {kb}), std::move(prep3), {}, {}});
+    batch.push_back(SsiBatchCommitItem{
+        1, 6, MakeWriteSet(10, {kx}), std::move(prep1), {}, {}});
+    batch.push_back(SsiBatchCommitItem{
+        2, 7, MakeWriteSet(10, {ky}), std::move(prep2), {}, {}});
     ssi.FinalizeCommitBatch(std::move(batch));
 
     // T_check_out (read_ts=1) keeps all 3 committed records retained.
@@ -1608,11 +1609,11 @@ TEST(SsiManagerTest, FinalizeCommitBatchCommitsInOrderAndPrunesOnce) {
 
     std::vector<SsiBatchCommitItem> batch;
     batch.push_back(SsiBatchCommitItem{
-        12, 7, MakeWriteSet(10, {kz}), std::move(prep12), {}});
+        12, 7, MakeWriteSet(10, {kz}), std::move(prep12), {}, {}});
     batch.push_back(SsiBatchCommitItem{
-        13, 8, MakeWriteSet(10, {kb}), std::move(prep13), {}});
+        13, 8, MakeWriteSet(10, {kb}), std::move(prep13), {}, {}});
     batch.push_back(SsiBatchCommitItem{
-        11, 6, MakeWriteSet(10, {ky}), std::move(prep11), {}});
+        11, 6, MakeWriteSet(10, {ky}), std::move(prep11), {}, {}});
     ssi.FinalizeCommitBatch(std::move(batch));
 
     EXPECT_EQ(ssi.TrackedTxnCount(), 0u);

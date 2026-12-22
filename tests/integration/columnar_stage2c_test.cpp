@@ -388,8 +388,8 @@ TEST(ColumnarStage2CTest,
       "CREATE TABLE bad_ctas USING pax AS SELECT 1 AS x",
       "ALTER TABLE ao_standalone ADD PRIMARY KEY (ts)",
       "ALTER TABLE ao_standalone ADD UNIQUE (dev)",
-      "ALTER TABLE ao_standalone ADD FOREIGN KEY (dev) REFERENCES "
-      "heap_parent(id)",
+      ("ALTER TABLE ao_standalone ADD FOREIGN KEY (dev) REFERENCES "
+       "heap_parent(id)"),
       "ALTER TABLE ao_standalone ALTER COLUMN dev TYPE BIGINT",
       "ALTER TABLE ao_standalone SET (columnar_mode = 'none')",
       "ALTER TABLE ao_standalone SET (columnar_mode = 'replica')",
