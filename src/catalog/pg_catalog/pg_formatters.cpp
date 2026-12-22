@@ -7,6 +7,8 @@
 //   - `FormatPgTypeName`        (`format_type(oid, typmod)`)
 //   - `LookupPgTypeOidByName`   (`'int4'::regtype`, `'pg_catalog.text'::regtype`)
 //   - `FormatPgIndexDef`        (`pg_get_indexdef(indexrelid, colno, ...)`)
+//   - `FormatPgPartKeyDef`      (`pg_get_partkeydef(rel_oid)`)
+//   - `FormatPgPartitionConstraintDef` (`pg_get_partition_constraintdef(oid)`)
 //   - `IsPgRelationPublishable` (`pg_relation_is_publishable(rel_oid)`)
 // =============================================================================
 
@@ -24,6 +26,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/index_am.hpp"
+#include "catalog/partition_directory.hpp"
 #include "common/base/text_utils.hpp"
 
 namespace rocksql {
@@ -273,6 +276,168 @@ std::string QuotePgIdentIfNeeded(std::string_view ident) {
   return out;
 }
 
+std::string FormatPartitionBoundDatumSql(const PartitionBoundDatum& d) {
+  if (d.kind == PartitionBoundKind::MINVALUE) {
+    return "MINVALUE";
+  }
+  if (d.kind == PartitionBoundKind::MAXVALUE) {
+    return "MAXVALUE";
+  }
+  if (!d.typed_value.has_value() || d.typed_value->IsNull()) {
+    return "NULL";
+  }
+
+  auto txt_res = d.typed_value->CastTo(LogicalType{TypeId::TEXT});
+  const std::string rendered =
+      txt_res.ok() ? txt_res.value().GetText() : std::string("?");
+  const TypeId tid = d.typed_value->Type().id;
+  if (tid == TypeId::TEXT || tid == TypeId::DATE || tid == TypeId::TIMESTAMP ||
+      tid == TypeId::TIMESTAMPTZ || tid == TypeId::INTERVAL ||
+      tid == TypeId::UUID || tid == TypeId::BYTEA) {
+    std::string quoted;
+    quoted.reserve(rendered.size() + 2);
+    quoted.push_back('\'');
+    for (char ch : rendered) {
+      if (ch == '\'') {
+        quoted.push_back('\'');
+      }
+      quoted.push_back(ch);
+    }
+    quoted.push_back('\'');
+    switch (tid) {
+      case TypeId::DATE:
+        return quoted + "::date";
+      case TypeId::TIMESTAMP:
+        return quoted + "::timestamp without time zone";
+      case TypeId::TIMESTAMPTZ:
+        return quoted + "::timestamp with time zone";
+      case TypeId::INTERVAL:
+        return quoted + "::interval";
+      case TypeId::UUID:
+        return quoted + "::uuid";
+      case TypeId::BYTEA:
+        return quoted + "::bytea";
+      default:
+        return quoted;
+    }
+  }
+  return rendered;
+}
+
+std::optional<std::string> FormatPartitionBoundPredicate(
+    PartitionStrategy strategy, int64_t parent_oid,
+    const std::vector<std::string>& key_cols, const PartitionBoundSpec& bound) {
+  if (key_cols.empty() || bound.is_default) {
+    return std::nullopt;
+  }
+
+  if (strategy == PartitionStrategy::RANGE) {
+    if (bound.range_lower.size() != key_cols.size() ||
+        bound.range_upper.size() != key_cols.size()) {
+      return std::nullopt;
+    }
+
+    std::vector<std::string> clauses;
+    clauses.reserve(key_cols.size() + 2u);
+    for (const std::string& col : key_cols) {
+      clauses.push_back(fmt::format("({} IS NOT NULL)", col));
+    }
+
+    bool all_min = true;
+    bool all_max = true;
+    for (size_t i = 0; i < key_cols.size(); ++i) {
+      all_min = all_min && bound.range_lower[i].kind == PartitionBoundKind::MINVALUE;
+      all_max = all_max && bound.range_upper[i].kind == PartitionBoundKind::MAXVALUE;
+    }
+
+    if (key_cols.size() == 1u) {
+      if (!all_min) {
+        clauses.push_back(
+            fmt::format("({} >= {})", key_cols[0],
+                        FormatPartitionBoundDatumSql(bound.range_lower[0])));
+      }
+      if (!all_max) {
+        clauses.push_back(
+            fmt::format("({} < {})", key_cols[0],
+                        FormatPartitionBoundDatumSql(bound.range_upper[0])));
+      }
+    } else {
+      const std::string lhs = fmt::format("({})", fmt::join(key_cols, ", "));
+      if (!all_min) {
+        std::vector<std::string> lo_vals;
+        lo_vals.reserve(bound.range_lower.size());
+        for (const PartitionBoundDatum& d : bound.range_lower) {
+          lo_vals.push_back(FormatPartitionBoundDatumSql(d));
+        }
+        clauses.push_back(
+            fmt::format("({} >= ({}))", lhs, fmt::join(lo_vals, ", ")));
+      }
+      if (!all_max) {
+        std::vector<std::string> hi_vals;
+        hi_vals.reserve(bound.range_upper.size());
+        for (const PartitionBoundDatum& d : bound.range_upper) {
+          hi_vals.push_back(FormatPartitionBoundDatumSql(d));
+        }
+        clauses.push_back(
+            fmt::format("({} < ({}))", lhs, fmt::join(hi_vals, ", ")));
+      }
+    }
+
+    return fmt::format("({})", fmt::join(clauses, " AND "));
+  }
+
+  if (strategy == PartitionStrategy::LIST) {
+    if (key_cols.size() != 1u) {
+      return std::nullopt;
+    }
+    const std::string& col = key_cols[0];
+    std::vector<std::string> vals;
+    vals.reserve(bound.list_values.size());
+    for (const PartitionBoundDatum& d : bound.list_values) {
+      vals.push_back(FormatPartitionBoundDatumSql(d));
+    }
+
+    if (!vals.empty() && bound.list_has_null) {
+      return fmt::format(
+          "(({} IS NOT NULL) AND ({} = ANY (ARRAY[{}])) OR ({} IS NULL))", col,
+          col, fmt::join(vals, ", "), col);
+    }
+    if (!vals.empty()) {
+      return fmt::format("(({} IS NOT NULL) AND ({} = ANY (ARRAY[{}])))", col,
+                         col, fmt::join(vals, ", "));
+    }
+    if (bound.list_has_null) {
+      return fmt::format("({} IS NULL)", col);
+    }
+    return std::nullopt;
+  }
+
+  if (strategy == PartitionStrategy::HASH) {
+    return fmt::format("satisfies_hash_partition({}::oid, {}, {}, {})",
+                       parent_oid, bound.hash_modulus, bound.hash_remainder,
+                       fmt::join(key_cols, ", "));
+  }
+
+  return std::nullopt;
+}
+
+std::optional<std::vector<std::string>> CollectPartitionKeyCols(
+    const TableCatalogEntry& table, const PartitionSpec& spec) {
+  if (spec.key_col_ids.empty()) {
+    return std::nullopt;
+  }
+  std::vector<std::string> cols;
+  cols.reserve(spec.key_col_ids.size());
+  for (uint32_t col_id : spec.key_col_ids) {
+    const auto col_idx = table.FindColumnIndexById(col_id);
+    if (!col_idx.has_value() || *col_idx >= table.columns.size()) {
+      return std::nullopt;
+    }
+    cols.push_back(QuotePgIdentIfNeeded(table.columns[*col_idx].name));
+  }
+  return cols;
+}
+
 }  // namespace
 
 std::optional<std::string> FormatPgIndexDef(const CatalogView& catalog,
@@ -516,6 +681,108 @@ std::optional<std::string> FormatPgViewDef(const CatalogView& catalog,
     sql.push_back(';');
   }
   return sql;
+}
+
+std::optional<std::string> FormatPgPartKeyDef(const CatalogView& catalog,
+                                              int64_t rel_oid) {
+  const auto tid_opt = DecodePgTableOid(rel_oid);
+  if (!tid_opt.has_value()) {
+    return std::nullopt;
+  }
+  auto tbl_res = catalog.GetTableById(*tid_opt);
+  if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+    return std::nullopt;
+  }
+  const TableCatalogEntry& tbl = *tbl_res.value();
+  if (!tbl.IsPartitionedParent() || !tbl.partition_spec.has_value()) {
+    return std::nullopt;
+  }
+
+  const PartitionSpec& spec = *tbl.partition_spec;
+  std::string_view strategy;
+  switch (spec.strategy) {
+    case PartitionStrategy::RANGE:
+      strategy = "RANGE";
+      break;
+    case PartitionStrategy::LIST:
+      strategy = "LIST";
+      break;
+    case PartitionStrategy::HASH:
+      strategy = "HASH";
+      break;
+    case PartitionStrategy::NONE:
+      return std::nullopt;
+  }
+
+  const auto key_cols = CollectPartitionKeyCols(tbl, spec);
+  if (!key_cols.has_value()) {
+    return std::nullopt;
+  }
+  return fmt::format("{} ({})", strategy, fmt::join(*key_cols, ", "));
+}
+
+std::optional<std::string> FormatPgPartitionConstraintDef(
+    const CatalogView& catalog, int64_t rel_oid) {
+  const auto tid_opt = DecodePgTableOid(rel_oid);
+  if (!tid_opt.has_value()) {
+    return std::nullopt;
+  }
+  auto tbl_res = catalog.GetTableById(*tid_opt);
+  if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+    return std::nullopt;
+  }
+  const TableCatalogEntry& tbl = *tbl_res.value();
+  if (!tbl.IsPartitionChild() || !tbl.partition_bound.has_value()) {
+    return std::nullopt;
+  }
+
+  auto parent_res = catalog.GetTableById(tbl.parent_table_id);
+  if (!parent_res.ok() || parent_res.value() == nullptr ||
+      !parent_res.value()->partition_spec.has_value()) {
+    return std::nullopt;
+  }
+  const TableCatalogEntry& parent = *parent_res.value();
+  const PartitionSpec& spec = *parent.partition_spec;
+  const auto key_cols = CollectPartitionKeyCols(parent, spec);
+  if (!key_cols.has_value()) {
+    return std::nullopt;
+  }
+
+  const int64_t parent_oid = PgTableOid(parent.table_id);
+  const PartitionBoundSpec& bound = *tbl.partition_bound;
+  if (!bound.is_default) {
+    return FormatPartitionBoundPredicate(spec.strategy, parent_oid, *key_cols,
+                                         bound);
+  }
+
+  // For a `DEFAULT` partition, PG16 formats the negation of all non-default
+  // sibling partition predicates (or `NULL` when no non-default siblings exist).
+  const auto dir = catalog.GetPartitionDirectory(parent.table_id);
+  if (dir == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<std::string> sibling_preds;
+  for (uint32_t sib_id : dir->all_child_ids()) {
+    if (sib_id == tbl.table_id) {
+      continue;
+    }
+    auto sib_res = catalog.GetTableById(sib_id);
+    if (!sib_res.ok() || sib_res.value() == nullptr ||
+        !sib_res.value()->partition_bound.has_value() ||
+        sib_res.value()->partition_bound->is_default) {
+      continue;
+    }
+    if (auto pred = FormatPartitionBoundPredicate(
+            spec.strategy, parent_oid, *key_cols,
+            *sib_res.value()->partition_bound);
+        pred.has_value()) {
+      sibling_preds.push_back(std::move(*pred));
+    }
+  }
+  if (sibling_preds.empty()) {
+    return std::nullopt;
+  }
+  return fmt::format("NOT ({})", fmt::join(sibling_preds, " OR "));
 }
 
 bool IsPgRelationVisible(const CatalogView& catalog, int64_t rel_oid) {

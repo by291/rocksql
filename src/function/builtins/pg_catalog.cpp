@@ -7,7 +7,8 @@
 // engine diagnostic functions (`current_schema`, `current_schemas`,
 // `current_database`, `version`, `pg_get_userbyid`, `pg_table_is_visible`,
 // `format_type`, `pg_get_expr`, `pg_get_constraintdef`, `pg_get_viewdef`,
-// `pg_partition_ancestors`, `pg_get_statisticsobjdef_columns`,
+// `pg_partition_ancestors`, `pg_get_partkeydef`,
+// `pg_get_partition_constraintdef`, `pg_get_statisticsobjdef_columns`,
 // `pg_get_indexdef`, `pg_relation_is_publishable`, `col_description`,
 // `obj_description`, `shobj_description`, `pg_table_size`, `pg_relation_size`,
 // `pg_total_relation_size`, `pg_indexes_size`, `pg_size_pretty`,
@@ -896,6 +897,54 @@ Status EvalPgPartitionAncestorsRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
+Status EvalPgGetPartKeyDefRow(const LogicalType& /*return_type*/,
+                              const std::vector<Vector>& arg_vecs,
+                              size_t in_idx, Vector* dst, size_t out_idx,
+                              const FunctionContext* ctx) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(SqlState::INTERNAL_ERROR,
+                         "pg_get_partkeydef requires FunctionContext::catalog");
+  }
+
+  const std::optional<std::string> def =
+      FormatPgPartKeyDef(ctx->CatalogView(), arg_vecs[0].GetInt8(in_idx));
+  if (!def.has_value()) {
+    dst->SetNull(out_idx);
+  } else {
+    dst->SetText(out_idx, *def);
+  }
+  return Status::Ok();
+}
+
+Status EvalPgGetPartitionConstraintDefRow(const LogicalType& /*return_type*/,
+                                          const std::vector<Vector>& arg_vecs,
+                                          size_t in_idx, Vector* dst,
+                                          size_t out_idx,
+                                          const FunctionContext* ctx) {
+  if (arg_vecs[0].IsNull(in_idx)) {
+    dst->SetNull(out_idx);
+    return Status::Ok();
+  }
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "pg_get_partition_constraintdef requires FunctionContext::catalog");
+  }
+
+  const std::optional<std::string> def = FormatPgPartitionConstraintDef(
+      ctx->CatalogView(), arg_vecs[0].GetInt8(in_idx));
+  if (!def.has_value()) {
+    dst->SetNull(out_idx);
+  } else {
+    dst->SetText(out_idx, *def);
+  }
+  return Status::Ok();
+}
+
 Status EvalPgRelationIsPublishableRow(const LogicalType& /*return_type*/,
                                       const std::vector<Vector>& arg_vecs,
                                       size_t in_idx, Vector* dst,
@@ -1322,6 +1371,30 @@ void RegisterPgCatalogBuiltins(FunctionRegistry& registry) {
       .arg_hint = &HintAllInt8,
       .resolve = &ResolveUnaryOid<TypeId::INT8>,
       .eval = &RunScalarRowLoop<&EvalPgPartitionAncestorsRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_get_partkeydef",
+      .explain_name = "pg_get_partkeydef",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintAllInt8,
+      .resolve = &ResolveUnaryOid<TypeId::TEXT>,
+      .eval = &RunScalarRowLoop<&EvalPgGetPartKeyDefRow>,
+  });
+
+  registry.RegisterScalar(ScalarFunction{
+      .name = "pg_get_partition_constraintdef",
+      .explain_name = "pg_get_partition_constraintdef",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .volatility = FunctionVolatility::CATALOG_DEPENDENT,
+      .arg_hint = &HintAllInt8,
+      .resolve = &ResolveUnaryOid<TypeId::TEXT>,
+      .eval = &RunScalarRowLoop<&EvalPgGetPartitionConstraintDefRow>,
   });
 
   registry.RegisterScalar(ScalarFunction{

@@ -6,6 +6,8 @@
 // built-in SQL table-valued functions (`FROM fn(args...)`):
 //   - `generate_series(start, stop[, step])`
 //   - `unnest(array_expr)`
+//   - `pg_listening_channels()`
+//   - `pg_partition_ancestors(rel_oid)`
 // =============================================================================
 
 #include "function/builtins/builtin_registration.hpp"
@@ -18,6 +20,8 @@
 #include <string>
 #include <vector>
 
+#include "catalog/catalog.hpp"
+#include "catalog/pg_catalog_virtual.hpp"
 #include "common/base/status.hpp"
 #include "common/types/timezone.hpp"
 #include "common/types/type.hpp"
@@ -546,6 +550,109 @@ Result<bool> ScanPgListeningChannels(TableFuncState* base_state,
   return true;
 }
 
+// -----------------------------------------------------------------------------
+// 4. pg_partition_ancestors(rel_oid)
+// -----------------------------------------------------------------------------
+
+LogicalType HintPgPartitionAncestors(
+    size_t /*arg_idx*/, size_t /*total_args*/,
+    const std::vector<BoundArgInfo>& /*bound_so_far*/,
+    const LogicalType& /*expected_type*/) noexcept {
+  return LogicalType{TypeId::INT8};
+}
+
+Result<TableFuncResolveResult> ResolvePgPartitionAncestors(
+    const TableFunction& /*self*/, const FunctionBindInput& input) {
+  if (input.args.size() != 1u) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function pg_partition_ancestors expects 1 argument, got {}",
+        input.args.size());
+  }
+
+  const TypeId tid = input.args[0].type.id;
+  BoundArgAction arg_action = BoundArgAction::Keep();
+  if (tid == TypeId::INT4 || tid == TypeId::TEXT || tid == TypeId::SQL_NULL) {
+    arg_action = BoundArgAction::Cast(LogicalType{TypeId::INT8});
+  } else if (tid != TypeId::INT8) {
+    return Status::Errorf(
+        SqlState::UNDEFINED_FUNCTION,
+        "function pg_partition_ancestors argument 1 must be oid/regclass, not "
+        "type {}",
+        input.args[0].type.Name());
+  }
+
+  TableFuncResolveResult res;
+  res.columns.push_back(TableFuncColumn{"relid", LogicalType{TypeId::INT8}});
+  res.arg_actions.push_back(std::move(arg_action));
+  return res;
+}
+
+struct PgPartitionAncestorsState final : TableFuncState {
+  std::vector<int64_t> relids;
+  size_t cursor = 0;
+};
+
+Result<std::unique_ptr<TableFuncState>> InitPgPartitionAncestors(
+    const TableFunction& /*self*/, const std::vector<Value>& evaluated_args,
+    const TableFuncBindData* /*bind_data*/,
+    const std::vector<LogicalType>& output_types, const FunctionContext* ctx) {
+  if (evaluated_args.size() != 1u || output_types.size() != 1u) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "pg_partition_ancestors: invalid argument or output column count");
+  }
+
+  auto state = std::make_unique<PgPartitionAncestorsState>();
+  if (evaluated_args[0].IsNull()) {
+    return state;
+  }
+
+  int64_t cur_oid = evaluated_args[0].GetInt8();
+  if (ctx == nullptr || ctx->catalog == nullptr) {
+    state->relids.push_back(cur_oid);
+    return state;
+  }
+
+  const CatalogView cat_view = ctx->CatalogView();
+  constexpr size_t kMaxPartitionDepth = 64u;
+  for (size_t depth = 0; depth < kMaxPartitionDepth; ++depth) {
+    const auto tid_opt = DecodePgTableOid(cur_oid);
+    if (!tid_opt.has_value()) {
+      break;
+    }
+    auto tbl_res = cat_view.GetTableById(*tid_opt);
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+      break;
+    }
+    state->relids.push_back(cur_oid);
+    const TableCatalogEntry& tbl = *tbl_res.value();
+    if (!tbl.IsPartitionChild()) {
+      break;
+    }
+    cur_oid = PgTableOid(tbl.parent_table_id);
+  }
+  return state;
+}
+
+Result<bool> ScanPgPartitionAncestors(TableFuncState* base_state,
+                                      DataChunk* chunk) {
+  auto* state = static_cast<PgPartitionAncestorsState*>(base_state);
+  if (state == nullptr || state->cursor >= state->relids.size()) {
+    return false;
+  }
+
+  const size_t avail = state->relids.size() - state->cursor;
+  const size_t take = std::min<size_t>(kStandardVectorSize, avail);
+  Vector& dst = chunk->data(0);
+  for (size_t i = 0; i < take; ++i) {
+    dst.SetInt8(i, state->relids[state->cursor + i]);
+  }
+  state->cursor += take;
+  chunk->SetCardinality(take);
+  return true;
+}
+
 }  // namespace
 
 void RegisterTableBuiltins(FunctionRegistry& registry) {
@@ -579,6 +686,17 @@ void RegisterTableBuiltins(FunctionRegistry& registry) {
       .resolve = &ResolvePgListeningChannels,
       .init = &InitPgListeningChannels,
       .scan = &ScanPgListeningChannels,
+  });
+
+  registry.RegisterTable(TableFunction{
+      .name = "pg_partition_ancestors",
+      .aliases = {},
+      .min_args = 1,
+      .max_args = 1,
+      .arg_hint = &HintPgPartitionAncestors,
+      .resolve = &ResolvePgPartitionAncestors,
+      .init = &InitPgPartitionAncestors,
+      .scan = &ScanPgPartitionAncestors,
   });
 }
 

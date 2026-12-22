@@ -78,6 +78,16 @@ inline constexpr int64_t kPgClassRelOid = 1259;
   return 16384 + static_cast<int64_t>(table_id);
 }
 
+[[nodiscard]] constexpr std::optional<uint32_t> DecodePgTableOid(
+    int64_t oid) noexcept {
+  constexpr int64_t kTableBase = 16384;
+  constexpr int64_t kTableMax = 99'999'999LL;
+  if (oid <= kTableBase || oid > kTableMax) {
+    return std::nullopt;
+  }
+  return static_cast<uint32_t>(oid - kTableBase);
+}
+
 [[nodiscard]] constexpr int64_t PgPkIndexOid(uint32_t table_id) noexcept {
   return 100'000'000LL + static_cast<int64_t>(table_id);
 }
@@ -318,6 +328,17 @@ class VirtualCatalogRegistry {
 // (`PgViewOid(view_id)`), or `std::nullopt` if `view_oid` does not name a view.
 [[nodiscard]] std::optional<std::string> FormatPgViewDef(
     const CatalogView& catalog, int64_t view_oid);
+
+// Reconstructs the PostgreSQL partition key specification (`RANGE (col, ...)`,
+// `LIST (col)`, or `HASH (col)`) for `pg_get_partkeydef(rel_oid)`.
+[[nodiscard]] std::optional<std::string> FormatPgPartKeyDef(
+    const CatalogView& catalog, int64_t rel_oid);
+
+// Reconstructs the PostgreSQL partition constraint predicate string for
+// `pg_get_partition_constraintdef(rel_oid)` (`std::nullopt` for non-partitions
+// or a lone `DEFAULT` partition with no non-default siblings).
+[[nodiscard]] std::optional<std::string> FormatPgPartitionConstraintDef(
+    const CatalogView& catalog, int64_t rel_oid);
 
 // Evaluates PostgreSQL `pg_table_is_visible(oid)` against `catalog`'s explicit
 // `search_path`: returns true iff `rel_oid` names an existing table, view,
