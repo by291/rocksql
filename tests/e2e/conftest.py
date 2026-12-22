@@ -35,6 +35,7 @@ import pytest
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _SERVER_STARTED_RE = re.compile(r"server_started\b.*\bport=(\d+)")
+_PG_LISTENING_UDS_RE = re.compile(r'pg_server_listening\b.*\bunix_socket="([^"]*)"')
 _PG_PROTOCOL_V3 = 196608  # (3 << 16) | 0
 _PG_SSL_REQUEST_CODE = 80877103  # (1234 << 16) | 5679
 
@@ -108,15 +109,21 @@ class RockSqlServer:
         data_dir: Path,
         *,
         extra_args: Sequence[str] | None = None,
+        unix_socket_dir: Path | str | None = None,
         server_bin: Path | None = None,
         start_timeout: float = 10.0,
     ) -> None:
         self.data_dir = Path(data_dir)
         self.extra_args = list(extra_args) if extra_args else []
+        self._configured_unix_socket_dir: str | None = (
+            str(unix_socket_dir) if unix_socket_dir is not None else None
+        )
         self.server_bin = Path(server_bin) if server_bin else find_server_binary()
         self.start_timeout = start_timeout
 
         self.port: int = 0
+        self.unix_socket_path: str = ""
+        self.unix_socket_dir: str | None = None
         self._proc: subprocess.Popen[str] | None = None
         self._reader_thread: threading.Thread | None = None
         self._cond = threading.Condition()
@@ -137,9 +144,16 @@ class RockSqlServer:
         assert proc.stderr is not None
         try:
             for line in proc.stderr:
+                uds_match = _PG_LISTENING_UDS_RE.search(line)
                 match = _SERVER_STARTED_RE.search(line)
                 with self._cond:
                     self._stderr_lines.append(line)
+                    if uds_match:
+                        uds_path = uds_match.group(1)
+                        self.unix_socket_path = uds_path
+                        self.unix_socket_dir = (
+                            str(Path(uds_path).parent) if uds_path else None
+                        )
                     if match and self.port == 0:
                         self.port = int(match.group(1))
                         self._cond.notify_all()
@@ -158,6 +172,8 @@ class RockSqlServer:
 
         with self._cond:
             self.port = 0
+            self.unix_socket_path = ""
+            self.unix_socket_dir = None
             self._stderr_lines.clear()
             self._stderr_eof = False
             self._last_returncode = None
@@ -182,6 +198,10 @@ class RockSqlServer:
             cmd.extend(["--sync-wal", "false"])
         if not _has_flag("--gc-interval-ms"):
             cmd.extend(["--gc-interval-ms", "0"])
+        if self._configured_unix_socket_dir is not None and not _has_flag(
+            "--unix-socket-dir"
+        ):
+            cmd.extend(["--unix-socket-dir", self._configured_unix_socket_dir])
         cmd.extend(self.extra_args)
 
         proc = subprocess.Popen(
@@ -254,6 +274,8 @@ class RockSqlServer:
         self._proc = None
         self._reader_thread = None
         self.port = 0
+        self.unix_socket_path = ""
+        self.unix_socket_dir = None
 
     def stop(self, timeout: float = 10.0) -> int:
         """Gracefully stop the server via SIGTERM, falling back to SIGKILL.
@@ -315,24 +337,37 @@ class RockSqlServer:
             **kwargs,
         )
 
-    def run_psql(
+    def connect_uds(
         self,
+        autocommit: bool = True,
+        **kwargs: Any,
+    ) -> psycopg.Connection[Any]:
+        """Open a live `psycopg` (psycopg3) Unix Domain Socket connection."""
+        if self.port == 0 or not self.unix_socket_dir:
+            raise RuntimeError(
+                "Cannot connect via UDS: rocksql-server is not started or UDS is disabled"
+            )
+
+        return psycopg.connect(
+            host=self.unix_socket_dir,
+            port=self.port,
+            user=kwargs.pop("user", "rocksql"),
+            dbname=kwargs.pop("dbname", "rocksql"),
+            autocommit=autocommit,
+            **kwargs,
+        )
+
+    def _run_psql(
+        self,
+        host: str,
         sql: str,
         *,
-        aligned: bool = False,
-        single_packet: bool = False,
-        timeout: float = 15.0,
+        aligned: bool,
+        single_packet: bool,
+        timeout: float,
     ) -> tuple[int, str]:
-        """Execute SQL or meta-commands using the local `psql` binary.
-
-        Leaves `sslmode` at `psql`'s default (`prefer`) so `SSLRequest -> 'N'`
-        negotiation is exercised end-to-end on real client invocations.
-        """
-        if self.port == 0:
-            raise RuntimeError("Cannot run psql: rocksql-server is not started")
-
         psql_bin = find_psql_binary()
-        cmd = [str(psql_bin), "-X", "-h", "127.0.0.1", "-p", str(self.port)]
+        cmd = [str(psql_bin), "-X", "-h", host, "-p", str(self.port)]
         if not aligned:
             cmd.extend(["-At", "-F", "|"])
 
@@ -356,6 +391,52 @@ class RockSqlServer:
             check=False,
         )
         return proc.returncode, proc.stdout
+
+    def run_psql(
+        self,
+        sql: str,
+        *,
+        aligned: bool = False,
+        single_packet: bool = False,
+        timeout: float = 15.0,
+    ) -> tuple[int, str]:
+        """Execute SQL or meta-commands over TCP using the local `psql` binary.
+
+        Leaves `sslmode` at `psql`'s default (`prefer`) so `SSLRequest -> 'N'`
+        negotiation is exercised end-to-end on real client invocations.
+        """
+        if self.port == 0:
+            raise RuntimeError("Cannot run psql: rocksql-server is not started")
+
+        return self._run_psql(
+            "127.0.0.1",
+            sql,
+            aligned=aligned,
+            single_packet=single_packet,
+            timeout=timeout,
+        )
+
+    def run_psql_uds(
+        self,
+        sql: str,
+        *,
+        aligned: bool = False,
+        single_packet: bool = False,
+        timeout: float = 15.0,
+    ) -> tuple[int, str]:
+        """Execute SQL or meta-commands over UDS using the local `psql` binary."""
+        if self.port == 0 or not self.unix_socket_dir:
+            raise RuntimeError(
+                "Cannot run psql over UDS: rocksql-server is not started or UDS is disabled"
+            )
+
+        return self._run_psql(
+            self.unix_socket_dir,
+            sql,
+            aligned=aligned,
+            single_packet=single_packet,
+            timeout=timeout,
+        )
 
 
 class PgRawClient:
@@ -647,6 +728,7 @@ def server_factory(tmp_path: Path) -> Iterator[Callable[..., RockSqlServer]]:
         *args: str | Sequence[str],
         extra_args: Sequence[str] | None = None,
         data_dir: Path | None = None,
+        unix_socket_dir: Path | str | None = None,
         start: bool = True,
     ) -> RockSqlServer:
         nonlocal counter
@@ -664,7 +746,11 @@ def server_factory(tmp_path: Path) -> Iterator[Callable[..., RockSqlServer]]:
             resolved_args.extend(extra_args)
 
         db_dir = data_dir if data_dir is not None else (tmp_path / f"data_{counter}")
-        srv = RockSqlServer(db_dir, extra_args=resolved_args)
+        srv = RockSqlServer(
+            db_dir,
+            extra_args=resolved_args,
+            unix_socket_dir=unix_socket_dir,
+        )
         created.append(srv)
         if start:
             srv.start()
