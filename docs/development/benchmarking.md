@@ -30,8 +30,9 @@ All three layers are orchestrated by a single zero-dependency Python 3 CLI (`ben
  │ • storage_runtime   │           │ • Embedded Database   │          │ • Live rocksql-server │
  │ • columnar_exec     │           │   + Session + MLFQ    │          │ • TCP (--port 0) &    │
  │ • txn_engine        │           │ • OLTP / OLAP / HTAP  │          │   UDS (/tmp/rsql_*)   │
- │ + standalone sidecar│           │ • External .sql files │          │ • pgbench + psycopg3  │
- │   vector/bm25/graph │           │                       │          │                       │
+ │ + 9 specialized     │           │ • External .sql files │          │ • pgbench + psycopg3  │
+ │   suites (all 13    │           │                       │          │                       │
+ │   targets in CLI)   │           │                       │          │                       │
  └──────────┬──────────┘           └───────────┬───────────┘          └───────────┬───────────┘
             │                                  │                                  │
             └──────────────────────────────────┼──────────────────────────────────┘
@@ -61,13 +62,19 @@ benchmarks/
 │   ├── wire_runner.py                 # rocksql-server lifecycle, SQL init & pgbench/psycopg runner
 │   ├── profiler.py                    # EXPLAIN (ANALYZE, BUFFERS) + macOS sample / Linux perf
 │   └── supervisor.py                  # POSIX process-group isolation, timeouts & 1 Hz watchdog
-├── micro/                             # Layer 1: Google Benchmark suites (6 DAG-layered binaries)
+├── micro/                             # Layer 1: 12 Google Benchmark suites (all wired in bench.py)
 │   ├── bench_storage_runtime.cpp      # RowCodec, KeyCodec, TupleDataCollection, SwissTable
 │   ├── bench_columnar_exec.cpp        # PaxCodec matrix, PaxSegment scans, VectorExpr kernels
 │   ├── bench_txn_engine.cpp           # TxnWriteBuffer, LockManager, PointExecutor, PlanCache
-│   ├── bench_vector_hnsw.cpp          # SIMD distance, HNSW build/search & 3-way hybrid SQL
-│   ├── bench_bm25_search.cpp          # Tokenizers, BM25 segment build, WAND & Hybrid RRF SQL
-│   └── bench_graph_csr.cpp            # Format v2 reload/density, zero-hash dict, BFS/Dijkstra, multi-core PageRank/WCC & GraphRAG SQL
+│   ├── bench_vector_hnsw.cpp          # --suite vector: SIMD distance, HNSW build/search & hybrid SQL
+│   ├── bench_bm25_search.cpp          # --suite text: Tokenizers, BM25 segment, WAND & Hybrid RRF
+│   ├── bench_graph_csr.cpp            # --suite graph: Format v2 CSR/CSC, PageRank/WCC & GraphRAG
+│   ├── bench_document_db.cpp          # --suite document: JSONB, GIN, JSONPath, JSON_TABLE, TOAST
+│   ├── bench_spatial_htap.cpp         # --suite spatial: RSG1, StrTree, USING gist, PAX ZM, SpatialJoin
+│   ├── bench_partition_columnar_modes.cpp # --suite columnar: RANGE/LIST/HASH, TIERED, APPEND_ONLY
+│   ├── bench_pax_ts_codecs.cpp        # --suite timeseries: DELTA_OF_DELTA, ALP, CHIMP128 codecs
+│   ├── bench_timeseries.cpp           # --suite timeseries: time_bucket, Gapfill, CAGG rollup SQL
+│   └── bench_kv.cpp                   # --suite kv: cf_kv point/batch/TTL/scan & KvDirectPlan
 ├── macro/                             # Layer 2: Embedded C++ SQL & HTAP harness
 │   ├── main.cpp                       # CLI11 entrypoint, signal handling, summary & JSON output
 │   ├── macro_harness.hpp/.cpp         # Timing, warmup, percentiles, EXPLAIN parser, guardrails
@@ -105,11 +112,17 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 | `rocksql_bench_storage_runtime` | `benchmarks/micro/bench_storage_runtime.cpp` | `rocksql_storage`, `benchmark::benchmark_main` | Core Layer 1 (`bench.py` + `rocksql_benchmarks`). Fast leaf rebuilds. |
 | `rocksql_bench_columnar_exec` | `benchmarks/micro/bench_columnar_exec.cpp` | `rocksql_execution`, `benchmark::benchmark_main` | Core Layer 1 (`bench.py` + `rocksql_benchmarks`). Covers `src/columnar/` + vectorized exprs. |
 | `rocksql_bench_txn_engine` | `benchmarks/micro/bench_txn_engine.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Core Layer 1 (`bench.py` + `rocksql_benchmarks`). Lock/txn/PointExecutor/PlanCache. |
-| `rocksql_bench_vector_hnsw` | `benchmarks/micro/bench_vector_hnsw.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + embedded 3-way SQL benchmark (built and run directly). |
-| `rocksql_bench_bm25_search` | `benchmarks/micro/bench_bm25_search.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + embedded Hybrid RRF SQL benchmark (built and run directly). |
-| `rocksql_bench_graph_csr` | `benchmarks/micro/bench_graph_csr.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Standalone sidecar micro + 50K/500K Format v2 reload/density, multi-core PageRank/WCC, and single-snapshot GraphRAG SQL benchmark. |
-| `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Layer 2 (`bench.py` + `rocksql_benchmarks`). Defines `ROCKSQL_BENCH_SQL_DIR`. |
-| `rocksql_benchmarks` | Custom meta-target | Depends on `rocksql-server`, the 3 core micro binaries, and `rocksql_bench_macro` | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j`. |
+| `rocksql_bench_vector_hnsw` | `benchmarks/micro/bench_vector_hnsw.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite vector`. |
+| `rocksql_bench_bm25_search` | `benchmarks/micro/bench_bm25_search.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite text`. |
+| `rocksql_bench_graph_csr` | `benchmarks/micro/bench_graph_csr.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite graph`. |
+| `rocksql_bench_document_db` | `benchmarks/micro/bench_document_db.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite document`. |
+| `rocksql_bench_spatial_htap` | `benchmarks/micro/bench_spatial_htap.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite spatial`. |
+| `rocksql_bench_partition_columnar` | `benchmarks/micro/bench_partition_columnar_modes.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite columnar`. |
+| `rocksql_bench_pax_ts_codecs` | `benchmarks/micro/bench_pax_ts_codecs.cpp` | `rocksql_sidecars`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite timeseries`. |
+| `rocksql_bench_timeseries` | `benchmarks/micro/bench_timeseries.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite timeseries`. |
+| `rocksql_bench_kv` | `benchmarks/micro/bench_kv.cpp` | `rocksql_server`, `benchmark::benchmark_main` | Wired in `bench.py` via `--suite kv`. |
+| `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Layer 2 (`--suite macro` + `rocksql_benchmarks`). Defines `ROCKSQL_BENCH_SQL_DIR`. |
+| `rocksql_benchmarks` | Custom meta-target | Depends on `rocksql-server` and all **13 `rocksql_bench_*` targets** (12 micro + 1 macro) | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j`. |
 
 - **Zero Test or DAG Pollution**: None of the benchmark binaries are registered with `add_test()` / `ctest`. Because all benchmark code lives strictly under `benchmarks/` outside `src/`, `python3 scripts/check_layer_deps.py` stays unaffected.
 
@@ -127,7 +140,7 @@ Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google 
 | `rocksql_bench_storage_runtime` | `KeyCodec` | `BM_KeyCodec_EncodeDecodePkInt8`, `BM_KeyCodec_EncodeDecodeComposite` (`INT8`, `TEXT`, `NUMERIC`) |
 | `rocksql_bench_storage_runtime` | `TupleDataCollection` | `BM_TupleDataCollection_AppendAndScan` (`RowLayout` + `CompactStringSlot`) |
 | `rocksql_bench_storage_runtime` | `SwissTable` | `BM_SwissTable_Build`, `BM_SwissTable_ProbeHit`, `BM_SwissTable_ProbeMiss` (`1K` / `64K` / `512K` keys) |
-| `rocksql_bench_columnar_exec` | `PaxCodec` | `PaxCodec/Encode*` & `PaxCodec/Decode*` across all 5 encodings (`RLE`, `DICTIONARY`, `FOR_BITPACK`, `DELTA_BITPACK`, `PLAIN`) × compression (`NONE`, `LZ4`, `ZSTD`) |
+| `rocksql_bench_columnar_exec` | `PaxCodec` | `PaxCodec/Encode*` & `PaxCodec/Decode*` across all **8 encodings** (`RLE`, `DICTIONARY`, `FOR_BITPACK`, `DELTA_BITPACK`, `PLAIN`, `DELTA_OF_DELTA`, `ALP`, `CHIMP128`) × compression (`NONE`, `LZ4`, `ZSTD`) |
 | `rocksql_bench_columnar_exec` | `PaxSegment` | `PaxSegmentFixture/FullScan`, `PaxSegmentFixture/ZoneMapPruned`, `PaxSegmentFixture/LateMaterialize` (46 skipped payload columns) |
 | `rocksql_bench_columnar_exec` | `VectorExpr` | `VectorExpr/ArithmeticInt8`, `VectorExpr/ArithmeticFloat8`, `VectorExpr/Filter` (1,024-row `DataChunk`) |
 | `rocksql_bench_txn_engine` | `TxnWriteBuffer` | `BM_TxnWriteBuffer_Put`, `BM_TxnWriteBuffer_Lookup` (`100` / `10K` buffered keys) |
@@ -211,9 +224,9 @@ OLAP queries live in standalone `.sql` files discovered dynamically at runtime (
 | **Spill (2 queries)** | `benchmarks/macro/sql/spill/` | `spill_hash_agg`, `spill_external_sort` executed under `SET work_mem = '2MB'`, measuring `median_ms`, `spill_bytes`, and `peak_mem_bytes` |
 
 **Parity & Dialect Invariants**:
-- All OLAP tables are created `WITH (columnar_replica = on, columnar_compression = 'zstd')` and flushed/analyzed via `VACUUM` + `ANALYZE` prior to timed execution.
+- All OLAP tables are created `WITH (columnar_mode = 'replica', columnar_compression = 'zstd')` and flushed/analyzed via `VACUUM` + `ANALYZE` prior to timed execution.
 - When `--storage both` (default), every query executes under both `SET enable_columnar_scan = off` (`olap/<stem>/row`) and `SET enable_columnar_scan = on` (`olap/<stem>/columnar`) and enforces deterministic row-count and result-checksum parity (`parity_failed > 0` fails the run with non-zero exit code).
-- External `.sql` queries use standard RockSQL-supported PostgreSQL 16 syntax (see [SQL Reference](../query/sql-reference.md)): avoid `NATURAL JOIN`, `SELECT DISTINCT ON`, and `CREATE TABLE ... PARTITION BY`, and include an explicit `ORDER BY` on multi-row outputs so parity hashing is deterministic.
+- External `.sql` queries use standard RockSQL-supported PostgreSQL 16 syntax (see [SQL Reference](../query/sql-reference.md)): avoid `NATURAL JOIN` and `SELECT DISTINCT ON`, and include an explicit `ORDER BY` on multi-row outputs so parity hashing is deterministic.
 
 ### HTAP Mixed Isolation Suite (`benchmarks/macro/workload_htap.cpp`)
 

@@ -2,7 +2,7 @@
 
 RockSQL separates operational visibility into **three distinct, non-overlapping observability planes** so high-frequency metrics never spam logs, discrete state transitions and errors are always captured cleanly, and rare multi-threaded incidents can be reconstructed post-mortem without reproducing under `EXPLAIN ANALYZE`:
 
-1. **Pull-Based Live Metrics (`pg_catalog` & 11 `rocksql_*` views)**: Zero-spam atomic snapshots for memory, storage, spilling, scheduling, sidecar indexes, pub/sub, COPY, and logging health.
+1. **Pull-Based Live Metrics (`pg_catalog` & 17 `rocksql_*` views)**: Zero-spam atomic snapshots for memory, storage, spilling, scheduling, three-mode columnar/PAX encodings, continuous aggregates, KV engine, all 5 sidecars, pub/sub, COPY, and logging health.
 2. **Push-Based Structured Event Logging (`src/common/obs/logging.{hpp,cpp}`)**: Component-scoped, dual-track (`async` + emergency `sync` bypass), correlation-tagged (`conn_id`, `txn_id`, `qid`, `tier`) logs with RocksDB diagnostics bridging and runtime GUC tunability.
 3. **Always-On In-Memory Flight Recorder (`src/common/obs/flight_recorder.{hpp,cpp}`)**: 2 MiB lock-free 16-shard ring buffer capturing fine-grained internal engine causality at ~10–15 ns per event, auto-dumped on `CRITICAL` and inspectable via lock-free SQL.
 
@@ -43,7 +43,7 @@ Nine fixed `LogComp` components map to an atomic per-component level table (`std
   - `ERROR`: internal invariant / corruption (`XX000`, etc.).
   - `WARN`: operational contention, timeouts, and resource limits (`40001`, `40P01`, `53100`, `53200`, `53300`, `53400`, `55P03`, `57014`, `57P01`, `25P03`, `08P01`, `2200H`).
   - `DEBUG`: routine user/syntax/constraint errors.
-- **RocksDB Bridge (`src/storage/rocks_engine.cpp`)**: `RocksSpdlogLogger` bridges RocksDB `WARN`/`ERROR`/`FATAL` messages into `LogComp::STORAGE`, and `RocksEventListener` bridges `OnStallConditionsChanged`, `OnBackgroundError`, `OnErrorRecoveryCompleted`, `OnFlushCompleted`, and `OnCompactionCompleted`.
+- **RocksDB Bridge (`src/storage/rocks_engine.cpp`)**: `TeeRocksLogger` bridges RocksDB `WARN`/`ERROR`/`FATAL` messages into `LogComp::STORAGE`, and `RocksEventListener` bridges `OnStallConditionsChanged`, `OnBackgroundError`, `OnErrorRecoveryCompleted`, `OnFlushCompleted`, and `OnCompactionCompleted`.
 - **Active-Only Periodic `health_summary`**: In standalone mode (`--health-log-interval-ms`, default `60000` ms), `Database::EmitHealthSummaryNow()` emits one `OPS INFO health_summary` snapshot whenever commits, spills, drops, yields, or any backlog changed, and stays silent when idle and healthy.
 - **`SIGHUP` Log Reopen (`src/main.cpp`)**: `BlockShutdownSignals()` runs strictly before `InitLogging()` so async logger threads inherit blocked `SIGHUP`/`SIGINT`/`SIGTERM`; receiving `SIGHUP` invokes `ReopenLogFile()` in place while preserving live `rocksql.log_*` levels and monotonic `dropped_messages`.
 
@@ -63,13 +63,17 @@ RockSQL maintains an always-on **2 MiB** sharded ring buffer (`16` shards × `2,
   - `EXEC`: `AQE_EMPTY_BUILD_SKIP`, `AQE_INLJ_TO_HJ`, `AQE_DOP_ADJUST`, `PARALLEL_GATHER_FALLBACK`, `OP_SPILL_START`, `HJ_SKEW_SLICE`, `SORT_MULTIPASS_COMPACT`, `DAG_CYCLE_DETECTED`
   - `OPTIMIZER`: `DPHYP_BUDGET_EXCEEDED`, `JOIN_GOO_FALLBACK`, `JOIN_AST_FALLBACK`, `OPT_NON_CONVERGE`, `PSP_VARIANT_EVICT`, `PLAN_CACHE_INVALIDATE`
 - **`CRITICAL` Auto-Dump**: Any `LogLevel::CRITICAL` record automatically flushes up to 64 newest Flight Recorder events (`flight_recorder_dump_begin` / `flight_recorder_event` / `flight_recorder_dump_end`) synchronously via the emergency track with re-entrancy protection.
-- **Lock-Free SQL Inspection**: Both `SELECT rocksql_dump_diagnostics([max_events])` (default `100`, range `[1, 4096]`) and `SELECT * FROM pg_catalog.rocksql_flight_recorder` bypass table MDL and `DEFERRABLE` safe-snapshot waits so operators can always pull diagnostics even during lock or DDL pile-ups.
+- **Lock-Free SQL Inspection**: Both scalar `SELECT rocksql_dump_diagnostics([max_events])` (returns `TEXT`; default `100`, range `[1, 4096]`) and `SELECT * FROM pg_catalog.rocksql_flight_recorder` bypass table MDL and `DEFERRABLE` safe-snapshot waits so operators can always pull diagnostics even during lock or DDL pile-ups.
 
 ---
 
-## 3. `pg_catalog` & 12 Live `rocksql_*` Telemetry Views
+## 3. `pg_catalog` & All 44 Virtual Relations (17 `rocksql_*` Views)
 
-`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **38 virtual relations**: **10** live schema relations (`pg_live_catalog_tables.cpp`), **16** live runtime & telemetry relations (`rocksql_telemetry_views.cpp`, incl. 12 `rocksql_*` views), **3** static built-ins (`pg_am`, `pg_collation`, `pg_roles`), and **9** empty compatibility views.
+`VirtualCatalogRegistry` (`src/catalog/pg_catalog/`) exposes **44 virtual relations**:
+- **12 live schema relations** (`pg_live_catalog_tables.cpp`): `pg_namespace` (4), `pg_type` (15), `pg_class` (32), `pg_attribute` (22), `pg_index` (21), `pg_attrdef` (4), `pg_constraint` (21), `pg_views` (4), `pg_sequence` (8), `pg_depend` (7), `pg_inherits` (4), `pg_partitioned_table` (5).
+- **21 live runtime & telemetry relations** (`rocksql_telemetry_views.cpp`): **4 `pg_*`** (`pg_stat_activity`, `pg_locks`, `pg_statistic_ext`, `pg_stats_ext`) + **17 `rocksql_*`** views.
+- **3 static built-ins** (`static_tables.cpp`): `pg_am` (4 cols, **9 rows**: table AMs `heap`, `pax` + index AMs `btree`, `hnsw`, `bm25`, `trigram`, `graph`, `gin`, `gist`), `pg_collation` (9), `pg_roles` (10).
+- **8 empty compatibility views** (`empty_views.cpp`): `pg_tablespace`, `pg_publication`, `pg_publication_namespace`, `pg_publication_rel`, `pg_policy`, `pg_rewrite`, `pg_trigger`, `pg_rules`.
 
 ### 3.1 `pg_catalog.pg_stat_activity` (17 Columns)
 
@@ -95,9 +99,9 @@ RockSQL maintains an always-on **2 MiB** sharded ring buffer (`16` shards × `2,
 | `mode` | `TEXT` | `ShareLock`, `ExclusiveLock`, `AccessShareLock`, `RowExclusiveLock`, `ShareUpdateExclusiveLock`, `ShareRowExclusiveLock`, `AccessExclusiveLock`, `SIReadLock`. |
 | `granted` / `waitstart` | `BOOLEAN` / `TIMESTAMP` | `true` for held locks; `false` with wait timestamp for blocked waiters. |
 
-### 3.3 `pg_catalog.rocksql_memory_pools` (6 Columns, 9 Rows)
+### 3.3 `pg_catalog.rocksql_memory_pools` (6 Columns, 10 Rows)
 
-Emits `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`, `vector_index`, `text_index`, `graph_index`:
+Emits `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `columnar_cache`, `vector_index`, `text_index`, `graph_index`, `spatial_index` (12 `MemoryPoolKind` enums including `QUERY` and `OPERATOR` child scopes):
 `pool_name (TEXT)`, `used_bytes (INT8)`, `peak_bytes (INT8)`, `limit_bytes (INT8)`, `active_spillable_groups (INT4)`, `elastic_block_cache_bytes (INT8)`.
 
 ### 3.4 `pg_catalog.rocksql_storage_stats` (17 Columns, 1 Row)
@@ -112,12 +116,17 @@ Emits `root`, `oltp_shielded`, `olap_spillable`, `non_spillable`, `txn_write`, `
 
 `compute_cores (INT4)`, `olap_max_cores (INT4)`, `interactive_max_cores (INT4)`, `max_threads (INT4)`, `active_compute_threads (INT4)`, `active_l1_threads (INT4)`, `active_l2_threads (INT4)`, `blocked_threads (INT4)`, `live_os_threads (INT4)`, `peak_os_threads (INT4)`, `l0_control_queued (INT8)`, `l0_oltp_queued (INT8)`, `l1_queued (INT8)`, `l2_queued (INT8)`, `demotions_l0_to_l1 (INT8)`, `demotions_l1_to_l2 (INT8)`, `cooperative_yields (INT8)`, `rejected_submissions (INT8)`, `gc_thread_running (BOOLEAN)`, `auto_analyze_thread_running (BOOLEAN)`.
 
-### 3.7 Sidecar Views (`rocksql_columnar_replicas`, `rocksql_vector_indexes`, `rocksql_text_indexes`, `rocksql_graph_indexes`)
+### 3.7 Sidecar, Columnar, Time-Series & KV Views
 
-- **`pg_catalog.rocksql_columnar_replicas`** (18 Columns): `table_id`, `schema_name`, `table_name`, `replica_id`, `state`, `compression`, `row_group_target_rows`, `applied_ts`, `visible_ts`, `lag_ts`, `segment_count`, `row_group_count`, `live_rows`, `deleted_rows`, `delta_rows`, `compressed_bytes`, `uncompressed_bytes`, `compaction_count`.
+- **`pg_catalog.rocksql_columnar_replicas`** (21 Columns): `table_id`, `schema_name`, `table_name`, `replica_id`, `state`, `compression`, `row_group_target_rows`, `applied_ts`, `visible_ts`, `lag_ts`, `segment_count`, `row_group_count`, `live_rows`, `deleted_rows`, `delta_rows`, `compressed_bytes`, `uncompressed_bytes`, `compaction_count`, `order_by`, `sorted_segments`, `ledger_segments`.
+- **`pg_catalog.rocksql_columnar_tables`** (13 Columns): `table_id`, `schema_name`, `table_name`, `parent_table_name`, `columnar_mode`, `storage_tier`, `ledger_segments`, `total_rows`, `pax_disk_bytes`, `patch_rows`, `order_by`, `tier_after`, `retention`.
+- **`pg_catalog.rocksql_pax_encoding_stats`** (11 Columns): `table_id`, `schema_name`, `table_name`, `columnar_mode`, `column_name`, `encoding`, `mini_block_count`, `row_count`, `encoded_bytes`, `compressed_bytes`, `compression_ratio`.
+- **`pg_catalog.rocksql_continuous_aggregates`** (14 Columns): `schema_name`, `view_name`, `source_table`, `bucket_width`, `realtime`, `is_populated`, `materialized_watermark`, `pending_dirty_ranges`, `refresh_interval_ms`, `refresh_lag_ms`, `last_refresh_commit_ts`, `backing_partitions`, `backing_pax_segments`, `backing_pax_bytes`.
+- **`pg_catalog.rocksql_kv_stats`** (16 Columns, 1 Row): `gets`, `get_hits`, `get_misses`, `puts`, `deletes`, `prefix_deletes`, `incrs`, `cas_successes`, `cas_failures`, `scans`, `ttl_expired_reads`, `ttl_compacted_keys`, `direct_plan_hits`, `estimated_keys`, `sst_bytes`, `memtable_bytes`.
 - **`pg_catalog.rocksql_vector_indexes`** (21 Columns): `table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `metric`, `dim`, `m`, `ef_construction`, `applied_ts`, `visible_ts`, `lag_ts`, `live_vectors`, `deleted_vectors`, `delta_vectors`, `graph_bytes`, `compaction_count`, `quantization`, `reload_count`.
 - **`pg_catalog.rocksql_text_indexes`** (22 Columns): `table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `tokenizer`, `k1`, `b`, `weights`, `applied_ts`, `visible_ts`, `lag_ts`, `live_docs`, `deleted_docs`, `delta_docs`, `num_terms`, `segment_bytes`, `compaction_count`, `reload_count`, `access_method`.
 - **`pg_catalog.rocksql_graph_indexes`** (21 Columns): `index_id`, `schema_name`, `table_name`, `index_name`, `state`, `key_type`, `directed`, `has_weights`, `has_labels`, `node_count`, `live_edge_count`, `deleted_edge_count`, `delta_edge_count`, `segment_gen`, `resident_bytes`, `applied_ts`, `durable_applied_ts`, `lag_ts`, `evict_count`, `reload_count`, `last_error`.
+- **`pg_catalog.rocksql_spatial_indexes`** (19 Columns): `table_id`, `index_id`, `schema_name`, `table_name`, `index_name`, `artifact_id`, `state`, `opclass`, `node_capacity`, `applied_ts`, `visible_ts`, `lag_ts`, `live_items`, `empty_items`, `delta_versions`, `index_bytes`, `uniform_srid`, `compaction_count`, `reload_count`.
   - Graph TVF `FunctionScan` nodes under `EXPLAIN (ANALYZE, BUFFERS)` additionally emit structured counters: `(index=..., visited_nodes=..., expanded_edges=..., csr_hits=..., delta_hits=..., ryow_edges=...)` plus `workers=...`, `fallback=ephemeral_mvcc`, and `ephemeral_bytes=...` when active.
 
 ### 3.8 Protocol, Logging & Diagnostics Views (`rocksql_notify_stats`, `rocksql_copy_stats`, `rocksql_log_stats`, `rocksql_flight_recorder`)

@@ -79,29 +79,31 @@ flowchart TD
 2. **Zero-Exception Module Boundaries (`Status` / `Result<T>`)**:
    Engine modules never throw C++ exceptions across boundaries. Every fallible function returns `[[nodiscard]] Status` or `[[nodiscard]] Result<T>` carrying a standard `SqlState` (`src/common/base/status.hpp`). `Status::Error` guards against accidental `SqlState::OK`; third-party exceptions (`CLI11`, `std::bad_alloc`) are caught at narrow boundary wrappers.
 3. **Zero Session/Query `thread_local` Globals**:
-   All session context (`Transaction*`, `search_path`, `timezone_spec`, `ExecContext`, `CatalogView`) is passed explicitly — never via `thread_local` RAII guards — so queries migrate cleanly across `CooperativeScheduler` threads and parallel workers. `thread_local` is strictly confined by `scripts/check_layer_deps.py` to 6 mechanical files:
+   All session context (`Transaction*`, `search_path`, `timezone_spec`, `ExecContext`, `CatalogView`) is passed explicitly — never via `thread_local` RAII guards — so queries migrate cleanly across `CooperativeScheduler` threads and parallel workers. `thread_local` is strictly confined by `scripts/check_layer_deps.py` to **7 mechanical files**:
    - `src/common/obs/blocking_wait_scope.cpp`
-   - `src/runtime/cooperative_scheduler.cpp`
    - `src/common/obs/logging.cpp`
+   - `src/common/types/geometry_geos.cpp`
    - `src/common/types/jsonb_codec.cpp`
    - `src/function/builtins/bytea_uuid.cpp`
    - `src/function/builtins/math.cpp`
+   - `src/runtime/cooperative_scheduler.cpp`
 4. **Zero RTTI `dynamic_cast<...>`**:
    `dynamic_cast` is forbidden across `src/`. Use explicit `kind` enum switches (`PhysicalPlanKind`, `PhysicalExprKind`, `ExtraTypeInfoKind`, `IndexAmKind`), virtual hooks, or CRTP (`ParallelSinkBase<Derived, SinkKind>`).
 5. **Strict Third-Party Pimpl Isolation & Pure Logical IR**:
    - `<rocksdb/...>` is confined strictly to `storage/rocks_engine{,_io,_range}.cpp`, `storage/storage_perf.cpp`, private `storage/rocks_engine_internal.hpp`, and test-only `storage/rocks_engine_test_access.hpp` (`<= 2.5%` `.cpp` fan-in; zero `src/execution/` includes of `storage/rocks_engine.hpp`).
-   - `.pb.h` / `<google/protobuf/...>` is confined strictly to `catalog/catalog_codec.cpp`, `columnar/pax_encoder.cpp`, and `columnar/columnar_manifest.cpp`.
-   - `<asio/...>` is confined strictly to the async wire files under `src/server/wire/` (`pg_wire_async.hpp`, `pg_wire.cpp`, `pg_connection.{hpp,cpp}`, `pg_connection_internal.hpp`, `pg_connection_copy_notify.cpp`, `pg_server.cpp`).
+   - `.pb.h` / `<google/protobuf/...>` is confined strictly to `catalog/catalog_codec*.cpp`, `columnar/pax_encoder.cpp`, and `columnar/columnar_manifest.cpp`.
+   - `<geos_c.h>` (`GEOS::geos_c`) is confined strictly to `common/types/geometry_geos.cpp` (GEOS C++ headers `<geos/...>` are banned).
+   - `<CLI/...>` is confined strictly to `server/cli_config.cpp`; `<simdjson.h>`/`simdjson/*` to `common/types/`; `<re2/...>` to `common/base/text_utils.cpp`.
+   - `<asio/...>` is confined strictly to `src/server/wire/`.
    - `<spdlog/...>` is confined strictly to `src/common/obs/logging.cpp`; `<zip.h>`/`<expat.h>`/`<zlib.h>` are confined strictly to `src/server/copy/copy_xlsx.cpp`.
    - `src/ddl/` and `src/execution/` must never invoke raw POSIX `::open`/`::lseek`/`::pread`/`::pwrite` (all spill I/O routes through `SpillEngine`).
-   - `src/columnar/`, `src/vector_index/`, and `src/text_index/` are mutually isolated and free of upward/RocksDB/Asio includes; `src/execution/operators/seq_scan.cpp` delegates all decoding to `TableScanSession`.
-   - `nlohmann-json` is completely banned (use `simdjson` or Protobuf).
+   - All 5 sidecar engines (`columnar`, `vector_index`, `text_index`, `graph_index`, `spatial_index`) live in `rocksql_sidecars` sharing `src/sidecar/`, mutually isolated from each other and upper/RocksDB/Asio layers.
 6. **ISO C++20 `-Wpedantic` 128-bit Integers**:
    Always use `rocksql::Int128` and `rocksql::UInt128` (`__extension__` typedefs in `src/common/types/type.hpp`), never bare `__int128`.
 7. **Hash Containers (`ankerl::unordered_dense`)**:
    Prefer `ankerl::unordered_dense::{map,set}` with transparent hash/equality (`is_transparent`, `is_avalanching`) for hot lookup tables. Because `unordered_dense` is flat/vector-backed, store `std::unique_ptr<T>` values whenever callers require pointer stability across rehashes (as in `SsiManager::State::active_txns`).
 8. **Pre-Commit Firewall Gate (`scripts/check_layer_deps.py`)**:
-   Always run `python3 scripts/check_layer_deps.py` before committing. See [Compile Firewalls & Dependency Rules](../architecture/compile-firewalls.md) for the complete rule catalog (`SCC`, `2a`–`3i`, heavy header fan-in ceilings, internal header privacy, and non-blocking 2,500-line TU-size advisories).
+   Always run `python3 scripts/check_layer_deps.py` before committing. See [Compile Firewalls & Dependency Rules](../architecture/compile-firewalls.md) for the declarative 7-library / 24-module DAG, 12 third-party confinement rules, header fan-in ceilings, `*_internal.hpp` privacy, and 2,500-LOC TU-size advisory.
 
 ---
 
@@ -142,7 +144,7 @@ RockSQL uses a **self-contained single-site registration architecture** inside `
 
 RockSQL's open-closed sidecar architecture (see [Unified Sidecar & Index AM Framework](../architecture/sidecar-framework.md)) keeps `catalog_types.hpp`, `Database`, `TxnManager`, and `DeferredDropQueue` free of AM-specific branching:
 
-1. **Catalog AM Spec (`src/catalog/index_am.{hpp,cpp}`)**: Add the `IndexAmKind` enumerator, implement an `IndexAmSpec` subclass (options parsing, validation, Protobuf serialization, and `IndexAmDescriptor`), and register it in `IndexAmRegistry`. Never add concrete AM structs to `src/catalog/catalog_types.hpp`.
-2. **Isolated Engine Directory (`src/<my_index>/`)**: Implement `SidecarEngine` (`src/runtime/sidecar_engine.hpp`), embed `SidecarSyncDriver` (`src/runtime/sidecar_sync_driver.hpp`) for lock-free Dekker `WakeSync` + cooperative `L2_OLAP` compaction + `StopAndDrain`, and declare `SidecarKind` + `RetiredSidecarArtifact` integration. Keep the new module mutually isolated from `columnar/`, `vector_index/`, and `text_index/`.
-3. **Coordinator & Scan Wiring**: Register the engine with `SidecarCoordinator` (`src/server/sidecar_coordinator.hpp`) in `Database::Open()` and use `SidecarScanHelper` (`src/execution/operators/sidecar_scan_helper.hpp`) in the new physical scan operator for unified RYOW overlay, point hydration, and fallback handling.
-4. **Firewall Registration**: Add the new module to `scripts/check_layer_deps.py` (with mutual sidecar isolation rules) and verify `0` SCCs.
+1. **Catalog AM Spec (`src/catalog/index_am.{hpp,cpp}`)**: Add the `IndexAmKind` enumerator, `IndexAmSpec` subclass, `IndexCatalogEntryPb::oneof am_spec` arm (lifted top-level `sidecar_artifact_id`), and `IndexAmDescriptor`. Never add concrete AM structs to `src/catalog/catalog_types.hpp`.
+2. **Isolated Engine Directory (`src/<my_index>/` in `rocksql_sidecars`)**: Implement `SidecarEngine` (`src/sidecar/sidecar_engine.hpp`), inherit CRTP `SidecarIndexManagerBase<Derived, IndexT>` (`src/sidecar/sidecar_index_manager_base.hpp`) for index-keyed managers (gaining `SidecarResidencyGate`, `ArtifactIoGate`, drop-tombstone fencing, orphan sweeps, and `MinDurableAppliedTs`), use `MvccPkDeltaMap` and `SidecarBinaryFrame` v2, and embed `SidecarSyncDriver` (`src/runtime/sidecar_sync_driver.hpp`). Keep the module mutually isolated from `columnar/`, `vector_index/`, `text_index/`, `graph_index/`, and `spatial_index/`.
+3. **Coordinator & Scan Wiring**: Register the engine in `SidecarEngineRegistry` via `SidecarCoordinator` (`src/server/sidecar_coordinator.hpp`) in `Database::Open()` and use `SidecarScanHelper` (`src/execution/operators/sidecar_scan_helper.hpp`) in the new physical scan operator.
+4. **Firewall Registration**: Add the new module to `SIDECAR_MODS` / `MODULE_ALLOWED_DEPS` in `scripts/check_layer_deps.py` and verify `0` SCCs.

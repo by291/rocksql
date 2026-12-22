@@ -79,7 +79,7 @@ Raw profiler captures are archived automatically under `benchmarks/results/profi
 
 1. Probes the three core Layer 1 micro binaries (`rocksql_bench_storage_runtime`, `rocksql_bench_columnar_exec`, `rocksql_bench_txn_engine`) via `--benchmark_list_tests` to locate the binary matching `<filter>`.
 2. Runs the matching binary with `--benchmark_min_time=<duration + 2>s` and samples the steady-state loop.
-3. For standalone sidecar binaries (`rocksql_bench_vector_hnsw`, `rocksql_bench_bm25_search`), run the binary directly with `--benchmark_min_time=10s` and attach `/usr/bin/sample <pid> 5` or `perf record -g -- <binary> ...`.
+3. For specialized Layer 1 micro suites, invoke `benchmarks/bench.py run --suite <vector|text|graph|document|spatial|columnar|timeseries|kv>` (or run any of the 12 `rocksql_bench_*` micro binaries directly with `--benchmark_min_time=10s` and attach `/usr/bin/sample` or `perf record -g`).
 
 ### 2.3 `profile wire` & Thread-Role CPU Attribution
 
@@ -110,19 +110,19 @@ When investigating tail-latency jitter (`P99` spikes) rather than average CPU th
    ```sql
    SELECT * FROM pg_catalog.rocksql_scheduler_stats;
    SELECT * FROM pg_catalog.rocksql_memory_pools;
-   SELECT * FROM pg_catalog.rocksql_rocksdb_stats;
+   SELECT * FROM pg_catalog.rocksql_storage_stats;
    SELECT * FROM pg_catalog.rocksql_spill_stats;
    ```
 2. **Inspect recent slow queries and lock waits via Flight Recorder**:
    ```sql
-   SELECT * FROM pg_catalog.rocksql_dump_diagnostics();
+   SELECT rocksql_dump_diagnostics();
    ```
-   The 2 MiB lock-free Flight Recorder captures slow query timings, memory-pool pressure events, spill transitions, RocksDB stalls, and sidecar lag transitions even at default `INFO` log verbosity.
+   The 2 MiB lock-free Flight Recorder captures slow query timings, memory-pool pressure events, spill transitions, RocksDB stalls, and sidecar lag transitions even at default `INFO` log verbosity (`rocksql_dump_diagnostics([max_events])` is a scalar function returning `TEXT`; query `pg_catalog.rocksql_flight_recorder` for tabular access).
 3. **Temporarily raise a single component's verbosity without restarting**:
    ```sql
-   SET rocksql.log_component_levels = 'scheduler=debug,txn=debug';
+   SET rocksql.log_components = 'ops=debug,txn=debug,exec=debug';
    ```
-   Reset back to `''` once the trace is captured.
+   Reset back to `''` once the trace is captured (valid components: `ops`, `audit`, `sql`, `storage`, `txn`, `columnar`, `governance`, `exec`, `optimizer`).
 
 ---
 

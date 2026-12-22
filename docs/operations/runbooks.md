@@ -13,7 +13,7 @@ Related documentation:
 ## 1. Memory Sizing & Diagnosing Pressure (`53200`)
 
 1. **Default production sizing**: Prefer `--total-memory-budget` (50%–70% of container RAM) over tuning individual sub-budgets so elastic BlockCache resizing shifts idle OLAP RAM into OLTP read caching and shrinks cleanly during analytical bursts.
-2. **Inspect tier distribution across all 9 rows**:
+2. **Inspect tier distribution across all 10 rows**:
    ```sql
    SELECT pool_name,
           used_bytes / 1048576 AS used_mb,
@@ -26,7 +26,7 @@ Related documentation:
 3. **If queries fail with `53200` (`out_of_memory`)**:
    - Check `non_spillable` and `txn_write`: high `txn_write` indicates oversized uncommitted transactions — lower `--txn-buffer-spill-bytes` (default `16MiB`) or set `--txn-max-write-bytes`.
    - Lower session `work_mem` when many concurrent analytical queries hold high `active_spillable_groups`.
-   - Inspect `columnar_cache`, `vector_index`, `text_index`, and `graph_index`: if HNSW graphs consume too much RAM, consider recreating indexes with `quantization = 'fp16'` (2×), `'sq8'` (~3.8×), or `'bq'` (32×) with automatic exact reranking; if CSR/CSC graph indexes hit `53200`, raise `--graph-index-memory-limit` or run `VACUUM;` to compact delta/tombstone overhead into zero-hash Format v2 segments (`~44 B/edge`).
+   - Inspect `columnar_cache`, `vector_index`, `text_index`, `graph_index`, and `spatial_index`: if HNSW graphs consume too much RAM, consider recreating indexes with `quantization = 'fp16'` (2×), `'sq8'` (~3.8×), or `'bq'` (32×) with automatic exact reranking; if CSR/CSC graph indexes or STR-Tree spatial indexes hit `53200`, raise `--graph-index-memory-limit` / `--spatial-index-memory-limit` or run `VACUUM;` to compact delta/tombstone overhead into compact v2 segments.
 
 ---
 
@@ -45,7 +45,7 @@ FROM pg_catalog.rocksql_columnar_replicas;
 ```
 - **Growing `lag_ts` or `fallback=row_store` in `EXPLAIN ANALYZE`**: Check `rocksql_scheduler_stats` (`l1_queued`, `active_l1_threads`); increase `--worker-threads` or reduce `--olap-max-cores` if analytical queries saturate compute.
 - **High `delta_rows` or `deleted_rows` (> 20% of `live_rows`)**: Run `VACUUM;` once no old snapshot pins `oldest_active_read_ts` to force synchronous flush and compaction.
-- **Disable cleanly**: `ALTER TABLE orders RESET (columnar_replica);` detaches the replica and schedules physical removal via `DeferredDropQueue`.
+- **Disable cleanly**: `ALTER TABLE orders SET (columnar_mode = 'none');` detaches the replica and schedules physical removal via `DeferredDropQueue`. For `TIERED` tables, inspect `pg_catalog.rocksql_columnar_tables` (13 cols) and flip child partitions manually via `ALTER TABLE <part> SET (columnar_tier = 'cold' | 'hot');`. For `APPEND_ONLY` (`USING pax`) tables, run targeted `VACUUM <table>;` outside `BEGIN` to flush `S_stage` and compact fragmented `.pax` segments.
 
 ### 2.2 HNSW Vector & BM25 / Trigram Text Indexes
 ```sql
@@ -73,6 +73,11 @@ FROM pg_catalog.rocksql_graph_indexes;
 ```
 - **Query fails with `53200` on `EVICTED` graph or traversal cap**: An evicted graph larger than `--graph-index-memory-limit` fails fast rather than amplifying RAM via ephemeral fallback—raise `--graph-index-memory-limit` or `--total-memory-budget`. If a deep traversal hits `graph.max_visited_nodes`, raise it per-session (`SET graph.max_visited_nodes = ...`) or tighten `max_hops`/label filters.
 - **Query fails with `57014` (`sync_wait_timeout_ms` / `RESYNCING`)**: Check `lag_ts` and `rocksql_scheduler_stats` (`l1_queued`), raise `SET graph.sync_wait_timeout_ms`, or run `VACUUM;` to flush and compact stale deltas/tombstones.
+
+### 2.4 Spatial STR-Tree Indexes, Continuous Aggregates & `cf_kv` / `cf_blob`
+- **Spatial (`USING gist`)**: Inspect `pg_catalog.rocksql_spatial_indexes` (19 cols); raise `--spatial-index-memory-limit` or `SET spatial.catchup_timeout_ms` on evictions/lag.
+- **Continuous Aggregates**: Inspect `pg_catalog.rocksql_continuous_aggregates` (14 cols) for rising `pending_dirty_ranges` or stale `materialized_watermark`. Trigger immediate refresh via `REFRESH MATERIALIZED VIEW CONCURRENTLY <mv>;` or `SELECT rocksql_refresh_continuous_aggregate('<mv>', start_ts, end_ts);` (outside `BEGIN`), and tune `SET rocksql.cagg_refresh_interval_ms = ...` (`0` pauses background polling). On crash mid-refresh, chunks roll back atomically and resume cleanly on reopen (see [Time-Series & CAGGs](../query/timeseries-cagg.md)).
+- **`cf_kv` & `cf_blob` TOAST GC**: Inspect `pg_catalog.rocksql_kv_stats` (16 cols) for `ttl_expired_reads`, `ttl_compacted_keys`, and `sst_bytes`; invoke `SELECT rocksql_kv_compact();` to reclaim expired KV keys immediately. Large TOAST payloads in `cf_blob` (`min_blob_size = 1024`) reclaim automatically as MVCC GC advances `full_history_ts_low` and drops expired `DeferredDropQueue` ranges.
 
 ---
 
@@ -165,15 +170,16 @@ RESET log_min_duration_statement;
 
 ### 5.1 Graceful Shutdown (`SIGINT` / `SIGTERM`)
 `PgServer::Stop()` cancels active sessions, closes TCP and UDS acceptors on Reactor 0, FIFO-drains and closes client connections across all reactor shards, joins every reactor thread, waits for all in-flight `CooperativeScheduler` wire tasks (`InflightWireTaskTracker::WaitDrained()`), unlinks `<unix_socket_dir>/.s.PGSQL.<port>`, and tears down `Database::~Database()` in 4 ordered steps:
-1. Stops `ResourceScheduler` (`CooperativeScheduler`, MVCC GC, `AUTO-ANALYZE`, and health heartbeat threads).
+1. Stops `ResourceScheduler` (joins `maint_coord_thread_`, drains async `L2_OLAP` tasks, joins `gc_thread_`, stops `CooperativeScheduler`) and clears `GlobalRuntimeConfig` observers.
 2. Detaches cross-subsystem callbacks and flushes dirty `AUTO-ANALYZE` mutation counters to `cf_sys`.
-3. Calls `SidecarCoordinator::FlushAndStopAll()` (flushing and stopping Columnar PAX, HNSW Vector, and BM25/Trigram Text sidecars cleanly).
+3. Calls `SidecarCoordinator::FlushAndStopAll()` (flushing and stopping all **5 sidecars** cleanly via `Database::FlushSidecar(SidecarKind)` semantics: Columnar PAX, HNSW Vector, BM25/Trigram Text, CSR/CSC Graph, and STR-Tree Spatial).
 4. Closes `ChangeStream`, detaches the elastic BlockCache hook, and closes RocksDB.
 
-### 5.2 Automatic Post-`SIGKILL` Crash Recovery
-On `Database::Open()`, recovery runs deterministically with zero manual intervention:
-1. **RocksDB WAL replay & UDT watermark harmonization** across `cf_meta`, `cf_data`, and `cf_index`.
+### 5.2 On-Disk Format v2 Requirement & Automatic Post-`SIGKILL` Crash Recovery
+- **On-Disk Format v2 (`0.2.0` breaking change)**: Fresh `0.2.0` clusters stamp `cf_sys["meta:format_version"] = "2"`. Opening a non-empty legacy `0.1.0` data directory fails fast with a clear error requiring a fresh data directory / logical dump-restore.
+- On `Database::Open()`, recovery runs deterministically with zero manual intervention:
+1. **RocksDB WAL replay & UDT watermark harmonization** across `cf_meta`, `cf_data`, and `cf_index` (plus non-UDT `cf_blob` and `cf_kv` open).
 2. **Stale spill cleanup** (`<data_dir>/tmp/*.spill`) after acquiring RocksDB's exclusive `LOCK`.
 3. **Idempotent large-transaction rollback** of any uncommitted `cf_sys["pending_large_txn:<ts>:*"]` streaming chunks back to `pending_ts - 1`.
-4. **Catalog & sequence recovery** (`cf_meta` reload + monotonic sequence lease advancement).
-5. **Zero-WAL sidecar recovery** (`SidecarCoordinator::RecoverAllOnOpen()`): sweeps stray staging dirs, validates `XXH3-64` checksums, and replays `(applied_ts, recovered_ts]` from RocksDB UDT `cf_data` when `applied_ts + 1 >= FullHistoryTsLow()` (rebuilding cleanly otherwise).
+4. **Catalog & sequence recovery** (`cf_meta` reload, `seq:next_sidecar_artifact_id`, + monotonic sequence lease advancement).
+5. **Zero-WAL 5-sidecar recovery** (`SidecarCoordinator::RecoverAllOnOpen()`): sweeps stray staging/temp dirs (`atomic_file::SweepOrphanPrefixDirs`/`SweepTempFiles`), validates `SidecarBinaryFrame` v2 `XXH3-64` checksums, and replays `(applied_ts, recovered_ts]` from RocksDB UDT `cf_data` when `applied_ts + 1 >= FullHistoryTsLow()` (rebuilding cleanly otherwise). All 5 sidecars pass real `fork() + execve()` `SIGKILL` crash recovery.

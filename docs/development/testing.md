@@ -20,7 +20,7 @@ Related documentation:
 - **Dependencies**: `vcpkg` with `VCPKG_ROOT` exported in your environment. Manifest dependencies in `vcpkg.json`:
   - Storage & compression: `RocksDB`, `lz4`, `zstd`, `zlib`
   - Parsing, wire & formats: `unofficial-libpg-query`, `protobuf`, `simdjson`, `asio`, `expat`, `libzip`
-  - Core primitives & CLI: `xxHash`, `unordered_dense`, `re2`, `spdlog`, `fmt`, `CLI11`
+  - Core primitives & CLI: `xxHash`, `unordered_dense`, `re2`, `spdlog`, `fmt`, `CLI11`, `geos` (`GEOS::geos_c`)
   - Testing & benchmarking: `GTest`, `benchmark`
 - **Optional E2E Tooling**: Python 3.10+ (provisioned via `bash scripts/setup-e2e-venv.sh` into `.venv/` with `psycopg`, `pytest`, `ruff`) and PostgreSQL `psql`/`pgbench` client tools (e.g., `brew install postgresql@18`).
 
@@ -47,19 +47,20 @@ cmake --preset asan-ubsan && cmake --build build-asan -j
 cmake --preset tsan && cmake --build build-tsan -j
 ```
 
-> **Protobuf & vcpkg ASan ABI Note**: Prebuilt vcpkg `libprotobuf.a` and `librocksdb.a` are compiled without `-fsanitize=address`. Because Protobuf v36's `port_def.inc` enables `PROTOBUF_MESSAGE_GLOBALS` whenever `ABSL_HAVE_ADDRESS_SANITIZER` is active — mismatching `libprotobuf.a`'s `TcParser` table layout — `CMakeLists.txt` sets `PRIVATE PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` on `rocksql_storage` and `rocksql_execution`. When running `build-asan` binaries directly outside `ctest --preset asan-ubsan`, pass `ASAN_OPTIONS=detect_container_overflow=0` to avoid false container-overflow reports across the uninstrumented vcpkg STL boundary.
+> **Protobuf & vcpkg ASan ABI Note**: Prebuilt vcpkg `libprotobuf.a` and `librocksdb.a` are compiled without `-fsanitize=address`. Because Protobuf v36's `port_def.inc` enables `PROTOBUF_MESSAGE_GLOBALS` whenever `ABSL_HAVE_ADDRESS_SANITIZER` is active — mismatching `libprotobuf.a`'s `TcParser` table layout — `CMakeLists.txt` sets `PRIVATE PROTOBUF_MESSAGE_GLOBALS_TEMPORARY_OPTOUT` on `rocksql_storage` and `rocksql_sidecars`. When running `build-asan` binaries directly outside `ctest --preset asan-ubsan`, pass `ASAN_OPTIONS=detect_container_overflow=0` to avoid false container-overflow reports across the uninstrumented vcpkg STL boundary.
 
-### 1.3 Acyclic 6-Library Static Build DAG (`CMakeLists.txt`)
+### 1.3 Acyclic 7-Library Static Build DAG (`CMakeLists.txt`)
 
-Fine-grained 19-module `#include` boundaries are enforced by `scripts/check_layer_deps.py` (`0` strongly connected components; see [Compile Firewalls](../architecture/compile-firewalls.md)), while `CMakeLists.txt` compiles the engine into **6 coarse acyclic static libraries** aligned with test and third-party isolation boundaries:
+Fine-grained **24-module** `#include` boundaries are enforced by `scripts/check_layer_deps.py` (`0` strongly connected components; see [Compile Firewalls](../architecture/compile-firewalls.md)), while `CMakeLists.txt` compiles the engine into **7 acyclic static libraries** aligned with test and third-party isolation boundaries:
 
 ```text
 rocksql_common          (src/common/ + src/text/ + src/notify/ + src/runtime/;
-                         PUBLIC: fmt, xxHash, unordered_dense; PRIVATE: spdlog, simdjson, re2, lz4, zstd)
+                         PUBLIC: fmt, xxHash, unordered_dense; PRIVATE: spdlog, simdjson, re2, geos_c, lz4, zstd)
   └── rocksql_storage   (src/storage/ + src/txn/ + src/catalog/; PRIVATE: RocksDB, protobuf)
-        └── rocksql_core (src/function/ + src/plan/; self-contained builtins + binder-free IR)
-              ├── rocksql_execution (src/columnar/ + src/vector_index/ + src/text_index/ + src/graph_index/ + src/execution/;
-              │                      PRIVATE: protobuf, lz4, zstd)
+        ├── rocksql_sidecars  (src/sidecar/ + src/columnar/ + src/vector_index/ + src/text_index/ +
+        │                      src/graph_index/ + src/spatial_index/; PRIVATE: protobuf, lz4, zstd)
+        └── rocksql_core      (src/function/ + src/plan/; self-contained builtins + binder-free IR)
+              ├── rocksql_execution (src/execution/; PUBLIC: rocksql_core, rocksql_sidecars)
               └── rocksql_frontend  (src/parser/ + src/binder/ + src/optimizer/; PRIVATE: libpg-query)
                     └── rocksql_server (src/ddl/ + src/server/; PRIVATE: CLI11, asio, zlib, expat, libzip)
                           └── rocksql-server (executable)
@@ -78,11 +79,11 @@ All C++ GoogleTest binaries use `gtest_discover_tests(... DISCOVERY_MODE PRE_TES
 | **Tier 1a-1 (Unit)** | `rocksql_storage_txn_tests` | `rocksql_storage` only (zero frontend/exec/server) | `unit;storage_txn` | Common primitives, `CooperativeScheduler`, codecs, `SpillEngine`, `TxnWriteBuffer`, MVCC, `LockManager`, `SsiManager`, `ChangeStream`, catalog/sequence/FK/view overlays. |
 | **Tier 1a-2 (Unit)** | `rocksql_execution_tests` | `rocksql_execution` only (zero frontend/server) | `unit;execution` | `DataChunk`, vectorized kernels, expression engine, SwissTable HashJoin, radix sort/agg, BKA, spillable sort/distinct, parallel execution, sidecar unit kernels. |
 | **Tier 1a-3 (Unit)** | `rocksql_frontend_opt_tests` | `rocksql_frontend` + `rocksql_execution` (zero ddl/server) | `unit;frontend_opt` | Parser, binder, `FunctionRegistry`, parameter binding, equivalence classes, physical properties, `EXPLAIN`, cost/stats, window parser. |
-| **Tier 1a-4 (Unit)** | `rocksql_server_wire_tests` | `rocksql_server` + `asio` (sole unit binary linking Asio) | `unit;server_wire` | CLI/logging/Flight Recorder, MDL extractor, PG v3 wire codec/extended protocol, Asio server, `ResourceScheduler`, MVCC GC, `pg_catalog`, `RootMemoryPool`, HTAP isolation, point executor. |
-| **Tier 1a-5 (Unit)** | `rocksql_engine_unit_tests` | `rocksql_server` (zero `asio`) | `unit;engine_unit` | Whitebox optimizer passes (DPhyp, RBO, constraint rewrites, extended stats, eager agg, `PartitionedTopN`, AQE, PSP, Range/AsOf join, PAX columnar manager). |
-| **Tier 1b (Integration)** | `rocksql_integration_tests` | `rocksql_server` | `integration` | 78 embedded `Database`/`Session` integration files covering full SQL lifecycle, concurrency, spilling, PAX/HNSW/BM25/Trigram sidecars, `COPY`, `LISTEN`/`NOTIFY`, `SIGKILL` crash recovery, and HTAP benchmarks. |
+| **Tier 1a-4 (Unit)** | `rocksql_server_wire_tests` | `rocksql_server` + `asio` (sole unit binary linking Asio) | `unit;server_wire` | CLI/logging/Flight Recorder, MDL extractor, PG v3 wire codec/extended protocol, Asio server, `ResourceScheduler`, `GlobalRuntimeConfigTest`, MVCC GC, `pg_catalog`, `RootMemoryPool`, HTAP isolation, point executor. |
+| **Tier 1a-5 (Unit)** | `rocksql_engine_unit_tests` | `rocksql_server` (zero `asio`) | `unit;engine_unit` | Whitebox optimizer passes (DPhyp, RBO, constraint rewrites, extended stats, eager agg, `PartitionedTopN`, AQE, PSP, Range/AsOf join, PAX columnar manager, Time-Series/CAGG). |
+| **Tier 1b (Integration)** | `rocksql_integration_tests` | `rocksql_server` | `integration` | **109** embedded `Database`/`Session` integration files (shared helper `tests/common/test_db_fixture.hpp`) covering full SQL lifecycle, concurrency, spilling, all 5 sidecars, partitioning/three-mode columnar, time-series/CAGG, KV engine, `COPY`, `LISTEN`/`NOTIFY`, `SIGKILL` crash recovery, and HTAP benchmarks. |
 | **Tier 2 (SLT)** | `sqllogictest_suite` | `rocksql_server` | `slt` | **11 SQL Logic Test suites** under `tests/sqllogictest/suites/*.test`: `agg_sort_limit`, `basic_types_expr`, `joins`, `mvcc_indexes_dml`, `pg_catalog`, `row_locks_for_update`, `serializable_ssi`, `session_timeouts_activity`, `subqueries_ctes`, `transactional_ddl`, `txn_savepoint_readonly`. Running `./build/sqllogictest_suite` auto-discovers new `.test` files with zero recompile. |
-| **Tier 3 (E2E)** | `e2e_pytest` | Spawns live `rocksql-server` over TCP / UDS | `e2e` | **47 pytest modules / 111 tests** under `tests/e2e/` exercising `psycopg` (psycopg3 with `%t` text format), `psql`, wire framing, `COPY` (`TEXT`/`CSV`/`JSONL`/`XLSX`), `LISTEN`/`NOTIFY`, concurrency, spilling, and sidecar indexes. |
+| **Tier 3 (E2E)** | `e2e_pytest` | Spawns live `rocksql-server` over TCP / UDS | `e2e` | **58 pytest modules** under `tests/e2e/test_*.py` exercising `psycopg` (`%t` text format), `psql`, wire framing, Spatial HTAP, Declarative Partitioning & Three-Mode Columnar, Time-Series & Continuous Aggregates, Low-Latency KV (TCP + UDS), `COPY`, `LISTEN`/`NOTIFY`, concurrency, spilling, and sidecar indexes. |
 
 ### 2.2 Common Test, Formatting & Static-Analysis Commands
 
@@ -105,18 +106,21 @@ ctest --test-dir build -L engine_unit --output-on-failure -j
 ctest --preset asan-ubsan -LE e2e -j
 ctest --preset tsan -LE e2e -j
 
-# Verify 19-module / 6-library DAG and compile-firewall invariants
+# Verify 24-module / 7-library DAG and compile-firewall invariants
 python3 scripts/check_layer_deps.py
 
-# Provision and run live TCP / UDS Python E2E tests (47 modules / 111 tests)
+# Provision and run live TCP / UDS Python E2E tests (58 modules)
 bash scripts/setup-e2e-venv.sh
 ctest --test-dir build -L e2e --timeout 60 --output-on-failure
 # Or directly:
 ROCKSQL_SERVER_BIN=./build/rocksql-server .venv/bin/pytest -v tests/e2e/
 
-# Lint & format-check E2E and benchmark Python tests
-.venv/bin/ruff check tests/e2e benchmarks
-.venv/bin/ruff format --check tests/e2e benchmarks
+# Run benchmark harness Python tests
+PYTHONPATH=. .venv/bin/pytest benchmarks/tests/ -v
+
+# Lint & format-check Python sources
+.venv/bin/ruff check tests/e2e scripts examples benchmarks
+.venv/bin/ruff format --check tests/e2e scripts examples benchmarks
 
 # Format or check all C++20 files via CMake (`.clang-format`, Google C++20, 80 cols)
 cmake --build build --target format
