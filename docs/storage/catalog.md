@@ -51,7 +51,7 @@ Because `0x03` mutations stage directly into `TxnWriteBuffer` (`ApplyMetaPut` / 
 |---|---|---|---|
 | `meta:format_version` | ASCII `"2"` | `RocksEngine` | Strict On-Disk Format v2 marker for RockSQL `0.2.0` |
 | `seq:next_{table,index,seq,schema,view,type,stat}_id` | ASCII / 64-chunk HWM | `SequenceManager` | Monotonic object ID allocators (`kIdChunkSize = 64`) |
-| `seq:next_sidecar_artifact_id` | 8B monotonic watermark | `CatalogStore` | Globally unique sidecar artifact / replica / PAX ledger IDs (`AllocateSidecarArtifactId()`) |
+| `seq:next_sidecar_artifact_id` | ASCII unsigned decimal (`std::to_string` / `ParseUnsignedDecimalU64`) | `CatalogStore` | Globally unique sidecar artifact / replica / PAX ledger IDs (`AllocateSidecarArtifactId()`) |
 | `seq:rowid:<table_id>` | 1024-lease HWM | `SequenceManager` | Hidden `_rowid` allocator for keyless tables |
 | `seq_val:<seq_id>` | `SequenceValueStatePb` | `SequenceManager` | User `SEQUENCE` high-water marks (never rewound on `ROLLBACK`) |
 | `blob_id:next_lease` | 8B LE (`65536` stride) | `RocksEngine` | Crash-safe monotonic TOAST `blob_id` allocator |
@@ -174,7 +174,7 @@ If `is_snapshot_isolated` and `base_snap != committed`, referential violations c
       -> SequenceManager::CommitLockGuard (RowIdSlot::refill_mu asc -> SeqSlot::refill_mu asc)
       -> CatalogStore::snapshot_stripes_[0..63] (64x alignas(128) leaf shared_mutex; writers lock asc)
       -> CatalogStore::ryow_cache_mu_           (leaf mutex; never nested with snapshot_stripes_)
-      -> CatalogStore::replica_id_mu_           (leaf mutex; guards seq:next_sidecar_artifact_id)
+      -> CatalogStore::sidecar_artifact_id_mu_  (leaf mutex; guards seq:next_sidecar_artifact_id)
       -> PaxSegmentLedger::stripes_[0..63]      (64x alignas(64) leaf shared_mutex; ascending)
       -> DeferredDropQueue::mu_                 (leaf std::shared_mutex; released BEFORE WriteBatch I/O)
       -> StatsManager::persist_mu_

@@ -233,7 +233,7 @@ When `txn_commit_chunk_bytes > 0` (default `16 MiB`, range `[64 KiB, 1 GiB]`) an
 
 ## 5. Post-Commit `ChangeStream`
 
-`ChangeStream` (`src/txn/change_stream.{hpp,cpp}`) delivers committed `0x01` table row mutations (`ChangeOp::PUT`, `ChangeOp::DELETE`, and `ChangeOp::TRUNCATE`) to all four sidecar engines (`ColumnarManager`, `VectorIndexManager`, `TextIndexManager`, `GraphIndexManager`):
+`ChangeStream` (`src/txn/change_stream.{hpp,cpp}`) delivers committed `0x01` table row mutations (`ChangeOp::PUT`, `ChangeOp::DELETE`, and `ChangeOp::TRUNCATE`) to all five sidecar engines (`ColumnarManager`, `VectorIndexManager`, `TextIndexManager`, `GraphIndexManager`, `SpatialIndexManager`):
 
 - **Zero-Overhead Disabled Fast Path**: `HasAnySubscriber()` is a single acquire atomic load (`active_subscribers`). When `0`, `TxnManager` allocates zero `ChangeEvent`s and takes zero `ChangeStream` locks. `IsTableSubscribed(table_id)` checks `all_table_subscribers` and a 64-bit bloom mask (`1ULL << (table_id & 63)`).
 - **Dekker Gap-Free Subscription Attachment**: `Subscribe(table_ids)` updates the subscriber registry, rebuilds masks (`release`), increments `subscription_epoch` (`seq_cst`), and then samples `VisibleTs()` (`seq_cst`). Symmetrically, `TxnManager` samples `stage1_sub_epoch = SubscriptionEpoch()` (`seq_cst`) before Stage 1 capture, and in Stage 3 (after `watermark_->Complete()`'s `seq_cst` store) checks whether `batch_has_uncaptured_table_writes && SubscriptionEpoch() != stage1_sub_epoch`. If a new subscriber attached mid-commit, Stage 3 emits `PublishOversized()` so the subscriber cleanly receives `RESYNC_REQUIRED` instead of a silent delta gap.
@@ -250,7 +250,7 @@ When `txn_commit_chunk_bytes > 0` (default `16 MiB`, range `[64 KiB, 1 GiB]`) an
 
 1. **Compute `safe_gc_ts` with Unified Sidecar Clamp**:
    - Starts from `oldest_active_read_ts = txn_manager_->OldestActiveReadTs()`.
-   - Queries `min_applied = sidecars_->MinDurableAppliedTs()` across all active Columnar, HNSW Vector, and BM25/Trigram Text sidecars. To preserve Zero-WAL incremental replay on restart (`applied_ts + 1 >= full_history_ts_low`), clamps `safe_gc_ts` down to `max(min_applied, min_allowed_gc_ts)` where `min_allowed_gc_ts = oldest_active_read_ts - kColumnarGcLagGuardTs` (`100'000`) prevents a paused/lagging sidecar from pinning RocksDB GC indefinitely.
+   - Queries `min_applied = sidecars_->MinDurableAppliedTs()` across all five registered sidecars (Columnar, HNSW Vector, BM25/Trigram Text, Graph CSR, and Spatial R-Tree) via `SidecarEngineRegistry::All()`. To preserve Zero-WAL incremental replay on restart (`applied_ts + 1 >= full_history_ts_low`), clamps `safe_gc_ts` down to `max(min_applied, min_allowed_gc_ts)` where `min_allowed_gc_ts = oldest_active_read_ts - kColumnarGcLagGuardTs` (`100'000`) prevents a paused/lagging sidecar from pinning RocksDB GC indefinitely.
 2. **Catalog Snapshot History & Deferred Drops**:
    - Calls `catalog_->PruneSnapshotHistory(oldest_active_read_ts)`.
    - Smart HTAP background gate: if `trigger == "background"` and neither `safe_gc_ts > last_gc_safe_ts_` nor `ddl_delete_gen` / reclaimable deferred drops changed, skips with zero RocksDB I/O.
