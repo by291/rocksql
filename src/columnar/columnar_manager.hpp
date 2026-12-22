@@ -32,6 +32,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <shared_mutex>
@@ -45,8 +46,8 @@
 #include "columnar/columnar_replica.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
-#include "runtime/sidecar_engine.hpp"
 #include "runtime/sidecar_sync_driver.hpp"
+#include "sidecar/sidecar_engine.hpp"
 #include "storage/scan_predicate.hpp"
 #include "txn/change_stream.hpp"
 
@@ -194,6 +195,10 @@ class ColumnarManager final : public SidecarEngine {
   // Returns `<data_dir>/columnar/r_<replica_id>`.
   [[nodiscard]] std::string ReplicaDirPath(uint64_t replica_id) const;
 
+  // Returns `<data_dir>/columnar/r_<artifact_id>` as a `std::filesystem::path`.
+  [[nodiscard]] std::filesystem::path ArtifactDirPath(
+      uint64_t artifact_id) const override;
+
   // --- Startup Recovery & Shutdown ------------------------------------------
 
   // Performs Zero-WAL startup recovery:
@@ -261,6 +266,11 @@ class ColumnarManager final : public SidecarEngine {
       const std::shared_ptr<const TableCatalogEntry>& table,
       ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,
       uint64_t commit_ts);
+
+  // Dispatches post-commit activation for a prebuilt columnar replica, falling
+  // back to `OnReplicaCommitted()` on activation error.
+  void ActivatePrebuiltBackfill(PrebuiltSidecarBackfill& pb, Catalog* catalog,
+                                TxnManager* txn_mgr) override;
 
   // Detaches and unsubscribes a disabled or dropped replica without unlinking
   // its on-disk directory (which is deferred to `ReclaimRetiredReplicaDir`

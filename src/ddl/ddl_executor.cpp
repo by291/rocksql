@@ -18,7 +18,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -38,18 +37,14 @@
 #include "ddl/index_backfill.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
-#include "graph_index/graph_index_manager.hpp"
 #include "optimizer/optimizer_context.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/ast.hpp"
 #include "plan/physical_plan.hpp"
-#include "spatial_index/spatial_index_manager.hpp"
 #include "storage/key_codec.hpp"
-#include "text_index/text_index_manager.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
-#include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql::ddl {
 namespace {
@@ -111,7 +106,7 @@ Result<uint64_t> ExecuteCtasInsertInTxn(const BoundInsert& ins,
 //      allocating a sidecar artifact ID or scanning the table.
 //   3. Subscribes to `ChangeStream` strictly BEFORE opening the read-only
 //      `REPEATABLE_READ` snapshot transaction (Dekker fence) and prebuilds the
-//      sidecar artifact directory via `prebuild_fn`.
+//      sidecar artifact directory via `engine->PrebuildIndexSnapshotToDir()`.
 //   4. Registers the index in `Catalog` within `ctx.txn` and attaches
 //      `prebuilt_sidecar_backfill` for post-commit activation by
 //      `SidecarCoordinator::ActivatePrebuiltBackfill`.
@@ -121,11 +116,9 @@ struct OnlineSidecarCreateOutcome {
   std::optional<PrebuiltSidecarBackfill> prebuilt;
 };
 
-template <typename PrebuildFn>
 Result<OnlineSidecarCreateOutcome> ExecuteOnlineSidecarCreateIndex(
     SidecarKind kind, std::string_view am_name, CreateIndexRequest* req,
-    const DdlContext& ctx, const CatalogView& cat_view, bool has_manager,
-    PrebuildFn&& prebuild_fn) {
+    const DdlContext& ctx, const CatalogView& cat_view, SidecarEngine* engine) {
   if (ctx.in_explicit_txn) {
     return Status::Errorf(
         SqlState::ACTIVE_SQL_TRANSACTION,
@@ -161,7 +154,7 @@ Result<OnlineSidecarCreateOutcome> ExecuteOnlineSidecarCreateIndex(
   req->sidecar_artifact_id = artifact_id;
 
   std::optional<PrebuiltSidecarBackfill> prebuilt_out;
-  if (has_manager && ctx.txn_mgr != nullptr) {
+  if (engine != nullptr && ctx.txn_mgr != nullptr) {
     ChangeStream* cs = ctx.txn_mgr->change_stream();
     ChangeStream::Subscription pre_sub = (cs != nullptr)
                                              ? cs->Subscribe({table->table_id})
@@ -203,10 +196,10 @@ Result<OnlineSidecarCreateOutcome> ExecuteOnlineSidecarCreateIndex(
                  : Status::Ok();
     };
 
-    Result<std::string> staging_dir_res =
-        prebuild_fn(table, prebuild_entry, backfill_read_ts, cancel_check);
-    if (!staging_dir_res.ok()) {
-      return staging_dir_res.status();
+    if (Status pre_st = engine->PrebuildIndexSnapshotToDir(
+            table, prebuild_entry, backfill_read_ts, cancel_check);
+        !pre_st.ok()) {
+      return pre_st;
     }
     backfill_guard.CloseNow();
 
@@ -215,7 +208,7 @@ Result<OnlineSidecarCreateOutcome> ExecuteOnlineSidecarCreateIndex(
     pb.table_id = table->table_id;
     pb.new_replica_id = artifact_id;
     pb.backfill_read_ts = backfill_read_ts;
-    pb.staging_dir = std::move(staging_dir_res).value();
+    pb.staging_dir = engine->ArtifactDirPath(artifact_id).string();
     pb.pre_backfill_sub = std::move(pre_sub);
     pb.cleanup_on_destroy = true;
     prebuilt_out = std::move(pb);
@@ -236,69 +229,93 @@ Result<OnlineSidecarCreateOutcome> ExecuteOnlineSidecarCreateIndex(
   };
 }
 
-}  // namespace
-
-PrebuiltSidecarBackfill::~PrebuiltSidecarBackfill() noexcept {
-  if (cleanup_on_destroy) {
-    CleanupStagingDirNow();
-  }
-}
-
-PrebuiltSidecarBackfill::PrebuiltSidecarBackfill(
-    PrebuiltSidecarBackfill&& other) noexcept
-    : kind(other.kind),
-      table_id(std::exchange(other.table_id, 0)),
-      index_id(std::exchange(other.index_id, 0)),
-      new_replica_id(std::exchange(other.new_replica_id, 0)),
-      old_replica_id(std::exchange(other.old_replica_id, 0)),
-      backfill_read_ts(std::exchange(other.backfill_read_ts, 0)),
-      staging_dir(std::move(other.staging_dir)),
-      pre_backfill_sub(std::move(other.pre_backfill_sub)),
-      cleanup_on_destroy(std::exchange(other.cleanup_on_destroy, false)) {}
-
-PrebuiltSidecarBackfill& PrebuiltSidecarBackfill::operator=(
-    PrebuiltSidecarBackfill&& other) noexcept {
-  if (this != &other) {
-    if (cleanup_on_destroy) {
-      CleanupStagingDirNow();
+// Emits the AM-specific structured audit log for an online sidecar `CREATE
+// INDEX` statement without duplicating the prebuild control flow per AM.
+void LogOnlineSidecarIndexCreated(const CreateIndexRequest& req,
+                                  uint64_t artifact_id, uint32_t conn_id,
+                                  uint64_t txn_id, double elapsed_ms) {
+  switch (req.access_method) {
+    case IndexAccessMethod::HNSW: {
+      const HnswIndexSpec* hnsw_spec = req.SpecAs<HnswIndexSpec>();
+      RSQL_LOG(AUDIT, INFO, "ddl_create_hnsw_index", KV("conn_id", conn_id),
+               KV("txn_id", txn_id), KV("schema", req.schema_name),
+               KV("index", req.index_name), KV("table", req.table_name),
+               KV("artifact_id", artifact_id),
+               KV("m", hnsw_spec != nullptr ? hnsw_spec->m : 0),
+               KV("ef_construction",
+                  hnsw_spec != nullptr ? hnsw_spec->ef_construction : 0),
+               KV("elapsed_ms", LogFixed2{elapsed_ms}));
+      return;
     }
-    kind = other.kind;
-    table_id = std::exchange(other.table_id, 0);
-    index_id = std::exchange(other.index_id, 0);
-    new_replica_id = std::exchange(other.new_replica_id, 0);
-    old_replica_id = std::exchange(other.old_replica_id, 0);
-    backfill_read_ts = std::exchange(other.backfill_read_ts, 0);
-    staging_dir = std::move(other.staging_dir);
-    pre_backfill_sub = std::move(other.pre_backfill_sub);
-    cleanup_on_destroy = std::exchange(other.cleanup_on_destroy, false);
+    case IndexAccessMethod::TRIGRAM: {
+      const TrigramIndexSpec* tri_spec = req.SpecAs<TrigramIndexSpec>();
+      RSQL_LOG(
+          AUDIT, INFO, "ddl_create_trigram_index", KV("conn_id", conn_id),
+          KV("txn_id", txn_id), KV("schema", req.schema_name),
+          KV("index", req.index_name), KV("table", req.table_name),
+          KV("artifact_id", artifact_id),
+          KV("gram_size",
+             tri_spec != nullptr ? static_cast<int>(tri_spec->gram_size) : 0),
+          KV("cjk_bigram", tri_spec != nullptr && tri_spec->cjk_bigram),
+          KV("elapsed_ms", LogFixed2{elapsed_ms}));
+      return;
+    }
+    case IndexAccessMethod::BM25: {
+      const Bm25IndexSpec* bm25_spec = req.SpecAs<Bm25IndexSpec>();
+      RSQL_LOG(AUDIT, INFO, "ddl_create_bm25_index", KV("conn_id", conn_id),
+               KV("txn_id", txn_id), KV("schema", req.schema_name),
+               KV("index", req.index_name), KV("table", req.table_name),
+               KV("artifact_id", artifact_id),
+               KV("tokenizer",
+                  TextTokenizerName(bm25_spec != nullptr
+                                        ? bm25_spec->tokenizer
+                                        : TextTokenizerKind::STANDARD)),
+               KV("elapsed_ms", LogFixed2{elapsed_ms}));
+      return;
+    }
+    case IndexAccessMethod::GRAPH: {
+      const GraphIndexSpec* graph_spec = req.SpecAs<GraphIndexSpec>();
+      RSQL_LOG(
+          AUDIT, INFO, "ddl_create_graph_index", KV("conn_id", conn_id),
+          KV("txn_id", txn_id), KV("schema", req.schema_name),
+          KV("index", req.index_name), KV("table", req.table_name),
+          KV("artifact_id", artifact_id),
+          KV("key_type", GraphNodeKeyKindName(graph_spec != nullptr
+                                                  ? graph_spec->key_kind
+                                                  : GraphNodeKeyKind::INT64)),
+          KV("directed", graph_spec == nullptr || graph_spec->directed),
+          KV("has_weights",
+             graph_spec != nullptr && graph_spec->weight_col_id.has_value()),
+          KV("has_labels",
+             graph_spec != nullptr && graph_spec->label_col_id.has_value()),
+          KV("elapsed_ms", LogFixed2{elapsed_ms}));
+      return;
+    }
+    case IndexAccessMethod::GIST: {
+      const SpatialIndexSpec* spatial_spec = req.SpecAs<SpatialIndexSpec>();
+      RSQL_LOG(
+          AUDIT, INFO, "ddl_create_spatial_index", KV("conn_id", conn_id),
+          KV("txn_id", txn_id), KV("schema", req.schema_name),
+          KV("index", req.index_name), KV("table", req.table_name),
+          KV("artifact_id", artifact_id),
+          KV("opclass",
+             SpatialOpClassName(
+                 spatial_spec != nullptr
+                     ? spatial_spec->opclass
+                     : SpatialOpClassKind::GIST_GEOMETRY_OPS_2D)),
+          KV("node_capacity", spatial_spec != nullptr
+                                  ? spatial_spec->node_capacity
+                                  : kDefaultSpatialNodeCapacity),
+          KV("elapsed_ms", LogFixed2{elapsed_ms}));
+      return;
+    }
+    case IndexAccessMethod::BTREE:
+    case IndexAccessMethod::GIN:
+      return;
   }
-  return *this;
 }
 
-void PrebuiltSidecarBackfill::CleanupStagingDirNow() noexcept {
-  cleanup_on_destroy = false;
-  if (staging_dir.empty()) {
-    return;
-  }
-
-  std::error_code ec;
-  std::filesystem::remove_all(staging_dir, ec);
-  if (ec) {
-    try {
-      if (kind == SidecarKind::COLUMNAR_REPLICA) {
-        RSQL_LOG(COLUMNAR, WARN, "sidecar_staging_cleanup_failed",
-                 KV("sidecar", SidecarKindName(kind)), KV("table_id", table_id),
-                 KV("artifact_id", new_replica_id), KV("dir", staging_dir),
-                 KV("msg", ec.message()));
-      } else {
-        RSQL_LOG(OPS, WARN, "sidecar_staging_cleanup_failed",
-                 KV("sidecar", SidecarKindName(kind)), KV("table_id", table_id),
-                 KV("artifact_id", new_replica_id), KV("dir", staging_dir),
-                 KV("msg", ec.message()));
-      }
-    } catch (...) {}
-  }
-}
+}  // namespace
 
 Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
                                       const DdlContext& ctx) {
@@ -402,28 +419,17 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
       return part_idx_res;
     }
 
-    // Online non-blocking `CREATE INDEX ... USING hnsw | bm25 | trigram`
-    // lifecycle (autocommit only under `SHARE_UPDATE_EXCLUSIVE`).
-    if (create_idx.request.access_method == IndexAccessMethod::HNSW) {
+    // Online non-blocking `CREATE INDEX` lifecycle across all secondary-index
+    // sidecar AMs (autocommit only under `SHARE_UPDATE_EXCLUSIVE`).
+    const IndexAmDescriptor& am =
+        GetIndexAmDescriptor(create_idx.request.access_method);
+    if (am.sidecar_kind.has_value()) {
+      const SidecarKind kind = *am.sidecar_kind;
+      SidecarEngine* engine = (ctx.sidecar_registry != nullptr)
+                                  ? ctx.sidecar_registry->Find(kind)
+                                  : nullptr;
       auto online_res = ExecuteOnlineSidecarCreateIndex(
-          SidecarKind::VECTOR_INDEX, "hnsw", &create_idx.request, ctx, cat_view,
-          ctx.services.vector_index_manager != nullptr,
-          [&](const std::shared_ptr<const TableCatalogEntry>& table,
-              const IndexCatalogEntry& prebuild_entry,
-              uint64_t backfill_read_ts,
-              const std::function<Status()>& cancel_check)
-              -> Result<std::string> {
-            if (Status pre_st = ctx.services.vector_index_manager
-                                    ->PrebuildIndexSnapshotToDir(
-                                        table, prebuild_entry, backfill_read_ts,
-                                        cancel_check);
-                !pre_st.ok()) {
-              return pre_st;
-            }
-            return ctx.services.vector_index_manager
-                ->ArtifactDirPath(prebuild_entry.sidecar_artifact_id)
-                .string();
-          });
+          kind, am.sql_name, &create_idx.request, ctx, cat_view, engine);
       if (!online_res.ok()) {
         return online_res.status();
       }
@@ -432,188 +438,8 @@ Result<DdlResult> ExecuteDdlStatement(const ast::Statement& stmt,
         return DdlResult{.command_tag = "CREATE INDEX"};
       }
 
-      const HnswIndexSpec* hnsw_spec =
-          create_idx.request.SpecAs<HnswIndexSpec>();
-      RSQL_LOG(AUDIT, INFO, "ddl_create_hnsw_index", KV("conn_id", ctx.conn_id),
-               KV("txn_id", txn_id),
-               KV("schema", create_idx.request.schema_name),
-               KV("index", create_idx.request.index_name),
-               KV("table", create_idx.request.table_name),
-               KV("artifact_id", outcome.artifact_id),
-               KV("m", hnsw_spec != nullptr ? hnsw_spec->m : 0),
-               KV("ef_construction",
-                  hnsw_spec != nullptr ? hnsw_spec->ef_construction : 0),
-               KV("elapsed_ms", LogFixed2{elapsed_ms()}));
-      return DdlResult{
-          .command_tag = "CREATE INDEX",
-          .rows_affected = 0,
-          .prebuilt_sidecar_backfill = std::move(outcome.prebuilt),
-      };
-    }
-
-    if (create_idx.request.access_method == IndexAccessMethod::BM25 ||
-        create_idx.request.access_method == IndexAccessMethod::TRIGRAM) {
-      const bool is_trigram =
-          (create_idx.request.access_method == IndexAccessMethod::TRIGRAM);
-      auto online_res = ExecuteOnlineSidecarCreateIndex(
-          SidecarKind::TEXT_INDEX, is_trigram ? "trigram" : "bm25",
-          &create_idx.request, ctx, cat_view,
-          ctx.services.text_index_manager != nullptr,
-          [&](const std::shared_ptr<const TableCatalogEntry>& table,
-              const IndexCatalogEntry& prebuild_entry,
-              uint64_t backfill_read_ts,
-              const std::function<Status()>& cancel_check)
-              -> Result<std::string> {
-            if (Status pre_st =
-                    ctx.services.text_index_manager->PrebuildIndexSnapshotToDir(
-                        table, prebuild_entry, backfill_read_ts, cancel_check);
-                !pre_st.ok()) {
-              return pre_st;
-            }
-            return ctx.services.text_index_manager
-                ->ArtifactDirPath(prebuild_entry.sidecar_artifact_id)
-                .string();
-          });
-      if (!online_res.ok()) {
-        return online_res.status();
-      }
-      OnlineSidecarCreateOutcome outcome = std::move(online_res).value();
-      if (outcome.skipped_if_not_exists) {
-        return DdlResult{.command_tag = "CREATE INDEX"};
-      }
-
-      if (is_trigram) {
-        const TrigramIndexSpec* tri_spec =
-            create_idx.request.SpecAs<TrigramIndexSpec>();
-        RSQL_LOG(
-            AUDIT, INFO, "ddl_create_trigram_index", KV("conn_id", ctx.conn_id),
-            KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
-            KV("index", create_idx.request.index_name),
-            KV("table", create_idx.request.table_name),
-            KV("artifact_id", outcome.artifact_id),
-            KV("gram_size",
-               tri_spec != nullptr ? static_cast<int>(tri_spec->gram_size) : 0),
-            KV("cjk_bigram", tri_spec != nullptr && tri_spec->cjk_bigram),
-            KV("elapsed_ms", LogFixed2{elapsed_ms()}));
-      } else {
-        const Bm25IndexSpec* bm25_spec =
-            create_idx.request.SpecAs<Bm25IndexSpec>();
-        RSQL_LOG(AUDIT, INFO, "ddl_create_bm25_index",
-                 KV("conn_id", ctx.conn_id), KV("txn_id", txn_id),
-                 KV("schema", create_idx.request.schema_name),
-                 KV("index", create_idx.request.index_name),
-                 KV("table", create_idx.request.table_name),
-                 KV("artifact_id", outcome.artifact_id),
-                 KV("tokenizer",
-                    TextTokenizerName(bm25_spec != nullptr
-                                          ? bm25_spec->tokenizer
-                                          : TextTokenizerKind::STANDARD)),
-                 KV("elapsed_ms", LogFixed2{elapsed_ms()}));
-      }
-      return DdlResult{
-          .command_tag = "CREATE INDEX",
-          .rows_affected = 0,
-          .prebuilt_sidecar_backfill = std::move(outcome.prebuilt),
-      };
-    }
-
-    if (create_idx.request.access_method == IndexAccessMethod::GRAPH) {
-      auto online_res = ExecuteOnlineSidecarCreateIndex(
-          SidecarKind::GRAPH_INDEX, "graph", &create_idx.request, ctx, cat_view,
-          ctx.services.graph_index_manager != nullptr,
-          [&](const std::shared_ptr<const TableCatalogEntry>& table,
-              const IndexCatalogEntry& prebuild_entry,
-              uint64_t backfill_read_ts,
-              const std::function<Status()>& cancel_check)
-              -> Result<std::string> {
-            if (Status pre_st = ctx.services.graph_index_manager
-                                    ->PrebuildIndexSnapshotToDir(
-                                        table, prebuild_entry, backfill_read_ts,
-                                        cancel_check);
-                !pre_st.ok()) {
-              return pre_st;
-            }
-            return ctx.services.graph_index_manager
-                ->ArtifactDirPath(prebuild_entry.sidecar_artifact_id)
-                .string();
-          });
-      if (!online_res.ok()) {
-        return online_res.status();
-      }
-      OnlineSidecarCreateOutcome outcome = std::move(online_res).value();
-      if (outcome.skipped_if_not_exists) {
-        return DdlResult{.command_tag = "CREATE INDEX"};
-      }
-
-      const GraphIndexSpec* graph_spec =
-          create_idx.request.SpecAs<GraphIndexSpec>();
-      RSQL_LOG(
-          AUDIT, INFO, "ddl_create_graph_index", KV("conn_id", ctx.conn_id),
-          KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
-          KV("index", create_idx.request.index_name),
-          KV("table", create_idx.request.table_name),
-          KV("artifact_id", outcome.artifact_id),
-          KV("key_type", GraphNodeKeyKindName(graph_spec != nullptr
-                                                  ? graph_spec->key_kind
-                                                  : GraphNodeKeyKind::INT64)),
-          KV("directed", graph_spec == nullptr || graph_spec->directed),
-          KV("has_weights",
-             graph_spec != nullptr && graph_spec->weight_col_id.has_value()),
-          KV("has_labels",
-             graph_spec != nullptr && graph_spec->label_col_id.has_value()),
-          KV("elapsed_ms", LogFixed2{elapsed_ms()}));
-      return DdlResult{
-          .command_tag = "CREATE INDEX",
-          .rows_affected = 0,
-          .prebuilt_sidecar_backfill = std::move(outcome.prebuilt),
-      };
-    }
-
-    if (create_idx.request.access_method == IndexAccessMethod::GIST) {
-      auto online_res = ExecuteOnlineSidecarCreateIndex(
-          SidecarKind::SPATIAL_INDEX, "gist", &create_idx.request, ctx,
-          cat_view, ctx.services.spatial_index_manager != nullptr,
-          [&](const std::shared_ptr<const TableCatalogEntry>& table,
-              const IndexCatalogEntry& prebuild_entry,
-              uint64_t backfill_read_ts,
-              const std::function<Status()>& cancel_check)
-              -> Result<std::string> {
-            if (Status pre_st = ctx.services.spatial_index_manager
-                                    ->PrebuildIndexSnapshotToDir(
-                                        table, prebuild_entry, backfill_read_ts,
-                                        cancel_check);
-                !pre_st.ok()) {
-              return pre_st;
-            }
-            return ctx.services.spatial_index_manager
-                ->ArtifactDirPath(prebuild_entry.sidecar_artifact_id)
-                .string();
-          });
-      if (!online_res.ok()) {
-        return online_res.status();
-      }
-      OnlineSidecarCreateOutcome outcome = std::move(online_res).value();
-      if (outcome.skipped_if_not_exists) {
-        return DdlResult{.command_tag = "CREATE INDEX"};
-      }
-
-      const SpatialIndexSpec* spatial_spec =
-          create_idx.request.SpecAs<SpatialIndexSpec>();
-      RSQL_LOG(
-          AUDIT, INFO, "ddl_create_spatial_index", KV("conn_id", ctx.conn_id),
-          KV("txn_id", txn_id), KV("schema", create_idx.request.schema_name),
-          KV("index", create_idx.request.index_name),
-          KV("table", create_idx.request.table_name),
-          KV("artifact_id", outcome.artifact_id),
-          KV("opclass",
-             SpatialOpClassName(
-                 spatial_spec != nullptr
-                     ? spatial_spec->opclass
-                     : SpatialOpClassKind::GIST_GEOMETRY_OPS_2D)),
-          KV("node_capacity", spatial_spec != nullptr
-                                  ? spatial_spec->node_capacity
-                                  : kDefaultSpatialNodeCapacity),
-          KV("elapsed_ms", LogFixed2{elapsed_ms()}));
+      LogOnlineSidecarIndexCreated(create_idx.request, outcome.artifact_id,
+                                   ctx.conn_id, txn_id, elapsed_ms());
       return DdlResult{
           .command_tag = "CREATE INDEX",
           .rows_affected = 0,

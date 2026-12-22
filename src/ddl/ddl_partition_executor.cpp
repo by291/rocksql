@@ -45,18 +45,14 @@
 #include "ddl/index_backfill.hpp"
 #include "execution/expression_executor.hpp"
 #include "execution/scan/columnar_scan_session.hpp"
-#include "graph_index/graph_index_manager.hpp"
 #include "optimizer/physical/physical_expr_lowering.hpp"
 #include "parser/parser.hpp"
 #include "plan/physical_expr.hpp"
-#include "spatial_index/spatial_index_manager.hpp"
 #include "storage/key_codec.hpp"
-#include "text_index/text_index_manager.hpp"
 #include "txn/change_stream.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
-#include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql::ddl {
 namespace {
@@ -471,18 +467,12 @@ void EncodeRowPartitionKeys(
     // Non-empty child partition in autocommit mode: run Dekker-fenced online
     // snapshot prebuild and append to `*out_prebuilts` for post-commit
     // activation.
-    const bool has_mgr =
-        (kind == SidecarKind::VECTOR_INDEX &&
-         ctx.services.vector_index_manager != nullptr) ||
-        (kind == SidecarKind::TEXT_INDEX &&
-         ctx.services.text_index_manager != nullptr) ||
-        (kind == SidecarKind::GRAPH_INDEX &&
-         ctx.services.graph_index_manager != nullptr) ||
-        (kind == SidecarKind::SPATIAL_INDEX &&
-         ctx.services.spatial_index_manager != nullptr);
+    SidecarEngine* engine = (ctx.sidecar_registry != nullptr)
+                                ? ctx.sidecar_registry->Find(kind)
+                                : nullptr;
 
     std::optional<PrebuiltSidecarBackfill> prebuilt;
-    if (has_mgr && ctx.txn_mgr != nullptr) {
+    if (engine != nullptr && ctx.txn_mgr != nullptr) {
       ChangeStream* cs = ctx.txn_mgr->change_stream();
       ChangeStream::Subscription pre_sub =
           (cs != nullptr) ? cs->Subscribe({child.table_id})
@@ -519,33 +509,9 @@ void EncodeRowPartitionKeys(
                    : Status::Ok();
       };
 
-      std::string staging_dir;
-      Status pre_st = Status::Ok();
-      if (kind == SidecarKind::VECTOR_INDEX) {
-        pre_st = ctx.services.vector_index_manager->PrebuildIndexSnapshotToDir(
-            child_ptr, pre_entry, backfill_read_ts, cancel_check);
-        staging_dir =
-            ctx.services.vector_index_manager->ArtifactDirPath(artifact_id)
-                .string();
-      } else if (kind == SidecarKind::TEXT_INDEX) {
-        pre_st = ctx.services.text_index_manager->PrebuildIndexSnapshotToDir(
-            child_ptr, pre_entry, backfill_read_ts, cancel_check);
-        staging_dir =
-            ctx.services.text_index_manager->ArtifactDirPath(artifact_id)
-                .string();
-      } else if (kind == SidecarKind::GRAPH_INDEX) {
-        pre_st = ctx.services.graph_index_manager->PrebuildIndexSnapshotToDir(
-            child_ptr, pre_entry, backfill_read_ts, cancel_check);
-        staging_dir =
-            ctx.services.graph_index_manager->ArtifactDirPath(artifact_id)
-                .string();
-      } else if (kind == SidecarKind::SPATIAL_INDEX) {
-        pre_st = ctx.services.spatial_index_manager->PrebuildIndexSnapshotToDir(
-            child_ptr, pre_entry, backfill_read_ts, cancel_check);
-        staging_dir =
-            ctx.services.spatial_index_manager->ArtifactDirPath(artifact_id)
-                .string();
-      }
+      std::string staging_dir = engine->ArtifactDirPath(artifact_id).string();
+      Status pre_st = engine->PrebuildIndexSnapshotToDir(
+          child_ptr, pre_entry, backfill_read_ts, cancel_check);
 
       if (!pre_st.ok()) {
         PrebuiltSidecarBackfill cleanup;

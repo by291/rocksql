@@ -137,6 +137,11 @@ std::string ColumnarManager::ReplicaDirPath(uint64_t replica_id) const {
   return (fs::path(root) / ("r_" + std::to_string(replica_id))).string();
 }
 
+std::filesystem::path ColumnarManager::ArtifactDirPath(
+    uint64_t artifact_id) const {
+  return fs::path(ReplicaDirPath(artifact_id));
+}
+
 void ColumnarManager::Stop() noexcept {
   // Drain all in-flight cooperative sync/compaction workers first so no
   // background task can observe or race with detached replica handles below.
@@ -780,6 +785,45 @@ Status ColumnarManager::ActivatePrebuiltReplica(
            KV("replica_id", runtime.replica_id), KV("prebuilt", true),
            KV("visible_ts", activated_vis), KV("segments", activated_segs));
   return Status::Ok();
+}
+
+void ColumnarManager::ActivatePrebuiltBackfill(PrebuiltSidecarBackfill& pb,
+                                               Catalog* catalog,
+                                               TxnManager* txn_mgr) {
+  if (catalog == nullptr || txn_mgr == nullptr) {
+    return;
+  }
+
+  pb.DisarmCleanup();
+
+  auto tbl_res = catalog->GetTableById(pb.table_id);
+  if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+    return;
+  }
+  const std::shared_ptr<const TableCatalogEntry>& table = tbl_res.value();
+
+  if (!table->HasReadyColumnarReplica() ||
+      table->columnar_replica->replica_id != pb.new_replica_id) {
+    return;
+  }
+
+  const uint64_t commit_ts = txn_mgr->CurrentTimestamp();
+  Status act_st = ActivatePrebuiltReplica(table, std::move(pb.pre_backfill_sub),
+                                          pb.backfill_read_ts, commit_ts);
+  if (!act_st.ok()) {
+    if (pb.old_replica_id != 0) {
+      OnReplicaDisabledOrDropped(pb.table_id, pb.old_replica_id);
+    }
+    RSQL_LOG(COLUMNAR, WARN, "columnar_activate_prebuilt_failed",
+             KV("table_id", pb.table_id), KV("replica_id", pb.new_replica_id),
+             KV("msg", act_st.message()),
+             KV("falling_back_to_post_commit_build", true));
+    if (Status fb_st = OnReplicaCommitted(table); !fb_st.ok()) {
+      RSQL_LOG(COLUMNAR, WARN, "columnar_fallback_build_failed",
+               KV("table_id", pb.table_id), KV("replica_id", pb.new_replica_id),
+               KV("msg", fb_st.message()));
+    }
+  }
 }
 
 void ColumnarManager::OnReplicaDisabledOrDropped(uint32_t table_id,

@@ -49,8 +49,8 @@
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
-#include "runtime/sidecar_engine.hpp"
 #include "runtime/sidecar_sync_driver.hpp"
+#include "sidecar/sidecar_engine.hpp"
 #include "spatial_index/spatial_index.hpp"
 #include "txn/change_stream.hpp"
 
@@ -100,7 +100,7 @@ class SpatialIndexManager final : public SidecarEngine {
 
   // Returns `<data_dir>/spatial_index/si_<artifact_id>`.
   [[nodiscard]] std::filesystem::path ArtifactDirPath(
-      uint64_t artifact_id) const;
+      uint64_t artifact_id) const override;
 
   // --- Startup Recovery & Shutdown -----------------------------------------
 
@@ -141,7 +141,7 @@ class SpatialIndexManager final : public SidecarEngine {
   [[nodiscard]] Status PrebuildIndexSnapshotToDir(
       const std::shared_ptr<const TableCatalogEntry>& table,
       const IndexCatalogEntry& index_entry, uint64_t snapshot_ts,
-      const std::function<Status()>& cancel_check = nullptr);
+      const std::function<Status()>& cancel_check = {}) override;
 
   // Activates a pre-built spatial index after DDL commit, draining concurrent
   // OLTP DML in `(backfill_read_ts, commit_ts]` from `pre_backfill_sub`
@@ -151,6 +151,11 @@ class SpatialIndexManager final : public SidecarEngine {
       const IndexCatalogEntry& index_entry,
       ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,
       uint64_t commit_ts);
+
+  // Dispatches post-commit activation for a prebuilt spatial index, falling
+  // back to `OnTableCommitted()` on activation error.
+  void ActivatePrebuiltBackfill(PrebuiltSidecarBackfill& pb, Catalog* catalog,
+                                TxnManager* txn_mgr) override;
 
   // Refreshes surviving spatial indexes (e.g., O(1) `ALTER TABLE
   // ADD/DROP/RENAME COLUMN`) or initializes newly rotated ones (`TRUNCATE

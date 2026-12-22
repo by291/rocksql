@@ -43,8 +43,8 @@
 #include "catalog/catalog_types.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
-#include "runtime/sidecar_engine.hpp"
 #include "runtime/sidecar_sync_driver.hpp"
+#include "sidecar/sidecar_engine.hpp"
 #include "txn/change_stream.hpp"
 #include "vector_index/vector_index.hpp"
 
@@ -94,7 +94,7 @@ class VectorIndexManager final : public SidecarEngine {
 
   // Returns `<data_dir>/vector_index/v_<artifact_id>`.
   [[nodiscard]] std::filesystem::path ArtifactDirPath(
-      uint64_t artifact_id) const;
+      uint64_t artifact_id) const override;
 
   // --- Startup Recovery & Shutdown -----------------------------------------
 
@@ -140,7 +140,7 @@ class VectorIndexManager final : public SidecarEngine {
   [[nodiscard]] Status PrebuildIndexSnapshotToDir(
       const std::shared_ptr<const TableCatalogEntry>& table,
       const IndexCatalogEntry& index_entry, uint64_t snapshot_ts,
-      const std::function<Status()>& cancel_check = nullptr);
+      const std::function<Status()>& cancel_check = {}) override;
 
   // Activates an HNSW index whose initial snapshot was pre-built into
   // `v_<artifact_id>/`, draining `(backfill_read_ts, commit_ts]` from
@@ -151,6 +151,11 @@ class VectorIndexManager final : public SidecarEngine {
       const IndexCatalogEntry& index_entry,
       ChangeStream::Subscription pre_backfill_sub, uint64_t backfill_read_ts,
       uint64_t commit_ts);
+
+  // Dispatches post-commit activation for a prebuilt HNSW index, falling back
+  // to `OnTableCommitted()` on activation error.
+  void ActivatePrebuiltBackfill(PrebuiltSidecarBackfill& pb, Catalog* catalog,
+                                TxnManager* txn_mgr) override;
 
   // Refreshes or re-initializes HNSW indexes attached to `table` after
   // `TRUNCATE TABLE`, O(1) `DROP COLUMN`, instant `ALTER TABLE`, or full-table

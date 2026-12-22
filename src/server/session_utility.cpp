@@ -162,6 +162,10 @@ ddl::DdlContext Session::BuildDdlContext(Transaction* txn,
       (db_ != nullptr) ? db_->graph_index_manager() : nullptr;
   ctx.services.spatial_index_manager =
       (db_ != nullptr) ? db_->spatial_index_manager() : nullptr;
+  ctx.sidecar_registry =
+      (db_ != nullptr && db_->sidecar_coordinator() != nullptr)
+          ? &db_->sidecar_coordinator()->registry()
+          : nullptr;
   ctx.services.memory_pool = (db_ != nullptr) ? db_->memory_pool() : nullptr;
   ctx.services.spill_engine = (db_ != nullptr) ? db_->spill_engine() : nullptr;
   ctx.services.scheduler = (db_ != nullptr) ? db_->scheduler() : nullptr;

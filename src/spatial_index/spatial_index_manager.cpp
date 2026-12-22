@@ -1087,6 +1087,46 @@ Status SpatialIndexManager::ActivatePrebuiltIndex(
   return Status::Ok();
 }
 
+void SpatialIndexManager::ActivatePrebuiltBackfill(PrebuiltSidecarBackfill& pb,
+                                                   Catalog* catalog,
+                                                   TxnManager* txn_mgr) {
+  if (catalog == nullptr || txn_mgr == nullptr) {
+    return;
+  }
+
+  pb.DisarmCleanup();
+
+  auto tbl_res = catalog->GetTableById(pb.table_id);
+  if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+    return;
+  }
+  const std::shared_ptr<const TableCatalogEntry>& table = tbl_res.value();
+
+  for (const IndexCatalogEntry& idx : table->indexes) {
+    if (idx.index_id == pb.index_id && idx.IsGist() &&
+        idx.sidecar_artifact_id == pb.new_replica_id) {
+      const uint64_t commit_ts = txn_mgr->CurrentTimestamp();
+      Status act_st =
+          ActivatePrebuiltIndex(table, idx, std::move(pb.pre_backfill_sub),
+                                pb.backfill_read_ts, commit_ts);
+      if (!act_st.ok()) {
+        RSQL_LOG(OPS, WARN, "spatial_index_activate_prebuilt_failed",
+                 KV("table_id", pb.table_id), KV("index_id", pb.index_id),
+                 KV("artifact_id", pb.new_replica_id),
+                 KV("msg", act_st.message()),
+                 KV("falling_back_to_post_commit_build", true));
+        if (Status fb_st = OnTableCommitted(table, commit_ts); !fb_st.ok()) {
+          RSQL_LOG(OPS, WARN, "spatial_index_fallback_build_failed",
+                   KV("table_id", pb.table_id), KV("index_id", pb.index_id),
+                   KV("artifact_id", pb.new_replica_id),
+                   KV("msg", fb_st.message()));
+        }
+      }
+      break;
+    }
+  }
+}
+
 Status SpatialIndexManager::OnTableCommitted(
     const std::shared_ptr<const TableCatalogEntry>& table, uint64_t commit_ts) {
   if (table == nullptr || storage_ == nullptr || txn_mgr_ == nullptr) {

@@ -25,7 +25,6 @@
 //   online DDL backfills so hot paths incur zero virtual dispatch.
 // =============================================================================
 
-#include <array>
 #include <cstdint>
 #include <memory>
 #include <span>
@@ -33,6 +32,7 @@
 
 #include "common/base/index_enums.hpp"
 #include "common/base/status.hpp"
+#include "sidecar/sidecar_engine.hpp"
 
 namespace rocksql {
 
@@ -41,16 +41,11 @@ class ColumnarManager;
 class CooperativeScheduler;
 class GraphIndexManager;
 class RootMemoryPool;
-class SidecarEngine;
 class SpatialIndexManager;
 class StorageAccess;
 class TextIndexManager;
 class TxnManager;
 class VectorIndexManager;
-
-namespace ddl {
-struct PrebuiltSidecarBackfill;
-}
 
 class SidecarCoordinator {
  public:
@@ -83,6 +78,9 @@ class SidecarCoordinator {
   }
   [[nodiscard]] SpatialIndexManager* spatial_index_manager() const noexcept {
     return spatial_index_manager_.get();
+  }
+  [[nodiscard]] const SidecarEngineRegistry& registry() const noexcept {
+    return registry_;
   }
 
   // --- Unified Control-Plane Lifecycle -------------------------------------
@@ -128,8 +126,8 @@ class SidecarCoordinator {
   // Activates an online prebuilt sidecar staging directory strictly AFTER the
   // autocommit DDL transaction committed and released the commit leader lock,
   // falling back to a post-commit rebuild on activation error.
-  void ActivatePrebuiltBackfill(ddl::PrebuiltSidecarBackfill& pb,
-                                Catalog* catalog, TxnManager* txn_mgr);
+  void ActivatePrebuiltBackfill(PrebuiltSidecarBackfill& pb, Catalog* catalog,
+                                TxnManager* txn_mgr);
 
  private:
   [[nodiscard]] SidecarEngine* FindEngine(SidecarKind kind) const noexcept;
@@ -139,7 +137,7 @@ class SidecarCoordinator {
   std::unique_ptr<TextIndexManager> text_index_manager_;
   std::unique_ptr<GraphIndexManager> graph_index_manager_;
   std::unique_ptr<SpatialIndexManager> spatial_index_manager_;
-  std::array<SidecarEngine*, kSidecarKindCount> engines_{};
+  SidecarEngineRegistry registry_;
 };
 
 }  // namespace rocksql

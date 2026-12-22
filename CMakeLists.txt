@@ -361,6 +361,7 @@ target_link_libraries(rocksql_core
 add_library(rocksql_sidecars STATIC
   # sidecar (shared primitives)
   src/sidecar/sidecar_binary_frame.cpp
+  src/sidecar/sidecar_engine.cpp
   # columnar
   "${COLUMNAR_PROTO_PB_CC}"
   src/columnar/columnar_manager.cpp

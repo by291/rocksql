@@ -334,6 +334,9 @@ ddl::DdlContext BuildAutonomousDdlContext(Database* db, Transaction* auto_txn,
   ddl_ctx.services.text_index_manager = db->text_index_manager();
   ddl_ctx.services.graph_index_manager = db->graph_index_manager();
   ddl_ctx.services.spatial_index_manager = db->spatial_index_manager();
+  ddl_ctx.sidecar_registry = (db->sidecar_coordinator() != nullptr)
+                                 ? &db->sidecar_coordinator()->registry()
+                                 : nullptr;
   ddl_ctx.services.memory_pool = db->memory_pool();
   ddl_ctx.services.spill_engine = db->spill_engine();
   ddl_ctx.services.scheduler = db->scheduler();

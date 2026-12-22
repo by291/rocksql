@@ -27,7 +27,7 @@
 #include "optimizer/optimizer_context.hpp"
 #include "runtime/memory_pool.hpp"
 #include "runtime/spill_engine.hpp"
-#include "txn/change_stream.hpp"
+#include "sidecar/sidecar_engine.hpp"
 
 namespace rocksql {
 
@@ -40,37 +40,9 @@ namespace ddl {
 // loops (`ALTER TABLE` validation/rewrites and `TRUNCATE`).
 inline constexpr uint64_t kDdlCancelCheckStride = 256;
 
-// Prebuilt online sidecar staging state shared by autocommit
-// `ALTER TABLE ... SET (columnar_mode = 'replica')` and autocommit
-// `CREATE INDEX ... USING hnsw | bm25 | trigram`. Owns the pre-backfill
-// `ChangeStream::Subscription` and the staging artifact directory:
-//   - If the DDL transaction fails or aborts prior to commit, the RAII
-//     destructor removes `staging_dir` immediately (zero orphan directories).
-//   - Once the autocommit DDL commits, `Session::ExecuteDdl` delegates to
-//     `SidecarCoordinator::ActivatePrebuiltBackfill`, which disarms cleanup
-//     and hands `pre_backfill_sub` to the owning sidecar manager.
-struct PrebuiltSidecarBackfill {
-  SidecarKind kind = SidecarKind::COLUMNAR_REPLICA;
-  uint32_t table_id = 0;
-  uint32_t index_id = 0;
-  uint64_t new_replica_id = 0;
-  uint64_t old_replica_id = 0;
-  uint64_t backfill_read_ts = 0;
-  std::string staging_dir;
-  ChangeStream::Subscription pre_backfill_sub;
-  bool cleanup_on_destroy = false;
-
-  PrebuiltSidecarBackfill() = default;
-  ~PrebuiltSidecarBackfill() noexcept;
-
-  PrebuiltSidecarBackfill(const PrebuiltSidecarBackfill&) = delete;
-  PrebuiltSidecarBackfill& operator=(const PrebuiltSidecarBackfill&) = delete;
-  PrebuiltSidecarBackfill(PrebuiltSidecarBackfill&& other) noexcept;
-  PrebuiltSidecarBackfill& operator=(PrebuiltSidecarBackfill&& other) noexcept;
-
-  void DisarmCleanup() noexcept { cleanup_on_destroy = false; }
-  void CleanupStagingDirNow() noexcept;
-};
+// Prebuilt online sidecar staging state lives in `src/sidecar/` so sidecar
+// managers, DDL executors, and `SidecarCoordinator` share one definition.
+using PrebuiltSidecarBackfill = ::rocksql::PrebuiltSidecarBackfill;
 
 // Narrow result returned by `ddl::ExecuteDdlStatement` and
 // `ddl::ExecuteAlterTableStatement` (wrapped into `QueryResult` by `Session`).
@@ -91,6 +63,7 @@ struct DdlResult {
 // defined once and threaded uniformly across DDL and execution.
 struct DdlContext {
   EngineServices services;
+  const SidecarEngineRegistry* sidecar_registry = nullptr;
   TxnManager* txn_mgr = nullptr;
   Transaction* txn = nullptr;
   const ExecContext* base_exec_ctx = nullptr;
