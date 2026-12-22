@@ -223,8 +223,10 @@ class SessionActivity {
   void SetApplicationName(std::string app_name);
   void UpdateStateAndQuery(std::string_view state,
                            std::optional<std::string_view> query = std::nullopt,
-                           bool update_query_start = true);
-  void OnTransactionStart(uint64_t backend_xid = 0, uint64_t backend_xmin = 0);
+                           bool update_query_start = true,
+                           int64_t now_pg_usecs = 0);
+  void OnTransactionStart(uint64_t backend_xid = 0, uint64_t backend_xmin = 0,
+                          int64_t now_pg_usecs = 0);
   void OnTransactionEnd();
 
   // Returns a consistent point-in-time copy of all `pg_stat_activity` fields.

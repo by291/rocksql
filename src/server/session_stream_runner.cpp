@@ -140,10 +140,18 @@ QueryStreamRunner::OpenStreamingQuery(
   // and emit directly via `ConsumeSingleRow` + `OnCommandComplete` with zero
   // `PipelineExecutor`, `StreamingQueryState`, or `DataChunk` allocation.
   if (prepared.point_plan != nullptr) {
-    const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-    temp_ctx.config.txn_start_pg_usecs =
-        (scope.txn() != nullptr) ? scope.txn()->start_pg_usecs() : now_usecs;
-    temp_ctx.config.stmt_start_pg_usecs = now_usecs;
+    // Reuse the statement-start timestamp captured by
+    // `ScopedStatementActivity` / `BeginStreamingStatementActivity`; for
+    // autocommit transactions it matches `txn->start_pg_usecs()` exactly.
+    const int64_t stmt_start_usecs =
+        (s->active_stmt_start_pg_usecs_ != 0) ? s->active_stmt_start_pg_usecs_
+        : (scope.is_idle_autocommit() && scope.txn() != nullptr)
+            ? scope.txn()->start_pg_usecs()
+            : datetime_utils::CurrentUtcPgUsecs();
+    temp_ctx.config.txn_start_pg_usecs = (scope.txn() != nullptr)
+                                             ? scope.txn()->start_pg_usecs()
+                                             : stmt_start_usecs;
+    temp_ctx.config.stmt_start_pg_usecs = stmt_start_usecs;
     temp_ctx.config.max_parallel_workers = 0;
 
     if (s->activity_ != nullptr) {
@@ -199,7 +207,6 @@ QueryStreamRunner::OpenStreamingQuery(
     }
     state->point_command_tag = tag;
     state->sql = std::string(sql);
-    state->started_at = std::chrono::steady_clock::now();
     *out_streamable = true;
     return state;
   }
@@ -251,17 +258,21 @@ QueryStreamRunner::OpenStreamingQuery(
   state->bound_kind = prepared.bound_kind;
   state->columns = state->plan_keepalive->schema;
   state->sql = std::string(sql);
-  state->started_at = std::chrono::steady_clock::now();
 
   // Reuse `temp_ctx` directly instead of calling `BuildExecContext` a second
   // time (avoiding duplicate `spill_dir` string copies on every query).
   ExecContext& stream_ctx = temp_ctx;
   stream_ctx.config.params =
       (bound_params != nullptr) ? &state->bound_params_keepalive : nullptr;
-  const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-  stream_ctx.config.txn_start_pg_usecs =
-      (state->txn() != nullptr) ? state->txn()->start_pg_usecs() : now_usecs;
-  stream_ctx.config.stmt_start_pg_usecs = now_usecs;
+  const int64_t stmt_start_usecs =
+      (s->active_stmt_start_pg_usecs_ != 0) ? s->active_stmt_start_pg_usecs_
+      : (state->txn_scope.is_idle_autocommit() && state->txn() != nullptr)
+          ? state->txn()->start_pg_usecs()
+          : datetime_utils::CurrentUtcPgUsecs();
+  stream_ctx.config.txn_start_pg_usecs = (state->txn() != nullptr)
+                                             ? state->txn()->start_pg_usecs()
+                                             : stmt_start_usecs;
+  stream_ctx.config.stmt_start_pg_usecs = stmt_start_usecs;
 
   auto exec_res = PipelineBuilder::BuildExecutor(
       *state->plan_keepalive, state->txn(), catalog,
@@ -814,7 +825,6 @@ Status QueryStreamRunner::BeginSimpleQueryStream(std::string_view sql) {
   stream->sql = std::string(sql);
   stream->stmts = std::move(parsed_res).value();
   stream->next_idx = 0;
-  stream->batch_started_at = std::chrono::steady_clock::now();
 
   if (stream->stmts.empty()) {
     s->RefreshIdleInTxnTimer();
@@ -869,13 +879,18 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
 
   const ast::Statement* stmt_ptr = sq.stmts[sq.next_idx].get();
   ++sq.next_idx;
-  const auto stmt_started_at = std::chrono::steady_clock::now();
+  const auto stmt_started_at = s->NeedsQueryCompleteTiming()
+                                   ? std::chrono::steady_clock::now()
+                                   : std::chrono::steady_clock::time_point{};
   sq.stmt_started_at = stmt_started_at;
 
   s->BeginStreamingStatementActivity(sql);
   sq.stmt_activity_armed = true;
 
   auto elapsed_ms = [&stmt_started_at]() {
+    if (stmt_started_at == std::chrono::steady_clock::time_point{}) {
+      return 0.0;
+    }
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - stmt_started_at)
         .count();
@@ -900,9 +915,13 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
   if (stmt_ptr->kind == ast::StmtKind::COPY) {
     const auto& copy_stmt = static_cast<const ast::CopyStmt&>(*stmt_ptr);
     if (!copy_stmt.filename.has_value()) {
+      const auto copy_started_at =
+          (stmt_started_at != std::chrono::steady_clock::time_point{})
+              ? stmt_started_at
+              : std::chrono::steady_clock::now();
       auto start_res = s->copy_coord_.StartWireCopy(
           s, copy_stmt, sql, /*from_simple_stream=*/true,
-          /*portal_name=*/"", stmt_started_at);
+          /*portal_name=*/"", copy_started_at);
       if (!start_res.ok()) {
         return fail_stmt(start_res.status());
       }
@@ -949,9 +968,12 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
           row, s->config_.effective().timezone_spec.get());
       direct_point_sink->OnCommandComplete("SELECT 1");
 
-      const double ms = elapsed_ms();
-      if (s->ShouldLogQueryComplete(ms)) {
-        s->LogQueryComplete("simple", sql, s->last_txn_id_, "SELECT 1", 1u, ms);
+      if (s->NeedsQueryCompleteTiming()) {
+        const double ms = elapsed_ms();
+        if (s->ShouldLogQueryComplete(ms)) {
+          s->LogQueryComplete("simple", sql, s->last_txn_id_, "SELECT 1", 1u,
+                              ms);
+        }
       }
       const bool more_stmts =
           (simple_stream_ != nullptr &&
@@ -991,10 +1013,12 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
   }
 
   if (point_direct.executed) {
-    const double ms = elapsed_ms();
-    if (s->ShouldLogQueryComplete(ms)) {
-      s->LogQueryComplete("simple", sql, s->last_txn_id_, point_tag, point_rows,
-                          ms);
+    if (s->NeedsQueryCompleteTiming()) {
+      const double ms = elapsed_ms();
+      if (s->ShouldLogQueryComplete(ms)) {
+        s->LogQueryComplete("simple", sql, s->last_txn_id_, point_tag,
+                            point_rows, ms);
+      }
     }
     const bool more_stmts =
         (simple_stream_ != nullptr &&
@@ -1013,12 +1037,14 @@ QueryStreamRunner::StartNextSimpleStatementInternal(
   }
 
   if (!is_streamable) {
-    const double ms = elapsed_ms();
-    if (s->ShouldLogQueryComplete(ms)) {
-      const uint64_t n = non_streaming.TotalRowCount();
-      const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
-      s->LogQueryComplete("simple", sql, s->last_txn_id_,
-                          non_streaming.command_tag, rows, ms);
+    if (s->NeedsQueryCompleteTiming()) {
+      const double ms = elapsed_ms();
+      if (s->ShouldLogQueryComplete(ms)) {
+        const uint64_t n = non_streaming.TotalRowCount();
+        const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
+        s->LogQueryComplete("simple", sql, s->last_txn_id_,
+                            non_streaming.command_tag, rows, ms);
+      }
     }
     const bool more_stmts =
         (simple_stream_ != nullptr &&
@@ -1066,6 +1092,9 @@ Result<StreamBatchStatus> QueryStreamRunner::FetchNextSimpleBatch(
   const auto stmt_started_at = sq.stmt_started_at;
 
   auto elapsed_ms = [&stmt_started_at]() {
+    if (stmt_started_at == std::chrono::steady_clock::time_point{}) {
+      return 0.0;
+    }
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() - stmt_started_at)
         .count();
@@ -1094,9 +1123,12 @@ Result<StreamBatchStatus> QueryStreamRunner::FetchNextSimpleBatch(
     sq.active_stmt.reset();
     sink.OnCommandComplete(tag);
 
-    const double ms = elapsed_ms();
-    if (s->ShouldLogQueryComplete(ms)) {
-      s->LogQueryComplete("simple", sql, s->last_txn_id_, tag, total_rows, ms);
+    if (s->NeedsQueryCompleteTiming()) {
+      const double ms = elapsed_ms();
+      if (s->ShouldLogQueryComplete(ms)) {
+        s->LogQueryComplete("simple", sql, s->last_txn_id_, tag, total_rows,
+                            ms);
+      }
     }
     FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/false);
     return StreamBatchStatus{.finished = true};
@@ -1127,9 +1159,11 @@ Result<StreamBatchStatus> QueryStreamRunner::FetchNextSimpleBatch(
   const std::string tag = std::move(fin_res).value();
   sink.OnCommandComplete(tag);
 
-  const double ms = elapsed_ms();
-  if (s->ShouldLogQueryComplete(ms)) {
-    s->LogQueryComplete("simple", sql, s->last_txn_id_, tag, total_rows, ms);
+  if (s->NeedsQueryCompleteTiming()) {
+    const double ms = elapsed_ms();
+    if (s->ShouldLogQueryComplete(ms)) {
+      s->LogQueryComplete("simple", sql, s->last_txn_id_, tag, total_rows, ms);
+    }
   }
   FinalizeSimpleStreamCopyLifecycle(/*reset_simple_stream=*/false);
 

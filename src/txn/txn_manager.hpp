@@ -118,11 +118,15 @@ class TxnManager {
   // atomically under `SsiManager::State::mu -> ActiveTxnRegistry::mu`.
   // When `preallocated_txn_id` is supplied (non-zero), adopts that ID so any
   // MDL locks already acquired under it share the same `LockManager` owner.
+  // When `start_pg_usecs` is non-zero, reuses the caller's statement-start
+  // UTC timestamp (PostgreSQL epoch microseconds) so autocommit statements
+  // avoid issuing a duplicate clock syscall.
   [[nodiscard]] std::unique_ptr<Transaction> Begin(
       IsolationLevel iso = IsolationLevel::REPEATABLE_READ,
       AccessMode mode = AccessMode::READ_WRITE, bool deferrable = false,
       uint32_t session_pid = 0,
-      std::optional<uint64_t> preallocated_txn_id = std::nullopt);
+      std::optional<uint64_t> preallocated_txn_id = std::nullopt,
+      int64_t start_pg_usecs = 0);
 
   // Updates `txn`'s isolation level, access mode, and/or deferrable flag before
   // any query has consumed its snapshot (`!txn->query_executed()`) and outside

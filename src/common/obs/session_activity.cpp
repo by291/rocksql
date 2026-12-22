@@ -426,11 +426,16 @@ void SessionActivity::SetApplicationName(std::string app_name) {
 
 void SessionActivity::UpdateStateAndQuery(std::string_view state,
                                           std::optional<std::string_view> query,
-                                          bool update_query_start) {
-  const int64_t now_pg_usecs = CurrentPgTimestampUsecs();
+                                          bool update_query_start,
+                                          int64_t now_pg_usecs) {
   std::lock_guard<std::mutex> lk(mu_);
+  const bool need_state_change = (state_ != state);
+  const bool need_query_start = (query.has_value() && update_query_start);
+  if ((need_state_change || need_query_start) && now_pg_usecs == 0) {
+    now_pg_usecs = CurrentPgTimestampUsecs();
+  }
 
-  if (state_ != state) {
+  if (need_state_change) {
     state_ = std::string(state);
     state_change_pg_usecs_ = now_pg_usecs;
   }
@@ -444,8 +449,11 @@ void SessionActivity::UpdateStateAndQuery(std::string_view state,
 }
 
 void SessionActivity::OnTransactionStart(uint64_t backend_xid,
-                                         uint64_t backend_xmin) {
-  const int64_t now_pg_usecs = CurrentPgTimestampUsecs();
+                                         uint64_t backend_xmin,
+                                         int64_t now_pg_usecs) {
+  if (now_pg_usecs == 0) {
+    now_pg_usecs = CurrentPgTimestampUsecs();
+  }
   std::lock_guard<std::mutex> lk(mu_);
   xact_start_pg_usecs_ = now_pg_usecs;
   if (backend_xid != 0) {

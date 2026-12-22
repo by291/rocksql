@@ -679,6 +679,7 @@ class Session {
   [[nodiscard]] LogContext MakeLogContext(
       uint64_t query_id, const char* tier = nullptr) const noexcept;
 
+  [[nodiscard]] bool NeedsQueryCompleteTiming() const noexcept;
   [[nodiscard]] bool ShouldLogQueryComplete(double elapsed_ms) const noexcept;
   void LogQueryComplete(std::string_view protocol, std::string_view sql,
                         uint64_t txn_id, std::string_view tag, uint64_t rows,
@@ -691,6 +692,11 @@ class Session {
   uint32_t conn_id_ = 0;
   uint64_t last_txn_id_ = 0;
   uint64_t active_query_id_ = 0;
+  // Statement-start UTC timestamp (PostgreSQL epoch microseconds) captured once
+  // when entering `ScopedStatementActivity` / `BeginStreamingStatementActivity`
+  // so autocommit `Transaction::start_pg_usecs`, `pg_stat_activity.xact_start`,
+  // `query_start`, and `statement_timestamp()` share a single clock read.
+  int64_t active_stmt_start_pg_usecs_ = 0;
 
   // Transactional session GUCs and default transaction characteristics.
   SessionConfig config_;

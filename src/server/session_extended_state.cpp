@@ -799,6 +799,10 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
   const uint64_t current_txn_id = s->active_txn_id();
 
   auto elapsed_ms = [this]() {
+    if (active_portal_exec_started_at_ ==
+        std::chrono::steady_clock::time_point{}) {
+      return 0.0;
+    }
     return std::chrono::duration<double, std::milli>(
                std::chrono::steady_clock::now() -
                active_portal_exec_started_at_)
@@ -827,7 +831,9 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
     if (rows_fetched_this_execute != nullptr) {
       *rows_fetched_this_execute = 0;
     }
-    active_portal_exec_started_at_ = std::chrono::steady_clock::now();
+    active_portal_exec_started_at_ =
+        s->NeedsQueryCompleteTiming() ? std::chrono::steady_clock::now()
+                                      : std::chrono::steady_clock::time_point{};
 
     if (Status alive_st = s->CheckSessionAliveAndIdleTimeout();
         !alive_st.ok()) {
@@ -958,10 +964,12 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
         live->second.executed = true;
         live->second.failed_status.reset();
       }
-      const double ms = elapsed_ms();
-      if (s->ShouldLogQueryComplete(ms)) {
-        s->LogQueryComplete("extended", sql, s->last_txn_id_, "SELECT 1", 1u,
-                            ms);
+      if (s->NeedsQueryCompleteTiming()) {
+        const double ms = elapsed_ms();
+        if (s->ShouldLogQueryComplete(ms)) {
+          s->LogQueryComplete("extended", sql, s->last_txn_id_, "SELECT 1", 1u,
+                              ms);
+        }
       }
       disarm_activity();
       return StreamBatchStatus{.finished = true, .suspended = false};
@@ -1044,17 +1052,27 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
         live->second.executed = true;
         live->second.failed_status.reset();
       }
-      s->LogQueryComplete("extended", sql, s->last_txn_id_, point_tag,
-                          point_rows, elapsed_ms());
+      if (s->NeedsQueryCompleteTiming()) {
+        const double ms = elapsed_ms();
+        if (s->ShouldLogQueryComplete(ms)) {
+          s->LogQueryComplete("extended", sql, s->last_txn_id_, point_tag,
+                              point_rows, ms);
+        }
+      }
       disarm_activity();
       return StreamBatchStatus{.finished = true, .suspended = false};
     }
 
     if (!is_streamable) {
-      const uint64_t n = non_streaming.TotalRowCount();
-      const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
-      s->LogQueryComplete("extended", sql, s->last_txn_id_,
-                          non_streaming.command_tag, rows, elapsed_ms());
+      if (s->NeedsQueryCompleteTiming()) {
+        const double ms = elapsed_ms();
+        if (s->ShouldLogQueryComplete(ms)) {
+          const uint64_t n = non_streaming.TotalRowCount();
+          const uint64_t rows = (n > 0) ? n : non_streaming.rows_affected;
+          s->LogQueryComplete("extended", sql, s->last_txn_id_,
+                              non_streaming.command_tag, rows, ms);
+        }
+      }
 
       if (is_txn_end || is_rollback_to_savepoint) {
         std::string tag = std::move(non_streaming.command_tag);
@@ -1169,8 +1187,13 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
 
     if (pull_res.value() == Session::StreamPullOutcome::PORTAL_SUSPENDED) {
       sink.OnPortalSuspended();
-      s->LogQueryComplete("extended", portal_sql, s->last_txn_id_,
-                          "PORTAL SUSPENDED", fetched_so_far, elapsed_ms());
+      if (s->NeedsQueryCompleteTiming()) {
+        const double ms = elapsed_ms();
+        if (s->ShouldLogQueryComplete(ms)) {
+          s->LogQueryComplete("extended", portal_sql, s->last_txn_id_,
+                              "PORTAL SUSPENDED", fetched_so_far, ms);
+        }
+      }
       disarm_activity();
       return StreamBatchStatus{.finished = true, .suspended = true};
     }
@@ -1199,8 +1222,13 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
     portal.failed_status.reset();
 
     sink.OnCommandComplete(tag);
-    s->LogQueryComplete("extended", portal_sql, s->last_txn_id_, tag,
-                        fetched_so_far, elapsed_ms());
+    if (s->NeedsQueryCompleteTiming()) {
+      const double ms = elapsed_ms();
+      if (s->ShouldLogQueryComplete(ms)) {
+        s->LogQueryComplete("extended", portal_sql, s->last_txn_id_, tag,
+                            fetched_so_far, ms);
+      }
+    }
     disarm_activity();
     return StreamBatchStatus{.finished = true, .suspended = false};
   }

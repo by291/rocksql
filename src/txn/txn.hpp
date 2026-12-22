@@ -611,7 +611,7 @@ class Transaction {
       std::shared_ptr<detail::PaxOrphanCleanupSlot> pax_orphan_cb = nullptr,
       TxnBufferConfig txn_buffer_config = {},
       RootMemoryPool* memory_pool = nullptr,
-      SpillEngine* spill_engine = nullptr);
+      SpillEngine* spill_engine = nullptr, int64_t start_pg_usecs = 0);
 
   void CleanupOrphanPaxFiles(
       std::span<const std::string> orphan_paths) const noexcept;

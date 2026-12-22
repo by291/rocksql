@@ -180,6 +180,7 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       }
     }
 
+    const int64_t stmt_start_pg_usecs = session->active_stmt_start_pg_usecs_;
     if (opts.is_ddl) {
       constexpr int kMaxDdlRecheckRetries = 8;
       std::unique_ptr<Transaction> owned_txn;
@@ -204,9 +205,10 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
         // Every autocommit DDL runs through an implicit `READ_COMMITTED` /
         // `READ_WRITE` transaction adopting `owner_id`, unifying standalone and
         // explicit-transaction DDL on the same `cf_meta` + `TxnDdlJournal` path.
-        owned_txn = txn_mgr->Begin(
-            IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
-            /*deferrable=*/false, session->conn_id_, owner_id);
+        owned_txn = txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
+                                   AccessMode::READ_WRITE,
+                                   /*deferrable=*/false, session->conn_id_,
+                                   owner_id, stmt_start_pg_usecs);
         if (!owned_txn) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
@@ -235,8 +237,8 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       session->last_txn_id_ = owned_txn->txn_id();
       Transaction* raw_txn = owned_txn.get();
       if (session->activity_) {
-        session->activity_->OnTransactionStart(raw_txn->txn_id(),
-                                               raw_txn->read_ts());
+        session->activity_->OnTransactionStart(
+            raw_txn->txn_id(), raw_txn->read_ts(), raw_txn->start_pg_usecs());
       }
       return TxnStatementScope(session, Mode::IDLE_AUTOCOMMIT, raw_txn,
                                std::move(owned_txn), /*commit_catalog=*/true);
@@ -270,7 +272,8 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
       ScopedLockOwnerGuard owner_guard(txn_mgr->lock_manager(), owner_id);
       owned_txn =
           txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
-                         def_chars.deferrable, session->conn_id_, owner_id);
+                         def_chars.deferrable, session->conn_id_, owner_id,
+                         stmt_start_pg_usecs);
       if (!owned_txn) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -297,7 +300,8 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
 
         owned_txn =
             txn_mgr->Begin(def_chars.isolation_level, def_chars.access_mode,
-                           def_chars.deferrable, session->conn_id_, owner_id);
+                           def_chars.deferrable, session->conn_id_, owner_id,
+                           stmt_start_pg_usecs);
         if (!owned_txn) {
           return Status::Error(
               SqlState::INTERNAL_ERROR,
@@ -326,8 +330,8 @@ Result<TxnStatementScope> TxnStatementScope::BeginForStatement(
     session->last_txn_id_ = owned_txn->txn_id();
     Transaction* raw_txn = owned_txn.get();
     if (session->activity_) {
-      session->activity_->OnTransactionStart(raw_txn->txn_id(),
-                                             raw_txn->read_ts());
+      session->activity_->OnTransactionStart(
+          raw_txn->txn_id(), raw_txn->read_ts(), raw_txn->start_pg_usecs());
     }
 
     TxnStatementScope scope(session, Mode::IDLE_AUTOCOMMIT, raw_txn,

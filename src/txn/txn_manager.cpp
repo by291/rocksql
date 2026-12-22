@@ -167,7 +167,7 @@ TxnManager::TxnManager(RocksEngine* engine, bool sync_wal,
 
 std::unique_ptr<Transaction> TxnManager::Begin(
     IsolationLevel iso, AccessMode mode, bool deferrable, uint32_t session_pid,
-    std::optional<uint64_t> preallocated_txn_id) {
+    std::optional<uint64_t> preallocated_txn_id, int64_t start_pg_usecs) {
   const uint64_t txn_id =
       (preallocated_txn_id.has_value() && *preallocated_txn_id != 0)
           ? *preallocated_txn_id
@@ -197,7 +197,7 @@ std::unique_ptr<Transaction> TxnManager::Begin(
       txn_id, read_ts, iso, mode, deferrable, session_pid, engine_, watermark_,
       registry_, lock_manager_, ssi_manager_, table_write_ts_tracker_,
       post_abort_cb_, pax_orphan_cb_, txn_buffer_config_, memory_pool_,
-      spill_engine_));
+      spill_engine_, start_pg_usecs));
 }
 
 Status TxnManager::SetTransactionCharacteristics(

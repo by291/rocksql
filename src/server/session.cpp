@@ -104,13 +104,16 @@ Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
   if (exec_ctx != nullptr) {
     run_ctx = *exec_ctx;
   }
-  const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-  if (run_ctx.config.txn_start_pg_usecs == 0) {
-    run_ctx.config.txn_start_pg_usecs =
-        (txn != nullptr) ? txn->start_pg_usecs() : now_usecs;
-  }
-  if (run_ctx.config.stmt_start_pg_usecs == 0) {
-    run_ctx.config.stmt_start_pg_usecs = now_usecs;
+  if (run_ctx.config.txn_start_pg_usecs == 0 ||
+      run_ctx.config.stmt_start_pg_usecs == 0) {
+    const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
+    if (run_ctx.config.txn_start_pg_usecs == 0) {
+      run_ctx.config.txn_start_pg_usecs =
+          (txn != nullptr) ? txn->start_pg_usecs() : now_usecs;
+    }
+    if (run_ctx.config.stmt_start_pg_usecs == 0) {
+      run_ctx.config.stmt_start_pg_usecs = now_usecs;
+    }
   }
 
   auto exec_res = PipelineBuilder::BuildExecutor(physical_plan, txn, catalog,
@@ -121,9 +124,13 @@ Result<std::unique_ptr<PipelineExecutor>> ExecutePhysicalPlanInTxn(
   }
   std::unique_ptr<PipelineExecutor> exec = std::move(exec_res).value();
 
-  const auto t0 = std::chrono::steady_clock::now();
+  const auto t0 = (out_elapsed_ms != nullptr)
+                      ? std::chrono::steady_clock::now()
+                      : std::chrono::steady_clock::time_point{};
   Status exec_st = exec->Execute();
-  const auto t1 = std::chrono::steady_clock::now();
+  const auto t1 = (out_elapsed_ms != nullptr)
+                      ? std::chrono::steady_clock::now()
+                      : std::chrono::steady_clock::time_point{};
   if (!exec_st.ok()) {
     txn->RollbackStatement();
     return exec_st;
@@ -150,13 +157,19 @@ Session::ScopedStatementActivity::ScopedStatementActivity(
     Session* session, std::string_view sql_text)
     : session_(session) {
   if (session_ != nullptr && session_->activity_ != nullptr) {
+    // Capture one UTC statement-start timestamp and share it with
+    // `UpdateStateAndQuery`, autocommit `Transaction::Begin`,
+    // `OnTransactionStart`, and `ExecContext::stmt_start_pg_usecs`.
+    const int64_t now_pg_usecs = CurrentPgTimestampUsecs();
+    session_->active_stmt_start_pg_usecs_ = now_pg_usecs;
     // Arm `statement_timeout` and `query_active_` BEFORE publishing `"active"`
     // + `query` so any concurrent observer seeing `"active"` in
     // `pg_stat_activity` finds `query_active_ == true`.
     session_->activity_->BeginStatementExecution(
         session_->config_.effective().statement_timeout_ms);
     session_->activity_->UpdateStateAndQuery("active", sql_text,
-                                             /*update_query_start=*/true);
+                                             /*update_query_start=*/true,
+                                             now_pg_usecs);
   }
 }
 
@@ -165,6 +178,7 @@ Session::ScopedStatementActivity::~ScopedStatementActivity() {
     return;
   }
 
+  session_->active_stmt_start_pg_usecs_ = 0;
   session_->activity_->EndStatementExecution();
   session_->SyncActivityTxnState();
   session_->activity_->UpdateStateAndQuery(session_->IdleStateName(),
@@ -532,6 +546,13 @@ LogContext Session::MakeLogContext(uint64_t query_id,
   };
 }
 
+bool Session::NeedsQueryCompleteTiming() const noexcept {
+  const int64_t threshold_ms =
+      config_.effective().log_min_duration_statement_ms;
+  return (threshold_ms >= 0 && ShouldLog(LogComp::SQL, LogLevel::WARN)) ||
+         ShouldLog(LogComp::SQL, LogLevel::DEBUG);
+}
+
 bool Session::ShouldLogQueryComplete(double elapsed_ms) const noexcept {
   const int64_t threshold_ms =
       config_.effective().log_min_duration_statement_ms;
@@ -655,14 +676,20 @@ Status Session::CheckSessionAliveAndIdleTimeout() {
 
 void Session::BeginStreamingStatementActivity(std::string_view sql_text) {
   if (activity_ != nullptr) {
+    // Capture one UTC statement-start timestamp so `UpdateStateAndQuery`,
+    // autocommit `Transaction::Begin`, `OnTransactionStart`, and
+    // `ExecContext::stmt_start_pg_usecs` reuse the same clock read.
+    const int64_t now_pg_usecs = CurrentPgTimestampUsecs();
+    active_stmt_start_pg_usecs_ = now_pg_usecs;
     activity_->BeginStatementExecution(
         config_.effective().statement_timeout_ms);
     activity_->UpdateStateAndQuery("active", sql_text,
-                                   /*update_query_start=*/true);
+                                   /*update_query_start=*/true, now_pg_usecs);
   }
 }
 
 void Session::EndStreamingStatementActivity() noexcept {
+  active_stmt_start_pg_usecs_ = 0;
   if (activity_ != nullptr) {
     activity_->EndStatementExecution();
     SyncActivityTxnState();
@@ -1753,13 +1780,19 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   if (prepared.point_plan != nullptr) {
     ExecContext effective_ctx =
         BuildExecContext(exec_ctx, /*allow_parallel=*/false);
-    const int64_t now_usecs = datetime_utils::CurrentUtcPgUsecs();
-    if (effective_ctx.config.txn_start_pg_usecs == 0) {
-      effective_ctx.config.txn_start_pg_usecs =
-          (txn != nullptr) ? txn->start_pg_usecs() : now_usecs;
-    }
-    if (effective_ctx.config.stmt_start_pg_usecs == 0) {
-      effective_ctx.config.stmt_start_pg_usecs = now_usecs;
+    if (effective_ctx.config.txn_start_pg_usecs == 0 ||
+        effective_ctx.config.stmt_start_pg_usecs == 0) {
+      const int64_t stmt_start_usecs =
+          (active_stmt_start_pg_usecs_ != 0)
+              ? active_stmt_start_pg_usecs_
+              : datetime_utils::CurrentUtcPgUsecs();
+      if (effective_ctx.config.txn_start_pg_usecs == 0) {
+        effective_ctx.config.txn_start_pg_usecs =
+            (txn != nullptr) ? txn->start_pg_usecs() : stmt_start_usecs;
+      }
+      if (effective_ctx.config.stmt_start_pg_usecs == 0) {
+        effective_ctx.config.stmt_start_pg_usecs = stmt_start_usecs;
+      }
     }
 
     if (activity_ != nullptr) {

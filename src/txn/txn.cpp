@@ -71,10 +71,12 @@ Transaction::Transaction(
     std::shared_ptr<detail::PostAbortCallbackSlot> post_abort_cb,
     std::shared_ptr<detail::PaxOrphanCleanupSlot> pax_orphan_cb,
     TxnBufferConfig txn_buffer_config, RootMemoryPool* memory_pool,
-    SpillEngine* spill_engine)
+    SpillEngine* spill_engine, int64_t start_pg_usecs)
     : txn_id_(txn_id),
       read_ts_(read_ts),
-      start_pg_usecs_(datetime_utils::CurrentUtcPgUsecs()),
+      start_pg_usecs_((start_pg_usecs != 0)
+                          ? start_pg_usecs
+                          : datetime_utils::CurrentUtcPgUsecs()),
       isolation_level_(isolation_level),
       access_mode_(access_mode),
       deferrable_(deferrable),
