@@ -107,6 +107,7 @@ extern char** environ;
 #include "runtime/spill_engine.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "spatial_index/spatial_segment.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
@@ -3030,6 +3031,448 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
   auto u = view_post->LookupNode(GraphNodeKeyView::Int64(12345));
   ASSERT_TRUE(u.has_value());
   EXPECT_EQ(view_post->Degree(*u, GraphDirection::OUT, GraphLabelFilter{}), 1u);
+}
+
+// =============================================================================
+// Scenario 8b: Mid-Spatial-Index Writes & Flush `SIGKILL` Zero-WAL Recovery
+// =============================================================================
+//
+// Exercises concurrent OLTP `INSERT`/`UPDATE`/`DELETE` DML and `VACUUM`
+// checkpoints on a `USING gist` STR-Tree spatial index with `sync_wal = true`,
+// plants a stray `.tmp` file inside the live `si_<aid>` directory plus an
+// orphan `si_999999` directory under `<data_dir>/spatial_index/`, delivers a
+// real `SIGKILL` mid-flight, and verifies on reopen:
+//   1. Zero `.tmp` leftovers and complete `si_999999` orphan directory cleanup.
+//   2. `pg_catalog.rocksql_spatial_indexes` reports `READY` with `lag_ts == 0`.
+//   3. Zero lost acknowledged `INSERT`s and zero resurrected `DELETE`s.
+//   4. Exact `ST_DWithin` and `<->` KNN SQL parity between `SpatialIndexScan`
+//      and `SET enable_indexscan = off` (`SeqScan`).
+//   5. Live post-recovery DML continues syncing cleanly into the spatial index.
+// =============================================================================
+
+TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
+  struct CommittedSpatialOp {
+    int32_t kind = 0;  // 0=ready(id=aid), 1=insert, 2=update, 3=delete, 4=flush
+    int32_t id = 0;
+  };
+
+  constexpr int32_t kInitialPointRows = 180;
+  constexpr int32_t kAnchorRowId = 5000;
+
+  const ChildContext child_ctx = GetChildContext();
+  if (child_ctx.is_child) {
+    DbConfig cfg;
+    cfg.data_dir = child_ctx.data_dir.string();
+    cfg.sync_wal = true;
+    cfg.gc_interval_ms = 0;
+    cfg.auto_analyze_interval_ms = 0;
+
+    auto db_res = Database::Open(cfg);
+    if (!db_res.ok()) {
+      ChildFail("S8b Database::Open", db_res.status().message());
+    }
+    auto db = std::move(db_res).value();
+    auto init_sess = db->CreateSession();
+
+    ChildMustExec(init_sess.get(),
+                  "CREATE TABLE spatial_crash ("
+                  "  id INT PRIMARY KEY,"
+                  "  tag TEXT,"
+                  "  geom GEOMETRY)");
+
+    for (int32_t i = 1; i <= kInitialPointRows; ++i) {
+      const double x = static_cast<double>(i % 15) * 2.0;
+      const double y = static_cast<double>(i / 15) * 2.0;
+      ChildMustExec(init_sess.get(), "INSERT INTO spatial_crash VALUES (" +
+                                         std::to_string(i) +
+                                         ", 'base', 'SRID=4326;POINT(" +
+                                         std::to_string(x) + " " +
+                                         std::to_string(y) + ")')");
+    }
+    ChildMustExec(init_sess.get(),
+                  "INSERT INTO spatial_crash VALUES "
+                  "(181, 'empty', 'SRID=4326;POINT EMPTY'), "
+                  "(182, 'null', NULL)");
+
+    ChildMustExec(
+        init_sess.get(),
+        "CREATE INDEX idx_spatial_crash ON spatial_crash USING gist (geom)");
+    ChildMustExec(init_sess.get(), "ANALYZE spatial_crash");
+    if (Status vac_st = db->RunVacuum().status(); !vac_st.ok()) {
+      ChildFail("S8b initial VACUUM", vac_st.message());
+    }
+
+    // Look up the live `si_<artifact_id>` directory dynamically so the stray
+    // staging file is planted directly inside the active artifact directory.
+    auto tbl_res = db->catalog()->GetTable("public", "spatial_crash");
+    if (!tbl_res.ok() || tbl_res.value() == nullptr) {
+      ChildFail("S8b GetTable", "failed locating spatial_crash catalog entry");
+    }
+    uint64_t artifact_id = 0;
+    for (const IndexCatalogEntry& idx : tbl_res.value()->indexes) {
+      if (idx.index_name == "idx_spatial_crash" && idx.IsGist()) {
+        artifact_id = idx.sidecar_artifact_id;
+        break;
+      }
+    }
+    if (artifact_id == 0 ||
+        artifact_id >
+            static_cast<uint64_t>(std::numeric_limits<int32_t>::max())) {
+      ChildFail("S8b artifact_id", "invalid spatial sidecar_artifact_id");
+    }
+
+    // Plant a stray `.tmp` file inside `si_<aid>` AND an orphan `si_999999`
+    // directory simulating interrupted staging/build files that
+    // `RecoverOnOpen()` must sweep cleanly on restart.
+    {
+      const std::filesystem::path s_root = child_ctx.data_dir / "spatial_index";
+      const std::filesystem::path live_dir =
+          s_root / ("si_" + std::to_string(artifact_id));
+      std::error_code ec;
+      std::filesystem::create_directories(s_root / "si_999999", ec);
+      {
+        std::ofstream orphan_out(s_root / "si_999999" / "tree_1.rtree",
+                                 std::ios::binary);
+        orphan_out << "orphan_spatial_segment_bytes";
+        orphan_out.flush();
+      }
+      {
+        std::ofstream tmp_out(live_dir / "tree_999.rtree.tmp.crash",
+                              std::ios::binary);
+        tmp_out << "partial_spatial_staging_bytes";
+        tmp_out.flush();
+      }
+    }
+
+    CommittedSpatialOp ready{0, static_cast<int32_t>(artifact_id)};
+    if (!WriteAll(child_ctx.pipe_fd, &ready, sizeof(ready))) {
+      ChildFail("S8b ready pipe write", "failed sending ready marker");
+    }
+
+    std::atomic<bool> pipe_broken{false};
+    std::mutex pipe_mu;
+    auto emit = [&](const CommittedSpatialOp& op) {
+      std::lock_guard<std::mutex> lk(pipe_mu);
+      if (!WriteAll(child_ctx.pipe_fd, &op, sizeof(op))) {
+        pipe_broken.store(true, std::memory_order_release);
+      }
+    };
+
+    // Commit a deterministic post-checkpoint anchor point so recovery queries
+    // assert an exact post-checkpoint row as KNN Top-1 and ST_DWithin hit.
+    {
+      ChildMustExec(init_sess.get(),
+                    "INSERT INTO spatial_crash VALUES (" +
+                        std::to_string(kAnchorRowId) +
+                        ", 'anchor', 'SRID=4326;POINT(10.25 10.25)')");
+      emit(CommittedSpatialOp{1, kAnchorRowId});
+    }
+
+    std::thread inserter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = kAnchorRowId + 1;
+           !pipe_broken.load(std::memory_order_acquire) && id < 9000; ++id) {
+        const double x = static_cast<double>((id * 37) % 300) / 10.0;
+        const double y = static_cast<double>((id * 53) % 240) / 10.0;
+        auto r = sess->Execute(
+            "INSERT INTO spatial_crash VALUES (" + std::to_string(id) +
+            ", 'stream', 'SRID=4326;POINT(" + std::to_string(x) + " " +
+            std::to_string(y) + ")')");
+        if (r.ok()) {
+          emit(CommittedSpatialOp{1, id});
+        }
+      }
+    });
+
+    std::thread updater([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t iter = 0;
+           !pipe_broken.load(std::memory_order_acquire) && iter < 500; ++iter) {
+        const int32_t id = 1 + (iter % 40);
+        const double x = 5.0 + static_cast<double>((iter * 13) % 200) / 10.0;
+        const double y = 4.0 + static_cast<double>((iter * 17) % 180) / 10.0;
+        auto r = sess->Execute(
+            "UPDATE spatial_crash SET tag = 'upd', geom = 'SRID=4326;POINT(" +
+            std::to_string(x) + " " + std::to_string(y) +
+            ")' WHERE id = " + std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedSpatialOp{2, id});
+        }
+      }
+    });
+
+    std::thread deleter([&]() {
+      auto sess = db->CreateSession();
+      for (int32_t id = 100;
+           !pipe_broken.load(std::memory_order_acquire) && id <= 150; ++id) {
+        auto r = sess->Execute("DELETE FROM spatial_crash WHERE id = " +
+                               std::to_string(id));
+        if (r.ok()) {
+          emit(CommittedSpatialOp{3, id});
+        }
+      }
+    });
+
+    std::thread vacuum_flusher([&]() {
+      int32_t flush_seq = 0;
+      while (!pipe_broken.load(std::memory_order_acquire)) {
+        if (db->RunVacuum().ok()) {
+          emit(CommittedSpatialOp{4, ++flush_seq});
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      }
+    });
+
+    inserter.join();
+    updater.join();
+    deleter.join();
+    vacuum_flusher.join();
+    ::_exit(0);
+  }
+
+  // --- Parent Process --------------------------------------------------------
+  ScopedTempDir tmp("rocksql_sigkill_s8b_spatial_zero_wal_recovery");
+
+  SpawnedChild child;
+  ASSERT_TRUE(child.Spawn("SigkillMidSpatialWritesAndFlushZeroWalRecovery",
+                          tmp.path, "run"));
+
+  CommittedSpatialOp ready{};
+  ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
+            PipeReadStatus::OK);
+  ASSERT_EQ(ready.kind, 0);
+  ASSERT_GT(ready.id, 0);
+  const int32_t artifact_id = ready.id;
+
+  std::set<int32_t> acked_inserts;
+  std::set<int32_t> acked_deletes;
+  size_t total_updates = 0;
+  size_t total_flushes = 0;
+
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (acked_inserts.size() < 12u || total_updates < 12u ||
+         acked_deletes.size() < 12u || total_flushes < 1u ||
+         !acked_inserts.contains(kAnchorRowId)) {
+    ASSERT_LT(std::chrono::steady_clock::now(), deadline)
+        << "Timed out waiting for concurrent spatial DML/flush ops: ins="
+        << acked_inserts.size() << " upd=" << total_updates
+        << " del=" << acked_deletes.size() << " flushes=" << total_flushes;
+
+    CommittedSpatialOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 5000);
+    ASSERT_EQ(st, PipeReadStatus::OK);
+    if (op.kind == 1) {
+      acked_inserts.insert(op.id);
+    } else if (op.kind == 2) {
+      ++total_updates;
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.id);
+    } else if (op.kind == 4) {
+      ++total_flushes;
+    }
+  }
+
+  // Deliver real `SIGKILL` mid-flight!
+  child.SendSigkill();
+
+  for (;;) {
+    CommittedSpatialOp op{};
+    const PipeReadStatus st =
+        ReadExactWithTimeout(child.read_fd(), &op, sizeof(op), 2000);
+    if (st != PipeReadStatus::OK) {
+      break;
+    }
+    if (op.kind == 1) {
+      acked_inserts.insert(op.id);
+    } else if (op.kind == 3) {
+      acked_deletes.insert(op.id);
+    }
+  }
+  child.ExpectDiedFromSigkill();
+
+  // Verify `.tmp` and orphan `si_999999` exist immediately post-crash and
+  // `manifest.bin` survived intact inside `si_<aid>`.
+  const std::filesystem::path spatial_dir = tmp.path / "spatial_index";
+  const std::filesystem::path live_art_dir =
+      spatial_dir / ("si_" + std::to_string(artifact_id));
+  ASSERT_GE(CountTmpFilesRecursive(spatial_dir), 1u);
+  ASSERT_TRUE(std::filesystem::exists(spatial_dir / "si_999999"));
+
+  auto pre_manifest_res = LoadSpatialManifest(live_art_dir);
+  ASSERT_TRUE(pre_manifest_res.ok()) << pre_manifest_res.status().message();
+  ASSERT_GT(pre_manifest_res.value().applied_ts, 0u);
+
+  // --- Restart Database on Same `data_dir` (Zero-WAL Spatial Recovery) -------
+  DbConfig cfg;
+  cfg.data_dir = tmp.path.string();
+  cfg.sync_wal = true;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  // 1. Zero `.tmp` leftovers and zero orphan `si_999999` after
+  //    `RecoverOnOpen()`.
+  EXPECT_EQ(CountTmpFilesRecursive(spatial_dir), 0u);
+  EXPECT_FALSE(std::filesystem::exists(spatial_dir / "si_999999"));
+
+  auto sess = db->CreateSession();
+
+  // 2. Verify `pg_catalog.rocksql_spatial_indexes` reports `READY` with
+  //    `lag_ts == 0`.
+  QueryResult tel = MustExecOne(
+      sess.get(),
+      "SELECT state, lag_ts FROM pg_catalog.rocksql_spatial_indexes "
+      "WHERE index_name = 'idx_spatial_crash'");
+  ASSERT_EQ(tel.rows.size(), 1u);
+  EXPECT_EQ(tel.rows[0][0].GetText(), "READY");
+  EXPECT_EQ(tel.rows[0][1].GetInt8(), 0);
+
+  // 3. Verify zero lost INSERTs and zero resurrected DELETEs in RowStore.
+  QueryResult all_ids_qr =
+      MustExecOne(sess.get(), "SELECT id FROM spatial_crash ORDER BY id");
+  std::set<int32_t> live_ids;
+  for (const auto& r : all_ids_qr.rows) {
+    live_ids.insert(r[0].GetInt4());
+  }
+  for (int32_t id : acked_inserts) {
+    EXPECT_TRUE(live_ids.contains(id)) << "Lost acknowledged INSERT id=" << id;
+  }
+  for (int32_t id : acked_deletes) {
+    EXPECT_FALSE(live_ids.contains(id))
+        << "Resurrected acknowledged DELETE id=" << id;
+  }
+
+  // 4. Verify `EXPLAIN` uses `SpatialIndexScan` when `enable_indexscan = on`
+  //    and exact `ST_DWithin` parity against `SET enable_indexscan = off`.
+  auto explain_text = [&](const std::string& sql) {
+    QueryResult ex_qr = MustExecOne(sess.get(), "EXPLAIN " + sql);
+    std::string text;
+    for (const auto& row : ex_qr.rows) {
+      text += row[0].ToPgText() + "\n";
+    }
+    return text;
+  };
+
+  const std::string dwithin_queries[] = {
+      "SELECT id FROM spatial_crash "
+      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(10.0 10.0)', 4.5) "
+      "ORDER BY id",
+      "SELECT id FROM spatial_crash "
+      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(20.0 16.0)', 6.0) "
+      "ORDER BY id",
+  };
+  for (size_t qi = 0; qi < std::size(dwithin_queries); ++qi) {
+    const std::string& sql = dwithin_queries[qi];
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+    const std::string plan_on = explain_text(sql);
+    EXPECT_NE(plan_on.find("SpatialIndexScan"), std::string::npos)
+        << "sql=" << sql << "\n"
+        << plan_on;
+    QueryResult idx_qr = MustExecOne(sess.get(), sql);
+
+    MustExecOne(sess.get(), "SET enable_indexscan = off");
+    const std::string plan_off = explain_text(sql);
+    EXPECT_EQ(plan_off.find("SpatialIndexScan"), std::string::npos)
+        << "sql=" << sql << "\n"
+        << plan_off;
+    QueryResult seq_qr = MustExecOne(sess.get(), sql);
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+
+    ASSERT_EQ(idx_qr.rows.size(), seq_qr.rows.size()) << "sql=" << sql;
+    bool saw_anchor = false;
+    for (size_t i = 0; i < idx_qr.rows.size(); ++i) {
+      const int32_t id = idx_qr.rows[i][0].GetInt4();
+      EXPECT_EQ(id, seq_qr.rows[i][0].GetInt4()) << "sql=" << sql;
+      EXPECT_FALSE(acked_deletes.contains(id));
+      if (id == kAnchorRowId) {
+        saw_anchor = true;
+      }
+    }
+    if (qi == 0) {
+      EXPECT_TRUE(saw_anchor)
+          << "Post-checkpoint anchor row missing from ST_DWithin results";
+    }
+  }
+
+  // 5. Verify exact `<->` KNN parity (Top-1 anchor + Top-15 distance parity)
+  //    against `SET enable_indexscan = off`.
+  {
+    const std::string top1_sql =
+        "SELECT id, geom <-> 'SRID=4326;POINT(10.25 10.25)' AS dist "
+        "FROM spatial_crash "
+        "ORDER BY geom <-> 'SRID=4326;POINT(10.25 10.25)' LIMIT 1";
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+    const std::string top1_plan = explain_text(top1_sql);
+    EXPECT_NE(top1_plan.find("SpatialIndexScan"), std::string::npos)
+        << top1_plan;
+    QueryResult top1_idx = MustExecOne(sess.get(), top1_sql);
+    ASSERT_EQ(top1_idx.rows.size(), 1u);
+    EXPECT_EQ(top1_idx.rows[0][0].GetInt4(), kAnchorRowId);
+    EXPECT_NEAR(top1_idx.rows[0][1].GetFloat8(), 0.0, 1e-9);
+
+    const std::string knn_sql =
+        "SELECT id, geom <-> 'SRID=4326;POINT(10.13 10.37)' AS dist "
+        "FROM spatial_crash "
+        "ORDER BY geom <-> 'SRID=4326;POINT(10.13 10.37)' LIMIT 15";
+    const std::string knn_plan_on = explain_text(knn_sql);
+    EXPECT_NE(knn_plan_on.find("SpatialIndexScan"), std::string::npos)
+        << knn_plan_on;
+    EXPECT_NE(knn_plan_on.find("mode=knn"), std::string::npos) << knn_plan_on;
+    QueryResult knn_idx = MustExecOne(sess.get(), knn_sql);
+
+    MustExecOne(sess.get(), "SET enable_indexscan = off");
+    const std::string knn_plan_off = explain_text(knn_sql);
+    EXPECT_EQ(knn_plan_off.find("SpatialIndexScan"), std::string::npos)
+        << knn_plan_off;
+    QueryResult knn_seq = MustExecOne(sess.get(), knn_sql);
+
+    // Full oracle handles arbitrary tie-breaking among equal-distance points.
+    QueryResult knn_oracle = MustExecOne(
+        sess.get(),
+        "SELECT id, geom <-> 'SRID=4326;POINT(10.13 10.37)' AS dist "
+        "FROM spatial_crash WHERE geom IS NOT NULL "
+        "ORDER BY dist, id");
+    MustExecOne(sess.get(), "SET enable_indexscan = on");
+
+    ASSERT_EQ(knn_idx.rows.size(), knn_seq.rows.size());
+    ASSERT_EQ(knn_idx.rows.size(), 15u);
+    std::map<int32_t, double> oracle_dist;
+    for (const auto& r : knn_oracle.rows) {
+      if (!r[1].IsNull()) {
+        oracle_dist.emplace(r[0].GetInt4(), r[1].GetFloat8());
+      }
+    }
+    double prev_dist = -1.0;
+    for (size_t i = 0; i < knn_idx.rows.size(); ++i) {
+      const int32_t idx_id = knn_idx.rows[i][0].GetInt4();
+      const double idx_d = knn_idx.rows[i][1].GetFloat8();
+      const double seq_d = knn_seq.rows[i][1].GetFloat8();
+      EXPECT_FALSE(acked_deletes.contains(idx_id));
+      EXPECT_GE(idx_d + 1e-12, prev_dist);
+      prev_dist = idx_d;
+      EXPECT_NEAR(idx_d, seq_d, 1e-9);
+      auto it = oracle_dist.find(idx_id);
+      ASSERT_NE(it, oracle_dist.end()) << "Unknown KNN row id=" << idx_id;
+      EXPECT_NEAR(it->second, idx_d, 1e-9);
+    }
+  }
+
+  // 6. Verify live post-recovery DML continues syncing cleanly into spatial
+  //    index!
+  MustExecOne(sess.get(),
+              "INSERT INTO spatial_crash VALUES "
+              "(99999, 'post', 'SRID=4326;POINT(500.0 500.0)')");
+  QueryResult post_hit = MustExecOne(
+      sess.get(),
+      "SELECT id FROM spatial_crash "
+      "WHERE ST_DWithin(geom, 'SRID=4326;POINT(500.0 500.0)', 1.0)");
+  ASSERT_EQ(post_hit.rows.size(), 1u);
+  EXPECT_EQ(post_hit.rows[0][0].GetInt4(), 99999);
 }
 
 // =============================================================================
