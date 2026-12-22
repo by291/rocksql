@@ -1,6 +1,6 @@
 -- =============================================================================
 -- 16_spatial_htap_gis_rtree_pax_join.sql
--- Full-Stack Spatial HTAP Showcase (Stages 1A–3B)
+-- Full-Stack Spatial HTAP Showcase
 -- =============================================================================
 -- Showcases RockSQL's native Spatial HTAP engine across OLTP LBS & OLAP GIS:
 --   1. Native `GEOMETRY(Subtype, SRID)` Typmod & Hybrid Compute Kernel:
@@ -97,7 +97,7 @@ SELECT
   )
 FROM generate_series(1, 2000) AS g;
 
--- Stage 1A / 1B: Constructors, EWKT/GeoJSON round-trip, distance & measurements
+-- Constructors, EWKT/GeoJSON round-trip, distance & measurements
 SELECT
   ST_AsText(ST_GeomFromGeoJSON('{"type":"Point","coordinates":[116.3974,39.9092]}')) AS from_geojson,
   ST_SRID(ST_GeomFromEWKT('SRID=4326;POINT(116.3974 39.9092)'))                      AS ewkt_srid,
@@ -324,3 +324,4 @@ ORDER BY z.zone_name;
 
 -- Clean up demo schema cleanly (retires Sidecar STR-Tree & PAX artifacts)
 DROP SCHEMA spatial_demo CASCADE;
+RESET search_path;

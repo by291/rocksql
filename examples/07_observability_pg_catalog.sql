@@ -8,7 +8,8 @@
 --   directly as standard SQL virtual views under `pg_catalog.rocksql_*`.
 -- =============================================================================
 
--- 1. Unified 5-tier RootMemoryPool usage & elastic RocksDB BlockCache budget
+-- 1. Unified RootMemoryPool usage (10 pool rows across 12 MemoryPoolKind enums)
+--    and elastic RocksDB BlockCache budget
 SELECT pool_name,
        used_bytes,
        peak_bytes,
@@ -67,7 +68,50 @@ SELECT table_name,
        lag_ts
 FROM pg_catalog.rocksql_columnar_replicas;
 
--- 6. Structured logging stats & latest 10 lock-free FlightRecorder events
+-- 6. Unified columnar tables & continuous aggregates telemetry (0.2.0)
+SELECT table_name,
+       columnar_mode,
+       storage_tier,
+       ledger_segments,
+       total_rows,
+       pax_disk_bytes,
+       patch_rows
+FROM pg_catalog.rocksql_columnar_tables
+ORDER BY table_name;
+
+SELECT schema_name,
+       view_name,
+       source_table,
+       bucket_width,
+       realtime,
+       is_populated,
+       materialized_watermark,
+       pending_dirty_ranges
+FROM pg_catalog.rocksql_continuous_aggregates
+ORDER BY schema_name, view_name;
+
+-- 7. Spatial STR-Tree sidecar indexes & non-MVCC KV engine telemetry (0.2.0)
+SELECT table_name,
+       index_name,
+       state,
+       live_items,
+       delta_versions,
+       index_bytes
+FROM pg_catalog.rocksql_spatial_indexes
+ORDER BY table_name, index_name;
+
+SELECT gets,
+       get_hits,
+       get_misses,
+       puts,
+       deletes,
+       direct_plan_hits,
+       estimated_keys,
+       sst_bytes,
+       memtable_bytes
+FROM pg_catalog.rocksql_kv_stats;
+
+-- 8. Structured logging stats & latest 10 lock-free FlightRecorder events
 SELECT global_level,
        format,
        async_mode,

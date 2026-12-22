@@ -169,3 +169,4 @@ FROM graph_bfs('idx_ent_graph', 1, 2, 'out');
 
 -- Clean up demo schema (keeps script 100% idempotent)
 DROP SCHEMA graph_demo CASCADE;
+RESET search_path;

@@ -1,6 +1,6 @@
 -- =============================================================================
 -- 15_document_db_jsonb_gin_sqljson_toast.sql
--- Full-Stack SQL Document Database Showcase (Stages 1-5)
+-- Full-Stack SQL Document Database Showcase
 -- =============================================================================
 -- Showcases RockSQL's PostgreSQL 16/17-compatible Document Database stack:
 --   1. Native Binary `JSONB`: zero-DOM path extraction, mutations (`jsonb_set`,
@@ -77,7 +77,7 @@ SELECT
   )
 FROM generate_series(1, 1000) AS g;
 
--- Stage 1: Zero-DOM JSONB extraction, mutations & WITH ORDINALITY TVF expansion
+-- Zero-DOM JSONB extraction, mutations & WITH ORDINALITY TVF expansion
 SELECT
   id,
   doc ->> 'order_no'                AS order_no,
@@ -298,3 +298,4 @@ ORDER BY id;
 
 -- Clean up demo schema (retires TOAST blobs atomically via DeferredDropQueue)
 DROP SCHEMA doc_demo CASCADE;
+RESET search_path;

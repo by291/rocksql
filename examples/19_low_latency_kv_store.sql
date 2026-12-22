@@ -164,6 +164,7 @@ FROM pg_catalog.rocksql_kv_stats;
 
 -- Cleanup demo schema and namespaces.
 DROP SCHEMA demo_kv CASCADE;
+RESET search_path;
 SELECT rocksql_kv_del_prefix('session', '');
 SELECT rocksql_kv_del_prefix('ratelimit', '');
 SELECT rocksql_kv_del_prefix('locks', '');

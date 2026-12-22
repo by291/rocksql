@@ -3,12 +3,12 @@
 -- RockSQL Time-Series Stack: Analytics, PAX Codecs & Continuous Aggregates
 -- =============================================================================
 --
--- End-to-end runnable walkthrough covering Stages 3A, 3B, and 3C:
+-- End-to-end runnable walkthrough covering RockSQL's time-series stack:
 --   1. High-ingest `APPEND_ONLY` (`USING pax`) partitioned telemetry table
---      with Stage 3B lossless time-series codecs (`DELTA_OF_DELTA` + `ALP`).
---   2. Stage 3A analytics: `time_bucket`, `first()`/`last()`, and streaming
+--      with lossless time-series codecs (`DELTA_OF_DELTA` + `ALP`).
+--   2. Time-series analytics: `time_bucket`, `first()`/`last()`, and streaming
 --      `time_bucket_gapfill` with `locf()` and `interpolate()`.
---   3. Stage 3C Incremental Continuous Aggregates (`CREATE MATERIALIZED VIEW
+--   3. Incremental Continuous Aggregates (`CREATE MATERIALIZED VIEW
 --      ... WITH (continuous = on, ...)`), `realtime = on` fusion, `EXPLAIN`
 --      empty-branch elimination, incremental `REFRESH MATERIALIZED VIEW
 --      CONCURRENTLY`, targeted `rocksql_refresh_continuous_aggregate`, and
@@ -16,11 +16,12 @@
 --      observability.
 -- =============================================================================
 
-DROP MATERIALIZED VIEW IF EXISTS mv_sensor_hourly CASCADE;
-DROP TABLE IF EXISTS sensor_readings CASCADE;
+DROP SCHEMA IF EXISTS ts_demo CASCADE;
+CREATE SCHEMA ts_demo;
+SET search_path TO ts_demo, public;
 
 -- 1. Create a partitioned `APPEND_ONLY` (`USING pax`) raw telemetry table
---    sorted by `(device_id, ts)` for optimal ZoneMap pruning and Stage 3B
+--    sorted by `(device_id, ts)` for optimal ZoneMap pruning and lossless
 --    `DELTA_OF_DELTA` (timestamps) + `ALP` (decimal sensor floats) compression.
 CREATE TABLE sensor_readings (
   ts        TIMESTAMP NOT NULL,
@@ -46,7 +47,7 @@ SELECT
 FROM generate_series(0, 47) AS g
 WHERE NOT (g = 3);
 
--- 2. Stage 3A Time-Series Analytics: `time_bucket`, `first()` / `last()`,
+-- 2. Time-Series Analytics: `time_bucket`, `first()` / `last()`,
 --    and `time_bucket_gapfill` with `locf()` and `interpolate()`.
 SELECT
   device_id,
@@ -73,7 +74,7 @@ WHERE device_id = 1
 GROUP BY 1
 ORDER BY 1;
 
--- 3. Stage 3C Incremental Continuous Aggregate backed by a hidden `TIERED`
+-- 3. Incremental Continuous Aggregate backed by a hidden `TIERED`
 --    range-partitioned rollup table (`pg_rocksql_internal.__cagg_*`).
 CREATE MATERIALIZED VIEW mv_sensor_hourly WITH (
   continuous          = on,
@@ -155,6 +156,6 @@ FROM pg_catalog.rocksql_pax_encoding_stats
 WHERE table_name LIKE 'sensor_readings%'
 ORDER BY column_name, encoding;
 
--- Cleanup
-DROP MATERIALIZED VIEW mv_sensor_hourly;
-DROP TABLE sensor_readings;
+-- Clean up demo schema cleanly
+DROP SCHEMA ts_demo CASCADE;
+RESET search_path;

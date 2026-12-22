@@ -352,3 +352,4 @@ ORDER BY columnar_mode, table_name;
 
 -- Clean up demo schema cleanly
 DROP SCHEMA part_col_demo CASCADE;
+RESET search_path;
