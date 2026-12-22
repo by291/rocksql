@@ -261,7 +261,7 @@ def test_parse_pgbench_output_extracts_schema_v1_metrics() -> None:
     """Verify pgbench stdout, -P 1 progress samples, and log latencies normalize cleanly."""
     from benchmarks.lib.wire_runner import parse_pgbench_output
 
-    stdout = """pgbench (18.7 (Homebrew), server 16.0 (RockSQL))
+    stdout = """pgbench (18.7 (Homebrew), server 16.0 (RockSQL 0.2.0))
 transaction type: pgbench_pk_select.sql
 scaling factor: 1
 query mode: prepared

@@ -40,7 +40,7 @@ SHOW idle_in_transaction_session_timeout
 query T nosort
 SHOW server_version
 ----
-16.0 (RockSQL)
+16.0 (RockSQL 0.2.0)
 
 query T nosort
 SHOW transaction_isolation

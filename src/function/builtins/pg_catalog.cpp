@@ -51,7 +51,7 @@ namespace rocksql::function_detail {
 namespace {
 
 constexpr std::string_view kDbRockSql = "rocksql";
-constexpr std::string_view kPgVersion = "PostgreSQL 16.0 (RockSQL)";
+constexpr std::string_view kPgVersion = "PostgreSQL 16.0 (RockSQL 0.2.0)";
 
 // -----------------------------------------------------------------------------
 // Argument Hints & Signature Resolvers

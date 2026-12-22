@@ -136,7 +136,7 @@ void AppendStartupOkToBuffer(PacketBuffer* buf, uint32_t backend_pid,
   const std::string_view eff_tz = timezone.empty() ? "UTC" : timezone;
   const std::array<std::pair<std::string_view, std::string_view>, 6>
       kStartupParams = {{
-          {"server_version", "16.0 (RockSQL)"},
+          {"server_version", "16.0 (RockSQL 0.2.0)"},
           {"client_encoding", "UTF8"},
           {"server_encoding", "UTF8"},
           {"DateStyle", "ISO, MDY"},

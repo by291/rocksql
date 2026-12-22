@@ -193,7 +193,7 @@ SELECT
   pg_get_userbyid(10),
   pg_get_userbyid(NULL)
 ----
-public	public	rocksql	rocksql	PostgreSQL 16.0 (RockSQL)	PostgreSQL 16.0 (RockSQL)	rocksql	NULL
+public	public	rocksql	rocksql	PostgreSQL 16.0 (RockSQL 0.2.0)	PostgreSQL 16.0 (RockSQL 0.2.0)	rocksql	NULL
 
 query TTTTITT nosort
 SELECT

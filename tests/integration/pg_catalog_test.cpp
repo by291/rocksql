@@ -530,8 +530,8 @@ TEST(PgCatalogTest, RegexOperatorsCollateCastsAndMetadataFunctions) {
   EXPECT_EQ(funcs.rows[0][1].GetText(), "public");
   EXPECT_EQ(funcs.rows[0][2].GetText(), "rocksql");
   EXPECT_EQ(funcs.rows[0][3].GetText(), "rocksql");
-  EXPECT_EQ(funcs.rows[0][4].GetText(), "PostgreSQL 16.0 (RockSQL)");
-  EXPECT_EQ(funcs.rows[0][5].GetText(), "PostgreSQL 16.0 (RockSQL)");
+  EXPECT_EQ(funcs.rows[0][4].GetText(), "PostgreSQL 16.0 (RockSQL 0.2.0)");
+  EXPECT_EQ(funcs.rows[0][5].GetText(), "PostgreSQL 16.0 (RockSQL 0.2.0)");
   EXPECT_EQ(funcs.rows[0][6].GetText(), "rocksql");
   EXPECT_TRUE(funcs.rows[0][7].IsNull());
   EXPECT_TRUE(funcs.rows[0][8].GetBool());

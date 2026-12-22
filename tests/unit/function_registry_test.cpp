@@ -201,7 +201,7 @@ TEST(FunctionRegistryTest, BoundExprEqualsAndNullSafety) {
                                            nullptr)
                   .ok());
   EXPECT_EQ(out_const.vector_type(), VectorType::CONSTANT);
-  EXPECT_EQ(out_const.GetText(0), "PostgreSQL 16.0 (RockSQL)");
+  EXPECT_EQ(out_const.GetText(0), "PostgreSQL 16.0 (RockSQL 0.2.0)");
 
   DataChunk empty_chunk;
   empty_chunk.Initialize(dummy_schema);

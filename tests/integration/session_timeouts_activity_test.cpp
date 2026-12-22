@@ -121,7 +121,7 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
   EXPECT_EQ(ShowOne(sess.get(), "statement_timeout"), "2500ms");
   EXPECT_EQ(ShowOne(sess.get(), "idle_in_transaction_session_timeout"), "4s");
   EXPECT_EQ(ShowOne(sess.get(), "application_name"), "init_app");
-  EXPECT_EQ(ShowOne(sess.get(), "server_version"), "16.0 (RockSQL)");
+  EXPECT_EQ(ShowOne(sess.get(), "server_version"), "16.0 (RockSQL 0.2.0)");
   EXPECT_EQ(ShowOne(sess.get(), "transaction_isolation"), "repeatable read");
   EXPECT_EQ(ShowOne(sess.get(), "transaction_read_only"), "off");
   EXPECT_EQ(ShowOne(sess.get(), "default_transaction_isolation"),

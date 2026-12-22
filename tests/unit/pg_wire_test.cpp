@@ -264,7 +264,7 @@ TEST(PgWireTest, SendStartupOkEmitsAuthParametersBackendKeyAndReady) {
     EXPECT_EQ(pos, p.body.size());
     params[key] = val;
   }
-  EXPECT_EQ(params["server_version"], "16.0 (RockSQL)");
+  EXPECT_EQ(params["server_version"], "16.0 (RockSQL 0.2.0)");
   EXPECT_EQ(params["client_encoding"], "UTF8");
   EXPECT_EQ(params["server_encoding"], "UTF8");
   EXPECT_EQ(params["DateStyle"], "ISO, MDY");

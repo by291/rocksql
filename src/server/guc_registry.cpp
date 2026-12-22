@@ -1783,7 +1783,7 @@ GucRegistry::GucRegistry() : impl_(std::make_unique<Impl>()) {
       "server_version",
       GucMutability::INTERNAL_RO,
       nullptr,
-      [](const GucShowContext&) -> std::string { return "16.0 (RockSQL)"; },
+      [](const GucShowContext&) -> std::string { return "16.0 (RockSQL 0.2.0)"; },
   });
 
   d.push_back(GucDescriptor{
