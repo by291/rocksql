@@ -3062,8 +3062,8 @@ TEST(CatalogTest, HistoricalSnapshotIsolatesPostDdlTableStats) {
   std::filesystem::remove_all(tmp);
 }
 
-TEST(CatalogTest, AllocateColumnarReplicaIdPersistsAcrossRestart) {
-  const auto tmp = FreshTestDir("catalog_alloc_replica_id");
+TEST(CatalogTest, AllocateSidecarArtifactIdPersistsAcrossRestart) {
+  const auto tmp = FreshTestDir("catalog_alloc_sidecar_id");
   uint64_t r1 = 0;
   uint64_t r2 = 0;
 
@@ -3071,15 +3071,22 @@ TEST(CatalogTest, AllocateColumnarReplicaIdPersistsAcrossRestart) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get()).value();
 
-    auto res1 = cat->AllocateColumnarReplicaId();
+    auto res1 = cat->AllocateSidecarArtifactId();
     ASSERT_TRUE(res1.ok()) << res1.status().message();
     r1 = res1.value();
     EXPECT_GE(r1, 1u);
 
-    auto res2 = cat->AllocateColumnarReplicaId();
+    auto res2 = cat->AllocateSidecarArtifactId();
     ASSERT_TRUE(res2.ok()) << res2.status().message();
     r2 = res2.value();
     EXPECT_EQ(r2, r1 + 1);
+
+    auto persisted = eng->GetSys(Catalog::kNextSidecarArtifactIdKey);
+    ASSERT_TRUE(persisted.ok());
+    ASSERT_TRUE(persisted.value().has_value());
+    EXPECT_EQ(*persisted.value(), std::to_string(r2 + 1));
+    EXPECT_STREQ(Catalog::kNextSidecarArtifactIdKey,
+                 "seq:next_sidecar_artifact_id");
   }
 
   // Reopen fresh from disk: the next allocated ID must remain strictly greater
@@ -3088,7 +3095,7 @@ TEST(CatalogTest, AllocateColumnarReplicaIdPersistsAcrossRestart) {
     auto eng = RocksEngine::Open(tmp.string()).value();
     auto cat = Catalog::Load(eng.get()).value();
 
-    auto res3 = cat->AllocateColumnarReplicaId();
+    auto res3 = cat->AllocateSidecarArtifactId();
     ASSERT_TRUE(res3.ok()) << res3.status().message();
     EXPECT_GT(res3.value(), r2);
   }
@@ -3148,7 +3155,7 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
 
     // 1. Pure `replica_only` mutation: bumps ONLY `replica_epoch` (`1 -> 2`)
     //    and leaves `schema_epoch` unchanged (`1`).
-    const uint64_t rid1 = cat->AllocateColumnarReplicaId().value();
+    const uint64_t rid1 = cat->AllocateSidecarArtifactId().value();
     {
       auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
@@ -3179,7 +3186,7 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
 
     // 2. Multi-action transaction combining schema DDL + `replica_only` update
     //    MUST bump BOTH `schema_epoch` (`1 -> 2`) and `replica_epoch` (`2 -> 3`).
-    const uint64_t rid2 = cat->AllocateColumnarReplicaId().value();
+    const uint64_t rid2 = cat->AllocateSidecarArtifactId().value();
     {
       auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
@@ -3226,7 +3233,7 @@ TEST(CatalogTest, TableEpochPairReplicaOnlyIsolationAndMixedAlter) {
     auto rr_writer2 = mgr.Begin(IsolationLevel::REPEATABLE_READ);
     ASSERT_NE(rr_writer2, nullptr);
 
-    const uint64_t rid3 = cat->AllocateColumnarReplicaId().value();
+    const uint64_t rid3 = cat->AllocateSidecarArtifactId().value();
     {
       auto ddl_txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();
@@ -3273,7 +3280,7 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
 
   // 1. Create a table with a READY columnar replica, then disable it via
   //    `StageTableMutationInTxn` (`replica_only = true`, empty KV ranges,
-  //    non-empty `retired_columnar_replica_ids`). Verify it persists to
+  //    non-empty `retired_sidecars`). Verify it persists to
   //    `cf_sys["gc_drop:<id>"]` without reclaiming before `disable_commit_ts`.
   {
     auto eng = RocksEngine::Open(tmp.string()).value();
@@ -3296,7 +3303,7 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
       ASSERT_TRUE(mgr.Commit(txn.get(), cat.get()).ok());
     }
 
-    retired_rid = cat->AllocateColumnarReplicaId().value();
+    retired_rid = cat->AllocateSidecarArtifactId().value();
     {
       auto txn = mgr.Begin(IsolationLevel::READ_COMMITTED);
       auto cur = cat->GetTableById(tbl->table_id, {txn.get()}).value();
@@ -3347,7 +3354,7 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
 
   // 2. Reopen across simulated restart:
   //    - Pending columnar-only drop survives restart.
-  //    - `AllocateColumnarReplicaId()` stays strictly above `retired_rid`.
+  //    - `AllocateSidecarArtifactId()` stays strictly above `retired_rid`.
   //    - `ReclaimDeferredDrops` deletes `cf_sys["gc_drop:<id>"]` BEFORE
   //      invoking `columnar_drop_cb_`, and does NOT bump `ddl_delete_gen()`.
   {
@@ -3357,7 +3364,7 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
     EXPECT_EQ(cat->PendingDeferredDropCount(), 1u);
     EXPECT_EQ(eng->ddl_delete_gen(), 0u);
 
-    const uint64_t next_rid = cat->AllocateColumnarReplicaId().value();
+    const uint64_t next_rid = cat->AllocateSidecarArtifactId().value();
     EXPECT_GT(next_rid, retired_rid);
 
     std::vector<RetiredSidecarArtifact> callback_artifacts;
@@ -3395,9 +3402,8 @@ TEST(CatalogTest, DeferredDropColumnarOnlyPersistenceAndPostCommitCallback) {
 }
 
 TEST(CatalogTest, DeferredDropMultiKindSidecarProtoRoundTripAndReclaim) {
-  // Verify Protobuf wire compatibility across all three `SidecarKind` values
-  // (`COLUMNAR_REPLICA`, `VECTOR_INDEX`, `TEXT_INDEX`) and unified
-  // `SetSidecarDropCallback` dispatch.
+  // Verify Protobuf round-trip across all five `SidecarKind` values and
+  // unified `SetSidecarDropCallback` dispatch.
   DeferredDropEntry entry;
   entry.drop_id = 7;
   entry.drop_ts = 100;
@@ -3405,6 +3411,8 @@ TEST(CatalogTest, DeferredDropMultiKindSidecarProtoRoundTripAndReclaim) {
       RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, 11},
       RetiredSidecarArtifact{SidecarKind::VECTOR_INDEX, 22},
       RetiredSidecarArtifact{SidecarKind::TEXT_INDEX, 33},
+      RetiredSidecarArtifact{SidecarKind::GRAPH_INDEX, 44},
+      RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, 55},
   };
 
   auto raw = catalog_detail::SerializeDeferredDropProto(entry);
@@ -3429,10 +3437,12 @@ TEST(CatalogTest, DeferredDropMultiKindSidecarProtoRoundTripAndReclaim) {
     ASSERT_TRUE(eng->WriteBatch(&batch, /*sync_wal=*/false).ok());
     queue.OnCommitted(std::move(staged));
 
-    EXPECT_EQ(queue.MaxRetiredArtifactId(), 33u);
+    EXPECT_EQ(queue.MaxRetiredArtifactId(), 55u);
     EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::COLUMNAR_REPLICA), 11u);
     EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::VECTOR_INDEX), 22u);
     EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::TEXT_INDEX), 33u);
+    EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::GRAPH_INDEX), 44u);
+    EXPECT_EQ(queue.MaxRetiredArtifactId(SidecarKind::SPATIAL_INDEX), 55u);
 
     std::vector<RetiredSidecarArtifact> dispatched;
     queue.SetSidecarDropCallback([&](SidecarKind kind, uint64_t aid) {

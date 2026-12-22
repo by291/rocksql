@@ -111,8 +111,8 @@ class Catalog final : public TxnCommitParticipant {
   static constexpr const char* kRowIdSeqKeyPrefix = "seq:rowid:";
   static constexpr const char* kGcDropKeyPrefix = "gc_drop:";
   static constexpr const char* kThawStagingKeyPrefix = "thaw_staging:";
-  static constexpr const char* kNextColumnarReplicaIdKey =
-      "next_columnar_replica_id";
+  static constexpr const char* kNextSidecarArtifactIdKey =
+      "seq:next_sidecar_artifact_id";
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kPgCatalogSchema = "pg_catalog";
   static constexpr const char* kInternalSchemaName = "pg_rocksql_internal";
@@ -258,7 +258,6 @@ class Catalog final : public TxnCommitParticipant {
   [[nodiscard]] Result<uint32_t> AllocateIndexId();
   [[nodiscard]] Result<uint32_t> AllocateStorageId();
   [[nodiscard]] Result<uint64_t> AllocateSidecarArtifactId();
-  [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId();
   [[nodiscard]] Result<uint64_t> AllocatePaxSegmentId();
 
   [[nodiscard]] std::pair<uint64_t, uint64_t> GetColdPatchCounters(

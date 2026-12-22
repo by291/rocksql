@@ -512,10 +512,6 @@ struct IndexCatalogEntry {
 
   void SetSidecarArtifactId(uint64_t id) noexcept { sidecar_artifact_id = id; }
 
-  [[nodiscard]] uint64_t TextArtifactId() const noexcept {
-    return IsTextInverted() ? sidecar_artifact_id : 0;
-  }
-
   [[nodiscard]] bool operator==(const IndexCatalogEntry& other) const noexcept {
     const bool specs_equal = (am_spec == other.am_spec) ||
                              (am_spec != nullptr && other.am_spec != nullptr &&

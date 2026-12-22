@@ -264,7 +264,7 @@ TEST(IndexAmTest, OpenIndexAmSpecTypeSafetyValueEqualityAndSidecarHelpers) {
   EXPECT_TRUE(hnsw_a.IsHnsw());
   EXPECT_TRUE(hnsw_a.IsSidecarIndex());
   EXPECT_EQ(hnsw_a.SidecarKindOpt(), SidecarKind::VECTOR_INDEX);
-  EXPECT_EQ(hnsw_a.TextArtifactId(), 0u);
+  EXPECT_EQ(hnsw_a.SidecarArtifactId(), 101u);
   ASSERT_NE(hnsw_a.SpecAs<HnswIndexSpec>(), nullptr);
   EXPECT_EQ(hnsw_a.SpecAs<HnswIndexSpec>()->metric,
             VectorDistanceMetric::COSINE);
@@ -279,7 +279,7 @@ TEST(IndexAmTest, OpenIndexAmSpecTypeSafetyValueEqualityAndSidecarHelpers) {
       VectorDistanceMetric::COSINE, 24, 64, VectorQuantization::SQ8);
   EXPECT_NE(hnsw_a, hnsw_diff_m);
 
-  // BM25 and Trigram map to SidecarKind::TEXT_INDEX and expose TextArtifactId.
+  // BM25 and Trigram map to SidecarKind::TEXT_INDEX and share SidecarArtifactId.
   IndexCatalogEntry bm25_idx(
       3, 10, "public", "idx_bm25", false,
       std::vector<IndexColumnDef>{{0, false}}, 0, false,
@@ -290,7 +290,7 @@ TEST(IndexAmTest, OpenIndexAmSpecTypeSafetyValueEqualityAndSidecarHelpers) {
   EXPECT_TRUE(bm25_idx.IsTextInverted());
   EXPECT_TRUE(bm25_idx.IsSidecarIndex());
   EXPECT_EQ(bm25_idx.SidecarKindOpt(), SidecarKind::TEXT_INDEX);
-  EXPECT_EQ(bm25_idx.TextArtifactId(), 303u);
+  EXPECT_EQ(bm25_idx.SidecarArtifactId(), 303u);
   ASSERT_NE(bm25_idx.SpecAs<Bm25IndexSpec>(), nullptr);
   EXPECT_EQ(bm25_idx.SpecAs<Bm25IndexSpec>()->tokenizer,
             TextTokenizerKind::JIEBA);
@@ -312,7 +312,7 @@ TEST(IndexAmTest, OpenIndexAmSpecTypeSafetyValueEqualityAndSidecarHelpers) {
   EXPECT_TRUE(tri_idx.IsTextInverted());
   EXPECT_TRUE(tri_idx.IsSidecarIndex());
   EXPECT_EQ(tri_idx.SidecarKindOpt(), SidecarKind::TEXT_INDEX);
-  EXPECT_EQ(tri_idx.TextArtifactId(), 404u);
+  EXPECT_EQ(tri_idx.SidecarArtifactId(), 404u);
   ASSERT_NE(tri_idx.SpecAs<TrigramIndexSpec>(), nullptr);
   EXPECT_EQ(tri_idx.SpecAs<TrigramIndexSpec>()->gram_size, 2u);
   EXPECT_FALSE(tri_idx.SpecAs<TrigramIndexSpec>()->cjk_bigram);
@@ -547,7 +547,7 @@ TEST(IndexAmTest, GistFormattingAndProtobufRoundTrip) {
   EXPECT_EQ(decoded.value().indexes[1].SpecAs<SpatialIndexSpec>()->node_capacity,
             32u);
 
-  // Missing spatial_spec must fail SerializeTableProto.
+  // Missing spatial `am_spec` must fail SerializeTableProto.
   {
     TableCatalogEntry bad = tbl;
     bad.indexes[0].am_spec.reset();
@@ -629,13 +629,13 @@ TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
       append_varint_field(&kc_pb, 1u, i == 0 ? 1u : 0u);  // col_idx
       append_bytes_field(&idx_pb, 6u, kc_pb);             // key_columns
     }
-    append_varint_field(&idx_pb, 10u, 6u);  // INDEX_ACCESS_METHOD_GIST
+    append_varint_field(&idx_pb, 10u, 6u);     // INDEX_ACCESS_METHOD_GIST
+    append_varint_field(&idx_pb, 11u, 9101u);  // sidecar_artifact_id
     if (include_spatial_spec) {
       std::string spec_pb;
       append_varint_field(&spec_pb, 1u, opclass);        // opclass
       append_varint_field(&spec_pb, 2u, node_capacity);  // node_capacity
-      append_varint_field(&spec_pb, 3u, 9101u);          // artifact_id
-      append_bytes_field(&idx_pb, 19u, spec_pb);         // spatial_spec
+      append_bytes_field(&idx_pb, 17u, spec_pb);         // am_spec.spatial
     }
     std::string full_pb = base_enc.value();
     append_bytes_field(&full_pb, 12u, idx_pb);  // TableCatalogEntryPb.indexes
@@ -652,9 +652,10 @@ TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
     ASSERT_TRUE(ok_res.ok()) << ok_res.status().message();
     ASSERT_EQ(ok_res.value().indexes.size(), 1u);
     EXPECT_TRUE(ok_res.value().indexes[0].IsGist());
+    EXPECT_EQ(ok_res.value().indexes[0].SidecarArtifactId(), 9101u);
   }
 
-  // 1. Missing `spatial_spec` on a GIST index.
+  // 1. Missing `am_spec.spatial` on a GIST index.
   {
     const std::string bad_pb =
         build_table_with_gist_pb(/*key_col_count=*/1u,
@@ -697,22 +698,71 @@ TEST(IndexAmTest, GistProtobufDeserializationRejectsMalformedPayloads) {
     EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
 
-  // 5. `DeserializeDeferredDropProto` rejecting `spatial_artifact_ids` with 0.
+  // 5. Mismatched `access_method` vs `oneof am_spec` case across all AMs.
   {
-    std::string valid_drop_pb;
-    append_varint_field(&valid_drop_pb, 1u, 77u);    // drop_id
-    append_varint_field(&valid_drop_pb, 2u, 500u);   // drop_ts
-    append_varint_field(&valid_drop_pb, 8u, 9101u);  // spatial_artifact_ids
-    auto ok_drop = catalog_detail::DeserializeDeferredDropProto(valid_drop_pb, 77);
-    ASSERT_TRUE(ok_drop.ok()) << ok_drop.status().message();
+    const std::pair<uint32_t, uint32_t> mismatches[] = {
+        {0u, 17u},  // BTREE with am_spec.spatial
+        {1u, 13u},  // HNSW with am_spec.bm25
+        {2u, 12u},  // BM25 with am_spec.hnsw
+        {3u, 15u},  // TRIGRAM with am_spec.graph
+        {4u, 16u},  // GRAPH with am_spec.gin
+        {5u, 14u},  // GIN with am_spec.trigram
+        {6u, 12u},  // GIST with am_spec.hnsw
+    };
+    for (const auto& [am_tag, spec_field_num] : mismatches) {
+      std::string idx_pb;
+      append_varint_field(&idx_pb, 1u, 25u);       // index_id
+      append_varint_field(&idx_pb, 2u, 42u);       // table_id
+      append_bytes_field(&idx_pb, 3u, "public");   // schema_name
+      append_bytes_field(&idx_pb, 4u, "idx_bad");  // index_name
+      std::string kc_pb;
+      append_varint_field(&kc_pb, 1u, 1u);
+      append_bytes_field(&idx_pb, 6u, kc_pb);
+      append_varint_field(&idx_pb, 10u, am_tag);
+      append_bytes_field(&idx_pb, spec_field_num, "");
+      std::string full_pb = base_enc.value();
+      append_bytes_field(&full_pb, 12u, idx_pb);
+      auto res = catalog_detail::DeserializeTableProto(full_pb, 42);
+      EXPECT_FALSE(res.ok()) << "am=" << am_tag << " spec_tag=" << spec_field_num;
+      EXPECT_EQ(res.status().sql_state(), SqlState::INTERNAL_ERROR);
+    }
+  }
 
-    std::string bad_drop_pb;
-    append_varint_field(&bad_drop_pb, 1u, 77u);   // drop_id
-    append_varint_field(&bad_drop_pb, 2u, 500u);  // drop_ts
-    append_varint_field(&bad_drop_pb, 8u, 0u);    // spatial_artifact_ids = [0]
-    auto bad_drop = catalog_detail::DeserializeDeferredDropProto(bad_drop_pb, 77);
-    EXPECT_FALSE(bad_drop.ok());
-    EXPECT_EQ(bad_drop.status().sql_state(), SqlState::INTERNAL_ERROR);
+  // 6. `DeferredDropEntryPb.retired_sidecars` validation: valid kind,
+  //    `SIDECAR_KIND_UNSPECIFIED`, unknown enum value, and `artifact_id == 0`.
+  {
+    auto make_drop_pb = [&](uint32_t kind_pb, uint64_t artifact_id) {
+      std::string sidecar_pb;
+      append_varint_field(&sidecar_pb, 1u, kind_pb);
+      append_varint_field(&sidecar_pb, 2u, artifact_id);
+      std::string drop_pb;
+      append_varint_field(&drop_pb, 1u, 77u);   // drop_id
+      append_varint_field(&drop_pb, 2u, 500u);  // drop_ts
+      append_bytes_field(&drop_pb, 4u, sidecar_pb);
+      return drop_pb;
+    };
+
+    auto ok_drop = catalog_detail::DeserializeDeferredDropProto(
+        make_drop_pb(/*SIDECAR_KIND_SPATIAL_INDEX=*/5u, 9101u), 77);
+    ASSERT_TRUE(ok_drop.ok()) << ok_drop.status().message();
+    ASSERT_EQ(ok_drop.value().retired_sidecars.size(), 1u);
+    EXPECT_EQ(ok_drop.value().retired_sidecars[0],
+              (RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, 9101u}));
+
+    auto unspec_drop = catalog_detail::DeserializeDeferredDropProto(
+        make_drop_pb(/*SIDECAR_KIND_UNSPECIFIED=*/0u, 9101u), 77);
+    EXPECT_FALSE(unspec_drop.ok());
+    EXPECT_EQ(unspec_drop.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    auto unknown_drop = catalog_detail::DeserializeDeferredDropProto(
+        make_drop_pb(/*unknown=*/99u, 9101u), 77);
+    EXPECT_FALSE(unknown_drop.ok());
+    EXPECT_EQ(unknown_drop.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+    auto zero_aid_drop = catalog_detail::DeserializeDeferredDropProto(
+        make_drop_pb(/*SIDECAR_KIND_SPATIAL_INDEX=*/5u, 0u), 77);
+    EXPECT_FALSE(zero_aid_drop.ok());
+    EXPECT_EQ(zero_aid_drop.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
 }
 

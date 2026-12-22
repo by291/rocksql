@@ -1335,7 +1335,7 @@ Status HandleSetOrResetRelOptions(
   uint64_t retired_ledger_aid = 0;
   if (target_mode == ColumnarStorageMode::TIERED) {
     if (target_ledger_aid == 0) {
-      auto aid_res = catalog->AllocateColumnarReplicaId();
+      auto aid_res = catalog->AllocateSidecarArtifactId();
       if (!aid_res.ok()) {
         return aid_res.status();
       }
@@ -1461,7 +1461,7 @@ Status HandleSetOrResetRelOptions(
 
   const uint64_t old_rid =
       currently_has_ready_replica ? cur.columnar_replica->replica_id : 0u;
-  auto new_rid_res = catalog->AllocateColumnarReplicaId();
+  auto new_rid_res = catalog->AllocateSidecarArtifactId();
   if (!new_rid_res.ok()) {
     return new_rid_res.status();
   }

@@ -214,13 +214,12 @@ enum VectorQuantizationPb {
   VECTOR_QUANT_BQ = 3;
 }
 
-// Persistent HNSW index parameters and sidecar artifact binding.
+// Persistent HNSW index parameters.
 message HnswIndexSpecPb {
   VectorDistanceMetricPb metric = 1;
   uint32 m = 2;
   uint32 ef_construction = 3;
-  uint64 artifact_id = 4;
-  VectorQuantizationPb quantization = 5;
+  VectorQuantizationPb quantization = 4;
 }
 
 // Built-in tokenizer kind for a native BM25/BM25F full-text index.
@@ -231,21 +230,18 @@ enum TextTokenizerKindPb {
   TEXT_TOKENIZER_JIEBA = 3;
 }
 
-// Persistent BM25/BM25F full-text index parameters and sidecar artifact binding.
+// Persistent BM25/BM25F full-text index parameters.
 message Bm25IndexSpecPb {
   TextTokenizerKindPb tokenizer = 1;
   float k1 = 2;
   float b = 3;
   repeated float field_weights = 4;
-  uint64 artifact_id = 5;
 }
 
-// Persistent Trigram/N-gram inverted index parameters and sidecar artifact
-// binding (`USING trigram`).
+// Persistent Trigram/N-gram inverted index parameters (`USING trigram`).
 message TrigramIndexSpecPb {
   uint32 gram_size = 1;
   bool cjk_bigram = 2;
-  uint64 artifact_id = 3;
 }
 
 // Node key storage family for a native CSR/CSC graph index (`USING graph`).
@@ -255,8 +251,7 @@ enum GraphNodeKeyKindPb {
   GRAPH_NODE_KEY_TEXT = 2;
 }
 
-// Persistent native CSR/CSC graph index parameters and sidecar artifact binding
-// (`USING graph`).
+// Persistent native CSR/CSC graph index parameters (`USING graph`).
 message GraphIndexSpecPb {
   GraphNodeKeyKindPb key_kind = 1;
   bool directed = 2;
@@ -266,7 +261,6 @@ message GraphIndexSpecPb {
   bool has_label_col = 6;
   uint32 label_col_id = 7;
   string label_col_name = 8;
-  uint64 artifact_id = 9;
 }
 
 // Persistent inline GIN inverted index parameters (`USING gin`).
@@ -274,15 +268,17 @@ message GinIndexSpecPb {
   uint32 opclass = 1;  // 0 = JSONB_OPS, 1 = JSONB_PATH_OPS
 }
 
-// Persistent native STR-Tree spatial index parameters and sidecar artifact
-// binding (`USING gist` / `USING rtree`).
+// Persistent native STR-Tree spatial index parameters (`USING gist` /
+// `USING rtree`).
 message SpatialIndexSpecPb {
   uint32 opclass = 1;        // 0 = GIST_GEOMETRY_OPS_2D
   uint32 node_capacity = 2;  // STR-Tree fanout capacity (4..64)
-  uint64 artifact_id = 3;
 }
 
 // Secondary or unique index metadata attached to a table.
+// Sidecar-backed access methods persist their shared monotonic artifact ID in
+// `sidecar_artifact_id` (`0` for inline `BTREE` / `GIN` indexes) and populate
+// the matching `am_spec` branch (unset for `BTREE`).
 message IndexCatalogEntryPb {
   uint32 index_id = 1;
   uint32 table_id = 2;
@@ -294,16 +290,19 @@ message IndexCatalogEntryPb {
   bool is_constraint = 8;
   bool pending_commit_ts_stamp = 9;
   IndexAccessMethodPb access_method = 10;
-  HnswIndexSpecPb hnsw_spec = 11;
-  Bm25IndexSpecPb bm25_spec = 12;
-  TrigramIndexSpecPb trigram_spec = 13;
-  GraphIndexSpecPb graph_spec = 14;
-  GinIndexSpecPb gin_spec = 15;
-  bool has_predicate = 16;
-  string predicate_sql = 17;
-  repeated uint32 predicate_ref_col_ids = 18;
-  SpatialIndexSpecPb spatial_spec = 19;
-  uint32 parent_index_id = 20;
+  uint64 sidecar_artifact_id = 11;
+  oneof am_spec {
+    HnswIndexSpecPb hnsw = 12;
+    Bm25IndexSpecPb bm25 = 13;
+    TrigramIndexSpecPb trigram = 14;
+    GraphIndexSpecPb graph = 15;
+    GinIndexSpecPb gin = 16;
+    SpatialIndexSpecPb spatial = 17;
+  }
+  bool has_predicate = 18;
+  string predicate_sql = 19;
+  repeated uint32 predicate_ref_col_ids = 20;
+  uint32 parent_index_id = 21;
 }
 
 // Multi-column extended statistics definition (`CREATE STATISTICS ...`).
@@ -741,19 +740,32 @@ message KeyRangePb {
   bytes end = 2;
 }
 
+// Asynchronous sidecar subsystem kind stored inside `DeferredDropEntryPb`.
+// `SIDECAR_KIND_UNSPECIFIED` is rejected during serialization and parsing.
+enum SidecarKindPb {
+  SIDECAR_KIND_UNSPECIFIED = 0;
+  SIDECAR_KIND_COLUMNAR_REPLICA = 1;
+  SIDECAR_KIND_VECTOR_INDEX = 2;
+  SIDECAR_KIND_TEXT_INDEX = 3;
+  SIDECAR_KIND_GRAPH_INDEX = 4;
+  SIDECAR_KIND_SPATIAL_INDEX = 5;
+}
+
+// One retired on-disk sidecar artifact pending snapshot-safe GC deletion.
+message RetiredSidecarArtifactPb {
+  SidecarKindPb kind = 1;
+  uint64 artifact_id = 2;
+}
+
 // Deferred physical drop queue entry (`cf_sys` key `gc_drop:<drop_id>`).
-// Background GC calls `DeleteRange` on `ranges` and invokes the columnar drop
-// callback for `columnar_replica_ids` once all active MVCC snapshots have
-// advanced strictly past `drop_ts`.
+// Background GC calls `DeleteRange` on `ranges` and invokes the unified
+// sidecar drop callback for `retired_sidecars` once all active MVCC snapshots
+// have advanced strictly past `drop_ts`.
 message DeferredDropEntryPb {
   uint64 drop_id = 1;
   uint64 drop_ts = 2;
   repeated KeyRangePb ranges = 3;
-  repeated uint64 columnar_replica_ids = 4;
-  repeated uint64 vector_artifact_ids = 5;
-  repeated uint64 text_artifact_ids = 6;
-  repeated uint64 graph_artifact_ids = 7;
-  repeated uint64 spatial_artifact_ids = 8;
+  repeated RetiredSidecarArtifactPb retired_sidecars = 4;
 }
 
 // Authoritative PAX segment ledger entry (`cf_sys` key

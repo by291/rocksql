@@ -1074,7 +1074,7 @@ TEST(PspPlanCacheTest, ReplicaEpochInvalidatesPlanCacheWithoutSchemaEpochBump) {
   EXPECT_TRUE(PlanCacheManager::ValidateDependencies(view, &deps));
 
   // Commit a `replica_only` catalog mutation on `t_cache`.
-  const uint64_t rid = cat->AllocateColumnarReplicaId().value();
+  const uint64_t rid = cat->AllocateSidecarArtifactId().value();
   {
     auto ddl_txn = txn_mgr->Begin(IsolationLevel::READ_COMMITTED);
     auto cur = cat->GetTableById(tid, {ddl_txn.get()}).value();

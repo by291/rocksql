@@ -61,31 +61,39 @@ Result<std::string> SerializeDeferredDropProto(const DeferredDropEntry& entry) {
     r_pb->set_end(end);
   }
 
-  // Preserve exact Protobuf wire compatibility by projecting unified
-  // `RetiredSidecarArtifact` entries onto existing repeated fields 4, 5, 6.
   for (const RetiredSidecarArtifact& artifact : entry.retired_sidecars) {
     if (artifact.artifact_id == 0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "Catalog: zero sidecar artifact_id in DeferredDropEntry");
     }
+
+    pb::SidecarKindPb kind_pb = pb::SIDECAR_KIND_UNSPECIFIED;
     switch (artifact.kind) {
       case SidecarKind::COLUMNAR_REPLICA:
-        doc.add_columnar_replica_ids(artifact.artifact_id);
+        kind_pb = pb::SIDECAR_KIND_COLUMNAR_REPLICA;
         break;
       case SidecarKind::VECTOR_INDEX:
-        doc.add_vector_artifact_ids(artifact.artifact_id);
+        kind_pb = pb::SIDECAR_KIND_VECTOR_INDEX;
         break;
       case SidecarKind::TEXT_INDEX:
-        doc.add_text_artifact_ids(artifact.artifact_id);
+        kind_pb = pb::SIDECAR_KIND_TEXT_INDEX;
         break;
       case SidecarKind::GRAPH_INDEX:
-        doc.add_graph_artifact_ids(artifact.artifact_id);
+        kind_pb = pb::SIDECAR_KIND_GRAPH_INDEX;
         break;
       case SidecarKind::SPATIAL_INDEX:
-        doc.add_spatial_artifact_ids(artifact.artifact_id);
+        kind_pb = pb::SIDECAR_KIND_SPATIAL_INDEX;
         break;
+      default:
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: unknown SidecarKind in DeferredDropEntry");
     }
+
+    pb::RetiredSidecarArtifactPb* s_pb = doc.add_retired_sidecars();
+    s_pb->set_kind(kind_pb);
+    s_pb->set_artifact_id(artifact.artifact_id);
   }
 
   return SerializeProtoStrict(doc, "DeferredDropEntry");
@@ -110,14 +118,10 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
         SqlState::INTERNAL_ERROR,
         "Catalog: drop_id mismatch in Protobuf DeferredDropEntry");
   }
-  if (doc.ranges_size() == 0 && doc.columnar_replica_ids_size() == 0 &&
-      doc.vector_artifact_ids_size() == 0 &&
-      doc.text_artifact_ids_size() == 0 &&
-      doc.graph_artifact_ids_size() == 0 &&
-      doc.spatial_artifact_ids_size() == 0) {
+  if (doc.ranges_size() == 0 && doc.retired_sidecars_size() == 0) {
     return Status::Error(
         SqlState::INTERNAL_ERROR,
-        "Catalog: empty ranges and sidecar artifact lists in Protobuf "
+        "Catalog: empty ranges and retired_sidecars in Protobuf "
         "DeferredDropEntry");
   }
 
@@ -126,11 +130,7 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
   entry.drop_ts = doc.drop_ts();
   entry.data_delete_ranges.reserve(static_cast<size_t>(doc.ranges_size()));
   entry.retired_sidecars.reserve(
-      static_cast<size_t>(doc.columnar_replica_ids_size()) +
-      static_cast<size_t>(doc.vector_artifact_ids_size()) +
-      static_cast<size_t>(doc.text_artifact_ids_size()) +
-      static_cast<size_t>(doc.graph_artifact_ids_size()) +
-      static_cast<size_t>(doc.spatial_artifact_ids_size()));
+      static_cast<size_t>(doc.retired_sidecars_size()));
 
   for (const pb::KeyRangePb& r_pb : doc.ranges()) {
     if (r_pb.start().empty() || r_pb.end().empty() ||
@@ -142,54 +142,40 @@ Result<DeferredDropEntry> DeserializeDeferredDropProto(
     entry.data_delete_ranges.emplace_back(r_pb.start(), r_pb.end());
   }
 
-  for (uint64_t rid : doc.columnar_replica_ids()) {
-    if (rid == 0) {
+  for (const pb::RetiredSidecarArtifactPb& s_pb : doc.retired_sidecars()) {
+    if (s_pb.artifact_id() == 0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "Catalog: zero columnar_replica_id in Protobuf DeferredDropEntry");
+          "Catalog: zero sidecar artifact_id in Protobuf DeferredDropEntry");
     }
-    entry.retired_sidecars.push_back(
-        RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA, rid});
-  }
 
-  for (uint64_t aid : doc.vector_artifact_ids()) {
-    if (aid == 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: zero vector_artifact_id in Protobuf DeferredDropEntry");
+    SidecarKind kind = SidecarKind::COLUMNAR_REPLICA;
+    switch (s_pb.kind()) {
+      case pb::SIDECAR_KIND_COLUMNAR_REPLICA:
+        kind = SidecarKind::COLUMNAR_REPLICA;
+        break;
+      case pb::SIDECAR_KIND_VECTOR_INDEX:
+        kind = SidecarKind::VECTOR_INDEX;
+        break;
+      case pb::SIDECAR_KIND_TEXT_INDEX:
+        kind = SidecarKind::TEXT_INDEX;
+        break;
+      case pb::SIDECAR_KIND_GRAPH_INDEX:
+        kind = SidecarKind::GRAPH_INDEX;
+        break;
+      case pb::SIDECAR_KIND_SPATIAL_INDEX:
+        kind = SidecarKind::SPATIAL_INDEX;
+        break;
+      case pb::SIDECAR_KIND_UNSPECIFIED:
+      default:
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: unspecified or unknown SidecarKind in Protobuf "
+            "DeferredDropEntry");
     }
-    entry.retired_sidecars.push_back(
-        RetiredSidecarArtifact{SidecarKind::VECTOR_INDEX, aid});
-  }
 
-  for (uint64_t aid : doc.text_artifact_ids()) {
-    if (aid == 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: zero text_artifact_id in Protobuf DeferredDropEntry");
-    }
     entry.retired_sidecars.push_back(
-        RetiredSidecarArtifact{SidecarKind::TEXT_INDEX, aid});
-  }
-
-  for (uint64_t aid : doc.graph_artifact_ids()) {
-    if (aid == 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: zero graph_artifact_id in Protobuf DeferredDropEntry");
-    }
-    entry.retired_sidecars.push_back(
-        RetiredSidecarArtifact{SidecarKind::GRAPH_INDEX, aid});
-  }
-
-  for (uint64_t aid : doc.spatial_artifact_ids()) {
-    if (aid == 0) {
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "Catalog: zero spatial_artifact_id in Protobuf DeferredDropEntry");
-    }
-    entry.retired_sidecars.push_back(
-        RetiredSidecarArtifact{SidecarKind::SPATIAL_INDEX, aid});
+        RetiredSidecarArtifact{kind, s_pb.artifact_id()});
   }
 
   return entry;

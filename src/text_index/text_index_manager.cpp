@@ -104,7 +104,7 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
     const IndexCatalogEntry& entry, uint64_t active_gen, uint64_t applied_ts,
     uint64_t min_vis_ts) {
   TextIndexManifest man;
-  man.artifact_id = entry.TextArtifactId();
+  man.artifact_id = entry.SidecarArtifactId();
   man.active_gen = active_gen;
   man.applied_ts = applied_ts;
   man.min_visible_snapshot_ts = min_vis_ts;
@@ -130,7 +130,7 @@ void CleanupStrayTmpFiles(const std::filesystem::path& dir) noexcept {
 
 [[nodiscard]] bool ManifestMatchesEntry(
     const TextIndexManifest& man, const IndexCatalogEntry& entry) noexcept {
-  if (man.artifact_id != entry.TextArtifactId() || man.active_gen == 0u) {
+  if (man.artifact_id != entry.SidecarArtifactId() || man.active_gen == 0u) {
     return false;
   }
   if (const TrigramIndexSpec* trigram = entry.SpecAs<TrigramIndexSpec>();
@@ -538,7 +538,7 @@ Status TextIndexManager::RecoverOnOpen() {
       if (!ValidateTextIndexColumns(*tbl, idx)) {
         continue;
       }
-      owned_artifact_ids.insert(idx.TextArtifactId());
+      owned_artifact_ids.insert(idx.SidecarArtifactId());
       to_recover.push_back(PendingRecover{tbl, idx});
     }
   }
@@ -567,7 +567,7 @@ Status TextIndexManager::RecoverOnOpen() {
   const uint64_t history_low = storage_->FullHistoryTsLow();
 
   for (const PendingRecover& item : to_recover) {
-    const uint64_t artifact_id = item.index_entry.TextArtifactId();
+    const uint64_t artifact_id = item.index_entry.SidecarArtifactId();
     const auto dir = ArtifactDirPath(artifact_id);
 
     // Dekker fence: subscribe to `ChangeStream` strictly BEFORE sampling
@@ -696,7 +696,7 @@ Status TextIndexManager::PrebuildIndexSnapshotToDir(
                          "PrebuildIndexSnapshotToDir: invalid BM25 index");
   }
 
-  const uint64_t artifact_id = index_entry.TextArtifactId();
+  const uint64_t artifact_id = index_entry.SidecarArtifactId();
   const auto dir = ArtifactDirPath(artifact_id);
 
   auto cleanup_dir = [&]() noexcept {
@@ -760,7 +760,7 @@ Status TextIndexManager::ActivatePrebuiltIndex(
                          "ActivatePrebuiltIndex: invalid text index");
   }
 
-  const auto dir = ArtifactDirPath(index_entry.TextArtifactId());
+  const auto dir = ArtifactDirPath(index_entry.SidecarArtifactId());
   auto loaded =
       bm25_format::LoadSegmentFromFile(bm25_format::SegmentFilePath(dir, 1));
   if (!loaded.ok()) {
@@ -879,7 +879,7 @@ Status TextIndexManager::OnTableCommitted(
         if (live_bm25_ids.contains(cur->index_id())) {
           for (const IndexCatalogEntry& idx : table->indexes) {
             if (idx.index_id == cur->index_id() && idx.IsTextInverted() &&
-                idx.TextArtifactId() == cur->artifact_id()) {
+                idx.SidecarArtifactId() == cur->artifact_id()) {
               keep = true;
               break;
             }
@@ -907,7 +907,7 @@ Status TextIndexManager::OnTableCommitted(
     }
     if (auto existing = GetIndex(idx.index_id);
         existing != nullptr &&
-        existing->artifact_id() == idx.TextArtifactId()) {
+        existing->artifact_id() == idx.SidecarArtifactId()) {
       existing->RefreshTable(table, ExtractKeyColIndices(idx));
       const Status sync_st = SyncOneIndex(existing);
       if (sync_st.ok() && commit_ts > 0 && txn_mgr_ != nullptr &&
@@ -929,7 +929,7 @@ Status TextIndexManager::OnTableCommitted(
       return built.status();
     }
 
-    const uint64_t artifact_id = idx.TextArtifactId();
+    const uint64_t artifact_id = idx.SidecarArtifactId();
     const auto dir = ArtifactDirPath(artifact_id);
     if (Status st =
             bm25_format::SaveSegmentToFile(bm25_format::SegmentFilePath(dir, 1),
@@ -1313,7 +1313,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
   if (table != nullptr) {
     for (const IndexCatalogEntry& e : table->indexes) {
       if (e.index_id == idx->index_id() && e.IsTextInverted() &&
-          e.TextArtifactId() == idx->artifact_id()) {
+          e.SidecarArtifactId() == idx->artifact_id()) {
         entry = &e;
         break;
       }
@@ -1349,7 +1349,7 @@ void TextIndexManager::ReloadOneIndex(const std::shared_ptr<TextIndex>& idx) {
   const uint64_t recovered_ts = (cs != nullptr) ? new_sub.attached_visible_ts()
                                                 : txn_mgr_->CurrentTimestamp();
   const uint64_t history_low = storage_->FullHistoryTsLow();
-  const uint64_t artifact_id = entry->TextArtifactId();
+  const uint64_t artifact_id = entry->SidecarArtifactId();
   const auto& dir = idx->artifact_dir();
 
   std::shared_ptr<const Bm25Segment> seg_ptr;

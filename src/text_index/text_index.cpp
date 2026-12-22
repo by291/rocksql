@@ -92,7 +92,7 @@ TextIndex::TextIndex(std::shared_ptr<const TableCatalogEntry> table,
                      uint64_t initial_min_visible_snapshot_ts)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
-      artifact_id_(index_entry.TextArtifactId()),
+      artifact_id_(index_entry.SidecarArtifactId()),
       access_method_(index_entry.access_method),
       spec_(index_entry.SpecAs<Bm25IndexSpec>() != nullptr
                 ? *index_entry.SpecAs<Bm25IndexSpec>()

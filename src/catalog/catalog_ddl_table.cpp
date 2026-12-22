@@ -304,7 +304,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
     // Concrete `APPEND_ONLY` (`USING pax`) tables — both standalone and
     // partition children — allocate a dedicated `pax_ledger_artifact_id` once
     // at creation and NEVER allocate an async `ChangeStream` `replica_id`.
-    auto ledger_aid_res = AllocateColumnarReplicaId();
+    auto ledger_aid_res = AllocateSidecarArtifactId();
     if (!ledger_aid_res.ok()) {
       return ledger_aid_res.status();
     }
@@ -319,7 +319,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
     new_entry.columnar_replica = spec;
   } else if (!req.is_partitioned &&
              new_entry.EffectiveColumnarMode() == ColumnarStorageMode::TIERED) {
-    auto ledger_aid_res = AllocateColumnarReplicaId();
+    auto ledger_aid_res = AllocateSidecarArtifactId();
     if (!ledger_aid_res.ok()) {
       return ledger_aid_res.status();
     }
@@ -330,7 +330,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
         req.columnar_replica.value_or(ColumnarReplicaSpec{});
     spec.auto_managed = false;
     if (spec.hot_replica) {
-      auto rid_res = AllocateColumnarReplicaId();
+      auto rid_res = AllocateSidecarArtifactId();
       if (!rid_res.ok()) {
         return rid_res.status();
       }
@@ -354,7 +354,7 @@ Result<std::shared_ptr<const TableCatalogEntry>> CatalogStore::CreateTableInTxn(
       spec.auto_managed = false;
       new_entry.columnar_replica = spec;
     } else {
-      auto rid_res = AllocateColumnarReplicaId();
+      auto rid_res = AllocateSidecarArtifactId();
       if (!rid_res.ok()) {
         return rid_res.status();
       }
@@ -923,7 +923,7 @@ Status CatalogStore::TruncateTableInTxn(uint32_t table_id, Transaction* txn) {
         (old_table->EffectiveColumnarMode() == ColumnarStorageMode::TIERED &&
          old_table->columnar_replica->hot_replica);
     if (needs_hot_replica) {
-      auto new_rid_res = AllocateColumnarReplicaId();
+      auto new_rid_res = AllocateSidecarArtifactId();
       if (!new_rid_res.ok()) {
         return new_rid_res.status();
       }

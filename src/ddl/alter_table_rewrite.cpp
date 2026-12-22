@@ -476,7 +476,7 @@ Status PrepareFullRewriteCatalogAndFlags(const TableCatalogEntry& old_tbl,
   if (old_tbl.columnar_replica.has_value() &&
       new_tbl->columnar_replica.has_value()) {
     const uint64_t old_rid = old_tbl.columnar_replica->replica_id;
-    auto new_rid_res = catalog->AllocateColumnarReplicaId();
+    auto new_rid_res = catalog->AllocateSidecarArtifactId();
     if (!new_rid_res.ok()) {
       return new_rid_res.status();
     }

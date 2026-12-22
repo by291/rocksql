@@ -661,7 +661,7 @@ TEST(ColumnarStage2ATest,
     grp_col_id = tbl_res.value()->columns[1].col_id;
     ts_col_id = tbl_res.value()->columns[2].col_id;
 
-    auto aid_res = db->catalog()->AllocateColumnarReplicaId();
+    auto aid_res = db->catalog()->AllocateSidecarArtifactId();
     ASSERT_TRUE(aid_res.ok());
     artifact_id = aid_res.value();
 
@@ -873,7 +873,7 @@ int RunStage2ASigkillChild(const std::string& data_dir, int pipe_fd,
       return 42;
     }
     auto tbl = db->catalog()->GetTable("public", "t_led").value();
-    const uint64_t aid = db->catalog()->AllocateColumnarReplicaId().value();
+    const uint64_t aid = db->catalog()->AllocateSidecarArtifactId().value();
     {
       auto txn = db->txn_manager()->Begin();
       TableCatalogEntry upd = *tbl;

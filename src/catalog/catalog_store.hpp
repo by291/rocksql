@@ -296,8 +296,8 @@ class CatalogStore {
  public:
   static constexpr const char* kSchemasInitializedKey =
       "meta:schemas_initialized";
-  static constexpr const char* kNextColumnarReplicaIdKey =
-      "next_columnar_replica_id";
+  static constexpr const char* kNextSidecarArtifactIdKey =
+      "seq:next_sidecar_artifact_id";
   static constexpr const char* kDefaultSchema = "public";
   static constexpr const char* kPgCatalogSchema = "pg_catalog";
   static constexpr const char* kCurrentUserSchema = "rocksql";
@@ -419,17 +419,11 @@ class CatalogStore {
   [[nodiscard]] std::shared_ptr<const PartitionDirectory> GetPartitionDirectory(
       uint32_t parent_table_id, const Transaction* viewer_txn = nullptr) const;
 
-  // Allocates the next strictly monotonic columnar replica ID, persisted
-  // durably under `cf_sys["next_columnar_replica_id"]` so replica directory
-  // names (`r_<replica_id>`) are never reused across restarts or aborts.
-  // Allocates a strictly monotonic, crash-durable sidecar artifact ID shared
-  // across columnar replicas and persistent HNSW vector indexes.
+  // Allocates a strictly monotonic, crash-durable sidecar artifact ID,
+  // persisted under `cf_sys["seq:next_sidecar_artifact_id"]` so artifact
+  // directory names across columnar replicas, PAX ledgers, and sidecar indexes
+  // are never reused across restarts or aborts.
   [[nodiscard]] Result<uint64_t> AllocateSidecarArtifactId();
-
-  // Compatibility alias forwarding to `AllocateSidecarArtifactId()`.
-  [[nodiscard]] Result<uint64_t> AllocateColumnarReplicaId() {
-    return AllocateSidecarArtifactId();
-  }
 
   // Returns the monotonic schema epoch for `view_id` (`0` if absent) in
   // `viewer_txn`'s visible snapshot (or latest committed when `nullptr`).
@@ -714,10 +708,10 @@ class CatalogStore {
   mutable std::mutex oldest_active_read_ts_mu_;
   std::function<uint64_t(uint64_t)> oldest_active_read_ts_fn_;
 
-  // Leaf mutex guarding monotonic `next_columnar_replica_id_` persistence to
-  // `cf_sys["next_columnar_replica_id"]`.
-  mutable std::mutex replica_id_mu_;
-  uint64_t next_columnar_replica_id_ = 1;
+  // Leaf mutex guarding monotonic `next_sidecar_artifact_id_` persistence to
+  // `cf_sys["seq:next_sidecar_artifact_id"]`.
+  mutable std::mutex sidecar_artifact_id_mu_;
+  uint64_t next_sidecar_artifact_id_ = 1;
 
   // Mutex-guarded per-transaction RYOW snapshot cache (100% TSan-safe for
   // parallel worker threads sharing one uncommitted DDL `Transaction*`).

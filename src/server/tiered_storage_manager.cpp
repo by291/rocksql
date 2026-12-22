@@ -569,7 +569,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
       s_old = child_v1->effective_storage_id();
       artifact_id = child_v1->pax_ledger_artifact_id;
       if (artifact_id == 0) {
-        auto aid_res = catalog->AllocateColumnarReplicaId();
+        auto aid_res = catalog->AllocateSidecarArtifactId();
         if (!aid_res.ok()) {
           return aid_res.status();
         }
@@ -1633,7 +1633,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     mut_flags.replica_only = false;  // Bump `schema_epoch` to fence writers.
     if (updated.columnar_replica.has_value() &&
         updated.columnar_replica->hot_replica) {
-      auto new_hot_rid_res = catalog->AllocateColumnarReplicaId();
+      auto new_hot_rid_res = catalog->AllocateSidecarArtifactId();
       if (!new_hot_rid_res.ok()) {
         CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                   db_->config().sync_wal);

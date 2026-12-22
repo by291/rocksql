@@ -1347,7 +1347,7 @@ Status ExecuteAttachPartitionInTxn(
     }
     updated_child.columnar_replica = std::move(child_spec);
   } else if (parent_is_tiered) {
-    auto ledger_aid_res = catalog->AllocateColumnarReplicaId();
+    auto ledger_aid_res = catalog->AllocateSidecarArtifactId();
     if (!ledger_aid_res.ok()) {
       return ledger_aid_res.status();
     }
@@ -1371,7 +1371,7 @@ Status ExecuteAttachPartitionInTxn(
     } else if (updated_child.HasReadyColumnarReplica()) {
       updated_child.columnar_replica->hot_replica = true;
     } else {
-      auto new_rid_res = catalog->AllocateColumnarReplicaId();
+      auto new_rid_res = catalog->AllocateSidecarArtifactId();
       if (!new_rid_res.ok()) {
         return new_rid_res.status();
       }

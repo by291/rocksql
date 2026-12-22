@@ -302,12 +302,12 @@ Status CatalogStore::LoadFromDisk() {
   }
 
   // Initialize monotonic sidecar artifact ID allocator strictly above the
-  // persisted `cf_sys["next_columnar_replica_id"]` watermark AND the max
+  // persisted `cf_sys["seq:next_sidecar_artifact_id"]` watermark AND the max
   // artifact ID across both live tables and pending deferred drops.
   max_replica_id =
       std::max(max_replica_id, drop_queue_->MaxRetiredArtifactId());
-  uint64_t persisted_next_replica_id = 1;
-  auto rep_id_res = engine_->GetSys(kNextColumnarReplicaIdKey);
+  uint64_t persisted_next_sidecar_id = 1;
+  auto rep_id_res = engine_->GetSys(kNextSidecarArtifactIdKey);
   if (!rep_id_res.ok()) {
     return rep_id_res.status();
   }
@@ -316,9 +316,9 @@ Status CatalogStore::LoadFromDisk() {
     if (!ParseUnsignedDecimalU64(*rep_id_res.value(), &parsed) || parsed == 0) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "CatalogStore: corrupt cf_sys next_columnar_replica_id");
+          "CatalogStore: corrupt cf_sys seq:next_sidecar_artifact_id");
     }
-    persisted_next_replica_id = parsed;
+    persisted_next_sidecar_id = parsed;
   }
   const size_t schema_count = snap->schemas_by_id.size();
   const size_t table_count = snap->tables_by_id.size();
@@ -326,16 +326,16 @@ Status CatalogStore::LoadFromDisk() {
   const size_t type_count = snap->types_by_id.size();
   const size_t seq_count = snap->sequences_by_id.size();
   const size_t pending_drops = drop_queue_->PendingCount();
-  uint64_t resolved_next_replica_id = 0;
+  uint64_t resolved_next_sidecar_id = 0;
   {
-    std::lock_guard<std::mutex> rep_lock(replica_id_mu_);
+    std::lock_guard<std::mutex> rep_lock(sidecar_artifact_id_mu_);
     const uint64_t next_above_max =
         (max_replica_id < std::numeric_limits<uint64_t>::max())
             ? (max_replica_id + 1)
             : std::numeric_limits<uint64_t>::max();
-    next_columnar_replica_id_ =
-        std::max<uint64_t>(persisted_next_replica_id, next_above_max);
-    resolved_next_replica_id = next_columnar_replica_id_;
+    next_sidecar_artifact_id_ =
+        std::max<uint64_t>(persisted_next_sidecar_id, next_above_max);
+    resolved_next_sidecar_id = next_sidecar_artifact_id_;
   }
 
   {
@@ -357,7 +357,7 @@ Status CatalogStore::LoadFromDisk() {
            KV("tables", table_count), KV("views", view_count),
            KV("types", type_count), KV("sequences", seq_count),
            KV("pending_drops", pending_drops),
-           KV("next_replica_id", resolved_next_replica_id),
+           KV("next_sidecar_artifact_id", resolved_next_sidecar_id),
            KV("elapsed_ms", LogFixed2{elapsed_ms}));
 
   return Status::Ok();
@@ -613,8 +613,8 @@ Result<uint64_t> CatalogStore::AllocateSidecarArtifactId() {
         "CatalogStore::AllocateSidecarArtifactId called with null RocksEngine");
   }
 
-  std::unique_lock<std::mutex> lock(replica_id_mu_);
-  if (next_columnar_replica_id_ == std::numeric_limits<uint64_t>::max()) {
+  std::unique_lock<std::mutex> lock(sidecar_artifact_id_mu_);
+  if (next_sidecar_artifact_id_ == std::numeric_limits<uint64_t>::max()) {
     lock.unlock();
     RSQL_LOG(TXN, ERROR, "sidecar_artifact_id_exhausted");
     return Status::Error(
@@ -622,15 +622,15 @@ Result<uint64_t> CatalogStore::AllocateSidecarArtifactId() {
         "CatalogStore::AllocateSidecarArtifactId exhausted uint64_t IDs");
   }
 
-  const uint64_t allocated = next_columnar_replica_id_;
+  const uint64_t allocated = next_sidecar_artifact_id_;
   const uint64_t persisted_next = allocated + 1;
-  if (Status st = engine_->PutSys(kNextColumnarReplicaIdKey,
+  if (Status st = engine_->PutSys(kNextSidecarArtifactIdKey,
                                   std::to_string(persisted_next), sync_wal_);
       !st.ok()) {
     return st;
   }
 
-  next_columnar_replica_id_ = persisted_next;
+  next_sidecar_artifact_id_ = persisted_next;
   return allocated;
 }
 

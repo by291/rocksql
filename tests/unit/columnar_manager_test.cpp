@@ -127,7 +127,7 @@ std::shared_ptr<const TableCatalogEntry> CreateTableWithReplicaInCatalog(
   auto tbl_res = catalog->CreateTableInTxn(req, txn.get());
   EXPECT_TRUE(tbl_res.ok()) << tbl_res.status().message();
 
-  auto rid_res = catalog->AllocateColumnarReplicaId();
+  auto rid_res = catalog->AllocateSidecarArtifactId();
   EXPECT_TRUE(rid_res.ok()) << rid_res.status().message();
 
   auto updated = std::make_shared<TableCatalogEntry>(*tbl_res.value());

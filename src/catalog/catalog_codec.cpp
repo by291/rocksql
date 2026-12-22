@@ -475,6 +475,9 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         i_pb->set_access_method(pb::INDEX_ACCESS_METHOD_GIST);
         break;
     }
+    if (idx.sidecar_artifact_id != 0) {
+      i_pb->set_sidecar_artifact_id(idx.sidecar_artifact_id);
+    }
     if (idx.access_method == IndexAccessMethod::BTREE) {
       if (idx.am_spec != nullptr) {
         return Status::Errorf(
@@ -484,7 +487,7 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       }
     } else if (const HnswIndexSpec* hnsw_spec = idx.SpecAs<HnswIndexSpec>();
                hnsw_spec != nullptr) {
-      pb::HnswIndexSpecPb* h_pb = i_pb->mutable_hnsw_spec();
+      pb::HnswIndexSpecPb* h_pb = i_pb->mutable_hnsw();
       switch (hnsw_spec->metric) {
         case VectorDistanceMetric::L2:
           h_pb->set_metric(pb::VECTOR_METRIC_L2);
@@ -498,7 +501,6 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       }
       h_pb->set_m(hnsw_spec->m);
       h_pb->set_ef_construction(hnsw_spec->ef_construction);
-      h_pb->set_artifact_id(idx.sidecar_artifact_id);
       switch (hnsw_spec->quantization) {
         case VectorQuantization::NONE:
           h_pb->set_quantization(pb::VECTOR_QUANT_NONE);
@@ -515,7 +517,7 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       }
     } else if (const Bm25IndexSpec* bm25_spec = idx.SpecAs<Bm25IndexSpec>();
                bm25_spec != nullptr) {
-      pb::Bm25IndexSpecPb* b_pb = i_pb->mutable_bm25_spec();
+      pb::Bm25IndexSpecPb* b_pb = i_pb->mutable_bm25();
       switch (bm25_spec->tokenizer) {
         case TextTokenizerKind::STANDARD:
           b_pb->set_tokenizer(pb::TEXT_TOKENIZER_STANDARD);
@@ -532,20 +534,18 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
       }
       b_pb->set_k1(bm25_spec->k1);
       b_pb->set_b(bm25_spec->b);
-      b_pb->set_artifact_id(idx.sidecar_artifact_id);
       for (float w : bm25_spec->field_weights) {
         b_pb->add_field_weights(w);
       }
     } else if (const TrigramIndexSpec* trigram_spec =
                    idx.SpecAs<TrigramIndexSpec>();
                trigram_spec != nullptr) {
-      pb::TrigramIndexSpecPb* t_pb = i_pb->mutable_trigram_spec();
+      pb::TrigramIndexSpecPb* t_pb = i_pb->mutable_trigram();
       t_pb->set_gram_size(trigram_spec->gram_size);
       t_pb->set_cjk_bigram(trigram_spec->cjk_bigram);
-      t_pb->set_artifact_id(idx.sidecar_artifact_id);
     } else if (const GraphIndexSpec* graph_spec = idx.SpecAs<GraphIndexSpec>();
                graph_spec != nullptr) {
-      pb::GraphIndexSpecPb* g_pb = i_pb->mutable_graph_spec();
+      pb::GraphIndexSpecPb* g_pb = i_pb->mutable_graph();
       switch (graph_spec->key_kind) {
         case GraphNodeKeyKind::INT64:
           g_pb->set_key_kind(pb::GRAPH_NODE_KEY_INT64);
@@ -568,18 +568,15 @@ Result<std::string> SerializeTableProto(const TableCatalogEntry& entry) {
         g_pb->set_label_col_id(*graph_spec->label_col_id);
         g_pb->set_label_col_name(graph_spec->label_col_name);
       }
-      g_pb->set_artifact_id(idx.sidecar_artifact_id);
     } else if (const GinIndexSpec* gin_spec = idx.SpecAs<GinIndexSpec>();
                gin_spec != nullptr) {
-      i_pb->mutable_gin_spec()->set_opclass(
-          static_cast<uint32_t>(gin_spec->opclass));
+      i_pb->mutable_gin()->set_opclass(static_cast<uint32_t>(gin_spec->opclass));
     } else if (const SpatialIndexSpec* spatial_spec =
                    idx.SpecAs<SpatialIndexSpec>();
                spatial_spec != nullptr) {
-      pb::SpatialIndexSpecPb* s_pb = i_pb->mutable_spatial_spec();
+      pb::SpatialIndexSpecPb* s_pb = i_pb->mutable_spatial();
       s_pb->set_opclass(static_cast<uint32_t>(spatial_spec->opclass));
       s_pb->set_node_capacity(spatial_spec->node_capacity);
-      s_pb->set_artifact_id(idx.sidecar_artifact_id);
     } else {
       return Status::Errorf(
           SqlState::INTERNAL_ERROR,
@@ -1023,13 +1020,23 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             SqlState::INTERNAL_ERROR,
             "Catalog: unknown index access_method in Protobuf metadata");
     }
-    if (idx.access_method == IndexAccessMethod::HNSW) {
-      if (!i_pb.has_hnsw_spec()) {
+    // Validate that `oneof am_spec` matches `access_method` strictly so
+    // corrupt or mismatched payloads cannot silently drop AM parameters.
+    idx.sidecar_artifact_id = i_pb.sidecar_artifact_id();
+    const pb::IndexCatalogEntryPb::AmSpecCase spec_case = i_pb.am_spec_case();
+    if (idx.access_method == IndexAccessMethod::BTREE) {
+      if (spec_case != pb::IndexCatalogEntryPb::AM_SPEC_NOT_SET) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "Catalog: HNSW index missing hnsw_spec in Protobuf metadata");
+            "Catalog: B-Tree index must not set am_spec in Protobuf metadata");
       }
-      const pb::HnswIndexSpecPb& h_pb = i_pb.hnsw_spec();
+    } else if (idx.access_method == IndexAccessMethod::HNSW) {
+      if (spec_case != pb::IndexCatalogEntryPb::kHnsw) {
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "Catalog: HNSW index requires am_spec.hnsw in Protobuf metadata");
+      }
+      const pb::HnswIndexSpecPb& h_pb = i_pb.hnsw();
       HnswIndexSpec spec;
       switch (h_pb.metric()) {
         case pb::VECTOR_METRIC_L2:
@@ -1072,15 +1079,14 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
               SqlState::INTERNAL_ERROR,
               "Catalog: unknown HNSW quantization in Protobuf metadata");
       }
-      idx.sidecar_artifact_id = h_pb.artifact_id();
       idx.am_spec = std::make_shared<HnswIndexSpec>(spec);
     } else if (idx.access_method == IndexAccessMethod::BM25) {
-      if (!i_pb.has_bm25_spec()) {
+      if (spec_case != pb::IndexCatalogEntryPb::kBm25) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "Catalog: BM25 index missing bm25_spec in Protobuf metadata");
+            "Catalog: BM25 index requires am_spec.bm25 in Protobuf metadata");
       }
-      const pb::Bm25IndexSpecPb& b_pb = i_pb.bm25_spec();
+      const pb::Bm25IndexSpecPb& b_pb = i_pb.bm25();
       Bm25IndexSpec spec;
       switch (b_pb.tokenizer()) {
         case pb::TEXT_TOKENIZER_STANDARD:
@@ -1127,15 +1133,14 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             SqlState::INTERNAL_ERROR,
             "Catalog: BM25 field_weights count mismatch in Protobuf metadata");
       }
-      idx.sidecar_artifact_id = b_pb.artifact_id();
       idx.am_spec = std::make_shared<Bm25IndexSpec>(std::move(spec));
     } else if (idx.access_method == IndexAccessMethod::TRIGRAM) {
-      if (!i_pb.has_trigram_spec()) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: trigram index missing trigram_spec in Protobuf metadata");
+      if (spec_case != pb::IndexCatalogEntryPb::kTrigram) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: trigram index requires am_spec.trigram "
+                             "in Protobuf metadata");
       }
-      const pb::TrigramIndexSpecPb& t_pb = i_pb.trigram_spec();
+      const pb::TrigramIndexSpecPb& t_pb = i_pb.trigram();
       if (t_pb.gram_size() != 2u && t_pb.gram_size() != 3u) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
@@ -1150,13 +1155,12 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
       TrigramIndexSpec spec;
       spec.gram_size = static_cast<uint8_t>(t_pb.gram_size());
       spec.cjk_bigram = t_pb.cjk_bigram();
-      idx.sidecar_artifact_id = t_pb.artifact_id();
       idx.am_spec = std::make_shared<TrigramIndexSpec>(spec);
     } else if (idx.access_method == IndexAccessMethod::GRAPH) {
-      if (!i_pb.has_graph_spec()) {
+      if (spec_case != pb::IndexCatalogEntryPb::kGraph) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "Catalog: graph index missing graph_spec in Protobuf metadata");
+            "Catalog: graph index requires am_spec.graph in Protobuf metadata");
       }
       if (i_pb.key_columns_size() != 2) {
         return Status::Error(
@@ -1164,7 +1168,7 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             "Catalog: graph index must have exactly 2 key columns in Protobuf "
             "metadata");
       }
-      const pb::GraphIndexSpecPb& g_pb = i_pb.graph_spec();
+      const pb::GraphIndexSpecPb& g_pb = i_pb.graph();
       GraphIndexSpec spec;
       switch (g_pb.key_kind()) {
         case pb::GRAPH_NODE_KEY_INT64:
@@ -1209,31 +1213,31 @@ Result<TableCatalogEntry> DeserializeTableProto(std::string_view raw_bytes,
             "Catalog: graph weight_col and label_col collide in Protobuf "
             "metadata");
       }
-      idx.sidecar_artifact_id = g_pb.artifact_id();
       idx.am_spec = std::make_shared<GraphIndexSpec>(std::move(spec));
     } else if (idx.access_method == IndexAccessMethod::GIN) {
-      if (!i_pb.has_gin_spec() || i_pb.gin_spec().opclass() > 1u) {
+      if (spec_case != pb::IndexCatalogEntryPb::kGin ||
+          i_pb.gin().opclass() > 1u) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "Catalog: missing or invalid gin_spec in Protobuf metadata");
+            "Catalog: missing or invalid am_spec.gin in Protobuf metadata");
       }
       idx.am_spec = std::make_shared<GinIndexSpec>(
-          static_cast<GinOpClassKind>(i_pb.gin_spec().opclass()));
+          static_cast<GinOpClassKind>(i_pb.gin().opclass()));
     } else if (idx.access_method == IndexAccessMethod::GIST) {
-      if (!i_pb.has_spatial_spec() || i_pb.key_columns_size() != 1) {
-        return Status::Error(
-            SqlState::INTERNAL_ERROR,
-            "Catalog: missing spatial_spec or bad key count in Protobuf");
+      if (spec_case != pb::IndexCatalogEntryPb::kSpatial ||
+          i_pb.key_columns_size() != 1) {
+        return Status::Error(SqlState::INTERNAL_ERROR,
+                             "Catalog: missing am_spec.spatial or bad key "
+                             "count in Protobuf");
       }
-      const pb::SpatialIndexSpecPb& s_pb = i_pb.spatial_spec();
+      const pb::SpatialIndexSpecPb& s_pb = i_pb.spatial();
       if (s_pb.opclass() > 0u ||
           s_pb.node_capacity() < kMinSpatialNodeCapacity ||
           s_pb.node_capacity() > kMaxSpatialNodeCapacity) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "Catalog: invalid GiST spatial_spec parameters in Protobuf");
+            "Catalog: invalid GiST spatial parameters in Protobuf");
       }
-      idx.sidecar_artifact_id = s_pb.artifact_id();
       idx.am_spec = std::make_shared<SpatialIndexSpec>(
           static_cast<SpatialOpClassKind>(s_pb.opclass()),
           static_cast<uint16_t>(s_pb.node_capacity()));

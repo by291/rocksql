@@ -365,10 +365,6 @@ Result<uint64_t> Catalog::AllocateSidecarArtifactId() {
   return store_->AllocateSidecarArtifactId();
 }
 
-Result<uint64_t> Catalog::AllocateColumnarReplicaId() {
-  return store_->AllocateSidecarArtifactId();
-}
-
 Result<uint64_t> Catalog::AllocatePaxSegmentId() {
   return seq_mgr_->AllocatePaxSegmentId();
 }

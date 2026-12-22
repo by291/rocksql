@@ -1147,7 +1147,7 @@ TEST(SpatialOptimizerTest, UnifiedHtapThreeWayCboCrossoverAndPaxZoneMapEstimate)
   SpatialOptTestEnv env("rocksql_spatial_opt_htap_crossover");
 
   auto attach_ready_pax = [&](uint32_t table_id, uint32_t rg_rows) {
-    const uint64_t rid = env.catalog->AllocateColumnarReplicaId().value();
+    const uint64_t rid = env.catalog->AllocateSidecarArtifactId().value();
     auto ddl_txn = env.txn_mgr->Begin(IsolationLevel::READ_COMMITTED);
     auto cur = env.catalog->GetTableById(table_id, {ddl_txn.get()}).value();
     auto updated = std::make_shared<TableCatalogEntry>(*cur);
