@@ -26,17 +26,10 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshSetOpDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p33a_setop_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -55,33 +48,20 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
 class SetOpsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshSetOpDir(tag);
+    dir_.CreateDir();
 
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
     cfg.auto_analyze_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOne(Session& sess, const std::string& sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed [" << sql
-                          << "]: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   std::string ExplainText(Session& sess, const std::string& sql,
@@ -100,7 +80,7 @@ class SetOpsTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_set_ops"};
   std::unique_ptr<Database> db_;
 };
 
@@ -231,7 +211,7 @@ TEST_F(SetOpsTest, HighMultiplicityAndTightWorkMemSpillWithCleanup) {
   ASSERT_EQ(icnt.rows.size(), 1u);
   EXPECT_EQ(icnt.rows[0][0].GetInt8(), 1100);
   EXPECT_EQ(icnt.rows[0][1].GetInt8(), 100);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // 2. Spilled EXCEPT ALL: 500 singletons (1..500) + (300 - 100)=200 copies of key 0 = 700 rows
   const std::string exc_sql =
@@ -242,7 +222,7 @@ TEST_F(SetOpsTest, HighMultiplicityAndTightWorkMemSpillWithCleanup) {
   ASSERT_EQ(ecnt.rows.size(), 1u);
   EXPECT_EQ(ecnt.rows[0][0].GetInt8(), 700);
   EXPECT_EQ(ecnt.rows[0][1].GetInt8(), 200);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // 3. Multiplicity > kStandardVectorSize (1024) emitted across
   //    multiple chunks cleanly (1500 copies of constant row `7`).
@@ -254,7 +234,7 @@ TEST_F(SetOpsTest, HighMultiplicityAndTightWorkMemSpillWithCleanup) {
                               ") s;");
   ASSERT_EQ(multi.rows.size(), 1u);
   EXPECT_EQ(multi.rows[0][0].GetInt8(), 1500);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 }
 
 TEST_F(SetOpsTest, UnionAllTightWorkMemSpillParallelAndCleanup) {
@@ -291,7 +271,7 @@ TEST_F(SetOpsTest, UnionAllTightWorkMemSpillParallelAndCleanup) {
       EXPECT_GE(r.rows[i][0].GetInt4(), 10001);
     }
     EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
-    EXPECT_EQ(CountSpillFiles(dir_), 0u);
+    EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
   }
 
   // 2. Parallel workers + early `LIMIT 10` over spilled `UNION ALL` cleans up
@@ -305,7 +285,7 @@ TEST_F(SetOpsTest, UnionAllTightWorkMemSpillParallelAndCleanup) {
               "                SELECT id, pad FROM ua2) u LIMIT 10;");
   ASSERT_EQ(r_lim.rows.size(), 10u);
   EXPECT_EQ(db_->memory_pool()->QueryCurrentBytes(), 0u);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 }
 
 }  // namespace

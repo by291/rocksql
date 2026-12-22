@@ -34,25 +34,14 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 // Polls lock-free `pg_catalog.pg_locks` until `pid` is visibly queued as a
 // blocked lock waiter (`granted = false`), avoiding racy fixed-duration sleeps.
@@ -78,9 +67,9 @@ bool WaitForBlockedLockWaiter(
 
 TEST(TxnConcurrencyTest,
      SnapshotIsolationReadCommittedConflictsAndFailedTxnState) {
-  ScopedTempDir tmp("rocksql_m2_conc_test");
+  ScopedTempDir tmp("rocksql_txn_conc_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
 
   auto db = Database::Open(cfg).value();
@@ -274,9 +263,9 @@ TEST(TxnConcurrencyTest,
 }
 
 TEST(TxnConcurrencyTest, GcRespectsPinnedSnapshotAndReclaimsAfterRollback) {
-  ScopedTempDir tmp("rocksql_m2_gc_pinned_test");
+  ScopedTempDir tmp("rocksql_txn_gc_pinned_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -347,9 +336,9 @@ TEST(TxnConcurrencyTest, GcRespectsPinnedSnapshotAndReclaimsAfterRollback) {
 
 TEST(TxnConcurrencyTest,
      MultiThreadConflictsExplicitSchemaLockAndCrashRestart) {
-  ScopedTempDir tmp("rocksql_m2_mt_restart_test");
+  ScopedTempDir tmp("rocksql_txn_mt_restart_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -483,9 +472,9 @@ TEST(TxnConcurrencyTest,
 
 TEST(TxnConcurrencyTest,
      ReadCommittedGcPreservesTombstoneForConflictDetection) {
-  ScopedTempDir tmp("rocksql_m2_rc_gc_tombstone_test");
+  ScopedTempDir tmp("rocksql_txn_rc_gc_tombstone_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 

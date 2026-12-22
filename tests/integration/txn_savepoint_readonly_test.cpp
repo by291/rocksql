@@ -26,25 +26,14 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 std::vector<int32_t> QueryIntIds(Session* sess, const std::string& sql) {
   auto res = sess->Execute(sql);
@@ -84,7 +73,7 @@ bool WaitForBlockedLockWaiter(
 TEST(TxnSavepointReadOnlyTest, SavepointRecoveryAndShadowing) {
   ScopedTempDir tmp("rocksql_sp_recovery_shadow_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -271,7 +260,7 @@ TEST(TxnSavepointReadOnlyTest, SavepointRecoveryAndShadowing) {
 TEST(TxnSavepointReadOnlyTest, ReadCommittedSavepointGcWatermarkAndConflict) {
   ScopedTempDir tmp("rocksql_rc_sp_gc_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -383,7 +372,7 @@ TEST(TxnSavepointReadOnlyTest, ReadCommittedSavepointGcWatermarkAndConflict) {
 TEST(TxnSavepointReadOnlyTest, ReadOnlyAndSetTransactionSemantics) {
   ScopedTempDir tmp("rocksql_readonly_set_txn_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -567,7 +556,7 @@ TEST(TxnSavepointReadOnlyTest, ReadOnlyAndSetTransactionSemantics) {
 TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
   ScopedTempDir tmp("rocksql_and_chain_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -700,7 +689,7 @@ TEST(TxnSavepointReadOnlyTest, CommitAndRollbackAndChain) {
 TEST(TxnSavepointReadOnlyTest, ExtendedQuerySavepointRecoveryAndPortals) {
   ScopedTempDir tmp("rocksql_ext_sp_portal_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 

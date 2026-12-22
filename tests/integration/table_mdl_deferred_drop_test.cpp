@@ -66,6 +66,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -73,20 +74,7 @@ using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 // RAII thread join guard so early GTest `ASSERT_*` returns never unwind past
 // an unjoined `std::thread` (which would invoke `std::terminate()`).
@@ -156,18 +144,7 @@ QueryResult MustExecOne(Session* sess, std::string_view sql) {
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {
-  QueryResult qr =
-      MustExecOne(sess, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (size_t i = 0; i < qr.rows.size(); ++i) {
-    if (i > 0) {
-      out.push_back('\n');
-    }
-    if (!qr.rows[i].empty()) {
-      out.append(qr.rows[i][0].GetText());
-    }
-  }
-  return out;
+  return test::ExplainSql(*sess, sql);
 }
 
 int32_t QueryInt4Scalar(Session* sess, std::string_view sql) {
@@ -252,8 +229,8 @@ bool WaitForLockEntry(Session* observer, uint32_t target_pid,
 
 TEST(TableMdlDeferredDropTest,
      LongTxnOnTable1DoesNotBlockDdlOnTable2OrDmlOnTable3) {
-  ScopedTempDir tmp("rocksql_p33_zero_hol_blocking_test");
-  auto db_res = Database::Open(MakeTestDbConfig(tmp.path));
+  ScopedTempDir tmp("rocksql_mdl_zero_hol_blocking_test");
+  auto db_res = Database::Open(MakeTestDbConfig(tmp.path()));
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
   auto db = std::move(db_res).value();
 
@@ -397,14 +374,14 @@ TEST(TableMdlDeferredDropTest,
 
 TEST(TableMdlDeferredDropTest,
      ConcurrentDisjointTransactionalDdlIsIsolatedAndAtomic) {
-  ScopedTempDir tmp("rocksql_p33_concurrent_txn_ddl_test");
+  ScopedTempDir tmp("rocksql_mdl_concurrent_txn_ddl_test");
   uint32_t tx_a_tid = 0;
   uint32_t tx_b_tid = 0;
   uint32_t idx_a_iid = 0;
   uint32_t idx_b_iid = 0;
 
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s1 = db->CreateSession();
     auto s2 = db->CreateSession();
     auto obs = db->CreateSession();
@@ -545,7 +522,7 @@ TEST(TableMdlDeferredDropTest,
   // Reopen Database from disk and confirm both tables, both unique indexes,
   // and monotonic ID allocation (`tx_c` gets `table_id > tx_b_tid`) survived.
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     const std::string plan_a =
@@ -578,8 +555,8 @@ TEST(TableMdlDeferredDropTest,
 
 TEST(TableMdlDeferredDropTest,
      SameTableMdlBlockingAbBaDeadlockAndCrossLayerRowLockDeadlock) {
-  ScopedTempDir tmp("rocksql_p33_mdl_deadlocks_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  ScopedTempDir tmp("rocksql_mdl_mdl_deadlocks_test");
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
   auto s3 = db->CreateSession();
@@ -917,8 +894,8 @@ TEST(TableMdlDeferredDropTest,
 
 TEST(TableMdlDeferredDropTest,
      OlderSnapshotSkipsNewIndexCreatedCommitTsAndRaises40001OnBackfillUpdate) {
-  ScopedTempDir tmp("rocksql_p33_index_created_commit_ts_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  ScopedTempDir tmp("rocksql_mdl_index_created_commit_ts_test");
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession();
   auto s1_upd = db->CreateSession();
   auto s1_del = db->CreateSession();
@@ -1035,14 +1012,14 @@ TEST(TableMdlDeferredDropTest,
 
 TEST(TableMdlDeferredDropTest,
      DeferredDropWatermarkGatingCrashRecoveryAndPhysicalReclamation) {
-  ScopedTempDir tmp("rocksql_p33_deferred_drop_gc_test");
+  ScopedTempDir tmp("rocksql_mdl_deferred_drop_gc_test");
   uint32_t t2_tid = 0;
   uint32_t idx_t2_v_iid = 0;
   std::string t2_table_prefix;
   std::string t2_index_prefix;
 
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s1 = db->CreateSession();
     auto s2 = db->CreateSession();
     auto obs = db->CreateSession();
@@ -1103,7 +1080,7 @@ TEST(TableMdlDeferredDropTest,
   // deferred drop from `cf_meta["gc_drop:..."]` cleanly, and physical `cf_data`
   // keys still exist until `VACUUM` advances past `drop_ts`.
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     EXPECT_EQ(db->catalog()->PendingDeferredDropCount(), 1u);

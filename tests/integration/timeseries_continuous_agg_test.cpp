@@ -51,6 +51,7 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -58,15 +59,12 @@ namespace {
 namespace fs = std::filesystem;
 
 struct ContinuousAggEnv {
-  fs::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit ContinuousAggEnv(const std::string& tag, int64_t bg_cagg_ms = 0) {
-    dir = fs::temp_directory_path() /
-          ("rocksql_ts_cagg_" + tag + "_" + std::to_string(getpid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+  explicit ContinuousAggEnv(const std::string& tag, int64_t bg_cagg_ms = 0)
+      : dir("rocksql_ts_cagg_" + tag) {
     Open(bg_cagg_ms);
   }
 
@@ -74,32 +72,22 @@ struct ContinuousAggEnv {
     session.reset();
     db.reset();
     DbConfig cfg;
-    cfg.data_dir = dir.string();
     cfg.copy_allowed_dir = dir.string();
     cfg.sync_wal = false;
     cfg.cagg_refresh_interval_ms = bg_cagg_ms;
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db = std::move(res).value();
+    db = test::OpenTestDb(dir, cfg);
+    ASSERT_NE(db, nullptr);
     session = db->CreateSession();
   }
 
   ~ContinuousAggEnv() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
   }
 };
 
 QueryResult MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 // Formats a query result into deterministic comparable text rows so MV queries
@@ -346,7 +334,7 @@ TEST(TimeSeriesContinuousAggTest, AllEightWritePathsAndCopyFromDirtyTracking) {
       lines_before_detach);
 
   // Path 1b: COPY FROM CSV file.
-  const fs::path csv_path = env.dir / "events_import.csv";
+  const fs::path csv_path = env.dir.path() / "events_import.csv";
   {
     std::ofstream out(csv_path);
     out << "20,2025-01-01 06:00:00,1,100\n"

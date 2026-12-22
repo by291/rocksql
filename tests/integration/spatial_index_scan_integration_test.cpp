@@ -61,6 +61,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/scan_options.hpp"
 #include "storage/storage_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -177,23 +178,11 @@ std::optional<uint64_t> ParseTelemetryUint64(std::string_view text,
 class SpatialIndexScanIntegrationTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ =
-        fs::temp_directory_path() /
-        fmt::format("rocksql_spatial_scan_integ_{}_{}", info->name(), nonce);
-    db_dir_ = root_dir_ / "db";
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
+    db_dir_ = root_dir_.path() / "db";
     OpenDb();
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb(uint64_t spatial_budget_bytes = 0, bool sync_wal = false) {
     db_.reset();
@@ -627,7 +616,7 @@ class SpatialIndexScanIntegrationTest : public ::testing::Test {
                           /*use_savepoint=*/true);
   }
 
-  fs::path root_dir_;
+  test::ScopedTempDir root_dir_{"rocksql_spatial_scan_integ"};
   fs::path db_dir_;
   std::unique_ptr<Database> db_;
 };

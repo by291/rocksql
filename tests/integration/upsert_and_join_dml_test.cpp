@@ -40,36 +40,33 @@
 #include "server/database.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-struct P21bTestDb {
-  std::filesystem::path dir;
+struct UpsertJoinTestDb {
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit P21bTestDb(std::string_view suffix, uint64_t spill_bytes = 0) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_p2_1b_test_" + std::string(suffix));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-
+  explicit UpsertJoinTestDb(std::string_view suffix, uint64_t spill_bytes = 0)
+      : dir("rocksql_upsert_join_dml_" + std::string(suffix)) {
     DbConfig cfg;
-    cfg.data_dir = dir.string();
     cfg.gc_interval_ms = 0;
     if (spill_bytes > 0) {
       cfg.txn_buffer_spill_bytes = spill_bytes;
     }
-    db = Database::Open(cfg).value();
-    session = db->CreateSession();
+    db = test::OpenTestDb(dir, cfg);
+    EXPECT_NE(db, nullptr);
+    if (db != nullptr) {
+      session = db->CreateSession();
+    }
   }
 
-  ~P21bTestDb() {
+  ~UpsertJoinTestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 
@@ -106,7 +103,7 @@ void ExpectError(Session& s, std::string_view sql, SqlState expected_state) {
 // `EXCLUDED` vs target table scoping, subquery pre-planning (`InitPlan`),
 // `EXPLAIN` rendering, semantic validation errors, and MDL extraction.
 TEST(UpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
-  P21bTestDb env("on_conflict_plan");
+  UpsertJoinTestDb env("on_conflict_plan");
 
   MustExec(*env.session,
            "CREATE TABLE users ("
@@ -239,7 +236,7 @@ TEST(UpsertAndJoinDmlTest, OnConflictParseBindPlanExplainAndValidation) {
 // reuse, and `RETURNING`.
 TEST(UpsertAndJoinDmlTest,
      OnConflictDoNothingAndDoUpdateExecutionAndReturning) {
-  P21bTestDb env("on_conflict_exec");
+  UpsertJoinTestDb env("on_conflict_exec");
 
   MustExec(*env.session,
            "CREATE TABLE users ("
@@ -377,7 +374,7 @@ TEST(UpsertAndJoinDmlTest,
 //      snapshot visibility.
 //   3. Concurrent `REPEATABLE READ` conflicting commit raises `40001`.
 TEST(UpsertAndJoinDmlTest, OnConflictConcurrentReadCommittedAndRepeatableRead) {
-  P21bTestDb env("on_conflict_conc");
+  UpsertJoinTestDb env("on_conflict_conc");
 
   MustExec(*env.session, "CREATE TABLE counters (id INT PRIMARY KEY, v INT)");
 
@@ -460,7 +457,7 @@ TEST(UpsertAndJoinDmlTest, OnConflictConcurrentReadCommittedAndRepeatableRead) {
 // preserving target columns while pruning unused `FROM`/`USING` columns), and
 // canonical MDL extraction.
 TEST(UpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) {
-  P21bTestDb env("update_from_plan");
+  UpsertJoinTestDb env("update_from_plan");
 
   MustExec(*env.session,
            "CREATE TABLE big_t (id INT PRIMARY KEY, v INT, note TEXT)");
@@ -565,7 +562,7 @@ TEST(UpsertAndJoinDmlTest, UpdateFromDeleteUsingWithCtePlanOptimizerAndMdl) {
 //   - Concurrent modification of a target row raising `40001`
 TEST(UpsertAndJoinDmlTest,
      UpdateFromDeleteUsingExecutionDedupSlowPathReturningAndConcurrency) {
-  P21bTestDb env("update_from_exec");
+  UpsertJoinTestDb env("update_from_exec");
 
   MustExec(*env.session,
            "CREATE TABLE items (id INT PRIMARY KEY, v INT, label TEXT)");
@@ -716,7 +713,7 @@ TEST(UpsertAndJoinDmlTest,
 }
 
 TEST(UpsertAndJoinDmlTest, ConcurrencySpillAndEdgeCases) {
-  P21bTestDb env("review_fixes", /*spill_bytes=*/128);
+  UpsertJoinTestDb env("review_fixes", /*spill_bytes=*/128);
 
   MustExec(*env.session,
            "CREATE TABLE users (id INT PRIMARY KEY, email TEXT, v INT)");

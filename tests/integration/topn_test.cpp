@@ -24,39 +24,25 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path FreshTopNDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p32b_topn_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
-
 class TopNTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshTopNDir(tag);
+    dir_.CreateDir();
 
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
     cfg.auto_analyze_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   std::string ExplainText(Session& sess, const std::string& sql,
                           bool analyze = false) {
@@ -110,7 +96,7 @@ class TopNTest : public ::testing::Test {
   }
 
   size_t CountSpillFiles() const {
-    const auto tmp_dir = dir_ / "tmp";
+    const auto tmp_dir = dir_.path() / "tmp";
     if (!std::filesystem::exists(tmp_dir)) {
       return 0;
     }
@@ -123,7 +109,7 @@ class TopNTest : public ::testing::Test {
     return count;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_topn"};
   std::unique_ptr<Database> db_;
 };
 

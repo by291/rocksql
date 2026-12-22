@@ -31,25 +31,14 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 QueryResult MustExecOne(Session* s, std::string_view sql) {
   auto res = s->Execute(sql);
@@ -62,19 +51,11 @@ QueryResult MustExecOne(Session* s, std::string_view sql) {
 }
 
 std::string ExplainText(Session* s, std::string_view sql) {
-  QueryResult exp = MustExecOne(s, std::string("EXPLAIN ") + std::string(sql));
-  std::string text;
-  for (const auto& row : exp.rows) {
-    text += row[0].GetText() + "\n";
-  }
-  return text;
+  return test::ExplainSql(*s, sql);
 }
 
 std::unique_ptr<Database> OpenDecorrelateDb(const ScopedTempDir& dir) {
-  DbConfig cfg;
-  cfg.data_dir = dir.path.string();
-  cfg.gc_interval_ms = 0;
-  auto db = Database::Open(cfg).value();
+  auto db = test::OpenTestDb(dir);
   auto s = db->CreateSession();
 
   EXPECT_TRUE(
@@ -124,7 +105,7 @@ std::unique_ptr<Database> OpenDecorrelateDb(const ScopedTempDir& dir) {
 
 TEST(SubqueryDecorrelateBasicTest,
      UncorrelatedInAndCorrelatedExistsSemiAntiPlansAndResults) {
-  ScopedTempDir tmp("rocksql_m4_decorrelate_basic_test");
+  ScopedTempDir tmp("rocksql_decorrelate_basic_test");
   auto db = OpenDecorrelateDb(tmp);
   auto s = db->CreateSession();
 
@@ -305,7 +286,7 @@ TEST(SubqueryDecorrelateBasicTest,
 }
 
 TEST(SubqueryDecorrelateBasicTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
-  ScopedTempDir tmp("rocksql_m4_decorrelate_safety_test");
+  ScopedTempDir tmp("rocksql_decorrelate_safety_test");
   auto db = OpenDecorrelateDb(tmp);
   auto s = db->CreateSession();
 
@@ -458,10 +439,10 @@ TEST(SubqueryDecorrelateBasicTest, NotInNullSafetyAndComplexSubqueryFallbacks) {
 
 TEST(SubqueryDecorrelateBasicTest,
      MultiBatchSemiAntiDuplicateKeysAndNestedLoopFallback) {
-  ScopedTempDir tmp("rocksql_m4_decorrelate_multibatch_test");
-  auto db = Database::Open(
-                DbConfig{.data_dir = tmp.path.string(), .gc_interval_ms = 0})
-                .value();
+  ScopedTempDir tmp("rocksql_decorrelate_multibatch_test");
+  auto db =
+      Database::Open(DbConfig{.data_dir = tmp.string(), .gc_interval_ms = 0})
+          .value();
   auto s = db->CreateSession();
 
   ASSERT_TRUE(s->Execute("CREATE TABLE big_outer (k INT, thresh INT)").ok());

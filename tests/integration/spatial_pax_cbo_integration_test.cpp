@@ -62,6 +62,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/scan_options.hpp"
 #include "storage/storage_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -224,23 +225,11 @@ const ColumnStats* FindColumnStatsByName(const TableCatalogEntry& table,
 class SpatialPaxCboIntegrationTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ =
-        fs::temp_directory_path() /
-        fmt::format("rocksql_spatial_pax_cbo_{}_{}", info->name(), nonce);
-    db_dir_ = root_dir_ / "db";
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
+    db_dir_ = root_dir_.path() / "db";
     OpenDb();
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb(uint64_t auto_analyze_threshold = 50,
               double auto_analyze_scale_factor = 0.05) {
@@ -269,9 +258,7 @@ class SpatialPaxCboIntegrationTest : public ::testing::Test {
   }
 
   Status ExecErr(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected SQL failure: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(sess, sql);
   }
 
   std::string RunExplainQuery(Session& sess, std::string_view explain_prefix,
@@ -418,7 +405,7 @@ class SpatialPaxCboIntegrationTest : public ::testing::Test {
   }
 
   std::unique_ptr<Database> db_;
-  fs::path root_dir_;
+  test::ScopedTempDir root_dir_{"rocksql_spatial_pax_cbo"};
   fs::path db_dir_;
 };
 

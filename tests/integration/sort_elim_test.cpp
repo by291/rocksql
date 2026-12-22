@@ -23,58 +23,27 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-std::filesystem::path FreshSortElimDir(const std::string& tag) {
-  static std::atomic<uint64_t> counter{0};
-  const uint64_t id = counter.fetch_add(1, std::memory_order_relaxed);
-  auto dir = std::filesystem::temp_directory_path() /
-             ("rocksql_p32b_sortelim_" + tag + "_" + std::to_string(id));
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
-
 class SortElimTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshSortElimDir(tag);
+    dir_.CreateDir();
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
     cfg.auto_analyze_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   std::string ExplainText(Session& sess, const std::string& sql) {
-    auto res = sess.Execute("EXPLAIN " + sql);
-    EXPECT_TRUE(res.ok()) << "EXPLAIN failed for [" << sql
-                          << "]: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return "";
-    }
-    std::string out;
-    for (const auto& row : res.value().back().rows) {
-      if (!row.empty() && !row[0].IsNull()) {
-        if (!out.empty()) {
-          out.push_back('\n');
-        }
-        out += row[0].GetText();
-      }
-    }
-    return out;
+    return test::ExplainSql(sess, sql);
   }
 
   std::vector<std::vector<std::string>> QueryRows(Session& sess,
@@ -107,7 +76,7 @@ class SortElimTest : public ::testing::Test {
     return rows;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_sort_elim"};
   std::unique_ptr<Database> db_;
 };
 

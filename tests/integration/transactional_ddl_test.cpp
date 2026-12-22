@@ -71,6 +71,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
@@ -79,19 +80,7 @@ using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 DbConfig MakeTestDbConfig(const std::filesystem::path& dir) {
   DbConfig cfg;
@@ -111,18 +100,7 @@ QueryResult MustExecOne(Session* sess, std::string_view sql) {
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {
-  QueryResult qr =
-      MustExecOne(sess, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (size_t i = 0; i < qr.rows.size(); ++i) {
-    if (i > 0) {
-      out.push_back('\n');
-    }
-    if (!qr.rows[i].empty()) {
-      out.append(qr.rows[i][0].GetText());
-    }
-  }
-  return out;
+  return test::ExplainSql(*sess, sql);
 }
 
 int32_t QueryInt4Scalar(Session* sess, std::string_view sql) {
@@ -249,10 +227,10 @@ bool WaitForDeferrableWaiters(SsiManager* ssi_mgr, size_t min_waiters) {
 
 TEST(TransactionalDdlTest,
      Area1AtomicCommitInTxnIndexScanAndRestartDurability) {
-  ScopedTempDir tmp("rocksql_p23_area1_commit_restart_test");
+  ScopedTempDir tmp("rocksql_tx_ddl_area1_commit_restart_test");
 
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     const auto baseline_meta = SnapshotColumnFamily(
         db->engine(), RocksEngineTestAccess::CfMeta(db->engine()));
     auto s = db->CreateSession();
@@ -306,7 +284,7 @@ TEST(TransactionalDdlTest,
   // Reopen Database from disk and verify table, index, and all 3 rows survive
   // across BOTH `SeqScan` and `IndexScan`.
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     const std::string idx_plan =
@@ -341,12 +319,12 @@ TEST(TransactionalDdlTest,
 // =============================================================================
 
 TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
-  ScopedTempDir tmp("rocksql_p23_area2_rollback_residue_test");
+  ScopedTempDir tmp("rocksql_tx_ddl_area2_rollback_residue_test");
   std::map<std::string, std::string> baseline_meta;
   std::map<std::string, std::string> baseline_data;
 
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     ASSERT_TRUE(
@@ -399,7 +377,7 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
   // Reopen Database from disk and verify ZERO orphan keys in `cf_meta` or
   // `cf_data`.
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     EXPECT_EQ(SnapshotColumnFamily(db->engine(),
@@ -420,10 +398,10 @@ TEST(TransactionalDdlTest, Area2FullRollbackLeavesZeroDiskResidueAcrossReopen) {
 // =============================================================================
 
 TEST(TransactionalDdlTest, Area3NestedShadowedAndPreDdlSavepoints) {
-  ScopedTempDir tmp("rocksql_p23_area3_savepoints_test");
+  ScopedTempDir tmp("rocksql_tx_ddl_area3_savepoints_test");
 
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     ASSERT_TRUE(
@@ -541,7 +519,7 @@ TEST(TransactionalDdlTest, Area3NestedShadowedAndPreDdlSavepoints) {
 
   // Reopen DB and confirm persisted savepoint outcomes survived intact.
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
     EXPECT_EQ(QueryInt4Scalar(s.get(), "SELECT v FROM up_tbl WHERE id = 1"),
               99);
@@ -558,7 +536,7 @@ TEST(TransactionalDdlTest, Area3NestedShadowedAndPreDdlSavepoints) {
 
 TEST(TransactionalDdlTest,
      Area4SameNameRecreateDropFilteringAndKeylessRowIdStaging) {
-  ScopedTempDir tmp("rocksql_p23_area4_recreate_filter_rowid_test");
+  ScopedTempDir tmp("rocksql_tx_ddl_area4_recreate_filter_rowid_test");
 
   uint32_t old_t_tid = 0;
   uint32_t old_t_iid = 0;
@@ -570,7 +548,7 @@ TEST(TransactionalDdlTest,
   uint32_t keyless_tid = 0;
 
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     // Seed baseline tables for same-name recreate & same-txn drop filtering.
@@ -741,7 +719,7 @@ TEST(TransactionalDdlTest,
   // `keyless` resumes strictly past persisted HWM (`kRowIdChunkSize -> +1`)
   // with zero `_rowid` collision.
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
 
     EXPECT_EQ(QueryTextScalar(s.get(), "SELECT b FROM t WHERE id = 1"), "new");
@@ -767,8 +745,8 @@ TEST(TransactionalDdlTest,
 // =============================================================================
 
 TEST(TransactionalDdlTest, Area5LiveTransactionalPgCatalogVisibility) {
-  ScopedTempDir tmp("rocksql_p23_area5_pg_catalog_vis_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  ScopedTempDir tmp("rocksql_tx_ddl_area5_pg_catalog_vis_test");
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s = db->CreateSession();
 
   ASSERT_TRUE(s->Execute("BEGIN").ok());
@@ -884,8 +862,8 @@ TEST(TransactionalDdlTest, Area5LiveTransactionalPgCatalogVisibility) {
 
 TEST(TransactionalDdlTest,
      Area6LockUpgradeAdminViewsDeadlocksTimeoutAndCancel) {
-  ScopedTempDir tmp("rocksql_p23_area6_concurrency_deadlocks_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  ScopedTempDir tmp("rocksql_tx_ddl_area6_concurrency_deadlocks_test");
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession(
       SessionInitInfo{0, 0, "rocksql", "rocksql", "ddl_s1", ""});
   auto s2 = db->CreateSession(
@@ -1201,10 +1179,10 @@ TEST(TransactionalDdlTest,
 
 TEST(TransactionalDdlTest,
      Area7IsolationReadOnlySsiConflictsDeferrableChainingAndMaintenance) {
-  ScopedTempDir tmp("rocksql_p23_area7_isolation_edge_cases_test");
+  ScopedTempDir tmp("rocksql_tx_ddl_area7_isolation_edge_cases_test");
 
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s1 = db->CreateSession();
     auto s2 = db->CreateSession();
     auto s3 = db->CreateSession();
@@ -1601,7 +1579,7 @@ TEST(TransactionalDdlTest,
 
   // Reopen DB and confirm `doomed_t` was NEVER persisted to disk.
   {
-    auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+    auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
     auto s = db->CreateSession();
     EXPECT_EQ(s->Execute("SELECT * FROM doomed_t").status().sql_state(),
               SqlState::UNDEFINED_TABLE);
@@ -1611,7 +1589,7 @@ TEST(TransactionalDdlTest,
 TEST(TransactionalDdlTest,
      MvccCatalogRepeatableReadReadsAcrossDdlWriteFencingAndPlanCacheBypass) {
   ScopedTempDir tmp("rocksql_mvcc_catalog_rr_reads_and_fencing_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s_ddl = db->CreateSession();
   auto s_rr = db->CreateSession();
 
@@ -1734,7 +1712,7 @@ TEST(TransactionalDdlTest,
 TEST(TransactionalDdlTest,
      ReadCommittedFreshnessHistoricalRenameDualMdlAndSchemaHistoryCap) {
   ScopedTempDir tmp("rocksql_mvcc_rc_fresh_rename_mdl_cap_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s_ddl = db->CreateSession();
   auto s_rc = db->CreateSession();
   auto s_rr = db->CreateSession();

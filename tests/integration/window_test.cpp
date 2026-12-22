@@ -34,17 +34,10 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshWindowDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p33a_window_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -74,33 +67,20 @@ size_t CountOccurrences(const std::string& haystack,
 class WindowTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshWindowDir(tag);
+    dir_.CreateDir();
 
     DbConfig cfg;
-    cfg.data_dir = dir_.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
     cfg.auto_analyze_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    db_ = test::OpenTestDb(dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOne(Session& sess, const std::string& sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed [" << sql
-                          << "]: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   std::string ExplainText(Session& sess, const std::string& sql,
@@ -119,7 +99,7 @@ class WindowTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_window"};
   std::unique_ptr<Database> db_;
 };
 
@@ -412,7 +392,7 @@ TEST_F(WindowTest, SortEliminationRollupCompositionSpillLimitAndErrors) {
   EXPECT_EQ(sqr.rows[9][3].GetInt8(), 10);
   EXPECT_EQ(sqr.rows[9][4].GetInt8(), 45);       // sum(0..9) = 45
   EXPECT_EQ(sqr.rows[0][5].GetInt8(), 1999000);  // sum(0..1999) = 1999000
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // 5. Validation & runtime error SQLSTATEs
   //   - Window in WHERE -> 42P20
@@ -515,7 +495,7 @@ TEST_F(WindowTest, SpillBoundaryNumericRangeAndVolatilePushdown) {
   EXPECT_EQ(fv.rows[1][1].GetInt4(), 0);
   EXPECT_EQ(fv.rows[1498][2].GetInt4(), 1499);
   EXPECT_TRUE(fv.rows[1499][2].IsNull());
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // Spilled default RANGE monotonic prefix over tied peer groups `grp = g/2`
   // (`(0,1)->sum=1`, `(2,3)->sum=6`, ...):
@@ -530,7 +510,7 @@ TEST_F(WindowTest, SpillBoundaryNumericRangeAndVolatilePushdown) {
   EXPECT_EQ(rng_spill.rows[3][2].GetInt8(), 6);   // peer of 2
   EXPECT_EQ(rng_spill.rows[4][2].GetInt8(), 15);  // 0+1+2+3+4+5
   EXPECT_EQ(rng_spill.rows[5][2].GetInt8(), 15);  // peer of 4
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   ExecOne(sess, "SET work_mem = '4MB';");
 

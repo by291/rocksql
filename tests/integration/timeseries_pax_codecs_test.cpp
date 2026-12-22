@@ -32,6 +32,7 @@
 #include "common/base/config.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -39,15 +40,12 @@ namespace {
 namespace fs = std::filesystem;
 
 struct PaxCodecsEnv {
-  fs::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit PaxCodecsEnv(const std::string& tag, bool enable_ts_codecs = true) {
-    dir = fs::temp_directory_path() /
-          ("rocksql_ts_codecs_" + tag + "_" + std::to_string(getpid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+  explicit PaxCodecsEnv(const std::string& tag, bool enable_ts_codecs = true)
+      : dir("rocksql_ts_codecs_" + tag) {
     Open(enable_ts_codecs);
   }
 
@@ -55,31 +53,21 @@ struct PaxCodecsEnv {
     session.reset();
     db.reset();
     DbConfig cfg;
-    cfg.data_dir = dir.string();
     cfg.sync_wal = false;
     cfg.pax_enable_ts_codecs = enable_ts_codecs;
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db = std::move(res).value();
+    db = test::OpenTestDb(dir, cfg);
+    ASSERT_NE(db, nullptr);
     session = db->CreateSession();
   }
 
   ~PaxCodecsEnv() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
   }
 };
 
 QueryResult MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 struct EncStatRow {

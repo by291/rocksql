@@ -45,41 +45,13 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class TempDbDir {
- public:
-  explicit TempDbDir(std::string_view prefix) {
-    const auto tag = std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + tag);
-    std::filesystem::remove_all(path_);
-  }
-
-  ~TempDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
- private:
-  std::filesystem::path path_;
-};
-
 std::vector<std::vector<Value>> ExecRows(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << " -> "
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return {};
-  }
-  return std::move(res.value().back().rows);
+  return test::MustExec(*sess, sql).rows;
 }
 
 std::string ExplainAnalyzeText(Session* sess, std::string_view sql) {
@@ -126,7 +98,7 @@ void ExpectRowsEqual(std::string_view label,
 
 TEST(WindowPagedSpillIntegrationTest,
      ConcurrentSessionsCooperativeMemoryArbitration) {
-  TempDbDir dir("rocksql_p55a_int_arb");
+  test::ScopedTempDir dir("rocksql_window_spill_arb");
 
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -286,7 +258,7 @@ TEST(WindowPagedSpillIntegrationTest,
 
 TEST(WindowPagedSpillIntegrationTest,
      SuspendedPortalChunkMaterializationWireAndEofCleanup) {
-  TempDbDir dir("rocksql_p55a_int_portal");
+  test::ScopedTempDir dir("rocksql_window_spill_portal");
 
   DbConfig cfg;
   cfg.data_dir = dir.path().string();
@@ -379,7 +351,7 @@ TEST(WindowPagedSpillIntegrationTest,
 
 TEST(WindowPagedSpillIntegrationTest,
      OutOfCoreBlockPagedWindowSqlParityAndParallelSpill) {
-  TempDbDir dir("rocksql_p55a_int_win");
+  test::ScopedTempDir dir("rocksql_window_spill_win");
 
   DbConfig cfg;
   cfg.data_dir = dir.path().string();

@@ -66,6 +66,7 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -73,19 +74,7 @@ using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 QueryResult MustExecOne(Session* sess, std::string_view sql) {
   auto res = sess->Execute(sql);
@@ -108,18 +97,7 @@ std::string ShowOne(Session* sess, std::string_view param) {
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {
-  QueryResult qr =
-      MustExecOne(sess, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (size_t i = 0; i < qr.rows.size(); ++i) {
-    if (i > 0) {
-      out.push_back('\n');
-    }
-    if (!qr.rows[i].empty()) {
-      out.append(qr.rows[i][0].GetText());
-    }
-  }
-  return out;
+  return test::ExplainSql(*sess, sql);
 }
 
 int64_t QueryInt8Scalar(Session* sess, std::string_view sql) {
@@ -195,7 +173,7 @@ DbConfig MakeTestDbConfig(const std::filesystem::path& path) {
 
 TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
   ScopedTempDir tmp("rocksql_ssi_area1_write_skew_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
   auto obs = db->CreateSession();
@@ -299,7 +277,7 @@ TEST(SerializableSsiTest, Area1ClassicDoctorOnCallWriteSkew) {
 
 TEST(SerializableSsiTest, Area2FineGrainedNonConflictZeroFalseTableAborts) {
   ScopedTempDir tmp("rocksql_ssi_area2_nonconflict_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
   auto obs = db->CreateSession();
@@ -387,7 +365,7 @@ TEST(SerializableSsiTest, Area2FineGrainedNonConflictZeroFalseTableAborts) {
 
 TEST(SerializableSsiTest, Area3PhantomWriteSkewAcrossAllFourScanPaths) {
   ScopedTempDir tmp("rocksql_ssi_area3_phantoms_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
   auto obs = db->CreateSession();
@@ -534,7 +512,7 @@ TEST(SerializableSsiTest, Area3PhantomWriteSkewAcrossAllFourScanPaths) {
 
 TEST(SerializableSsiTest, Area4ThreeTxnFeketeReadOnlyAnomaly) {
   ScopedTempDir tmp("rocksql_ssi_area4_fekete_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s2 = db->CreateSession();
   auto s3 = db->CreateSession();
   auto s_ro = db->CreateSession();
@@ -632,7 +610,7 @@ TEST(SerializableSsiTest, Area4ThreeTxnFeketeReadOnlyAnomaly) {
 
 TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
   ScopedTempDir tmp("rocksql_ssi_area5_deferrable_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s_rw = db->CreateSession();
   auto s3 = db->CreateSession();
   auto s_def = db->CreateSession();
@@ -1013,7 +991,7 @@ TEST(SerializableSsiTest, Area5DeferrableSafeSnapshotRetryAndInterrupts) {
 
 TEST(SerializableSsiTest, Area6SavepointSsiRetentionAndForUpdateNoEpq) {
   ScopedTempDir tmp("rocksql_ssi_area6_sp_for_update_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession();
   auto s2 = db->CreateSession();
   auto obs = db->CreateSession();
@@ -1091,7 +1069,7 @@ TEST(SerializableSsiTest, Area6SavepointSsiRetentionAndForUpdateNoEpq) {
 
 TEST(SerializableSsiTest, Area7LivePgLocksSiReadVisibilityAndEscalation) {
   ScopedTempDir tmp("rocksql_ssi_area7_pglocks_test");
-  auto db = Database::Open(MakeTestDbConfig(tmp.path)).value();
+  auto db = Database::Open(MakeTestDbConfig(tmp.path())).value();
   auto s1 = db->CreateSession(
       SessionInitInfo{/*conn_id=*/0, 0, "rocksql", "rocksql", "ssi_s1", ""});
   auto s2 = db->CreateSession(

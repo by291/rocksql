@@ -111,6 +111,7 @@ extern char** environ;
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "text_index/bm25_format.hpp"
 #include "txn/txn_manager.hpp"
 #include "vector_index/hnsw_format.hpp"
@@ -129,21 +130,7 @@ constexpr const char* kEnvStage = "ROCKSQL_SIGKILL_STAGE";
 // Temporary Directory & POSIX Subprocess / Pipe Helpers
 // =============================================================================
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() /
-             (name + "_" + std::to_string(static_cast<long>(::getpid())))) {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 struct ChildContext {
   bool is_child = false;
@@ -835,7 +822,7 @@ TEST(SigkillCrashRecoveryTest,
   ScopedTempDir tmp("rocksql_sigkill_s1_group_commit");
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillMidGroupCommitSyncWalDurabilityAndAtomicity",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   std::vector<int32_t> acked_seqs;
   constexpr size_t kMinAcksBeforeKill = 40;
@@ -872,7 +859,7 @@ TEST(SigkillCrashRecoveryTest,
   // Reopen Database and verify 100% durability, 100% atomicity, and PK/index
   // parity.
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
 
@@ -981,7 +968,7 @@ TEST(SigkillCrashRecoveryTest,
   ScopedTempDir tmp("rocksql_sigkill_s2_large_txn_double_crash");
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.txn_buffer_spill_bytes = 32768;
@@ -1009,7 +996,7 @@ TEST(SigkillCrashRecoveryTest,
     SpawnedChild child1;
     ASSERT_TRUE(child1.Spawn(
         "SigkillMidLargeTxnChunkedPreWriteAndDoubleCrashIdempotentRecovery",
-        tmp.path, "chunk_crash"));
+        tmp.path(), "chunk_crash"));
     child1.ExpectDiedFromSigkill();
   }
 
@@ -1018,7 +1005,7 @@ TEST(SigkillCrashRecoveryTest,
     SpawnedChild child2;
     ASSERT_TRUE(child2.Spawn(
         "SigkillMidLargeTxnChunkedPreWriteAndDoubleCrashIdempotentRecovery",
-        tmp.path, "recovery_crash"));
+        tmp.path(), "recovery_crash"));
     child2.ExpectDiedFromSigkill();
   }
 
@@ -1159,7 +1146,7 @@ TEST(SigkillCrashRecoveryTest,
   ScopedTempDir tmp("rocksql_sigkill_s3_transactional_ddl");
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillMidTransactionalDdlAndO1TruncateConsistency",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   DdlAck last_ack{0, 0};
   // Let >= 2 full 4-step cycles finish, then kill mid-cycle after Step 2
@@ -1194,7 +1181,7 @@ TEST(SigkillCrashRecoveryTest,
   ASSERT_GE(last_ack.cycle, 3);
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
 
@@ -1346,7 +1333,7 @@ TEST(SigkillCrashRecoveryTest,
   SpawnedChild child;
   ASSERT_TRUE(
       child.Spawn("SigkillMismatchedFullHistoryTsLowHarmonizesAllThreeUdtCfs",
-                  tmp.path, "run"));
+                  tmp.path(), "run"));
 
   uint64_t target_ts = 0;
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &target_ts, sizeof(target_ts),
@@ -1359,7 +1346,7 @@ TEST(SigkillCrashRecoveryTest,
   // and `cf_meta` identically to `target_ts`, and `TxnManager` MUST lift
   // `CurrentTimestamp()` to `>= target_ts`.
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
 
@@ -1474,7 +1461,7 @@ TEST(SigkillCrashRecoveryTest,
   SpawnedChild child;
   ASSERT_TRUE(
       child.Spawn("SigkillMidSequenceLeaseRolloverPreservesStrictMonotonicity",
-                  tmp.path, "run"));
+                  tmp.path(), "run"));
 
   int64_t max_pre_seq = 0;
   int64_t max_pre_rowid = 0;
@@ -1516,7 +1503,7 @@ TEST(SigkillCrashRecoveryTest,
   ASSERT_GT(max_pre_rowid, 1100);
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
 
@@ -1624,11 +1611,11 @@ TEST(SigkillCrashRecoveryTest, SigkillOrphanedSpillFilesCleanedUpOnReopen) {
   }
 
   ScopedTempDir tmp("rocksql_sigkill_s6_spill_cleanup");
-  const std::filesystem::path tmp_dir = tmp.path / "tmp";
+  const std::filesystem::path tmp_dir = tmp.path() / "tmp";
 
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillOrphanedSpillFilesCleanedUpOnReopen",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   uint64_t child_reported_spills = 0;
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &child_reported_spills,
@@ -1647,7 +1634,7 @@ TEST(SigkillCrashRecoveryTest, SigkillOrphanedSpillFilesCleanedUpOnReopen) {
   // Reopen Database: boot-time cleanup MUST remove 100% of orphaned `.spill`
   // files and report zero active spill bytes or handles.
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.txn_buffer_spill_bytes = 4096;
@@ -1887,7 +1874,7 @@ TEST(SigkillCrashRecoveryTest,
 
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillMidColumnarWritesAndFlushZeroWalRecovery",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   // Wait for Batch 1 + initial `VACUUM` flush ready marker.
   CommittedColumnarOp ready{};
@@ -1957,7 +1944,7 @@ TEST(SigkillCrashRecoveryTest,
   // Verify `.tmp` file exists on disk right after `SIGKILL` (proving unclean
   // crash without destructors), and confirm durable `manifest.pb` survived
   // intact across `SIGKILL`.
-  const std::filesystem::path columnar_dir = tmp.path / "columnar";
+  const std::filesystem::path columnar_dir = tmp.path() / "columnar";
   ASSERT_GE(CountTmpFilesRecursive(columnar_dir), 1u);
 
   ColumnarManifest pre_open_manifest;
@@ -1969,7 +1956,7 @@ TEST(SigkillCrashRecoveryTest,
 
   // --- Restart Database on Same `data_dir` (Zero-WAL Recovery) ---------------
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -2256,7 +2243,7 @@ TEST(SigkillCrashRecoveryTest,
   SpawnedChild child;
   ASSERT_TRUE(
       child.Spawn("SigkillMidVectorHnswWritesAndCompactionZeroWalRecovery",
-                  tmp.path, "run"));
+                  tmp.path(), "run"));
 
   CommittedVecOp ready{};
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
@@ -2311,7 +2298,7 @@ TEST(SigkillCrashRecoveryTest,
 
   // Verify `.tmp` file exists immediately post-crash and `manifest.bin`
   // survived intact.
-  const std::filesystem::path vec_dir = tmp.path / "vector_index";
+  const std::filesystem::path vec_dir = tmp.path() / "vector_index";
   ASSERT_GE(CountTmpFilesRecursive(vec_dir), 1u);
 
   auto pre_manifest_res = hnsw_format::LoadManifest(vec_dir / "v_1");
@@ -2320,7 +2307,7 @@ TEST(SigkillCrashRecoveryTest,
 
   // --- Restart Database on Same `data_dir` (Zero-WAL Vector Recovery) --------
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -2569,7 +2556,7 @@ TEST(SigkillCrashRecoveryTest,
 
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillMidBm25WritesAndCheckpointZeroWalRecovery",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   CommittedTextOp ready{};
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
@@ -2624,7 +2611,7 @@ TEST(SigkillCrashRecoveryTest,
 
   // Verify `.tmp` file exists immediately post-crash and `manifest.bin`
   // survived intact.
-  const std::filesystem::path text_dir = tmp.path / "text_index";
+  const std::filesystem::path text_dir = tmp.path() / "text_index";
   ASSERT_GE(CountTmpFilesRecursive(text_dir), 1u);
 
   auto pre_manifest_res = bm25_format::LoadManifest(text_dir / "t_1");
@@ -2633,7 +2620,7 @@ TEST(SigkillCrashRecoveryTest,
 
   // --- Restart Database on Same `data_dir` (Zero-WAL BM25 Recovery) ----------
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -2878,7 +2865,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
 
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillMidGraphWritesAndFlushZeroWalRecovery",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   CommittedGraphOp ready{};
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
@@ -2936,7 +2923,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
 
   // Verify `.tmp` and orphan `g_999999` exist immediately post-crash and
   // `manifest.bin` survived intact.
-  const std::filesystem::path graph_dir = tmp.path / "graph_index";
+  const std::filesystem::path graph_dir = tmp.path() / "graph_index";
   ASSERT_GE(CountTmpFilesRecursive(graph_dir), 1u);
   ASSERT_TRUE(std::filesystem::exists(graph_dir / "g_999999"));
 
@@ -2946,7 +2933,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidGraphWritesAndFlushZeroWalRecovery) {
 
   // --- Restart Database on Same `data_dir` (Zero-WAL Graph Recovery) ---------
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3234,7 +3221,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
 
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillMidSpatialWritesAndFlushZeroWalRecovery",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   CommittedSpatialOp ready{};
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
@@ -3293,7 +3280,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
 
   // Verify `.tmp` and orphan `si_999999` exist immediately post-crash and
   // `manifest.bin` survived intact inside `si_<aid>`.
-  const std::filesystem::path spatial_dir = tmp.path / "spatial_index";
+  const std::filesystem::path spatial_dir = tmp.path() / "spatial_index";
   const std::filesystem::path live_art_dir =
       spatial_dir / ("si_" + std::to_string(artifact_id));
   ASSERT_GE(CountTmpFilesRecursive(spatial_dir), 1u);
@@ -3305,7 +3292,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidSpatialWritesAndFlushZeroWalRecovery) {
 
   // --- Restart Database on Same `data_dir` (Zero-WAL Spatial Recovery) -------
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3664,7 +3651,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
 
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillMidToastedWritesAndBlobIdMonotonicity",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   CommittedToastOp ready{};
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 60000),
@@ -3724,7 +3711,7 @@ TEST(SigkillCrashRecoveryTest, SigkillMidToastedWritesAndBlobIdMonotonicity) {
 
   // --- Restart Database on Same `data_dir` -----------------------------------
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.auto_analyze_interval_ms = 0;
@@ -3883,7 +3870,7 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggDirtyMarkersSurviveBeforeRefresh) {
   ScopedTempDir tmp("rocksql_sigkill_cagg_dirty_before_refresh");
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillCaggDirtyMarkersSurviveBeforeRefresh",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   uint8_t ready = 0;
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
@@ -3892,7 +3879,7 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggDirtyMarkersSurviveBeforeRefresh) {
   child.ExpectDiedFromSigkill();
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -3975,7 +3962,7 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggMidMultiChunkRefreshRecoversCleanly) {
   ScopedTempDir tmp("rocksql_sigkill_cagg_mid_multichunk_refresh");
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillCaggMidMultiChunkRefreshRecoversCleanly",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   uint8_t ready = 0;
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
@@ -3985,7 +3972,7 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggMidMultiChunkRefreshRecoversCleanly) {
   child.ExpectDiedFromSigkill();
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -4065,7 +4052,7 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggMidCreateWithDataRecoversCleanly) {
   ScopedTempDir tmp("rocksql_sigkill_cagg_mid_create_with_data");
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillCaggMidCreateWithDataRecoversCleanly",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   uint8_t ready = 0;
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
@@ -4075,7 +4062,7 @@ TEST(SigkillCrashRecoveryTest, SigkillCaggMidCreateWithDataRecoversCleanly) {
   child.ExpectDiedFromSigkill();
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   auto db_res = Database::Open(cfg);
   ASSERT_TRUE(db_res.ok()) << db_res.status().message();
@@ -4159,7 +4146,7 @@ TEST(SigkillCrashRecoveryTest, SigkillKvSyncWalDurabilityAndTtlSurviveCrash) {
   ScopedTempDir tmp("rocksql_sigkill_kv_durability");
   SpawnedChild child;
   ASSERT_TRUE(child.Spawn("SigkillKvSyncWalDurabilityAndTtlSurviveCrash",
-                          tmp.path, "run"));
+                          tmp.path(), "run"));
 
   uint8_t ready = 0;
   ASSERT_EQ(ReadExactWithTimeout(child.read_fd(), &ready, sizeof(ready), 30000),
@@ -4168,7 +4155,7 @@ TEST(SigkillCrashRecoveryTest, SigkillKvSyncWalDurabilityAndTtlSurviveCrash) {
   child.ExpectDiedFromSigkill();
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.kv_sync_wal = true;
   auto db_res = Database::Open(cfg);

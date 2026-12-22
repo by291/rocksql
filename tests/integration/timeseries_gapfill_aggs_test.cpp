@@ -28,26 +28,22 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 struct GapfillAggsEnv {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit GapfillAggsEnv(const std::string& name) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_ts_gapfill_" + name + "_" + std::to_string(::getpid()));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
+  explicit GapfillAggsEnv(const std::string& name)
+      : dir("rocksql_ts_gapfill_" + name) {
     DbConfig cfg;
-    cfg.data_dir = dir.string();
     cfg.sync_wal = false;
-    auto db_res = Database::Open(cfg);
-    EXPECT_TRUE(db_res.ok()) << db_res.status().message();
-    db = std::move(db_res).value();
+    db = test::OpenTestDb(dir, cfg);
+    EXPECT_NE(db, nullptr);
     session = db->CreateSession();
     EXPECT_TRUE(session->Execute("SET TimeZone = 'UTC'").ok());
   }
@@ -55,8 +51,6 @@ struct GapfillAggsEnv {
   ~GapfillAggsEnv() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 

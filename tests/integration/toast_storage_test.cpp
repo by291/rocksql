@@ -49,6 +49,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
 #include "storage/toast_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "text_index/text_index_manager.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
@@ -86,41 +87,20 @@ std::string MakeLargeJsonSqlLiteral(std::string_view tag, size_t body_len,
 class ToastStorageIntegrationTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = std::filesystem::temp_directory_path() /
-              ("rocksql_toast_integ_" + std::string(info->name()) + "_" +
-               std::to_string(nonce));
-    std::filesystem::remove_all(db_dir_);
-
     DbConfig cfg;
-    cfg.data_dir = db_dir_.string();
     cfg.blob_file_size_bytes = 256u * 1024u;
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res).value();
+    db_ = test::OpenTestDb(db_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(db_dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOk(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  "
-                          << (res.ok() ? "" : res.status().message());
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(s, sql);
   }
 
   Status ExecErr(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected error for SQL: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(s, sql);
   }
 
   std::string ExplainText(Session& s, std::string_view sql) {
@@ -165,7 +145,7 @@ class ToastStorageIntegrationTest : public ::testing::Test {
     return keys;
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_toast_integ"};
   std::unique_ptr<Database> db_;
 };
 

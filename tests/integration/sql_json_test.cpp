@@ -23,35 +23,20 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 class SqlJsonTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = std::filesystem::temp_directory_path() /
-              ("rocksql_sql_json_" + std::string(info->name()) + "_" +
-               std::to_string(nonce));
-    std::filesystem::remove_all(db_dir_);
+  void SetUp() override { OpenDb(); }
 
-    OpenDb();
-  }
-
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(db_dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb() {
-    DbConfig cfg;
-    cfg.data_dir = db_dir_.string();
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res).value();
+    db_ = test::OpenTestDb(db_dir_, DbConfig{});
+    ASSERT_NE(db_, nullptr);
   }
 
   void ReopenDb() {
@@ -60,13 +45,7 @@ class SqlJsonTest : public ::testing::Test {
   }
 
   QueryResult ExecOk(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  "
-                          << (res.ok() ? "" : res.status().message());
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(s, sql);
   }
 
   void ExpectError(Session& s, std::string_view sql, SqlState expected_state) {
@@ -78,7 +57,7 @@ class SqlJsonTest : public ::testing::Test {
     }
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_sql_json"};
   std::unique_ptr<Database> db_;
 };
 

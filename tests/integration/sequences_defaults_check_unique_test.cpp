@@ -32,53 +32,42 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-struct P22aTestDb {
-  std::filesystem::path dir;
+struct SequenceTestDb {
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit P22aTestDb(std::string_view suffix) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_p2_2a_test_" + std::string(suffix));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    db = Database::Open(cfg).value();
-    session = db->CreateSession();
+  explicit SequenceTestDb(std::string_view suffix)
+      : dir("rocksql_sequences_test_" + std::string(suffix)) {
+    db = test::OpenTestDb(dir);
+    EXPECT_NE(db, nullptr);
+    if (db != nullptr) {
+      session = db->CreateSession();
+    }
   }
 
-  ~P22aTestDb() {
+  ~SequenceTestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 
   QueryResult MustExec(std::string_view sql) {
-    auto res = session->Execute(sql);
-    EXPECT_TRUE(res.ok()) << sql << " -> " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(*session, sql);
   }
 
   Status ExecStatus(std::string_view sql) {
-    auto res = session->Execute(sql);
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecStatus(*session, sql);
   }
 };
 
 TEST(SequencesDefaultsCheckUniqueTest,
      SequenceDdlFunctionsConcurrencyAndTransactionalOverlay) {
-  P22aTestDb env("seq_ddl_funcs");
+  SequenceTestDb env("seq_ddl_funcs");
 
   // 1. Standalone `CREATE SEQUENCE` and basic `nextval`/`currval`/`lastval`
   //    (both string literal and `'s'::regclass`), plus `55000` before `nextval`.
@@ -249,7 +238,7 @@ TEST(SequencesDefaultsCheckUniqueTest,
 
 TEST(SequencesDefaultsCheckUniqueTest,
      DefaultsIdentitySerialCheckAndUniqueEndToEnd) {
-  P22aTestDb env("defaults_identity_check_unique");
+  SequenceTestDb env("defaults_identity_check_unique");
 
   // 1. `SERIAL` / `BIGSERIAL` / `SMALLSERIAL` + `pg_get_serial_sequence` +
   //    `DEFAULT VALUES` + `VALUES (DEFAULT)` + `INSERT ... SELECT` multi-row
@@ -525,7 +514,7 @@ TEST(SequencesDefaultsCheckUniqueTest,
 }
 
 TEST(SequencesDefaultsCheckUniqueTest, PgCatalogMetadataAndPsqlIntrospection) {
-  P22aTestDb env("pg_catalog_introspection");
+  SequenceTestDb env("pg_catalog_introspection");
 
   env.MustExec(
       "CREATE TABLE inv ("
@@ -649,7 +638,7 @@ TEST(SequencesDefaultsCheckUniqueTest, PgCatalogMetadataAndPsqlIntrospection) {
 }
 
 TEST(SequencesDefaultsCheckUniqueTest, EdgeCasesAndRegressions) {
-  P22aTestDb env("review_findings");
+  SequenceTestDb env("review_findings");
 
   // ---------------------------------------------------------------------------
   // Critical #1: Cross-namespace & transactional auto-generated name collisions

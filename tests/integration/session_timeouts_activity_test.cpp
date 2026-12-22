@@ -35,25 +35,14 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
 namespace {
 
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
+using test::ScopedTempDir;
 
 QueryResult MustExecOne(Session* sess, std::string_view sql) {
   auto res = sess->Execute(sql);
@@ -98,9 +87,9 @@ bool WaitForSessionState(Session* observer, uint32_t target_pid,
 }
 
 TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
-  ScopedTempDir tmp("rocksql_p13_guc_lifecycle_test");
+  ScopedTempDir tmp("rocksql_session_timeouts_guc_lifecycle_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   cfg.statement_timeout_ms = 2500;
@@ -312,9 +301,9 @@ TEST(SessionTimeoutsActivityTest, TransactionalGucLifecycleAndBaseline) {
 
 TEST(SessionTimeoutsActivityTest,
      StatementTimeoutInterruptsSleepCrossJoinAndBlockedDdl) {
-  ScopedTempDir tmp("rocksql_p13_stmt_timeout_test");
+  ScopedTempDir tmp("rocksql_session_timeouts_stmt_timeout_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -417,9 +406,9 @@ TEST(SessionTimeoutsActivityTest,
 
 TEST(SessionTimeoutsActivityTest,
      EmbeddedIdleInTransactionTimeoutReleasesLocksAndWatermark) {
-  ScopedTempDir tmp("rocksql_p13_idle_in_txn_test");
+  ScopedTempDir tmp("rocksql_session_timeouts_idle_in_txn_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -489,9 +478,9 @@ TEST(SessionTimeoutsActivityTest,
 }
 
 TEST(SessionTimeoutsActivityTest, PgStatActivityAndBackendControlFunctions) {
-  ScopedTempDir tmp("rocksql_p13_stat_activity_test");
+  ScopedTempDir tmp("rocksql_session_timeouts_stat_activity_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 

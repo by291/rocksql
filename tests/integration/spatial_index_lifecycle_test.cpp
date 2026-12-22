@@ -74,6 +74,7 @@
 #include "storage/scan_options.hpp"
 #include "storage/storage_access.hpp"
 #include "storage/toast_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -373,24 +374,12 @@ void FlipFileBit(const fs::path& path, size_t byte_offset,
 class SpatialIndexLifecycleTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ =
-        fs::temp_directory_path() /
-        fmt::format("rocksql_spatial_lifecycle_{}_{}", info->name(), nonce);
-    db_dir_ = root_dir_ / "db";
-    backup_dir_ = root_dir_ / "backup";
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
+    db_dir_ = root_dir_.path() / "db";
+    backup_dir_ = root_dir_.path() / "backup";
     OpenDb();
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb(uint64_t spatial_budget_bytes = 0, bool sync_wal = false) {
     db_.reset();
@@ -455,7 +444,7 @@ class SpatialIndexLifecycleTest : public ::testing::Test {
     return keys;
   }
 
-  fs::path root_dir_;
+  test::ScopedTempDir root_dir_{"rocksql_spatial_lifecycle"};
   fs::path db_dir_;
   fs::path backup_dir_;
   std::unique_ptr<Database> db_;
