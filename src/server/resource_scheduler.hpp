@@ -157,6 +157,8 @@ class ResourceScheduler {
 
   // Executes `fn` serialized against periodic and manual executions of `id`
   // under `tasks_[id].run_mu`.
+  //
+  // Precondition: `id < MaintenanceTaskId::kCount` (checked via `assert`).
   template <typename Fn>
   decltype(auto) RunSerialized(MaintenanceTaskId id, Fn&& fn) {
     const size_t idx = ToIndex(id);

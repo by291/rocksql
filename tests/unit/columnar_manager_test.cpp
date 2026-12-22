@@ -1396,7 +1396,7 @@ TEST(ColumnarManagerTest, ParallelWorkersActivatePrebuiltAndDeferredReclaim) {
     ASSERT_TRUE(db->txn_manager()->Commit(txn.get()).ok());
   }
 
-  // Simulate online `ALTER TABLE SET (columnar_replica = on)` backfill:
+  // Simulate online `ALTER TABLE SET (columnar_mode = 'replica')` backfill:
   // 1. Subscribe BEFORE opening backfill snapshot.
   ChangeStream::Subscription pre_sub =
       db->change_stream()->Subscribe({table->table_id});
@@ -3310,7 +3310,7 @@ TEST(ColumnarManagerTest, AppendOnlyThreeLayerScanRyowCrossSwapAndHalloween) {
 }
 
 // =============================================================================
-// Stage 3 Task 6: Control-Plane Durability & Safety Parity Tests
+// Control-Plane Durability & Safety Parity Tests
 // =============================================================================
 
 TEST(ColumnarManagerTest, MinDurableAppliedTsPinsBackfillingAndResyncingReplicas) {

@@ -10,6 +10,7 @@
 // `table_function.hpp`, `trigram_dnf.hpp`, and `jsonpath::CompiledJsonPath`.
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>

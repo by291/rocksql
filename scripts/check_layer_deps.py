@@ -96,8 +96,8 @@ FAN_IN_CEILINGS_PCT: dict[str, float] = {
 }
 ROCKSDB_FAN_IN_CEILING_PCT = 2.5
 
-# (label, fnmatch_header_patterns, allowed_files_or_dir_prefixes, also_check_local)
-ThirdPartyRule = tuple[str, tuple[str, ...], tuple[str, ...], bool]
+# (label, fnmatch_header_patterns, allowed_files_or_dir_prefixes)
+ThirdPartyRule = tuple[str, tuple[str, ...], tuple[str, ...]]
 THIRD_PARTY_CONFINEMENT: tuple[ThirdPartyRule, ...] = (
     (
         "<rocksdb/...>",
@@ -107,10 +107,9 @@ THIRD_PARTY_CONFINEMENT: tuple[ThirdPartyRule, ...] = (
             "storage/rocks_engine_range.cpp", "storage/storage_perf.cpp",
             "storage/rocks_engine_internal.hpp", "storage/rocks_engine_test_access.hpp",
         ),
-        False,
     ),
-    ("<pg_query.h>", ("pg_query.h", "pg_query.pb-c.h", "*/pg_query.h", "*/pg_query.pb-c.h"), ("parser/",), True),
-    ("<asio/...>", ("asio/*", "asio.hpp"), ("server/wire/",), False),
+    ("<pg_query.h>", ("pg_query.h", "pg_query.pb-c.h", "*/pg_query.h", "*/pg_query.pb-c.h"), ("parser/",)),
+    ("<asio/...>", ("asio/*", "asio.hpp"), ("server/wire/",)),
     (
         "protobuf (.pb.h / <google/protobuf/...>)",
         ("google/protobuf/*", "*.pb.h"),
@@ -118,16 +117,15 @@ THIRD_PARTY_CONFINEMENT: tuple[ThirdPartyRule, ...] = (
             "catalog/catalog_codec*.cpp",
             "columnar/pax_encoder.cpp", "columnar/columnar_manifest.cpp",
         ),
-        True,
     ),
-    ("<spdlog/...>", ("spdlog/*",), ("common/obs/logging.cpp",), False),
-    ("<geos_c.h>", ("geos_c.h",), ("common/types/geometry_geos.cpp",), False),
-    ("<geos/...> (banned C++ API)", ("geos/*", "geos.h"), (), False),
-    ("<simdjson.h>", ("simdjson.h",), ("common/types/",), False),
-    ("<re2/...>", ("re2/*",), ("common/base/text_utils.cpp",), False),
-    ("<lz4.h>/<zstd.h>", ("lz4*", "zstd*"), ("common/", "runtime/", "storage/", "text/", "columnar/"), False),
-    ("<zip.h>/<expat.h>/<zlib.h>", ("zip.h", "expat.h", "zlib.h"), ("server/copy/copy_xlsx.cpp",), False),
-    ("<CLI/...>", ("CLI/*",), ("server/cli_config.cpp",), False),
+    ("<spdlog/...>", ("spdlog/*",), ("common/obs/logging.cpp",)),
+    ("<geos_c.h>", ("geos_c.h",), ("common/types/geometry_geos.cpp",)),
+    ("<geos/...> (banned C++ API)", ("geos/*", "geos.h"), ()),
+    ("<simdjson.h>", ("simdjson.h", "simdjson/*"), ("common/types/",)),
+    ("<re2/...>", ("re2/*",), ("common/base/text_utils.cpp",)),
+    ("<lz4.h>/<zstd.h>", ("lz4*", "zstd*"), ("common/", "runtime/", "storage/", "text/", "columnar/")),
+    ("<zip.h>/<expat.h>/<zlib.h>", ("zip.h", "expat.h", "zlib.h"), ("server/copy/copy_xlsx.cpp",)),
+    ("<CLI/...>", ("CLI/*",), ("server/cli_config.cpp",)),
 )
 
 # Non-wire CMake unit-test targets -> forbidden modules (all listed targets forbid `<asio/...>`).
@@ -402,11 +400,16 @@ def check_third_party_confinement(g: DepGraph, failures: list[str]) -> None:
     """Enforce transitive third-party header confinement across `src/`."""
     leaks: list[str] = []
     all_rels = sorted(set(g.memo_sys) | set(g.memo_local))
-    for name, patterns, allowed, check_local in THIRD_PARTY_CONFINEMENT:
+    for name, patterns, allowed in THIRD_PARTY_CONFINEMENT:
         for rel in all_rels:
-            if any(rel.startswith(p) if p.endswith("/") else fnmatchcase(rel, p) for p in allowed):
+            if any(
+                rel.startswith(p)
+                if p.endswith("/")
+                else (rel.count("/") == p.count("/") and fnmatchcase(rel, p))
+                for p in allowed
+            ):
                 continue
-            incs = g.memo_sys.get(rel, set()) | (g.memo_local.get(rel, set()) if check_local else set())
+            incs = g.memo_sys.get(rel, set()) | g.memo_local.get(rel, set())
             if hits := sorted(i for i in incs if any(fnmatchcase(i, pat) for pat in patterns)):
                 leaks.append(f"{name}: {rel} -> {hits}")
     _report(not leaks, f"Third-party confinement enforced ({len(THIRD_PARTY_CONFINEMENT)} library rules)", f"Third-party leaks: {leaks}", failures)

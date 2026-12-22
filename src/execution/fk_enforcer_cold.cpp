@@ -2,7 +2,7 @@
 // execution/fk_enforcer_cold.cpp — Cold Tiered Partition Outgoing FK Engine
 // =============================================================================
 //
-// Keeps `src/execution/fk_enforcer.cpp` strictly bounded by isolating Stage 2B
+// Keeps `src/execution/fk_enforcer.cpp` strictly bounded by isolating
 // cold-partition (`child.IsTieredCold()`) reverse-lookup, post-lock MVCC/EPQ
 // verification, and destination PK uniqueness checks into a dedicated TU:
 //   - `FindMatchingColdChildRows()`: opens `ColumnarScanSession`
@@ -18,7 +18,6 @@
 // =============================================================================
 
 #include "execution/fk_enforcer.hpp"
-#include "execution/fk_enforcer_internal.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -35,6 +34,7 @@
 #include "columnar/columnar_manager.hpp"
 #include "common/vector/data_chunk.hpp"
 #include "execution/exec_context.hpp"
+#include "execution/fk_enforcer_internal.hpp"
 #include "execution/operators/epq_helpers.hpp"
 #include "execution/scan/columnar_scan_session.hpp"
 #include "storage/key_codec.hpp"

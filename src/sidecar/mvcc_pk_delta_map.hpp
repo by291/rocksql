@@ -5,7 +5,7 @@
 // =============================================================================
 //
 // Shared container backing post-checkpoint sidecar delta stores (`vector_index`,
-// `spatial_index`, and future sidecars). Maps each logical primary key to a
+// `text_index`, and `spatial_index`). Maps each logical primary key to a
 // version chain ordered strictly descending by `commit_ts` (newest at index 0).
 //
 // Core Invariants:

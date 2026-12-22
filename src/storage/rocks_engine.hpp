@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// storage/rocks_engine.hpp — 4-CF RocksDB User-Defined Timestamp Storage Engine
+// storage/rocks_engine.hpp — 6-CF RocksDB User-Defined Timestamp Storage Engine
 // =============================================================================
 //
 // Manages the single RocksDB database instance backing a RockSQL cluster,
@@ -9,7 +9,7 @@
 // `StorageWriteBatch` so `RocksDB::rocksdb` remains strictly `PRIVATE` inside
 // `rocksql_storage`.
 //
-// Data is partitioned across four dedicated Column Families alongside RocksDB's
+// Data is partitioned across six dedicated Column Families alongside RocksDB's
 // required `default` Column Family:
 //   - `cf_data`  (UDT `BytewiseComparatorWithU64Ts`): MVCC-versioned table rows
 //                (`0x01` prefix), 16 KiB data blocks, 6-byte Prefix + 10-bit
@@ -24,6 +24,12 @@
 //                Whole-Key Full Bloom, LZ4): MVCC-versioned persistent catalog
 //                definitions (`0x03` prefix: tables, schemas, views, types,
 //                sequence definitions).
+//   - `cf_blob`  (non-UDT, Integrated BlobDB, LZ4, 10-bit Bloom): Out-of-line
+//                TOAST values (`0x04` prefix), reclaimed explicitly once
+//                `retire_ts <= safe_gc_ts`.
+//   - `cf_kv`    (non-UDT, LZ4, 14-bit Whole-Key Full Bloom): Low-latency
+//                non-MVCC key-value records with `KvNamespacePrefixTransform`
+//                and `KvTtlCompactionFilterFactory`.
 //
 // Lifecycle Invariant (RocksDB Requirement):
 //   Every `rocksdb::ColumnFamilyHandle*` returned by `rocksdb::DB::Open` MUST

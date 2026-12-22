@@ -16,6 +16,7 @@
 // `plan_types.hpp` (zero scan/join/DML/catalog-virtual dependencies).
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>

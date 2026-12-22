@@ -19,6 +19,7 @@
 #include "execution/fk_enforcer.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <memory>

@@ -689,7 +689,8 @@ Result<std::unique_ptr<ast::Statement>> ParseExplainStmt(
 // Parses `VacuumStmt`.
 // In `libpg-query`, `VACUUM` sets `is_vacuumcmd: true` whereas standalone
 // `ANALYZE` leaves `is_vacuumcmd` false:
-//   - `VACUUM;`: bare command only (rejects options and table list with 0A000).
+//   - `VACUUM [table];`: empty `rels` vacuums the database; 1 `VacuumRelation`
+//     vacuums that table; >1 tables, `va_cols`, or options -> 0A000.
 //   - `ANALYZE [table];`: empty `rels` analyzes all tables; 1 `VacuumRelation`
 //     analyzes that table; >1 tables, `va_cols`, or options -> 0A000.
 Result<std::unique_ptr<ast::Statement>> ParseVacuumStmt(

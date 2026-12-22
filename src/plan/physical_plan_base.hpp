@@ -15,6 +15,7 @@
 // catalog dependencies so leaf sub-headers stay acyclic and lightweight.
 // =============================================================================
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>

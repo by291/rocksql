@@ -60,7 +60,6 @@
 namespace rocksql {
 namespace {
 
-
 bool IsUnsafeConjunct(const BoundExpr* expr) noexcept {
   if (expr == nullptr) {
     return false;

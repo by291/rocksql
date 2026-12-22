@@ -90,7 +90,8 @@ inline constexpr uint32_t kManifestFormatVersion = 2u;
 [[nodiscard]] std::filesystem::path ManifestFilePath(
     const std::filesystem::path& artifact_dir);
 
-// Durably writes `segment` to `dest_path` using `WriteFileAtomically`,
+// Durably writes `segment` to `dest_path` via
+// `sidecar_frame::FinalizeAndWriteFramedFile`,
 // embedding `artifact_id`, `applied_ts`, and an XXH3-64 payload checksum.
 [[nodiscard]] Status SaveSegmentToFile(const std::filesystem::path& dest_path,
                                        const Bm25Segment& segment,

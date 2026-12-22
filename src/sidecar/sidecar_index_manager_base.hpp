@@ -5,8 +5,8 @@
 // =============================================================================
 //
 // Shared control-plane CRTP base for all secondary-index sidecar managers
-// (`GraphIndexManager`, `SpatialIndexManager`, and subsequently
-// `VectorIndexManager` and `TextIndexManager`). Consolidates every piece of
+// (`GraphIndexManager`, `SpatialIndexManager`, `VectorIndexManager`, and
+// `TextIndexManager`). Consolidates every piece of
 // non-domain lifecycle machinery into one audited implementation:
 //
 //   - `SidecarEngine` contract (`kind`, `ArtifactDirPath`, `RecoverOnOpen`,

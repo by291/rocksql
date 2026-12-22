@@ -1,11 +1,13 @@
 // =============================================================================
-// binder/bound_expr_utils.cpp — Canonical Bound IR Cloning, Equality & Subquery IDs
+// binder/bound_expr_utils.cpp — Bound IR Cloning, Equality & Chain Flattening
 // =============================================================================
 //
 // Houses the single authoritative implementation of `BoundSubqueryExpr`
 // lifecycle methods, `CloneBoundTableRef`, `CloneBoundSelect`, structural
 // equality (`BoundExprEquals`, `BoundTableRefEquals`, `BoundSelectEquals`),
-// and `CollectSelectOuterRefs` shared by `Binder`, `Planner`, and `Optimizer`.
+// `CollectSelectOuterRefs`, and non-owning boolean chain flattening helpers
+// (`CollectAndConjuncts`, `CollectOrDisjuncts`, `CollectOrDisjunctsBounded`)
+// shared by `Binder`, `Planner`, and `Optimizer`.
 // =============================================================================
 
 #include "binder/bound_expr_utils.hpp"

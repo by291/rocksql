@@ -35,8 +35,9 @@ namespace rocksql {
 namespace {
 
 // Returns true iff `old_tbl` and `new_tbl` are identical across every
-// persisted field EXCEPT online reloptions (`columnar_replica` and
-// `toast_options`). Used as a defense-in-depth guard in
+// persisted field EXCEPT online reloptions (`columnar_options`,
+// `columnar_replica`, `partition_policy`, `toast_options`, and `NONE <->
+// REPLICA` transitions on `columnar_mode`). Used as a defense-in-depth guard in
 // `ValidateStageAndCommitDdl` so `schema_epoch` bumping can never be skipped
 // if any structural table field changed.
 [[nodiscard]] bool TableDiffersOnlyInOnlineReloptions(
@@ -80,7 +81,7 @@ namespace {
 }
 
 // Returns true iff `old_tbl` and `new_tbl` differ strictly in `storage_id` /
-// `storage_history` (used by Stage 2C `APPEND_ONLY` `S_stage` micro-batch
+// `storage_history` (used by `APPEND_ONLY` `S_stage` micro-batch
 // flushes so `storage_gen_epoch` bumps cleanly without bumping `schema_epoch`).
 [[nodiscard]] bool TableDiffersOnlyInStorageGeneration(
     const TableCatalogEntry& old_tbl,

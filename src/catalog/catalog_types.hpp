@@ -251,7 +251,8 @@ struct TableOverlayMutationFlags {
   std::vector<uint32_t> dropped_not_null_col_ids;
 
   // True when this mutation modifies strictly columnar-replica metadata
-  // (e.g., `ALTER TABLE SET/RESET (columnar_replica ...)`), instructing commit
+  // (e.g., `ALTER TABLE SET/RESET (columnar_mode ...)` or `toast_*`),
+  // instructing commit
   // to bump ONLY `TableEpochPair::replica_epoch` and leave `schema_epoch`
   // untouched so concurrent `REPEATABLE READ` / `SERIALIZABLE` OLTP writers do
   // not abort with `40001` and table statistics remain visible.
@@ -271,7 +272,8 @@ struct TableOverlayMutationFlags {
   std::vector<RetiredSidecarArtifact> retired_sidecars;
 
   // True when an online non-blocking backfill (`ALTER TABLE SET
-  // (columnar_replica = on)`) already pre-built the new replica directory and
+  // (columnar_mode = 'replica')`) already pre-built the new replica directory
+  // and
   // will invoke `ColumnarManager::ActivatePrebuiltReplica` directly after the
   // autocommit DDL transaction commits (suppressing duplicate post-commit
   // `OnReplicaCommitted` rebuild).
@@ -631,7 +633,7 @@ struct TableCatalogEntry {
   // out-of-line `cf_blob` externalization for `JSONB`, `TEXT`, and `BYTEA`.
   ToastStorageOptions toast_options;
 
-  // Declarative partitioning & three-mode columnar storage metadata (Stage 1A).
+  // Declarative partitioning & three-mode columnar storage metadata.
   bool is_partitioned = false;
   uint32_t parent_table_id = 0;
   std::optional<PartitionSpec> partition_spec = std::nullopt;
@@ -955,7 +957,7 @@ struct CreateTableRequest {
   // toast_compression = ...)`.
   ToastStorageOptions toast_options;
 
-  // Declarative partitioning & storage-mode metadata (Stage 1A).
+  // Declarative partitioning & storage-mode metadata.
   bool is_partitioned = false;
   uint32_t parent_table_id = 0;
   std::optional<PartitionSpec> partition_spec;

@@ -1284,6 +1284,9 @@ if(ROCKSQL_BUILD_BENCHMARKS)
   )
   target_compile_options(rocksql_bench_timeseries PRIVATE -Wall -Wextra -Wpedantic)
 
+  # ---------------------------------------------------------------------------
+  # Layer 1 Micro: Low-Latency Non-MVCC KV Engine Benchmark
+  # ---------------------------------------------------------------------------
   add_executable(rocksql_bench_kv
     benchmarks/micro/bench_kv.cpp
   )

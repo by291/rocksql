@@ -44,7 +44,8 @@
 // (`tmp -> fsync -> rename -> dir fsync`). Zero Protobuf or raw POSIX I/O.
 //
 // Dependency Invariant (Rule 3j):
-//   Depends ONLY on `common/` and `graph_index/graph_segment.hpp`.
+//   Depends ONLY on `common/`, `sidecar/sidecar_binary_frame.hpp`, and
+//   `graph_index/graph_segment.hpp`.
 // =============================================================================
 
 #include <cstddef>

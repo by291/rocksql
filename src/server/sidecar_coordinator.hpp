@@ -6,7 +6,8 @@
 //
 // Owns all asynchronous HTAP and secondary-index sidecar managers for a
 // `Database` instance (`ColumnarManager`, `VectorIndexManager`,
-// `TextIndexManager`) and drives their shared control-plane lifecycle uniformly
+// `TextIndexManager`, `GraphIndexManager`, `SpatialIndexManager`) and drives
+// their shared control-plane lifecycle uniformly
 // through `SidecarEngine`:
 //   - Startup zero-WAL recovery (`RecoverAllOnOpen`) and idempotent flush/stop
 //     shutdown teardown (`FlushAndStopAll`, `StopAll`)
@@ -21,7 +22,8 @@
 //
 // Performance Invariant:
 //   Typed manager accessors (`columnar_manager()`, `vector_index_manager()`,
-//   `text_index_manager()`) are exposed for query execution operators and
+//   `text_index_manager()`, `graph_index_manager()`, `spatial_index_manager()`)
+//   are exposed for query execution operators and
 //   online DDL backfills so hot paths incur zero virtual dispatch.
 // =============================================================================
 
@@ -50,7 +52,8 @@ class VectorIndexManager;
 class SidecarCoordinator {
  public:
   // Constructs and registers all sidecar engines (`COLUMNAR_REPLICA`,
-  // `VECTOR_INDEX`, `TEXT_INDEX`) bound to the database's core services.
+  // `VECTOR_INDEX`, `TEXT_INDEX`, `GRAPH_INDEX`, `SPATIAL_INDEX`) bound to the
+  // database's core services.
   SidecarCoordinator(StorageAccess* storage, TxnManager* txn_mgr,
                      Catalog* catalog, RootMemoryPool* memory_pool,
                      CooperativeScheduler* scheduler);

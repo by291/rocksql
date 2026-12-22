@@ -55,7 +55,7 @@
 namespace rocksql {
 
 // Vector payload encoding stored inside an `HnswGraph` and its `.hnsw` /
-// `manifest.bin` byte-13 header slot.
+// `manifest.bin` payload byte-1 slot.
 enum class HnswVectorEncoding : uint8_t {
   FLOAT32_RAW = 0,
   FLOAT16 = 1,

@@ -2,7 +2,7 @@
 // tests/integration/partition_ddl_test.cpp — Declarative Partitioning DDL Suite
 // =============================================================================
 //
-// End-to-end integration tests for Stage 1A declarative partitioning:
+// End-to-end integration tests for declarative partitioning:
 //   1. RANGE (multi-col + MINVALUE/MAXVALUE + DEFAULT), LIST (+ NULL), HASH
 //      creation and direct child INSERT / UPDATE bound enforcement (`23514`)
 //   2. Existing `DEFAULT` partition conflict rejects `CREATE PARTITION` and
@@ -116,7 +116,7 @@ TEST(PartitionDdlTest, RangeListHashCreatePartitionAndDirectBoundEnforcement) {
       "FOR VALUES FROM (100, 50) TO (200, MAXVALUE)");
   t.MustExec("CREATE TABLE events_def PARTITION OF events DEFAULT");
 
-  // Stage 1B enables parent `SELECT` and `ANALYZE`.
+  // Verify parent `SELECT` and `ANALYZE` succeed on partitioned tables.
   EXPECT_TRUE(t.ExecStatus("SELECT * FROM events").ok());
   EXPECT_TRUE(t.ExecStatus("ANALYZE events").ok());
 

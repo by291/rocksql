@@ -13,8 +13,9 @@
 // (`LogicalType{TypeId::INT4}`, `{TypeId::TEXT}`, `LogicalType{TypeId::NUMERIC, p, s}`).
 //
 // Storage-Class Distinction (CRITICAL):
-//   - `IsVarLenBytes()` is STRICTLY `TEXT | BYTEA | JSONB | VECTOR | JSONPATH`
-//     (backed by `VectorBuffer`'s `StringHeap` and `std::vector<std::string_view>`).
+//   - `IsVarLenBytes()` is STRICTLY `TEXT | BYTEA | JSONB | VECTOR | JSONPATH |
+//     GEOMETRY` (backed by `VectorBuffer`'s `StringHeap` and
+//     `std::vector<std::string_view>`).
 //   - `UsesCompactSlot()` is `IsVarLenBytes() || ARRAY || STRUCT` (stored in
 //     16-byte `CompactStringSlot` inside `RowLayout` / `TupleDataCollection`).
 // =============================================================================
