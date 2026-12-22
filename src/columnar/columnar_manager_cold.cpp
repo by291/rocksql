@@ -335,6 +335,7 @@ struct AppendOnlySegmentStream::Impl {
   std::string artifact_dir;
   ColdSegmentBuildOptions opts;
   bool do_sort = false;
+  ArtifactIoGate::ScopedWriteGuard io_guard;
   std::unique_ptr<PaxClusteringSorter> sorter;
   std::unique_ptr<ColdSegmentStreamBuilder> stream_builder;
   uint64_t rows_appended = 0;
@@ -352,6 +353,7 @@ struct AppendOnlySegmentStream::Impl {
       stream_builder->AbortAndUnlinkAll();
       stream_builder.reset();
     }
+    io_guard.Release();
   }
 };
 
@@ -432,6 +434,7 @@ Result<std::vector<BuiltColdSegment>> AppendOnlySegmentStream::FinishAll() {
   }
 
   impl_->finished = true;
+  impl_->io_guard.Release();
   return segments;
 }
 
@@ -572,6 +575,16 @@ ColumnarManager::BuildColdSegmentsFromRowStore(
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ColumnarManager::BuildColdSegmentsFromRowStore: empty data_dir");
+  }
+
+  // Guard directory creation and all `.pax` / sorter spill writes against
+  // concurrent deferred reclamation of `artifact_id`.
+  ArtifactIoGate::ScopedWriteGuard io_guard =
+      artifact_io_gate_->TryBeginWrite(artifact_id);
+  if (!io_guard) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "ColumnarManager::BuildColdSegmentsFromRowStore: "
+                         "artifact was retired");
   }
 
   std::error_code ec;
@@ -728,6 +741,16 @@ ColumnarManager::BuildColdSegmentsFromColdMerged(
     return Status::Error(
         SqlState::INTERNAL_ERROR,
         "ColumnarManager::BuildColdSegmentsFromColdMerged: empty data_dir");
+  }
+
+  // Guard directory creation and all `.pax` / sorter spill writes against
+  // concurrent deferred reclamation of `artifact_id`.
+  ArtifactIoGate::ScopedWriteGuard io_guard =
+      artifact_io_gate_->TryBeginWrite(artifact_id);
+  if (!io_guard) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "ColumnarManager::BuildColdSegmentsFromColdMerged: "
+                         "artifact was retired");
   }
 
   std::error_code ec;
@@ -1068,6 +1091,17 @@ ColumnarManager::OpenAppendOnlySegmentStream(
         "ColumnarManager::OpenAppendOnlySegmentStream: invalid arguments");
   }
 
+  // Hold the per-artifact writer guard inside `AppendOnlySegmentStream::Impl`
+  // until `FinishAll()` or `AbortAndUnlinkAll()` completes so deferred reclaim
+  // cannot unlink `artifact_dir` mid-stream.
+  ArtifactIoGate::ScopedWriteGuard io_guard =
+      artifact_io_gate_->TryBeginWrite(artifact_id);
+  if (!io_guard) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "ColumnarManager::OpenAppendOnlySegmentStream: "
+                         "artifact was retired");
+  }
+
   const std::string artifact_dir = ReplicaDirPath(artifact_id);
   std::error_code ec;
   fs::create_directories(artifact_dir, ec);
@@ -1090,6 +1124,7 @@ ColumnarManager::OpenAppendOnlySegmentStream(
   impl->artifact_dir = artifact_dir;
   impl->opts = opts;
   impl->do_sort = do_sort;
+  impl->io_guard = std::move(io_guard);
 
   if (do_sort) {
     PaxClusteringSortOptions sort_opts;
@@ -1129,6 +1164,17 @@ ColumnarManager::BuildCompactedSegmentsFromSegmentIds(
   }
   if (source_segment_ids.empty()) {
     return std::vector<BuiltColdSegment>{};
+  }
+
+  // Acquire the per-artifact writer guard before opening readers or creating
+  // compacted segments so retired artifacts abort cleanly without disk writes.
+  ArtifactIoGate::ScopedWriteGuard io_guard =
+      artifact_io_gate_->TryBeginWrite(artifact_id);
+  if (!io_guard) {
+    return Status::Error(
+        SqlState::QUERY_CANCELED,
+        "ColumnarManager::BuildCompactedSegmentsFromSegmentIds: artifact was "
+        "retired");
   }
 
   // Verify every requested source segment is still active at `snapshot_ts` and

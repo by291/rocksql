@@ -21,6 +21,7 @@
 
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/deferred_drop_queue.hpp"
 #include "catalog/pax_segment_ledger.hpp"
 #include "catalog/table_row_codec.hpp"
 #include "columnar/columnar_manager.hpp"
@@ -3306,6 +3307,303 @@ TEST(ColumnarManagerTest, AppendOnlyThreeLayerScanRyowCrossSwapAndHalloween) {
   EXPECT_EQ(filtered_ids, (std::vector<int32_t>{20, 21, 30, 31}));
 
   db->txn_manager()->Abort(t1.get());
+}
+
+// =============================================================================
+// Stage 3 Task 6: Control-Plane Durability & Safety Parity Tests
+// =============================================================================
+
+TEST(ColumnarManagerTest, MinDurableAppliedTsPinsBackfillingAndResyncingReplicas) {
+  TempDirGuard tmp("col_min_ts_pin");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto table = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "pin_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+          MakeCol(1, "v", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      },
+      {"id"});
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(table).ok());
+
+  (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(1)},
+                     {Value::MakeInt4(1), Value::MakeInt4(10)});
+  ASSERT_TRUE(db->columnar_manager()->FlushReplica(table->table_id).ok());
+
+  auto rep = db->columnar_manager()->GetReplica(table->table_id);
+  ASSERT_NE(rep, nullptr);
+  const uint64_t expected_ts = rep->applied_ts();
+  ASSERT_GT(expected_ts, 0u);
+  EXPECT_EQ(db->columnar_manager()->MinDurableAppliedTs(), expected_ts);
+
+  // BACKFILLING replicas MUST still pin `MinDurableAppliedTs()`.
+  rep->SetStateForTest(ColumnarReplicaState::BACKFILLING);
+  EXPECT_EQ(db->columnar_manager()->MinDurableAppliedTs(), expected_ts);
+
+  // READY + `resyncing_` replicas MUST also pin `MinDurableAppliedTs()`.
+  rep->SetStateForTest(ColumnarReplicaState::READY);
+  rep->SetResyncing(true);
+  EXPECT_EQ(db->columnar_manager()->MinDurableAppliedTs(), expected_ts);
+  rep->SetResyncing(false);
+
+  // DROPPING replicas MUST be excluded so GC can proceed.
+  rep->MarkDropping();
+  EXPECT_EQ(db->columnar_manager()->MinDurableAppliedTs(),
+            std::numeric_limits<uint64_t>::max());
+}
+
+TEST(ColumnarManagerTest,
+     ReclaimRetiredArtifactWaitsOnIoGateAndEvictsLedgerReaders) {
+  TempDirGuard tmp("col_reclaim_io_gate");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  CreateTableRequest creq;
+  creq.schema_name = "public";
+  creq.table_name = "gate_tbl";
+  creq.columns = {
+      MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      MakeCol(1, "v", LogicalType{TypeId::INT4}, /*nullable=*/false),
+  };
+  creq.columnar_mode = ColumnarStorageMode::APPEND_ONLY;
+  {
+    auto txn = db->txn_manager()->Begin();
+    auto cres = db->catalog()->CreateTableInTxn(creq, txn.get());
+    ASSERT_TRUE(cres.ok()) << cres.status().message();
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+  }
+  auto tbl = db->catalog()->GetTable("public", "gate_tbl").value();
+  const uint64_t aid = tbl->pax_ledger_artifact_id;
+  const uint64_t other_aid = aid + 1000u;
+
+  auto write_one_seg = [&](uint64_t target_aid) {
+    auto strm_res = db->columnar_manager()->OpenAppendOnlySegmentStream(
+        tbl, target_aid, db->memory_pool());
+    EXPECT_TRUE(strm_res.ok()) << strm_res.status().message();
+    auto strm = std::move(strm_res).value();
+    std::string pk;
+    KeyCodec::EncodeValueAsc(Value::MakeInt8(1), &pk);
+    const std::vector<Value> row = {Value::MakeInt4(1), Value::MakeInt4(42),
+                                    Value::MakeInt8(1)};
+    EXPECT_TRUE(strm->AppendRow(pk, row).ok());
+    auto segs_res = strm->FinishAll();
+    EXPECT_TRUE(segs_res.ok()) << segs_res.status().message();
+    return segs_res.value()[0];
+  };
+
+  const BuiltColdSegment seg = write_one_seg(aid);
+  const BuiltColdSegment other_seg = write_one_seg(other_aid);
+  const std::string dir_aid = db->columnar_manager()->ReplicaDirPath(aid);
+  ASSERT_TRUE(fs::exists(dir_aid));
+
+  // Populate `ledger_readers_` for both `aid` and `other_aid`, retaining only
+  // `std::weak_ptr` handles so we can observe cache eviction directly.
+  std::weak_ptr<PaxSegmentReader> weak_reader;
+  std::weak_ptr<PaxSegmentReader> weak_other_reader;
+  {
+    auto r1 = db->columnar_manager()->OpenOrGetLedgerReader(
+        aid, seg.segment_id, seg.pax_filename);
+    ASSERT_TRUE(r1.ok()) << r1.status().message();
+    weak_reader = r1.value();
+
+    auto r2 = db->columnar_manager()->OpenOrGetLedgerReader(
+        other_aid, other_seg.segment_id, other_seg.pax_filename);
+    ASSERT_TRUE(r2.ok()) << r2.status().message();
+    weak_other_reader = r2.value();
+  }
+  ASSERT_FALSE(weak_reader.expired());
+  ASSERT_FALSE(weak_other_reader.expired());
+
+  // Acquire an active writer guard on `aid` before spawning reclaim.
+  auto io_guard = db->columnar_manager()->artifact_io_gate()->TryBeginWrite(aid);
+  ASSERT_TRUE(io_guard);
+
+  std::atomic<bool> reclaim_done{false};
+  std::thread reclaimer([&]() {
+    db->columnar_manager()->ReclaimRetiredArtifact(aid);
+    reclaim_done.store(true, std::memory_order_release);
+  });
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  EXPECT_FALSE(reclaim_done.load(std::memory_order_acquire));
+  EXPECT_TRUE(fs::exists(dir_aid));
+  EXPECT_FALSE(weak_reader.expired());
+
+  // Release writer guard: reclaim must finish, evict `aid`'s reader only, and
+  // unlink `dir_aid`.
+  io_guard.Release();
+  reclaimer.join();
+
+  EXPECT_TRUE(reclaim_done.load(std::memory_order_acquire));
+  EXPECT_FALSE(fs::exists(dir_aid));
+  EXPECT_TRUE(weak_reader.expired());
+  EXPECT_FALSE(weak_other_reader.expired());
+}
+
+TEST(ColumnarManagerTest,
+     RecoverOnOpenSweepsOrphansViaAtomicFileAndRetainsDeferredDrop) {
+  TempDirGuard tmp("col_recover_deferred_drop");
+  const fs::path col_root = fs::path(tmp.Dir()) / "columnar";
+  const fs::path orphan_dir = col_root / "r_999999";
+  const fs::path pending_dir = col_root / "r_888888";
+  const fs::path stray_tmp = col_root / "stray.tmp";
+
+  {
+    auto engine_res = RocksEngine::Open(tmp.Dir());
+    ASSERT_TRUE(engine_res.ok());
+    auto engine = std::move(engine_res).value();
+    RootMemoryPool pool;
+    TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
+    ASSERT_TRUE(txn_mgr.init_status().ok());
+    auto cat_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
+    ASSERT_TRUE(cat_res.ok());
+    auto catalog = std::move(cat_res).value();
+
+    fs::create_directories(orphan_dir);
+    fs::create_directories(pending_dir);
+    {
+      std::ofstream f(stray_tmp);
+      f << "partial";
+    }
+    {
+      std::ofstream f(pending_dir / "keep.txt");
+      f << "pending_drop";
+    }
+
+    // Persist a pending `DeferredDropQueue` entry referencing `r_888888`.
+    DeferredDropQueue* drop_q = catalog->deferred_drop_queue();
+    ASSERT_NE(drop_q, nullptr);
+    StorageWriteBatch batch = engine->NewWriteBatch();
+    DeferredDropEntry staged;
+    ASSERT_TRUE(drop_q
+                    ->StageDeferredDrop(
+                        /*drop_ts=*/100, /*ranges=*/{}, &batch, &staged,
+                        {RetiredSidecarArtifact{SidecarKind::COLUMNAR_REPLICA,
+                                                888888u}})
+                    .ok());
+    ASSERT_TRUE(engine->WriteBatch(&batch, /*sync_wal=*/false).ok());
+    drop_q->OnCommitted(std::move(staged));
+
+    ColumnarManager col_mgr(engine.get(), &txn_mgr, catalog.get(), &pool,
+                            /*scheduler=*/nullptr);
+    ASSERT_TRUE(col_mgr.RecoverOnOpen().ok());
+  }
+
+  EXPECT_FALSE(fs::exists(orphan_dir));
+  EXPECT_FALSE(fs::exists(stray_tmp));
+  EXPECT_TRUE(fs::exists(pending_dir));
+  EXPECT_TRUE(fs::exists(pending_dir / "keep.txt"));
+}
+
+TEST(ColumnarManagerTest,
+     DropTableTombstoneFencesLateRegistrationAndAllowsDisableReenable) {
+  TempDirGuard tmp("col_drop_tombstone");
+  DbConfig cfg;
+  cfg.data_dir = tmp.Dir();
+  cfg.sync_wal = false;
+  cfg.gc_interval_ms = 0;
+  cfg.auto_analyze_interval_ms = 0;
+
+  auto db_res = Database::Open(cfg);
+  ASSERT_TRUE(db_res.ok()) << db_res.status().message();
+  auto db = std::move(db_res).value();
+
+  auto dropped_tbl = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "drop_fence_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      },
+      {"id"});
+  const uint64_t dropped_rid = dropped_tbl->columnar_replica->replica_id;
+
+  // Deliver `DROP_TABLE` for `dropped_tbl`: future registration on that
+  // `table_id` must be fenced even if a stale catalog handle is passed in.
+  const SidecarDdlOp drop_op{
+      .kind = SidecarKind::COLUMNAR_REPLICA,
+      .action = SidecarDdlAction::DROP_TABLE,
+      .table_id = dropped_tbl->table_id,
+      .new_artifact_id = 0,
+      .old_artifact_id = dropped_rid,
+  };
+  db->columnar_manager()->OnDdlOpsCommitted(std::span(&drop_op, 1),
+                                            /*commit_ts=*/10);
+  EXPECT_EQ(db->columnar_manager()->GetReplica(dropped_tbl->table_id), nullptr);
+
+  // Even a brand-new `replica_id` on the dropped `table_id` must be rejected.
+  auto new_rid_res = db->catalog()->AllocateSidecarArtifactId();
+  ASSERT_TRUE(new_rid_res.ok());
+  auto late_tbl = std::make_shared<TableCatalogEntry>(*dropped_tbl);
+  late_tbl->columnar_replica->replica_id = new_rid_res.value();
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_WRITE);
+    TableOverlayMutationFlags flags;
+    flags.replica_only = true;
+    flags.prebuilt_columnar_replica_activated = true;
+    ASSERT_TRUE(
+        db->catalog()->StageTableMutationInTxn(txn.get(), late_tbl, flags).ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+  }
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(late_tbl).ok());
+  EXPECT_EQ(db->columnar_manager()->GetReplica(dropped_tbl->table_id), nullptr);
+
+  // Disable (`DISABLE_OR_DROP_REPLICA`) followed by re-enable on the SAME
+  // `table_id` with a new `replica_id` MUST succeed.
+  auto toggle_tbl = CreateTableWithReplicaInCatalog(
+      db->catalog(), db->txn_manager(), "toggle_tbl",
+      {
+          MakeCol(0, "id", LogicalType{TypeId::INT4}, /*nullable=*/false),
+      },
+      {"id"});
+  const uint64_t old_rid = toggle_tbl->columnar_replica->replica_id;
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(toggle_tbl).ok());
+  ASSERT_NE(db->columnar_manager()->GetReplica(toggle_tbl->table_id), nullptr);
+
+  const SidecarDdlOp disable_op{
+      .kind = SidecarKind::COLUMNAR_REPLICA,
+      .action = SidecarDdlAction::DISABLE_OR_DROP_REPLICA,
+      .table_id = toggle_tbl->table_id,
+      .new_artifact_id = 0,
+      .old_artifact_id = old_rid,
+  };
+  db->columnar_manager()->OnDdlOpsCommitted(std::span(&disable_op, 1),
+                                            /*commit_ts=*/20);
+  EXPECT_EQ(db->columnar_manager()->GetReplica(toggle_tbl->table_id), nullptr);
+
+  auto reen_rid_res = db->catalog()->AllocateSidecarArtifactId();
+  ASSERT_TRUE(reen_rid_res.ok());
+  auto reen_tbl = std::make_shared<TableCatalogEntry>(*toggle_tbl);
+  reen_tbl->columnar_replica->replica_id = reen_rid_res.value();
+  {
+    auto txn = db->txn_manager()->Begin(IsolationLevel::REPEATABLE_READ,
+                                        AccessMode::READ_WRITE);
+    TableOverlayMutationFlags flags;
+    flags.replica_only = true;
+    flags.prebuilt_columnar_replica_activated = true;
+    ASSERT_TRUE(
+        db->catalog()->StageTableMutationInTxn(txn.get(), reen_tbl, flags).ok());
+    ASSERT_TRUE(db->txn_manager()->Commit(txn.get(), db->catalog()).ok());
+  }
+  ASSERT_TRUE(db->columnar_manager()->OnReplicaCommitted(reen_tbl).ok());
+  auto active = db->columnar_manager()->GetReplica(toggle_tbl->table_id);
+  ASSERT_NE(active, nullptr);
+  EXPECT_EQ(active->replica_id(), reen_rid_res.value());
 }
 
 }  // namespace

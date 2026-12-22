@@ -47,6 +47,7 @@
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
 #include "runtime/sidecar_sync_driver.hpp"
+#include "sidecar/artifact_io_gate.hpp"
 #include "sidecar/sidecar_engine.hpp"
 #include "storage/scan_predicate.hpp"
 #include "txn/change_stream.hpp"
@@ -228,6 +229,13 @@ class ColumnarManager final : public SidecarEngine {
     return active_replica_count_.load(std::memory_order_acquire);
   }
 
+  // Returns the shared per-artifact writer-vs-reclaim gate coordinating
+  // replica/cold-ledger disk writes against deferred directory reclamation.
+  [[nodiscard]] const std::shared_ptr<ArtifactIoGate>& artifact_io_gate()
+      const noexcept {
+    return artifact_io_gate_;
+  }
+
   [[nodiscard]] size_t ActiveReplicaCount() const noexcept {
     return ActiveCount();
   }
@@ -367,6 +375,11 @@ class ColumnarManager final : public SidecarEngine {
   // `ledger_readers_` (invoked during MVCC GC reclamation before unlinking).
   void EvictLedgerReader(uint64_t artifact_id, uint64_t segment_id) noexcept;
 
+  // Evicts every cached `PaxSegmentReader` owned by `artifact_id` from
+  // `ledger_readers_` (invoked during `ReclaimRetiredArtifact` before
+  // unlinking `<data_dir>/columnar/r_<artifact_id>/`).
+  void EvictLedgerReadersForArtifact(uint64_t artifact_id) noexcept;
+
   // --- Tiered Cold Point Lookup & Authoritative Cold Segment Builders -------
 
   // Unified cold-partition PK lookup shared by `PointExecutor`,
@@ -439,8 +452,9 @@ class ColumnarManager final : public SidecarEngine {
 
   // --- Watermark & Telemetry ------------------------------------------------
 
-  // Returns the minimum durable `applied_ts` across all active `READY`
-  // replicas, or `UINT64_MAX` when no active replicas exist.
+  // Returns the minimum durable `applied_ts` across all non-`DROPPING`
+  // replicas (including `BACKFILLING` and `READY`/`resyncing_`), or
+  // `UINT64_MAX` when no active replicas exist.
   [[nodiscard]] uint64_t MinDurableAppliedTs() const noexcept override;
 
   // Returns deterministic `table_id`-sorted rows backing
@@ -476,6 +490,7 @@ class ColumnarManager final : public SidecarEngine {
   [[nodiscard]] Status SyncOneReplica(
       const std::shared_ptr<ColumnarReplica>& replica);
   void RegisterReplica(std::shared_ptr<ColumnarReplica> replica);
+  void RecordRetiredReplicaIdLocked(uint64_t replica_id);
   [[nodiscard]] Result<OpenedReplicaState> TryLoadAndValidateReplicaDir(
       const std::string& replica_dir,
       const std::shared_ptr<const TableCatalogEntry>& table) const;
@@ -491,17 +506,24 @@ class ColumnarManager final : public SidecarEngine {
   CooperativeScheduler* scheduler_ = nullptr;
   ColumnarManagerConfig config_{};
   std::atomic<bool> enable_ts_codecs_{true};
+  std::shared_ptr<ArtifactIoGate> artifact_io_gate_ =
+      std::make_shared<ArtifactIoGate>();
 
   mutable std::shared_mutex registry_mu_;
   ankerl::unordered_dense::map<uint32_t, std::shared_ptr<ColumnarReplica>>
       replicas_by_table_;
   // Bounded FIFO-tracked set of replica IDs retired by
-  // `OnReplicaDisabledOrDropped` so a racing post-MDL `RegisterReplica` for an
-  // already-retired replica ID is rejected cleanly instead of installing a
-  // zombie replica.
+  // `OnReplicaDisabledOrDropped` / `ReclaimRetiredArtifact` so a racing
+  // post-MDL `RegisterReplica` for an already-retired replica ID is rejected
+  // cleanly instead of installing a zombie replica.
   static constexpr size_t kMaxTrackedRetiredReplicaIds = 4096;
   ankerl::unordered_dense::set<uint64_t> retired_replica_ids_;
   std::deque<uint64_t> retired_replica_order_;
+  // Table IDs permanently dropped via `SidecarDdlAction::DROP_TABLE` so late
+  // post-commit registrations cannot resurrect a zombie replica. Never
+  // populated on `DISABLE_OR_DROP_REPLICA` or `TRUNCATE` (which reuse
+  // `table_id`). Cleared on `Stop()`.
+  ankerl::unordered_dense::set<uint32_t> dropped_table_ids_;
   std::atomic<size_t> active_replica_count_{0};
 
   struct LedgerReaderKey {

@@ -41,6 +41,7 @@
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
 #include "runtime/memory_pool.hpp"
+#include "sidecar/artifact_io_gate.hpp"
 #include "txn/change_stream.hpp"
 
 namespace rocksql {
@@ -114,7 +115,8 @@ class ColumnarReplica {
                   uint64_t applied_ts, uint64_t visible_ts,
                   uint64_t next_segment_id, uint64_t generation,
                   ChangeStream::Subscription sub, RootMemoryPool* memory_pool,
-                  const std::atomic<bool>* enable_ts_codecs = nullptr);
+                  const std::atomic<bool>* enable_ts_codecs = nullptr,
+                  std::shared_ptr<ArtifactIoGate> io_gate = nullptr);
 
   ~ColumnarReplica() noexcept;
 
@@ -174,6 +176,13 @@ class ColumnarReplica {
 
   // Marks or clears transient `RESYNCING` state and notifies waiters.
   void SetResyncing(bool resyncing) noexcept;
+
+  // Overrides replica lifecycle state (strictly for white-box unit tests).
+  void SetStateForTest(ColumnarReplicaState state) noexcept {
+    state_.store(state, std::memory_order_release);
+    { std::lock_guard<std::mutex> lock(snapshot_mu_); }
+    visible_ts_cv_.notify_all();
+  }
 
   // Attaches a pre-drained `ChangeStream::Subscription` directly onto this
   // replica under `mutate_mu_` (used by `ColumnarManager::ActivatePrebuiltReplica`
@@ -307,6 +316,7 @@ class ColumnarReplica {
   const ColumnarStorageOptions options_;
   RootMemoryPool* memory_pool_ = nullptr;
   const std::atomic<bool>* enable_ts_codecs_ = nullptr;
+  std::shared_ptr<ArtifactIoGate> io_gate_;
 
   std::atomic<ColumnarReplicaState> state_{ColumnarReplicaState::READY};
   std::atomic<bool> resyncing_{false};

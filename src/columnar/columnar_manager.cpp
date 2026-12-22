@@ -7,7 +7,6 @@
 #include "common/obs/logging.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <filesystem>
 #include <limits>
@@ -16,7 +15,9 @@
 #include <utility>
 
 #include "catalog/catalog.hpp"
+#include "catalog/deferred_drop_queue.hpp"
 #include "catalog/pax_segment_ledger.hpp"
+#include "common/base/atomic_file.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/session_activity.hpp"
 #include "runtime/cooperative_scheduler.hpp"
@@ -31,41 +32,6 @@ namespace rocksql {
 namespace {
 
 namespace fs = std::filesystem;
-
-[[nodiscard]] bool IsTempArtifactName(std::string_view name) noexcept {
-  return name.find(".tmp") != std::string_view::npos;
-}
-
-[[nodiscard]] std::optional<uint64_t> ParseReplicaDirId(
-    std::string_view dirname) noexcept {
-  if (dirname.size() <= 2 || dirname[0] != 'r' || dirname[1] != '_') {
-    return std::nullopt;
-  }
-  uint64_t id = 0;
-  const char* begin = dirname.data() + 2;
-  const char* end = dirname.data() + dirname.size();
-  const auto [ptr, ec] = std::from_chars(begin, end, id);
-  if (ec != std::errc{} || ptr != end || id == 0) {
-    return std::nullopt;
-  }
-  return id;
-}
-
-void CleanupTempFilesInDir(const fs::path& dir) noexcept {
-  std::error_code ec;
-  if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
-    return;
-  }
-  for (const auto& entry : fs::directory_iterator(dir, ec)) {
-    if (ec) {
-      break;
-    }
-    const std::string name = entry.path().filename().string();
-    if (entry.is_regular_file(ec) && IsTempArtifactName(name)) {
-      fs::remove(entry.path(), ec);
-    }
-  }
-}
 
 void RemoveDirectoryContents(const fs::path& dir) noexcept {
   std::error_code ec;
@@ -160,6 +126,7 @@ void ColumnarManager::Stop() noexcept {
     replicas_by_table_.clear();
     retired_replica_ids_.clear();
     retired_replica_order_.clear();
+    dropped_table_ids_.clear();
     active_replica_count_.store(0, std::memory_order_release);
   }
 
@@ -210,15 +177,18 @@ Status ColumnarManager::RecoverOnOpen() {
   }
 
   // ---------------------------------------------------------------------------
-  // Step B: Collect all live replica IDs AND live authoritative ledger
-  // artifact IDs (`table->pax_ledger_artifact_id != 0` UNION remaining ledger
-  // entries) so Step D's unowned directory sweep never deletes a ledger dir.
+  // Step B: Collect all live replica IDs, live authoritative ledger artifact
+  // IDs (`table->pax_ledger_artifact_id != 0` UNION remaining ledger entries),
+  // AND pending `DeferredDropQueue` `COLUMNAR_REPLICA` artifacts so Step D's
+  // orphan sweep never deletes a live ledger dir or an artifact awaiting
+  // MVCC-safe deferred reclamation.
   // ---------------------------------------------------------------------------
   const std::vector<std::shared_ptr<const TableCatalogEntry>> tables =
       catalog_->ListTables();
 
   std::unordered_set<uint64_t> owned_replica_ids;
   std::unordered_set<uint64_t> live_ledger_artifact_ids;
+  std::unordered_set<uint64_t> pending_drop_artifact_ids;
   std::vector<std::shared_ptr<const TableCatalogEntry>> ready_tables;
   for (const auto& table : tables) {
     if (table == nullptr) {
@@ -236,6 +206,15 @@ Status ColumnarManager::RecoverOnOpen() {
     for (uint64_t aid : ledger->GetAllArtifactIds()) {
       if (aid != 0) {
         live_ledger_artifact_ids.insert(aid);
+      }
+    }
+  }
+  if (DeferredDropQueue* drop_q = catalog_->deferred_drop_queue();
+      drop_q != nullptr) {
+    for (uint64_t aid : drop_q->CollectPendingSidecarArtifacts(
+             SidecarKind::COLUMNAR_REPLICA)) {
+      if (aid != 0) {
+        pending_drop_artifact_ids.insert(aid);
       }
     }
   }
@@ -281,22 +260,29 @@ Status ColumnarManager::RecoverOnOpen() {
       if (!dir_str.empty() && !owned_replica_ids.contains(artifact_id)) {
         std::error_code ec;
         const fs::path dir_path(dir_str);
-        if (fs::exists(dir_path, ec) && fs::is_directory(dir_path, ec)) {
-          for (const auto& file_entry : fs::directory_iterator(dir_path, ec)) {
-            if (ec) {
-              break;
-            }
-            if (!file_entry.is_regular_file(ec)) {
+        if (fs::exists(dir_path, ec) && !ec && fs::is_directory(dir_path, ec) &&
+            !ec) {
+          // Collect matching paths before unlinking to avoid mutating the
+          // directory stream while `fs::directory_iterator` is active.
+          std::vector<fs::path> to_remove;
+          fs::directory_iterator it(dir_path, ec);
+          for (; !ec && it != fs::directory_iterator(); it.increment(ec)) {
+            std::error_code entry_ec;
+            if (!it->is_regular_file(entry_ec) || entry_ec) {
               continue;
             }
-            const std::string name = file_entry.path().filename().string();
+            const std::string name = it->path().filename().string();
+            const bool is_tmp = (name.find(".tmp") != std::string::npos);
             const bool is_pax =
                 (name.size() >= 4 &&
                  name.compare(name.size() - 4, 4, ".pax") == 0);
-            if (IsTempArtifactName(name) ||
-                (is_pax && !expected_filenames.contains(name))) {
-              fs::remove(file_entry.path(), ec);
+            if (is_tmp || (is_pax && !expected_filenames.contains(name))) {
+              to_remove.push_back(it->path());
             }
+          }
+          for (const fs::path& p : to_remove) {
+            std::error_code rm_ec;
+            fs::remove(p, rm_ec);
           }
         }
       }
@@ -304,38 +290,27 @@ Status ColumnarManager::RecoverOnOpen() {
   }
 
   // ---------------------------------------------------------------------------
-  // Step D: Clean up stray `.tmp*` files and unowned `r_<id>` directories in
-  // `<data_dir>/columnar/` (preserving BOTH `owned_replica_ids` AND
-  // `live_ledger_artifact_ids`), then recover all `READY` replicas.
+  // Step D: Sweep stray `.tmp*` entries and unowned `r_<id>` directories in
+  // `<data_dir>/columnar/` via shared `atomic_file` helpers (retaining
+  // `owned_replica_ids`, `live_ledger_artifact_ids`, AND
+  // `pending_drop_artifact_ids`), then sweep `.tmp*` files inside live dirs.
   // ---------------------------------------------------------------------------
   const std::string root_str = ColumnarRootDir();
   if (!root_str.empty()) {
     const fs::path root_path(root_str);
-    std::error_code ec;
-    if (fs::exists(root_path, ec) && fs::is_directory(root_path, ec)) {
-      for (const auto& entry : fs::directory_iterator(root_path, ec)) {
-        if (ec) {
-          break;
-        }
-        const std::string name = entry.path().filename().string();
-        if (entry.is_regular_file(ec)) {
-          if (IsTempArtifactName(name)) {
-            fs::remove(entry.path(), ec);
-          }
-          continue;
-        }
-        if (entry.is_directory(ec)) {
-          const std::optional<uint64_t> dir_rid = ParseReplicaDirId(name);
-          const bool is_live =
-              dir_rid.has_value() &&
-              (owned_replica_ids.contains(*dir_rid) ||
-               live_ledger_artifact_ids.contains(*dir_rid));
-          if (!is_live) {
-            fs::remove_all(entry.path(), ec);
-          } else {
-            CleanupTempFilesInDir(entry.path());
-          }
-        }
+    auto is_live_dir_id = [&](uint64_t id) {
+      return owned_replica_ids.contains(id) ||
+             live_ledger_artifact_ids.contains(id) ||
+             pending_drop_artifact_ids.contains(id);
+    };
+    (void)atomic_file::SweepOrphanPrefixDirs(root_path, "r_", is_live_dir_id);
+
+    for (uint64_t rid : owned_replica_ids) {
+      (void)atomic_file::SweepTempFiles(ReplicaDirPath(rid));
+    }
+    for (uint64_t aid : live_ledger_artifact_ids) {
+      if (!owned_replica_ids.contains(aid)) {
+        (void)atomic_file::SweepTempFiles(ReplicaDirPath(aid));
       }
     }
   }
@@ -399,7 +374,7 @@ Status ColumnarManager::RecoverOnOpen() {
           std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
           recovered_ts, state.manifest.next_segment_id,
           state.manifest.generation, std::move(sub), memory_pool_,
-          &enable_ts_codecs_);
+          &enable_ts_codecs_, artifact_io_gate_);
       RegisterReplica(std::move(replica));
       continue;
     }
@@ -420,7 +395,7 @@ Status ColumnarManager::RecoverOnOpen() {
           std::make_shared<DeltaStore>(memory_pool_), old_applied_ts,
           old_applied_ts, state.manifest.next_segment_id,
           state.manifest.generation, std::move(sub), memory_pool_,
-          &enable_ts_codecs_);
+          &enable_ts_codecs_, artifact_io_gate_);
 
       Status tail_st = ReplayDeltaTailIntoReplica(
           replica, table, old_applied_ts + 1, recovered_ts);
@@ -472,6 +447,11 @@ Status ColumnarManager::RecoverOnOpen() {
     // mismatch, or RocksDB GC advanced past `applied_ts + 1` -> rebuild clean
     // `.pax` segments from live RocksDB snapshot at `recovered_ts`.
     const uint64_t rebuild_ts = txn_mgr_->CurrentTimestamp();
+    ArtifactIoGate::ScopedWriteGuard io_guard =
+        artifact_io_gate_->TryBeginWrite(runtime.replica_id);
+    if (!io_guard) {
+      continue;
+    }
     RemoveDirectoryContents(replica_dir);
     uint64_t next_seg_id = 1;
     auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
@@ -479,6 +459,7 @@ Status ColumnarManager::RecoverOnOpen() {
         &next_seg_id, /*generation=*/1, memory_pool_,
         &sync_driver_.stopped_flag(),
         /*scheduler=*/nullptr, /*cancel_check=*/nullptr, enable_ts_codecs());
+    io_guard.Release();
     if (!segs_res.ok()) {
       RSQL_LOG(COLUMNAR, ERROR, "columnar_recovery_rebuild_failed",
                KV("table_id", table->table_id),
@@ -494,7 +475,7 @@ Status ColumnarManager::RecoverOnOpen() {
         replica_dir, col_opts, std::move(segs_res).value(),
         std::make_shared<DeltaStore>(memory_pool_), rebuild_ts, rebuild_ts,
         next_seg_id, /*generation=*/1, std::move(sub), memory_pool_,
-        &enable_ts_codecs_);
+        &enable_ts_codecs_, artifact_io_gate_);
     RegisterReplica(std::move(replica));
     RSQL_LOG(COLUMNAR, INFO, "columnar_recovery_full_rebuild",
              KV("table_id", table->table_id),
@@ -550,6 +531,15 @@ Status ColumnarManager::OnReplicaCommitted(
     build_ts = sub.attached_visible_ts();
   }
 
+  // Guard snapshot directory cleanup and build against concurrent deferred
+  // reclamation; if the replica ID was already retired, return cleanly without
+  // recreating its unlinked directory.
+  ArtifactIoGate::ScopedWriteGuard io_guard =
+      artifact_io_gate_->TryBeginWrite(runtime.replica_id);
+  if (!io_guard) {
+    return Status::Ok();
+  }
+
   // Clear any stale `.pax`/`.del` files if `OnReplicaCommitted` is invoked as
   // a fallback inside an existing prebuilt staging directory.
   RemoveDirectoryContents(replica_dir);
@@ -564,6 +554,7 @@ Status ColumnarManager::OnReplicaCommitted(
     fs::remove_all(replica_dir, ec);
     return segs_res.status();
   }
+  io_guard.Release();
 
   const size_t seg_count = segs_res.value().size();
   auto replica = std::make_shared<ColumnarReplica>(
@@ -571,7 +562,8 @@ Status ColumnarManager::OnReplicaCommitted(
       replica_dir, col_opts, std::move(segs_res).value(),
       std::make_shared<DeltaStore>(memory_pool_), build_ts, build_ts,
       next_seg_id,
-      /*generation=*/1, std::move(sub), memory_pool_, &enable_ts_codecs_);
+      /*generation=*/1, std::move(sub), memory_pool_, &enable_ts_codecs_,
+      artifact_io_gate_);
 
   RegisterReplica(std::move(replica));
   WakeSync();
@@ -614,6 +606,13 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
            KV("table_id", table_with_spec->table_id),
            KV("replica_id", replica_id), KV("snapshot_ts", snapshot_ts));
 
+  ArtifactIoGate::ScopedWriteGuard io_guard =
+      artifact_io_gate_->TryBeginWrite(replica_id);
+  if (!io_guard) {
+    return Status::Error(SqlState::QUERY_CANCELED,
+                         "columnar replica artifact was retired");
+  }
+
   uint64_t next_seg_id = 1;
   auto segs_res = ColumnarReplica::BuildSnapshotSegmentsToDir(
       table_with_spec, storage_, replica_dir, replica_id, snapshot_ts,
@@ -625,6 +624,7 @@ Status ColumnarManager::PrebuildReplicaSnapshotToDir(
     fs::remove_all(replica_dir, ec);
     return segs_res.status();
   }
+  io_guard.Release();
 
   uint64_t total_rows = 0;
   uint64_t total_file_bytes = 0;
@@ -688,7 +688,7 @@ Status ColumnarManager::ActivatePrebuiltReplica(
       std::make_shared<DeltaStore>(memory_pool_), state.manifest.applied_ts,
       backfill_read_ts, state.manifest.next_segment_id,
       state.manifest.generation, ChangeStream::Subscription{}, memory_pool_,
-      &enable_ts_codecs_);
+      &enable_ts_codecs_, artifact_io_gate_);
 
   ChangeStream* cs = txn_mgr_->change_stream();
   if (cs != nullptr && pre_backfill_sub.is_open()) {
@@ -831,14 +831,7 @@ void ColumnarManager::OnReplicaDisabledOrDropped(uint32_t table_id,
   std::shared_ptr<ColumnarReplica> removed;
   {
     std::unique_lock<std::shared_mutex> lock(registry_mu_);
-    if (old_replica_id != 0 &&
-        retired_replica_ids_.insert(old_replica_id).second) {
-      retired_replica_order_.push_back(old_replica_id);
-      while (retired_replica_order_.size() > kMaxTrackedRetiredReplicaIds) {
-        retired_replica_ids_.erase(retired_replica_order_.front());
-        retired_replica_order_.pop_front();
-      }
-    }
+    RecordRetiredReplicaIdLocked(old_replica_id);
 
     const auto it = replicas_by_table_.find(table_id);
     if (it != replicas_by_table_.end() && it->second != nullptr &&
@@ -848,6 +841,16 @@ void ColumnarManager::OnReplicaDisabledOrDropped(uint32_t table_id,
       active_replica_count_.store(replicas_by_table_.size(),
                                   std::memory_order_release);
     }
+  }
+
+  // Mark the retired replica ID strictly outside `registry_mu_` so in-flight
+  // or future writers abort without recreating an unlinked directory.
+  const uint64_t retire_id =
+      (old_replica_id != 0)
+          ? old_replica_id
+          : ((removed != nullptr) ? removed->replica_id() : 0u);
+  if (retire_id != 0) {
+    artifact_io_gate_->MarkRetired(retire_id);
   }
 
   const bool was_registered = (removed != nullptr);
@@ -876,6 +879,7 @@ void ColumnarManager::OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
     std::vector<uint64_t> old_replica_ids;
     uint64_t final_new_replica_id = 0;
     bool prebuilt_already_activated = false;
+    bool dropped_table = false;
   };
   ankerl::unordered_dense::map<uint32_t, CoalescedTableOp> by_table;
   std::vector<uint32_t> table_order;
@@ -887,6 +891,9 @@ void ColumnarManager::OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
     if (inserted) {
       table_order.push_back(op.table_id);
     }
+    if (op.action == SidecarDdlAction::DROP_TABLE) {
+      it->second.dropped_table = true;
+    }
     if (op.old_artifact_id != 0) {
       it->second.old_replica_ids.push_back(op.old_artifact_id);
     }
@@ -896,7 +903,14 @@ void ColumnarManager::OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
 
   for (uint32_t tid : table_order) {
     const CoalescedTableOp& cop = by_table.at(tid);
-    if (cop.prebuilt_already_activated) {
+    if (cop.dropped_table) {
+      // Fence late recoveries/activations for dropped `table_id`s before
+      // detaching any live replica. Never set on `DISABLE_OR_DROP_REPLICA` or
+      // `TRUNCATE`, which reuse `table_id`.
+      std::unique_lock<std::shared_mutex> lock(registry_mu_);
+      dropped_table_ids_.insert(tid);
+    }
+    if (cop.prebuilt_already_activated && !cop.dropped_table) {
       // `Session::ExecuteDdl` owns invoking `ActivatePrebuiltReplica` directly
       // upon commit return (which atomically replaces and detaches any prior
       // replica via `RegisterReplica`).
@@ -904,9 +918,16 @@ void ColumnarManager::OnDdlOpsCommitted(std::span<const SidecarDdlOp> ops,
     }
 
     for (uint64_t old_rid : cop.old_replica_ids) {
-      if (old_rid != cop.final_new_replica_id) {
+      if (old_rid != cop.final_new_replica_id || cop.dropped_table) {
         OnReplicaDisabledOrDropped(tid, old_rid);
       }
+    }
+
+    if (cop.dropped_table) {
+      if (cop.old_replica_ids.empty()) {
+        OnReplicaDisabledOrDropped(tid, /*old_replica_id=*/0);
+      }
+      continue;
     }
 
     if (cop.final_new_replica_id != 0) {
@@ -945,6 +966,18 @@ void ColumnarManager::ReclaimRetiredArtifact(uint64_t replica_id) noexcept {
   if (replica_id == 0) {
     return;
   }
+
+  // Record retirement tombstone under `registry_mu_`, then release
+  // `registry_mu_` strictly before waiting on `artifact_io_gate_`, acquiring
+  // `ledger_readers_mu_`, or unlinking the directory.
+  {
+    std::unique_lock<std::shared_mutex> lock(registry_mu_);
+    RecordRetiredReplicaIdLocked(replica_id);
+  }
+
+  artifact_io_gate_->MarkRetiredAndWait(replica_id);
+  EvictLedgerReadersForArtifact(replica_id);
+
   const std::string dir = ReplicaDirPath(replica_id);
   if (dir.empty()) {
     return;
@@ -1505,6 +1538,21 @@ void ColumnarManager::EvictLedgerReader(uint64_t artifact_id,
   ledger_readers_.erase(LedgerReaderKey{artifact_id, segment_id});
 }
 
+void ColumnarManager::EvictLedgerReadersForArtifact(
+    uint64_t artifact_id) noexcept {
+  if (artifact_id == 0) {
+    return;
+  }
+  std::unique_lock<std::shared_mutex> lock(ledger_readers_mu_);
+  for (auto it = ledger_readers_.begin(); it != ledger_readers_.end();) {
+    if (it->first.artifact_id == artifact_id) {
+      it = ledger_readers_.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
 // =============================================================================
 // Watermarks & Telemetry
 // =============================================================================
@@ -1514,7 +1562,9 @@ uint64_t ColumnarManager::MinDurableAppliedTs() const noexcept {
       SnapshotAllReplicas();
   uint64_t min_ts = std::numeric_limits<uint64_t>::max();
   for (const std::shared_ptr<ColumnarReplica>& rep : replicas) {
-    if (rep != nullptr && rep->state() == ColumnarReplicaState::READY) {
+    // Pin every non-`DROPPING` replica (`BACKFILLING`, `READY`, and
+    // `resyncing_`) so MVCC GC cannot prune history required for catch-up.
+    if (rep != nullptr && rep->state() != ColumnarReplicaState::DROPPING) {
       min_ts = std::min(min_ts, rep->applied_ts());
     }
   }
@@ -1766,6 +1816,19 @@ Status ColumnarManager::SyncOneReplica(
       config_.delta_flush_bytes, &sync_driver_.stopped_flag());
 }
 
+void ColumnarManager::RecordRetiredReplicaIdLocked(uint64_t replica_id) {
+  if (replica_id == 0) {
+    return;
+  }
+  if (retired_replica_ids_.insert(replica_id).second) {
+    retired_replica_order_.push_back(replica_id);
+    while (retired_replica_order_.size() > kMaxTrackedRetiredReplicaIds) {
+      retired_replica_ids_.erase(retired_replica_order_.front());
+      retired_replica_order_.pop_front();
+    }
+  }
+}
+
 void ColumnarManager::RegisterReplica(
     std::shared_ptr<ColumnarReplica> replica) {
   if (replica == nullptr) {
@@ -1797,7 +1860,8 @@ void ColumnarManager::RegisterReplica(
   std::shared_ptr<ColumnarReplica> rejected;
   {
     std::unique_lock<std::shared_mutex> lock(registry_mu_);
-    if (sync_driver_.IsStopped() || retired_replica_ids_.contains(rid)) {
+    if (sync_driver_.IsStopped() || retired_replica_ids_.contains(rid) ||
+        dropped_table_ids_.contains(tid)) {
       rejected = std::move(replica);
     } else {
       auto it = replicas_by_table_.find(tid);
@@ -1821,6 +1885,10 @@ void ColumnarManager::RegisterReplica(
     rejected->StopAndDetach();
   }
   if (previous != nullptr) {
+    // Retire the superseded replica's artifact ID strictly outside
+    // `registry_mu_` before detaching it so concurrent flushes/compactions stop
+    // touching its directory immediately.
+    artifact_io_gate_->MarkRetired(previous->replica_id());
     previous->StopAndDetach();
   }
 }

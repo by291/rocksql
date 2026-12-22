@@ -812,7 +812,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   if (committed_rid != 0) {
     txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
         .kind = SidecarKind::COLUMNAR_REPLICA,
-        .action = SidecarDdlAction::DISABLE_OR_DROP_REPLICA,
+        .action = SidecarDdlAction::DROP_TABLE,
         .table_id = tid,
         .new_artifact_id = 0,
         .old_artifact_id = committed_rid,
@@ -821,7 +821,7 @@ Status CatalogStore::DropTableInTxn(std::string_view schema,
   if (target_rid != 0 && target_rid != committed_rid) {
     txn->ddl_journal().RecordSidecarOp(SidecarDdlOp{
         .kind = SidecarKind::COLUMNAR_REPLICA,
-        .action = SidecarDdlAction::DISABLE_OR_DROP_REPLICA,
+        .action = SidecarDdlAction::DROP_TABLE,
         .table_id = tid,
         .new_artifact_id = 0,
         .old_artifact_id = target_rid,

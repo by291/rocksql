@@ -243,7 +243,8 @@ ColumnarReplica::ColumnarReplica(
     std::shared_ptr<DeltaStore> initial_delta, uint64_t applied_ts,
     uint64_t visible_ts, uint64_t next_segment_id, uint64_t generation,
     ChangeStream::Subscription sub, RootMemoryPool* memory_pool,
-    const std::atomic<bool>* enable_ts_codecs)
+    const std::atomic<bool>* enable_ts_codecs,
+    std::shared_ptr<ArtifactIoGate> io_gate)
     : replica_id_(runtime.replica_id),
       table_id_(table_id),
       storage_id_(storage_id),
@@ -253,6 +254,7 @@ ColumnarReplica::ColumnarReplica(
       options_(std::move(options)),
       memory_pool_(memory_pool),
       enable_ts_codecs_(enable_ts_codecs),
+      io_gate_(std::move(io_gate)),
       state_(runtime.state),
       visible_ts_(visible_ts),
       applied_ts_(applied_ts),
@@ -697,6 +699,15 @@ Status ColumnarReplica::Compact(
   // continues updating `DeltaStore`, marking `SegmentDeleteMap`, and flushing
   // new segments unobstructed!
   // ---------------------------------------------------------------------------
+  ArtifactIoGate::ScopedWriteGuard phase2_io_guard;
+  if (io_gate_ != nullptr) {
+    phase2_io_guard = io_gate_->TryBeginWrite(replica_id_);
+    if (!phase2_io_guard ||
+        state_.load(std::memory_order_acquire) ==
+            ColumnarReplicaState::DROPPING) {
+      return Status::Ok();
+    }
+  }
   const size_t ncols = table->columns.size();
   std::vector<LogicalType> col_types;
   col_types.reserve(ncols);
@@ -942,6 +953,11 @@ Status ColumnarReplica::Compact(
     writer.Abort();
   }
 
+  // Release Phase 2's IO guard before invoking the test hook and re-acquire
+  // in Phase 3 before writing `.del` / `manifest.pb`, so deferred reclaim is
+  // never stalled across the test hook or `mutate_mu_` re-acquisition.
+  phase2_io_guard.Release();
+
   // Deterministic test hook executed strictly between Phase 2 and Phase 3
   // (while `mutate_mu_` is NOT held) to exercise concurrent mutations arriving
   // mid-compaction.
@@ -1025,6 +1041,19 @@ Status ColumnarReplica::Compact(
           new_del_map->MarkRowDeleted(map_it->second, del_ts);
         }
       }
+    }
+  }
+
+  // Guard Phase 3 `.del` and `manifest.pb` persistence against concurrent
+  // deferred reclamation so a retired replica cannot recreate an unlinked dir.
+  ArtifactIoGate::ScopedWriteGuard phase3_io_guard;
+  if (io_gate_ != nullptr) {
+    phase3_io_guard = io_gate_->TryBeginWrite(replica_id_);
+    if (!phase3_io_guard ||
+        state_.load(std::memory_order_acquire) ==
+            ColumnarReplicaState::DROPPING) {
+      abort_compacted();
+      return Status::Ok();
     }
   }
 
@@ -1414,6 +1443,16 @@ Status ColumnarReplica::ApplyEventLocked(const ChangeEvent& ev) {
   }
 
   if (ev.op == ChangeOp::TRUNCATE) {
+    ArtifactIoGate::ScopedWriteGuard io_guard;
+    if (io_gate_ != nullptr) {
+      io_guard = io_gate_->TryBeginWrite(replica_id_);
+      if (!io_guard ||
+          state_.load(std::memory_order_acquire) ==
+              ColumnarReplicaState::DROPPING) {
+        return Status::Ok();
+      }
+    }
+
     const std::vector<std::shared_ptr<LiveSegment>>& old_segments =
         current_snapshot_->segments;
 
@@ -1501,6 +1540,19 @@ Status ColumnarReplica::FlushDeltaLocked(
   const uint64_t cur_applied = applied_ts_.load(std::memory_order_acquire);
   if (!has_delta && !any_dirty_del && flush_applied_ts <= cur_applied) {
     return Status::Ok();
+  }
+
+  // Guard `.pax`, `.del`, and `manifest.pb` persistence against concurrent
+  // deferred reclamation; if the replica was already retired, return cleanly
+  // without recreating its unlinked directory.
+  ArtifactIoGate::ScopedWriteGuard io_guard;
+  if (io_gate_ != nullptr) {
+    io_guard = io_gate_->TryBeginWrite(replica_id_);
+    if (!io_guard ||
+        state_.load(std::memory_order_acquire) ==
+            ColumnarReplicaState::DROPPING) {
+      return Status::Ok();
+    }
   }
 
   std::vector<std::shared_ptr<LiveSegment>> new_segments =
@@ -1655,6 +1707,16 @@ Status ColumnarReplica::RebuildFromStorageLocked(
     const std::shared_ptr<const TableCatalogEntry>& table,
     StorageAccess* storage, uint64_t snapshot_ts,
     const std::atomic<bool>* stop_flag) {
+  ArtifactIoGate::ScopedWriteGuard io_guard;
+  if (io_gate_ != nullptr) {
+    io_guard = io_gate_->TryBeginWrite(replica_id_);
+    if (!io_guard ||
+        state_.load(std::memory_order_acquire) ==
+            ColumnarReplicaState::DROPPING) {
+      return Status::Ok();
+    }
+  }
+
   const uint64_t new_gen = generation_ + 1;
   uint64_t next_seg_id = next_segment_id_;
 
