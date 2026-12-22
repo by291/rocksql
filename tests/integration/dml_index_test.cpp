@@ -22,7 +22,6 @@
 #include <string>
 #include <vector>
 
-#include "../unit/catalog_test_helpers.hpp"
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "execution/pipeline.hpp"
@@ -32,6 +31,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;

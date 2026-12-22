@@ -19,13 +19,13 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/catalog_types.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "optimizer/cbo/cost_model.hpp"
 #include "optimizer/logical_plan.hpp"
 #include "plan/explain.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 
 namespace rocksql {
 namespace {

@@ -39,11 +39,11 @@
 #include <vector>
 
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/session_activity.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
 #include "txn/txn_write_buffer.hpp"

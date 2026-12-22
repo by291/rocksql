@@ -1,5 +1,5 @@
 // =============================================================================
-// tests/unit/test_env_init.cpp — Shared GTest Constant-Eval Environment
+// tests/common/test_env_init.cpp — Shared GTest Constant-Eval Environment
 // =============================================================================
 //
 // Registers a lightweight process-wide `::testing::Environment` in the unit

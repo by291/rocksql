@@ -16,10 +16,10 @@
 #include "binder/expr_immutability.hpp"
 #include "binder/predicate_implication.hpp"
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/base/index_enums.hpp"
 #include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 
 namespace rocksql {
 namespace {

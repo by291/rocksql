@@ -1,7 +1,7 @@
 #pragma once
 
 // =============================================================================
-// tests/unit/catalog_test_helpers.hpp — Transactional DDL Helpers for Tests
+// tests/common/catalog_test_helpers.hpp — Transactional DDL Helpers for Tests
 // =============================================================================
 //
 // Provides thin RAII transactional DDL wrappers around `Catalog::*InTxn(...)`

@@ -22,10 +22,10 @@
 #include <string>
 #include <vector>
 
-#include "../common/test_db_fixture.hpp"
 #include "common/base/config.hpp"
 #include "common/base/status.hpp"
 #include "server/global_runtime_config.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -168,19 +168,26 @@ TEST(GlobalRuntimeConfigTest, ObserversFireOutsideLockAndClearStopsDelivery) {
 TEST(GlobalRuntimeConfigTest, TestDbFixtureSmoke) {
   std::filesystem::path created_path;
   {
-    test::ScopedTempDir dir("rocksql_fixture_smoke");
+    test::ScopedTempDir dir("rocksql/fixture smoke");
     created_path = dir.path();
 
-    auto db = test::OpenTestDb(dir);
+    // Verify prefix sanitization flattened `/` and space into `_`.
+    EXPECT_EQ(created_path.filename().string().find('/'), std::string::npos);
+    EXPECT_EQ(created_path.filename().string().find(' '), std::string::npos);
+    EXPECT_TRUE(dir.CreateDir());
+    EXPECT_TRUE(std::filesystem::is_directory(created_path));
+
+    auto db = test::OpenTestDbWith(
+        dir, [](DbConfig& cfg) { cfg.gc_interval_ms = 0; });
     ASSERT_NE(db, nullptr);
     EXPECT_TRUE(std::filesystem::exists(created_path));
 
     auto sess = db->CreateSession();
     ASSERT_NE(sess, nullptr);
 
-    test::MustExec(*sess, "CREATE TABLE smoke (id INT PRIMARY KEY, v TEXT)");
+    test::ExecOk(*sess, "CREATE TABLE smoke (id INT PRIMARY KEY, v TEXT)");
     const QueryResult ins =
-        test::MustExec(*sess, "INSERT INTO smoke VALUES (1, 'ok')");
+        test::MustExecOne(*sess, "INSERT INTO smoke VALUES (1, 'ok')");
     EXPECT_EQ(ins.rows_affected, 1u);
 
     const QueryResult sel =
@@ -189,19 +196,46 @@ TEST(GlobalRuntimeConfigTest, TestDbFixtureSmoke) {
     EXPECT_EQ(sel.rows[0][0].GetInt4(), 1);
     EXPECT_EQ(sel.rows[0][1].GetText(), "ok");
 
+    EXPECT_EQ(test::ScalarText(*sess, "SELECT v FROM smoke WHERE id = 1"),
+              "ok");
+    EXPECT_EQ(test::QueryInt8Scalar(*sess, "SELECT id FROM smoke WHERE id = 1"),
+              1);
+    EXPECT_EQ(test::QueryInt8Scalar(*sess, "SELECT COUNT(*) FROM smoke"), 1);
+
+    EXPECT_EQ(test::ExecStatus(*sess, "SELECT 1").sql_state(), SqlState::OK);
     const auto bad = test::ExecSql(*sess, "SELECT * FROM no_such_smoke_tbl");
     ASSERT_FALSE(bad.ok());
     EXPECT_EQ(bad.status().sql_state(), SqlState::UNDEFINED_TABLE);
+    EXPECT_EQ(
+        test::ExecErr(*sess, "SELECT * FROM no_such_smoke_tbl").sql_state(),
+        SqlState::UNDEFINED_TABLE);
 
     const std::string plan =
         test::ExplainSql(*sess, "SELECT id, v FROM smoke WHERE id = 1");
     EXPECT_FALSE(plan.empty());
+    EXPECT_EQ(test::ExplainText(*sess, "SELECT id, v FROM smoke WHERE id = 1"),
+              plan);
   }
 
   // `ScopedTempDir` cleans up its directory non-throwingly on scope exit.
   std::error_code ec;
   EXPECT_FALSE(std::filesystem::exists(created_path, ec));
   EXPECT_FALSE(ec);
+}
+
+class EmbeddedDbFixtureSmokeTest : public test::EmbeddedDbTest {
+ protected:
+  EmbeddedDbFixtureSmokeTest() : EmbeddedDbTest("rocksql_embedded_smoke") {}
+};
+
+TEST_F(EmbeddedDbFixtureSmokeTest, MemberForwardsWork) {
+  ExecOk("CREATE TABLE items (id INT PRIMARY KEY, label TEXT)");
+  ExecOk("INSERT INTO items VALUES (7, 'seven')");
+  EXPECT_EQ(QueryInt8Scalar("SELECT id FROM items WHERE id = 7"), 7);
+  EXPECT_EQ(ScalarText("SELECT label FROM items WHERE id = 7"), "seven");
+  EXPECT_EQ(ExecErr("SELECT * FROM missing_items").sql_state(),
+            SqlState::UNDEFINED_TABLE);
+  EXPECT_FALSE(ExplainText("SELECT id FROM items").empty());
 }
 
 }  // namespace

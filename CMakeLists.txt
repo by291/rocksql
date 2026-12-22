@@ -700,8 +700,8 @@ if(BUILD_TESTING)
   #                        `rocksql_frontend_opt_tests`, `rocksql_server_wire_tests`,
   #                        `rocksql_engine_unit_tests`) — sandbox-safe (no TCP bind).
   # Tier 1b (integration): `rocksql_integration_tests` (109 test files + shared
-  #                        `test_env_init.cpp`) — sandbox-safe embedded
-  #                        Database/Session end-to-end tests.
+  #                        `tests/common/test_env_init.cpp`) — sandbox-safe
+  #                        embedded Database/Session end-to-end tests.
   # Tier 2  (slt):         `sqllogictest_suite` — zero-recompile `.test` runner
   #                        auto-discovering `tests/sqllogictest/suites/*.test`.
   # Tier 3  (e2e):         `e2e_pytest` — live TCP `rocksql-server` tests via
@@ -763,6 +763,9 @@ if(BUILD_TESTING)
       rocksql_storage
       GTest::gtest_main
   )
+  target_include_directories(rocksql_storage_txn_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
   target_include_directories(rocksql_storage_txn_tests SYSTEM PRIVATE
     $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
@@ -778,7 +781,7 @@ if(BUILD_TESTING)
   #            (links strictly `rocksql_execution` — zero binder/optimizer/server)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_execution_tests
-    tests/unit/test_env_init.cpp
+    tests/common/test_env_init.cpp
     tests/unit/compact_agg_join_test.cpp
     tests/unit/composite_type_codec_test.cpp
     tests/unit/geometry_type_test.cpp
@@ -814,6 +817,9 @@ if(BUILD_TESTING)
       rocksql_execution
       GTest::gtest_main
   )
+  target_include_directories(rocksql_execution_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
   target_include_directories(rocksql_execution_tests SYSTEM PRIVATE
     $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
@@ -829,7 +835,7 @@ if(BUILD_TESTING)
   #            (links `rocksql_frontend` + `rocksql_execution` — zero ddl/server)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_frontend_opt_tests
-    tests/unit/test_env_init.cpp
+    tests/common/test_env_init.cpp
     tests/unit/parser_test.cpp
     tests/unit/analytics_parser_binder_test.cpp
     tests/unit/binder_planner_test.cpp
@@ -862,6 +868,9 @@ if(BUILD_TESTING)
       rocksql_execution
       GTest::gtest_main
   )
+  target_include_directories(rocksql_frontend_opt_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
   target_compile_options(rocksql_frontend_opt_tests PRIVATE -Wall -Wextra -Wpedantic)
 
   gtest_discover_tests(rocksql_frontend_opt_tests
@@ -874,7 +883,7 @@ if(BUILD_TESTING)
   #            (sole unit binary linking `asio::asio`)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_server_wire_tests
-    tests/unit/test_env_init.cpp
+    tests/common/test_env_init.cpp
     tests/unit/logging_cli_test.cpp
     tests/unit/global_runtime_config_test.cpp
     tests/unit/mdl_extractor_test.cpp
@@ -902,6 +911,9 @@ if(BUILD_TESTING)
       asio::asio
       GTest::gtest_main
   )
+  target_include_directories(rocksql_server_wire_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
   target_include_directories(rocksql_server_wire_tests SYSTEM PRIVATE
     $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
@@ -917,7 +929,7 @@ if(BUILD_TESTING)
   #            (links `rocksql_server`, zero `asio::asio`)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_engine_unit_tests
-    tests/unit/test_env_init.cpp
+    tests/common/test_env_init.cpp
     tests/unit/mdl_partition_test.cpp
     tests/unit/agg_table_registry_test.cpp
     tests/unit/column_binding_test.cpp
@@ -960,6 +972,9 @@ if(BUILD_TESTING)
       rocksql_server
       GTest::gtest_main
   )
+  target_include_directories(rocksql_engine_unit_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
   target_include_directories(rocksql_engine_unit_tests SYSTEM PRIVATE
     $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
@@ -977,7 +992,7 @@ if(BUILD_TESTING)
     tests/integration/partition_ddl_test.cpp
     tests/integration/partition_execution_dml_test.cpp
     tests/integration/partition_lifecycle_test.cpp
-    tests/unit/test_env_init.cpp
+    tests/common/test_env_init.cpp
     tests/integration/embedded_core_test.cpp
     tests/integration/dml_index_test.cpp
     tests/integration/txn_concurrency_test.cpp
@@ -1086,6 +1101,9 @@ if(BUILD_TESTING)
     tests/integration/toast_storage_test.cpp
   )
   target_link_libraries(rocksql_integration_tests PRIVATE rocksql_server GTest::gtest_main)
+  target_include_directories(rocksql_integration_tests PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
   target_include_directories(rocksql_integration_tests SYSTEM PRIVATE
     $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
@@ -1104,6 +1122,9 @@ if(BUILD_TESTING)
     tests/sqllogictest/slt_test.cpp
   )
   target_link_libraries(sqllogictest_suite PRIVATE rocksql_server GTest::gtest_main)
+  target_include_directories(sqllogictest_suite PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}
+  )
   target_compile_options(sqllogictest_suite PRIVATE -Wall -Wextra -Wpedantic)
   target_compile_definitions(sqllogictest_suite PRIVATE
     ROCKSQL_SLT_SUITE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/sqllogictest/suites"

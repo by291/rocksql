@@ -18,7 +18,6 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
 #include "catalog/stats_manager.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/types/geometry_codec.hpp"
 #include "execution/stats/spatial_stats_collector.hpp"
 #include "execution/stats/stats_analyzer.hpp"
@@ -28,6 +27,7 @@
 #include "storage/rocks_engine.hpp"
 #include "storage/rocks_engine_test_access.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;

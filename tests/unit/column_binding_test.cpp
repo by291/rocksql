@@ -27,7 +27,6 @@
 #include "binder/bound_expr_visitor.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/vector/data_chunk.hpp"
@@ -44,6 +43,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 
 namespace rocksql {
 namespace {

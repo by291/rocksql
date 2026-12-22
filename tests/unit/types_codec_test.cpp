@@ -20,7 +20,6 @@
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_codec.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -33,6 +32,7 @@
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "wire_test_utils.hpp"
 
 using namespace rocksql;

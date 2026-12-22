@@ -13,11 +13,11 @@
 #include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
 #include "catalog/index_am.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/base/sql_ident.hpp"
 #include "parser/parser.hpp"
 #include "server/mdl_extractor.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace {

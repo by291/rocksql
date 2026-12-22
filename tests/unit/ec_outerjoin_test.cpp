@@ -14,7 +14,6 @@
 #include "binder/binder.hpp"
 #include "binder/bound_expr.hpp"
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "optimizer/analysis/equivalence_class.hpp"
@@ -23,6 +22,7 @@
 #include "optimizer/rewrites/outer_join_simplify.hpp"
 #include "parser/parser.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 
 namespace rocksql {
 namespace {

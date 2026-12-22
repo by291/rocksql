@@ -21,10 +21,10 @@
 #include "catalog/catalog_codec.hpp"
 #include "catalog/index_am.hpp"
 #include "catalog/pg_catalog_virtual.hpp"
-#include "catalog_test_helpers.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 

@@ -20,12 +20,12 @@
 
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "execution/pipeline.hpp"
 #include "optimizer/planner.hpp"
 #include "parser/parser.hpp"
 #include "plan/explain.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;

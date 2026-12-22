@@ -28,11 +28,11 @@
 #include "binder/binder.hpp"
 #include "catalog/catalog.hpp"
 #include "catalog/index_am.hpp"
-#include "catalog_test_helpers.hpp"
 #include "parser/parser.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 
 using namespace rocksql;
 

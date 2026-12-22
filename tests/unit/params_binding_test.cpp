@@ -28,7 +28,6 @@
 #include "binder/bound_expr.hpp"
 #include "binder/bound_stmt.hpp"
 #include "catalog/catalog.hpp"
-#include "catalog_test_helpers.hpp"
 #include "common/base/status.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -41,6 +40,7 @@
 #include "parser/parser.hpp"
 #include "plan/physical_plan.hpp"
 #include "storage/rocks_engine.hpp"
+#include "tests/common/catalog_test_helpers.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
