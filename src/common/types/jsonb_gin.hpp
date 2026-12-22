@@ -111,9 +111,9 @@ void ExtractJsonbTopLevelExistsKeys(
 void ExtractJsonbPathLeafHashes(std::string_view jsonb_bin,
                                 std::vector<uint64_t>* out_sorted_unique);
 
-// Parses either a native `ARRAY<TEXT>` `Value` or a legacy PostgreSQL `TEXT`
-// array literal (`'{a,b}'`) into non-NULL strings and sets `*has_null_elem`.
-// Returns `false` if the input is malformed or of an unsupported type.
+// Extracts non-NULL strings from a native `ARRAY<TEXT>` `Value` and sets
+// `*has_null_elem` if any element is SQL `NULL`. Returns `false` if the input
+// is NULL or not a native `ARRAY<TEXT>`.
 [[nodiscard]] bool ExtractTextArrayStringsFromValue(
     const Value& val, std::vector<std::string>* out_non_null,
     bool* has_null_elem);

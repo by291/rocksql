@@ -286,18 +286,19 @@ TEST(JsonbGinTest, ExtractGinQueryPlanCoversAllOperatorsAndEdgeCases) {
                 .kind,
             jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
 
-  // ?| with ARRAY<TEXT> and legacy PG TEXT literal.
+  // ?| accepts only native ARRAY<TEXT>; raw TEXT values degrade to
+  // FULL_SCAN_REQUIRED because bind-time coercion rejects non-literal TEXT
+  // with 42883 and casts bare string literals to ARRAY<TEXT> before planning.
   const auto any_arr = jsonb::ExtractGinQueryPlan(
       GinOpClassKind::JSONB_OPS, BinaryOp::JSON_EXISTS_ANY,
       MakeTextArrayValue({Value::MakeText("a"), Value::MakeText("b")}));
   EXPECT_EQ(any_arr.kind, jsonb::GinQueryNodeKind::OR);
   EXPECT_EQ(any_arr.children.size(), 2u);
 
-  const auto any_lit = jsonb::ExtractGinQueryPlan(
+  const auto any_text = jsonb::ExtractGinQueryPlan(
       GinOpClassKind::JSONB_OPS, BinaryOp::JSON_EXISTS_ANY,
       Value::MakeText("{a,b}"));
-  EXPECT_EQ(any_lit.kind, jsonb::GinQueryNodeKind::OR);
-  EXPECT_EQ(any_lit.children.size(), 2u);
+  EXPECT_EQ(any_text.kind, jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
 
   // ?| with only NULL elements or empty array -> EMPTY_MATCH.
   EXPECT_EQ(
@@ -325,8 +326,7 @@ TEST(JsonbGinTest, ExtractGinQueryPlanCoversAllOperatorsAndEdgeCases) {
                 .kind,
             jsonb::GinQueryNodeKind::FULL_SCAN_REQUIRED);
 
-  // Malformed legacy TEXT array literal -> FULL_SCAN_REQUIRED (residual raises
-  // 22P02).
+  // Malformed raw TEXT value -> FULL_SCAN_REQUIRED.
   EXPECT_EQ(jsonb::ExtractGinQueryPlan(GinOpClassKind::JSONB_OPS,
                                        BinaryOp::JSON_EXISTS_ANY,
                                        Value::MakeText("not_an_array"))

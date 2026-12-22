@@ -224,57 +224,33 @@ Status EvalFloatBinaryScalar(BinaryOp op, double l, double r, bool* out_bool,
   return Status::Error(SqlState::INTERNAL_ERROR, "Unknown BinaryOp");
 }
 
-// Parses a PostgreSQL text-array string (`'{a,0,b}'`) into non-NULL path/key
-// elements. Sets `*has_null_elem` if any element in the array is SQL `NULL`.
-bool ExtractPgTextArrayStrings(std::string_view raw,
-                               std::vector<std::string>* out,
-                               bool* has_null_elem = nullptr) {
-  std::vector<std::optional<std::string>> elems;
-  bool braced = false;
-  text_utils::ParsePgArrayText(raw, &elems, &braced);
-  if (!braced && raw != "{}") {
-    // Allow plain `{...}` strictly for JSONB path/key arrays.
-    return false;
-  }
-  if (has_null_elem != nullptr) {
-    *has_null_elem = false;
-  }
-  out->clear();
-  out->reserve(elems.size());
-  for (auto& e : elems) {
-    if (!e.has_value()) {
-      if (has_null_elem != nullptr) {
-        *has_null_elem = true;
-      }
-      continue;
-    }
-    out->push_back(std::move(*e));
-  }
-  return true;
-}
-
-// Extracts string elements from either a native `ARRAY<TEXT>` vector slot or a
-// legacy `TEXT` PostgreSQL array literal (`'{a,b}'`) for JSONB path/key ops.
+// Extracts string elements from a native `ARRAY<TEXT>` vector slot for JSONB
+// path/key operators. Bind-time coercion guarantees bare string literals are
+// already cast to `ARRAY<TEXT>` before reaching execution.
 bool ExtractTextArrayStringsFromVec(const Vector& vec, size_t row_idx,
                                     std::vector<std::string>* out,
                                     bool* has_null) {
   out->clear();
   *has_null = false;
-  if (vec.type().id == TypeId::ARRAY &&
-      vec.type().ArrayElemType().id == TypeId::TEXT) {
-    const ListEntry le = vec.GetListEntry(row_idx);
-    const Vector& child = vec.ListChild();
-    out->reserve(le.length);
-    for (uint32_t k = 0; k < le.length; ++k) {
-      if (child.IsNull(le.offset + k)) {
-        *has_null = true;
-      } else {
-        out->emplace_back(child.GetText(le.offset + k));
-      }
-    }
-    return true;
+
+  if (vec.type().id != TypeId::ARRAY ||
+      vec.type().ArrayElemType().id != TypeId::TEXT) {
+    return false;
   }
-  return ExtractPgTextArrayStrings(vec.GetText(row_idx), out, has_null);
+
+  const ListEntry le = vec.GetListEntry(row_idx);
+  const Vector& child = vec.ListChild();
+  out->reserve(le.length);
+
+  for (uint32_t k = 0; k < le.length; ++k) {
+    if (child.IsNull(le.offset + k)) {
+      *has_null = true;
+    } else {
+      out->emplace_back(child.GetText(le.offset + k));
+    }
+  }
+
+  return true;
 }
 
 }  // namespace
@@ -378,8 +354,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       bool has_null = false;
       if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &path,
                                           &has_null)) {
-        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                             "malformed array literal for jsonb path");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: expected ARRAY<TEXT> for jsonb path");
       }
       if (has_null) {
         out->SetNull(out_idx);
@@ -453,8 +430,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       bool has_null = false;
       if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &keys,
                                           &has_null)) {
-        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                             "malformed array literal for jsonb key list");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: expected ARRAY<TEXT> for jsonb key list");
       }
       if (op == BinaryOp::JSON_EXISTS_ANY) {
         bool any = false;
@@ -483,8 +461,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
       bool has_null = false;
       if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &path,
                                           &has_null)) {
-        return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                             "malformed array literal for jsonb path");
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "ExpressionExecutor: expected ARRAY<TEXT> for jsonb path");
       }
       if (has_null) {
         out->SetJsonb(out_idx, lhs_bin);
@@ -522,8 +501,9 @@ Status EvalBinaryNonNullRow(BinaryOp op, const Vector& left_vec,
         bool has_null = false;
         if (!ExtractTextArrayStringsFromVec(right_vec, row_idx, &keys,
                                             &has_null)) {
-          return Status::Error(SqlState::INVALID_TEXT_REPRESENTATION,
-                               "malformed array literal for jsonb delete");
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "ExpressionExecutor: expected ARRAY<TEXT> for jsonb delete");
         }
         std::vector<std::string_view> key_views;
         key_views.reserve(keys.size());

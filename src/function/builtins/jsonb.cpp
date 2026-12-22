@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/base/text_utils.hpp"
 #include "common/types/jsonb_utils.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
@@ -221,14 +220,17 @@ LogicalType HintJsonbObject(size_t arg_idx, size_t /*total_args*/,
   return LogicalType{TypeId::SQL_NULL};
 }
 
-// Shared path-argument validation helper (`TEXT[]` or PostgreSQL array-literal
-// `TEXT`, plus `SQL_NULL` propagation to `TEXT[]`).
+// Shared path-argument validation helper matching PostgreSQL 16 unknown-literal
+// coercion: accepts `TEXT[]`, `ARRAY<SQL_NULL>`, `SQL_NULL` (propagated to
+// `TEXT[]`), and bare string literals cast to `TEXT[]` at bind time. Typed
+// `TEXT` (columns, expressions, `::text`, OID-25 `$1`) is rejected with 42883.
 Result<BoundArgAction> CheckTextArrayOrLiteralArg(std::string_view func_name,
                                                   const BoundArgInfo& arg) {
   const LogicalType text_arr_t = LogicalType::Array(LogicalType{TypeId::TEXT});
   if (arg.type.id == TypeId::SQL_NULL) {
     return BoundArgAction::CastAndPropagate(text_arr_t, /*allow_widen=*/false);
   }
+
   if (arg.type.id == TypeId::ARRAY) {
     const LogicalType& elem_t = arg.type.ArrayElemType();
     if (elem_t.id != TypeId::TEXT && elem_t.id != TypeId::SQL_NULL) {
@@ -238,9 +240,11 @@ Result<BoundArgAction> CheckTextArrayOrLiteralArg(std::string_view func_name,
     }
     return BoundArgAction::Cast(text_arr_t);
   }
-  if (arg.type.id == TypeId::TEXT) {
-    return BoundArgAction::Keep();
+
+  if (arg.type.id == TypeId::TEXT && arg.is_string_literal) {
+    return BoundArgAction::Cast(text_arr_t);
   }
+
   return Status::Errorf(SqlState::UNDEFINED_FUNCTION,
                         "function {} does not accept argument type {}",
                         func_name, arg.type.Name());
@@ -575,34 +579,6 @@ Result<FunctionBindResult> ResolveJsonbObject(const ScalarFunction& /*self*/,
 // Vectorized Row Evaluators
 // -----------------------------------------------------------------------------
 
-// Parses a PostgreSQL text-array literal into path segments for `jsonb_set`,
-// rejecting malformed (unbraced) array strings with `22P02` and any NULL path
-// element with SQLSTATE `22004`.
-Status ParseStrictJsonbPathArray(std::string_view raw_arr,
-                                 std::vector<std::string>* out_path) {
-  std::vector<std::optional<std::string>> elems;
-  bool braced = false;
-  text_utils::ParsePgArrayText(raw_arr, &elems, &braced);
-  if (!braced) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "malformed array literal: \"" + std::string(raw_arr) + "\"");
-  }
-
-  out_path->clear();
-  out_path->reserve(elems.size());
-
-  for (size_t i = 0; i < elems.size(); ++i) {
-    if (!elems[i].has_value()) {
-      return Status::Errorf(SqlState::NULL_VALUE_NOT_ALLOWED,
-                            "path element at position {} is null", i + 1);
-    }
-    out_path->push_back(std::move(*elems[i]));
-  }
-
-  return Status::Ok();
-}
-
 Status EvalJsonbTypeOfRow(const LogicalType& /*return_type*/,
                           const std::vector<Vector>& arg_vecs, size_t in_idx,
                           Vector* dst, size_t out_idx,
@@ -795,55 +771,59 @@ Status EvalJsonbExtractPathRow(const LogicalType& /*return_type*/,
   return Status::Ok();
 }
 
-// Extracts a strict non-NULL `TEXT[]` path vector from either an `ARRAY<TEXT>`
-// vector or a braced PostgreSQL array literal `TEXT` vector.
+// Extracts a strict non-NULL `TEXT[]` path vector. String literals are cast to
+// `ARRAY<TEXT>` at bind time (raising `22P02` inside `Cast`), so runtime only
+// accepts native `ARRAY<TEXT>` and rejects NULL path elements with `22004`.
 Status ExtractStrictPathArg(const Vector& path_vec, size_t in_idx,
                             std::vector<std::string>* out_path) {
-  if (path_vec.type().id == TypeId::ARRAY) {
-    const Value arr_val = path_vec.GetValue(in_idx);
-    const auto& elems = arr_val.GetArray();
-    out_path->clear();
-    out_path->reserve(elems.size());
-    for (size_t i = 0; i < elems.size(); ++i) {
-      if (elems[i].IsNull()) {
-        return Status::Errorf(SqlState::NULL_VALUE_NOT_ALLOWED,
-                              "path element at position {} is null", i + 1);
-      }
-      out_path->emplace_back(elems[i].GetText());
-    }
-    return Status::Ok();
+  if (path_vec.type().id != TypeId::ARRAY) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExtractStrictPathArg expected ARRAY<TEXT> after bind-time coercion");
   }
-  return ParseStrictJsonbPathArray(path_vec.GetText(in_idx), out_path);
+
+  const Value arr_val = path_vec.GetValue(in_idx);
+  const auto& elems = arr_val.GetArray();
+  out_path->clear();
+  out_path->reserve(elems.size());
+
+  for (size_t i = 0; i < elems.size(); ++i) {
+    if (elems[i].IsNull()) {
+      return Status::Errorf(SqlState::NULL_VALUE_NOT_ALLOWED,
+                            "path element at position {} is null", i + 1);
+    }
+    out_path->emplace_back(elems[i].GetText());
+  }
+
+  return Status::Ok();
 }
 
-// Extracts an optional-element `TEXT[]` vector (allowing NULL elements) from
-// either an `ARRAY<TEXT>` vector or a braced PostgreSQL array literal `TEXT`.
+// Extracts an optional-element `TEXT[]` vector (allowing NULL elements). String
+// literals are cast to `ARRAY<TEXT>` at bind time, so runtime only accepts
+// native `ARRAY<TEXT>`.
 Status ExtractOptionalTextArrayArg(
     const Vector& arr_vec, size_t in_idx,
     std::vector<std::optional<std::string>>* out_elems) {
   out_elems->clear();
-  if (arr_vec.type().id == TypeId::ARRAY) {
-    const Value arr_val = arr_vec.GetValue(in_idx);
-    const auto& elems = arr_val.GetArray();
-    out_elems->reserve(elems.size());
-    for (const Value& e : elems) {
-      if (e.IsNull()) {
-        out_elems->push_back(std::nullopt);
-      } else {
-        out_elems->push_back(e.GetText());
-      }
-    }
-    return Status::Ok();
+  if (arr_vec.type().id != TypeId::ARRAY) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "ExtractOptionalTextArrayArg expected ARRAY<TEXT> after bind-time "
+        "coercion");
   }
 
-  bool braced = false;
-  text_utils::ParsePgArrayText(arr_vec.GetText(in_idx), out_elems, &braced);
-  if (!braced) {
-    return Status::Error(
-        SqlState::INVALID_TEXT_REPRESENTATION,
-        "malformed array literal: \"" + std::string(arr_vec.GetText(in_idx)) +
-            "\"");
+  const Value arr_val = arr_vec.GetValue(in_idx);
+  const auto& elems = arr_val.GetArray();
+  out_elems->reserve(elems.size());
+
+  for (const Value& e : elems) {
+    if (e.IsNull()) {
+      out_elems->push_back(std::nullopt);
+    } else {
+      out_elems->push_back(e.GetText());
+    }
   }
+
   return Status::Ok();
 }
 

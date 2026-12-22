@@ -239,18 +239,29 @@ orders_pkey	t	t	CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id
 idx_cust_name	f	t	CREATE UNIQUE INDEX idx_cust_name ON public.customers USING btree (name)	name
 idx_orders_cust_desc	f	f	CREATE INDEX idx_orders_cust_desc ON public.orders USING btree (cust_id DESC)	cust_id
 
-query TTTTIIII nosort
+query TTTIIII nosort
 SELECT
-  array_to_string('{a,NULL,b}', ','),
-  array_to_string('{a,NULL,b}', ',', 'NA'),
-  array_to_string('1 2', ','),
+  array_to_string('{a,NULL,b}'::text[], ','),
+  array_to_string('{a,NULL,b}'::text[], ',', 'NA'),
   array_to_string(NULL, ','),
-  array_upper('{10,20,30}', 1),
-  array_upper('{}', 1),
-  array_upper('{10,20}', 2),
+  array_upper('{10,20,30}'::int[], 1),
+  array_upper('{}'::int[], 1),
+  array_upper('{10,20}'::int[], 2),
   array_upper(NULL, 1)
 ----
-a,b	a,NA,b	1 2	NULL	3	NULL	NULL	NULL
+a,b	a,NA,b	NULL	3	NULL	NULL	NULL
+
+statement error 42883
+SELECT array_to_string('1 2'::text, ',')
+
+statement error 42883
+SELECT array_to_string('1 2', ',')
+
+statement error 42883
+SELECT array_upper('{1,2}'::text, 1)
+
+statement error 42883
+SELECT array_upper('{1,2}', 1)
 
 query IIIIII nosort
 SELECT

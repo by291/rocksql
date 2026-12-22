@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "common/base/status.hpp"
-#include "common/base/text_utils.hpp"
 #include "common/types/type.hpp"
 #include "common/types/value.hpp"
 #include "common/types/value_compare.hpp"
@@ -154,7 +153,6 @@ LogicalType HintInt4Arg1(size_t arg_idx, size_t /*total_args*/,
                         : LogicalType{TypeId::INVALID};
 }
 
-template <bool AllowLegacyText>
 Result<FunctionBindResult> ResolveArrayDimFunc(const ScalarFunction& /*self*/,
                                                const FunctionBindInput& input) {
   if (input.args.size() != 2) {
@@ -163,9 +161,11 @@ Result<FunctionBindResult> ResolveArrayDimFunc(const ScalarFunction& /*self*/,
                           input.func_name, input.args.size());
   }
 
+  // Strictly accept native `ARRAY<T>` or untyped `SQL_NULL` (PostgreSQL 16
+  // rejects `TEXT` arguments to `array_length` / `array_upper` / `array_lower`
+  // with `42883 UNDEFINED_FUNCTION`).
   const LogicalType& t = input.args[0].type;
-  if (t.id != TypeId::ARRAY && t.id != TypeId::SQL_NULL &&
-      (!AllowLegacyText || t.id != TypeId::TEXT)) {
+  if (t.id != TypeId::ARRAY && t.id != TypeId::SQL_NULL) {
     return Status::Error(SqlState::UNDEFINED_FUNCTION,
                          "function " + std::string(input.func_name) + "(" +
                              t.Name() + ", integer) does not exist");
@@ -193,29 +193,20 @@ Status EvalArrayDimLengthRow(const LogicalType& /*return_type*/,
     return Status::Ok();
   }
 
-  const int32_t dim = arg_vecs[1].GetInt4(in_idx);
-  if (arg_vecs[0].type().id == TypeId::ARRAY) {
-    auto len_opt = ComputeArrayDimLength(arg_vecs[0].GetValue(in_idx), dim);
-    if (!len_opt.has_value()) {
-      dst->SetNull(out_idx);
-    } else {
-      dst->SetInt4(out_idx, ReturnLower ? 1 : *len_opt);
-    }
-    return Status::Ok();
+  if (arg_vecs[0].type().id != TypeId::ARRAY) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "EvalArrayDimLengthRow expected native ARRAY argument");
   }
 
-  // Legacy `TEXT`-encoded array fallback (`array_upper`).
-  if (dim != 1) {
-    dst->SetNull(out_idx);
-    return Status::Ok();
-  }
-  std::vector<std::optional<std::string>> elems;
-  text_utils::ParsePgArrayText(arg_vecs[0].GetText(in_idx), &elems);
-  if (elems.empty()) {
+  const int32_t dim = arg_vecs[1].GetInt4(in_idx);
+  auto len_opt = ComputeArrayDimLength(arg_vecs[0].GetValue(in_idx), dim);
+  if (!len_opt.has_value()) {
     dst->SetNull(out_idx);
   } else {
-    dst->SetInt4(out_idx, ReturnLower ? 1 : static_cast<int32_t>(elems.size()));
+    dst->SetInt4(out_idx, ReturnLower ? 1 : *len_opt);
   }
+
   return Status::Ok();
 }
 
@@ -326,9 +317,10 @@ Result<FunctionBindResult> ResolveArrayToString(
                           input.args.size());
   }
 
+  // Strictly accept native `ARRAY<T>` or untyped `SQL_NULL` (PostgreSQL 16
+  // rejects `TEXT` arguments to `array_to_string` with `42883`).
   const LogicalType& t = input.args[0].type;
-  if (t.id != TypeId::ARRAY && t.id != TypeId::TEXT &&
-      t.id != TypeId::SQL_NULL) {
+  if (t.id != TypeId::ARRAY && t.id != TypeId::SQL_NULL) {
     return Status::Error(
         SqlState::UNDEFINED_FUNCTION,
         "function array_to_string(" + t.Name() + ", text) does not exist");
@@ -373,38 +365,17 @@ Status EvalArrayToStringRow(const LogicalType& /*return_type*/,
   const std::string_view null_str =
       has_null_str ? arg_vecs[2].GetText(in_idx) : std::string_view{};
 
-  if (arg_vecs[0].type().id == TypeId::ARRAY) {
-    std::string joined;
-    bool first = true;
-    const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
-    FlattenArrayToString(arg_vecs[0].GetValue(in_idx), delim, has_null_str,
-                         null_str, tz, &first, &joined);
-    dst->SetText(out_idx, joined);
-    return Status::Ok();
-  }
-
-  // Legacy `TEXT`-encoded array fallback.
-  const std::string_view raw_arr = arg_vecs[0].GetText(in_idx);
-  std::vector<std::optional<std::string>> elems;
-  bool braced = false;
-  text_utils::ParsePgArrayText(raw_arr, &elems, &braced);
-  if (!braced) {
-    dst->SetText(out_idx, raw_arr);
-    return Status::Ok();
+  if (arg_vecs[0].type().id != TypeId::ARRAY) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "EvalArrayToStringRow expected native ARRAY argument");
   }
 
   std::string joined;
   bool first = true;
-  for (const auto& elem : elems) {
-    if (!elem.has_value() && !has_null_str) {
-      continue;
-    }
-    if (!first) {
-      joined.append(delim);
-    }
-    first = false;
-    joined.append(elem.has_value() ? *elem : null_str);
-  }
+  const TimeZoneSpec* tz = (ctx != nullptr) ? ctx->TimeZone() : nullptr;
+  FlattenArrayToString(arg_vecs[0].GetValue(in_idx), delim, has_null_str,
+                       null_str, tz, &first, &joined);
   dst->SetText(out_idx, joined);
   return Status::Ok();
 }
@@ -1115,7 +1086,7 @@ void RegisterArrayFuncsBuiltins(FunctionRegistry& registry) {
       .max_args = 2,
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintInt4Arg1,
-      .resolve = &ResolveArrayDimFunc<false>,
+      .resolve = &ResolveArrayDimFunc,
       .eval = &RunScalarRowLoop<&EvalArrayDimLengthRow<false>>,
       .is_strict = true,
   });
@@ -1128,7 +1099,7 @@ void RegisterArrayFuncsBuiltins(FunctionRegistry& registry) {
       .max_args = 2,
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintInt4Arg1,
-      .resolve = &ResolveArrayDimFunc<true>,
+      .resolve = &ResolveArrayDimFunc,
       .eval = &RunScalarRowLoop<&EvalArrayDimLengthRow<false>>,
       .is_strict = true,
   });
@@ -1141,7 +1112,7 @@ void RegisterArrayFuncsBuiltins(FunctionRegistry& registry) {
       .max_args = 2,
       .volatility = FunctionVolatility::IMMUTABLE,
       .arg_hint = &HintInt4Arg1,
-      .resolve = &ResolveArrayDimFunc<false>,
+      .resolve = &ResolveArrayDimFunc,
       .eval = &RunScalarRowLoop<&EvalArrayDimLengthRow<true>>,
       .is_strict = true,
   });

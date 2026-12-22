@@ -21,7 +21,6 @@
 
 #include "common/base/binary_codec.hpp"
 #include "common/base/hash_utils.hpp"
-#include "common/base/text_utils.hpp"
 #include "common/types/jsonb_internal.hpp"
 
 namespace rocksql::jsonb {
@@ -580,48 +579,23 @@ bool ExtractTextArrayStringsFromValue(const Value& val,
   out_non_null->clear();
   *has_null_elem = false;
 
-  if (val.IsNull()) {
+  if (val.IsNull() || val.Type().id != TypeId::ARRAY ||
+      val.Type().ArrayElemType().id != TypeId::TEXT) {
     return false;
   }
 
-  if (val.Type().id == TypeId::ARRAY &&
-      val.Type().ArrayElemType().id == TypeId::TEXT) {
-    const auto& elems = val.GetArray();
-    out_non_null->reserve(elems.size());
-    for (const Value& e : elems) {
-      if (e.IsNull()) {
-        *has_null_elem = true;
-      } else {
-        out_non_null->push_back(e.GetText());
-      }
+  const auto& elems = val.GetArray();
+  out_non_null->reserve(elems.size());
+
+  for (const Value& e : elems) {
+    if (e.IsNull()) {
+      *has_null_elem = true;
+    } else {
+      out_non_null->push_back(e.GetText());
     }
-    return true;
   }
 
-  if (val.Type().id == TypeId::TEXT) {
-    const std::string& raw = val.GetText();
-    std::vector<std::optional<std::string>> elems;
-    bool braced = false;
-    text_utils::ParsePgArrayText(raw, &elems, &braced);
-    // Match `expr_scalar_helpers.cpp::ExtractPgTextArrayStrings` bit-for-bit:
-    // malformed literals fail here so callers degrade to `FULL_SCAN_REQUIRED`
-    // and let `residual_filter` raise PostgreSQL `SQLSTATE 22P02`.
-    if (!braced && raw != "{}") {
-      return false;
-    }
-
-    out_non_null->reserve(elems.size());
-    for (auto& e : elems) {
-      if (!e.has_value()) {
-        *has_null_elem = true;
-      } else {
-        out_non_null->push_back(std::move(*e));
-      }
-    }
-    return true;
-  }
-
-  return false;
+  return true;
 }
 
 GinQueryNode ExtractGinQueryPlan(GinOpClassKind opclass, BinaryOp op,

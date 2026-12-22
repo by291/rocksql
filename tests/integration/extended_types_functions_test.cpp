@@ -568,5 +568,143 @@ TEST_F(ExtendedTypesFunctionsTest, EdgeCasesAndRegressions) {
   sess.reset();
 }
 
+TEST_F(ExtendedTypesFunctionsTest,
+       StrictPg16JsonbArrayLiteralCoercionAndArrayFuncs) {
+  auto sess = db_->CreateSession();
+
+  ExecOk(*sess, "CREATE TABLE strict_t (id INT PRIMARY KEY, doc JSONB, p TEXT)");
+  ExecOk(*sess,
+         R"(INSERT INTO strict_t VALUES (1, '{"a": {"b": "x"}, "k": 1}'::jsonb, '{a,b}'))");
+
+  // Non-literal TEXT (column, explicit ::text cast, OID-25 parameter) must be
+  // rejected with 42883 UNDEFINED_FUNCTION on all JSONB path/key-array ops and
+  // functions, matching PostgreSQL 16.
+  EXPECT_EQ(ExecErr(*sess, "SELECT doc #> p FROM strict_t").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT doc #>> p FROM strict_t").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT doc #- p FROM strict_t").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT doc ?| p FROM strict_t").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT doc ?& p FROM strict_t").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT doc #> '{a,b}'::text FROM strict_t")
+                .sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT doc ?| '{a,b}'::text FROM strict_t")
+                .sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+
+  Status oid25_st =
+      sess->Parse("strict_oid25_any", "SELECT doc ?| $1 FROM strict_t", {25});
+  if (oid25_st.ok()) {
+    oid25_st = sess->BindText("", "strict_oid25_any",
+                              {std::optional<std::string>("{a,b}")});
+  }
+  if (oid25_st.ok()) {
+    auto exec_res = sess->ExecutePortal("", 0);
+    oid25_st = exec_res.ok() ? Status::Ok() : exec_res.status();
+  }
+  EXPECT_FALSE(oid25_st.ok());
+  EXPECT_EQ(oid25_st.sql_state(), SqlState::UNDEFINED_FUNCTION);
+
+  // `jsonb_set`, `jsonb_set_lax`, `jsonb_insert`, `jsonb_delete_path`, and
+  // `jsonb_object` reject non-literal TEXT arguments with 42883.
+  EXPECT_EQ(
+      ExecErr(*sess, R"(SELECT jsonb_set(doc, p, '"x"'::jsonb) FROM strict_t)")
+          .sql_state(),
+      SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              R"(SELECT jsonb_set(doc, '{a,b}'::text, '"x"'::jsonb) FROM strict_t)")
+          .sql_state(),
+      SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              R"(SELECT jsonb_set_lax(doc, p, '"x"'::jsonb) FROM strict_t)")
+          .sql_state(),
+      SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              R"(SELECT jsonb_insert(doc, p, '"x"'::jsonb) FROM strict_t)")
+          .sql_state(),
+      SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT jsonb_delete_path(doc, p) FROM strict_t")
+                .sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT jsonb_object(p) FROM strict_t").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(
+      ExecErr(*sess, "SELECT jsonb_object(p, ARRAY['v']) FROM strict_t")
+          .sql_state(),
+      SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(
+      ExecErr(*sess, "SELECT jsonb_object(ARRAY['k'], p) FROM strict_t")
+          .sql_state(),
+      SqlState::UNDEFINED_FUNCTION);
+
+  // `array_funcs` legacy TEXT overloads are removed (42883 for both ::text and
+  // bare string literals).
+  EXPECT_EQ(ExecErr(*sess, "SELECT array_to_string('1 2'::text, ',')").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT array_to_string('{a,b}', ',')").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT array_upper('{1,2}'::text, 1)").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT array_upper('{1,2}', 1)").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT array_lower('{1,2}'::text, 1)").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT array_length('{1,2}'::text, 1)").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT cardinality('{1,2}'::text)").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+  EXPECT_EQ(ExecErr(*sess, "SELECT array_dims('{1,2}'::text)").sql_state(),
+            SqlState::UNDEFINED_FUNCTION);
+
+  // `JSON_EXISTS` (`?`) continues to accept non-literal TEXT keys.
+  ExecOk(*sess, "UPDATE strict_t SET p = 'k'");
+  EXPECT_EQ(ScalarText(*sess, "SELECT doc ? p FROM strict_t"), "t");
+  ASSERT_TRUE(
+      sess->Parse("strict_oid25_exists", "SELECT doc ? $1 FROM strict_t", {25})
+          .ok());
+  ASSERT_TRUE(sess->BindText("", "strict_oid25_exists",
+                             {std::optional<std::string>("k")})
+                  .ok());
+  auto exists_res = sess->ExecutePortal("", 0);
+  ASSERT_TRUE(exists_res.ok()) << exists_res.status().message();
+  ASSERT_EQ(exists_res.value().rows.size(), 1u);
+  EXPECT_TRUE(exists_res.value().rows[0][0].GetBool());
+
+  // Bare string literals continue to coerce at bind time to TEXT[], preserving
+  // existing runtime 22P02 (even under FALSE AND ...) and 22004 errors.
+  EXPECT_EQ(ScalarText(*sess, "SELECT doc #> '{a,b}' FROM strict_t"),
+            R"("x")");
+  EXPECT_EQ(ScalarText(*sess, "SELECT doc #>> '{a,b}' FROM strict_t"), "x");
+  EXPECT_EQ(ScalarText(*sess, "SELECT doc #- '{a,b}' FROM strict_t"),
+            R"({"a": {}, "k": 1})");
+  EXPECT_EQ(ScalarText(*sess, "SELECT doc ?| '{a,b}' FROM strict_t"), "t");
+  EXPECT_EQ(ScalarText(*sess, "SELECT doc ?& '{a,k}' FROM strict_t"), "t");
+  EXPECT_EQ(
+      ScalarText(*sess,
+                 R"(SELECT jsonb_set(doc, '{a,b}', '"y"'::jsonb) FROM strict_t)"),
+      R"({"a": {"b": "y"}, "k": 1})");
+  EXPECT_EQ(ScalarText(*sess, "SELECT jsonb_object('{k,v}')"), R"({"k": "v"})");
+  EXPECT_EQ(
+      ExecErr(
+          *sess,
+          R"(SELECT FALSE AND ('{"a":1}'::jsonb #> 'not_an_array' IS NOT NULL))")
+          .sql_state(),
+      SqlState::INVALID_TEXT_REPRESENTATION);
+  EXPECT_EQ(
+      ExecErr(*sess,
+              R"(SELECT jsonb_set(doc, '{a,NULL}', '"x"'::jsonb) FROM strict_t)")
+          .sql_state(),
+      SqlState::NULL_VALUE_NOT_ALLOWED);
+
+  sess.reset();
+}
+
 }  // namespace
 }  // namespace rocksql

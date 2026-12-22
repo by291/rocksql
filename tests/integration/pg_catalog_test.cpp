@@ -524,7 +524,7 @@ TEST(PgCatalogTest, RegexOperatorsCollateCastsAndMetadataFunctions) {
       "       format_type(1700, -1), format_type(1700, 655366), "
       "       format_type(NULL, -1), "
       "       pg_get_expr(NULL, 16385), pg_get_expr('x', 16385, true), "
-      "       array_to_string('1 2', ','), array_to_string(NULL, ',')");
+      "       array_to_string(ARRAY['1', '2'], ','), array_to_string(NULL, ',')");
   ASSERT_EQ(funcs.rows.size(), 1u);
   EXPECT_EQ(funcs.rows[0][0].GetText(), "public");
   EXPECT_EQ(funcs.rows[0][1].GetText(), "public");
@@ -548,8 +548,16 @@ TEST(PgCatalogTest, RegexOperatorsCollateCastsAndMetadataFunctions) {
   EXPECT_TRUE(funcs.rows[0][19].IsNull());
   EXPECT_TRUE(funcs.rows[0][20].IsNull());
   EXPECT_EQ(funcs.rows[0][21].GetText(), "x");
-  EXPECT_EQ(funcs.rows[0][22].GetText(), "1 2");
+  EXPECT_EQ(funcs.rows[0][22].GetText(), "1,2");
   EXPECT_TRUE(funcs.rows[0][23].IsNull());
+
+  auto arr_str_err = s->Execute("SELECT array_to_string('1 2'::text, ',')");
+  ASSERT_FALSE(arr_str_err.ok());
+  EXPECT_EQ(arr_str_err.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
+
+  auto arr_upper_err = s->Execute("SELECT array_upper('{1,2}'::text, 1)");
+  ASSERT_FALSE(arr_upper_err.ok());
+  EXPECT_EQ(arr_upper_err.status().sql_state(), SqlState::UNDEFINED_FUNCTION);
 }
 
 TEST(PgCatalogTest,

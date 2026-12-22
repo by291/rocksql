@@ -274,17 +274,46 @@ TEST_F(JsonbGinIndexTest, PreparedParametersFallbackAndPlanCacheSafety) {
   ASSERT_TRUE(pr_null.ok()) << pr_null.status().message();
   EXPECT_EQ(pr_null.value().rows.size(), 0u);
 
-  // Malformed PG text array literal bound as TEXT (OID 25) to `?|` must
-  // degrade to `FULL_SCAN_REQUIRED` in `PhysicalGinIndexScan` and raise
-  // SQLSTATE `22P02` from `residual_filter`.
+  // Explicit `TEXT` (OID 25) parameter to `?|` must be rejected at bind time
+  // with PostgreSQL `42883 UNDEFINED_FUNCTION`.
+  Status oid25_st =
+      s->Parse("q_any_oid25", "SELECT id FROM docs WHERE doc ?| $1", {25});
+  if (oid25_st.ok()) {
+    oid25_st = s->BindText("", "q_any_oid25",
+                           {std::optional<std::string>("not_an_array")});
+  }
+  if (oid25_st.ok()) {
+    auto bad_res = s->ExecutePortal("", 0);
+    oid25_st = bad_res.ok() ? Status::Ok() : bad_res.status();
+  }
+  ASSERT_FALSE(oid25_st.ok());
+  EXPECT_EQ(oid25_st.sql_state(), SqlState::UNDEFINED_FUNCTION);
+
+  // Untyped (OID 0) and explicit `TEXT[]` (OID 1009) malformed array literals
+  // bound to `?|` must raise PostgreSQL `22P02 INVALID_TEXT_REPRESENTATION`.
   ASSERT_TRUE(
-      s->Parse("q_any", "SELECT id FROM docs WHERE doc ?| $1", {25}).ok());
-  ASSERT_TRUE(
-      s->BindText("", "q_any", {std::optional<std::string>("not_an_array")})
+      s->Parse("q_any_untyped", "SELECT id FROM docs WHERE doc ?| $1", {0})
           .ok());
-  auto bad_res = s->ExecutePortal("", 0);
-  ASSERT_FALSE(bad_res.ok());
-  EXPECT_EQ(bad_res.status().sql_state(), SqlState::INVALID_TEXT_REPRESENTATION);
+  Status untyped_st = s->BindText("", "q_any_untyped",
+                                  {std::optional<std::string>("not_an_array")});
+  if (untyped_st.ok()) {
+    auto bad_res = s->ExecutePortal("", 0);
+    untyped_st = bad_res.ok() ? Status::Ok() : bad_res.status();
+  }
+  ASSERT_FALSE(untyped_st.ok());
+  EXPECT_EQ(untyped_st.sql_state(), SqlState::INVALID_TEXT_REPRESENTATION);
+
+  ASSERT_TRUE(
+      s->Parse("q_any_arr", "SELECT id FROM docs WHERE doc ?| $1", {1009})
+          .ok());
+  Status arr_st = s->BindText("", "q_any_arr",
+                              {std::optional<std::string>("not_an_array")});
+  if (arr_st.ok()) {
+    auto bad_res = s->ExecutePortal("", 0);
+    arr_st = bad_res.ok() ? Status::Ok() : bad_res.status();
+  }
+  ASSERT_FALSE(arr_st.ok());
+  EXPECT_EQ(arr_st.sql_state(), SqlState::INVALID_TEXT_REPRESENTATION);
 
   // Dropping the GIN index invalidates the cached prepared plan cleanly.
   ExecOk(*s, "DROP INDEX idx_docs_gin");

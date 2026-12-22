@@ -407,8 +407,17 @@ Result<std::unique_ptr<BoundExpr>> BindJsonbBinaryOp(
                                    rhs->return_type.Name());
         }
         rhs = EnsureCast(std::move(rhs), text_arr_t);
-      } else if (rhs->return_type.id == TypeId::TEXT) {
-        // Legacy `TEXT` PG array literal (`'{a,b}'`) or `JSON_EXISTS` key.
+      } else if (!takes_text_array && rhs->return_type.id == TypeId::TEXT) {
+        // `JSON_EXISTS` (`?`) accepts any `TEXT` key expression (columns,
+        // casts, literals, and OID-25 parameters).
+      } else if (takes_text_array && rhs->return_type.id == TypeId::TEXT &&
+                 IsStringLiteral(*bin.right)) {
+        // Match PostgreSQL 16 unknown-literal coercion: bare string literals
+        // cast to `ARRAY<TEXT>` at bind time. `BoundCastExpr` carries
+        // `kExprPropMayFaultCore`, so malformed literals still raise `22P02`
+        // even under `FALSE AND (...)`. Non-literal `TEXT` (columns,
+        // expressions, `::text`, OID-25 `$1`) falls through to `42883`.
+        rhs = EnsureCast(std::move(rhs), text_arr_t);
       } else if (rhs->return_type.id == TypeId::SQL_NULL) {
         rhs =
             EnsureCast(std::move(rhs), takes_text_array ? text_arr_t : text_t);
