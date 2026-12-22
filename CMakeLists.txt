@@ -1091,6 +1091,8 @@ if(BUILD_TESTING)
     tests/integration/graph_sql_query_integration_test.cpp
     tests/integration/htap_columnar_benchmark_test.cpp
     tests/integration/sigkill_crash_recovery_test.cpp
+    tests/integration/sigkill_columnar_toast_recovery_test.cpp
+    tests/integration/sigkill_sidecar_recovery_test.cpp
     tests/integration/vector_sql_test.cpp
     tests/integration/geometry_sql_test.cpp
     tests/integration/geometry_ops_sql_test.cpp
