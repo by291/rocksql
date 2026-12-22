@@ -32,10 +32,10 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string_view>
 
 #include "common/base/status.hpp"
+#include "server/online_storage_ops.hpp"
 
 namespace rocksql {
 
@@ -113,11 +113,8 @@ class TieredStorageManager {
       std::function<void(std::string_view op_name)> hook);
 
  private:
-  void InvokePhase1CompleteHookIfSet(std::string_view op_name) const;
-
   Database* db_ = nullptr;
-  mutable std::mutex test_hook_mu_;
-  std::function<void(std::string_view op_name)> phase1_complete_hook_;
+  online_storage_ops::Phase1HookSlot phase1_hook_;
 };
 
 }  // namespace rocksql

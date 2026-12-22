@@ -25,12 +25,8 @@
 
 #include "server/tiered_storage_manager.hpp"
 
-#include <signal.h>
-
 #include <algorithm>
 #include <cstdint>
-#include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -63,251 +59,11 @@
 namespace rocksql {
 namespace {
 
-namespace fs = std::filesystem;
-
 constexpr int kMaxTierTransitionRetries = 3;
 constexpr size_t kTableKeyPrefixBytes = 6;
 constexpr size_t kThawWriteBatchFlushBytes = 4u * 1024u * 1024u;
-
-// Optional fault-injection hook for deterministic `fork() + execve()` `SIGKILL`
-// crash-recovery tests (`ROCKSQL_TEST_TIERED_CRASH_POINT`).
-void MaybeTriggerTestCrashPoint(std::string_view point_name) noexcept {
-  const char* env_val = std::getenv("ROCKSQL_TEST_TIERED_CRASH_POINT");
-  if (env_val != nullptr && std::string_view(env_val) == point_name) {
-    (void)::raise(SIGKILL);
-  }
-}
-
-// Unlinks all Phase-1 pre-written `.pax` files when Phase-2 aborts or retries
-// before WAL submission.
-void UnlinkBuiltSegments(
-    const std::vector<BuiltColdSegment>& segments) noexcept {
-  std::error_code ec;
-  for (const BuiltColdSegment& seg : segments) {
-    if (!seg.full_path.empty()) {
-      fs::remove(seg.full_path, ec);
-    }
-  }
-}
-
-// RAII guard releasing all locks owned by `owner_id` on scope exit.
-struct ScopedLockOwnerRelease {
-  LockManager* lock_mgr = nullptr;
-  uint64_t owner_id = 0;
-
-  void ReleaseNow() noexcept {
-    if (lock_mgr != nullptr && owner_id != 0) {
-      lock_mgr->ReleaseAll(owner_id);
-      owner_id = 0;
-    }
-  }
-
-  ~ScopedLockOwnerRelease() noexcept { ReleaseNow(); }
-};
-
-// RAII guard aborting a transaction if not explicitly committed or closed.
-struct ScopedTxnAbortGuard {
-  TxnManager* txn_mgr = nullptr;
-  std::unique_ptr<Transaction> txn;
-
-  void CloseNow() noexcept {
-    if (txn_mgr != nullptr && txn != nullptr) {
-      txn_mgr->Abort(txn.get());
-      txn.reset();
-    }
-  }
-
-  ~ScopedTxnAbortGuard() noexcept { CloseNow(); }
-};
-
-// Encodes one `MdlLockTarget` into its canonical `LockManager` key string.
-std::string EncodeMdlKeyForTarget(const MdlLockTarget& target) {
-  const std::string_view sch = target.schema.empty()
-                                   ? std::string_view{Catalog::kDefaultSchema}
-                                   : std::string_view{target.schema};
-  switch (target.domain) {
-    case MdlObjectDomain::SCHEMA:
-      return LockManager::EncodeSchemaMdlKey(sch);
-    case MdlObjectDomain::TABLE:
-      return LockManager::EncodeTableMdlKey(sch, target.name);
-    case MdlObjectDomain::INDEX:
-      return LockManager::EncodeIndexMdlKey(sch, target.name);
-    case MdlObjectDomain::SEQUENCE:
-      return LockManager::EncodeSequenceMdlKey(sch, target.name);
-    case MdlObjectDomain::TYPE:
-      return LockManager::EncodeTypeMdlKey(sch, target.name);
-    case MdlObjectDomain::STATISTIC:
-      return LockManager::EncodeStatisticMdlKey(sch, target.name);
-  }
-  return LockManager::EncodeTableMdlKey(sch, target.name);
-}
-
-// Acquires MDL targets in canonical sorted `(domain, schema, name)` order.
-Status AcquireCanonicalMdlTargets(LockManager& lock_mgr,
-                                  std::vector<MdlLockTarget> targets,
-                                  uint64_t owner_id, uint32_t session_pid,
-                                  bool non_blocking_mdl,
-                                  uint64_t lock_timeout_ms,
-                                  SessionActivity* activity) {
-  std::sort(targets.begin(), targets.end(),
-            [](const MdlLockTarget& a, const MdlLockTarget& b) {
-              if (a.domain != b.domain) {
-                return static_cast<uint8_t>(a.domain) <
-                       static_cast<uint8_t>(b.domain);
-              }
-              if (a.schema != b.schema) {
-                return a.schema < b.schema;
-              }
-              return a.name < b.name;
-            });
-
-  // Coalesce duplicate targets, promoting to the stronger lock mode.
-  std::vector<MdlLockTarget> dedup;
-  dedup.reserve(targets.size());
-  for (MdlLockTarget& t : targets) {
-    if (!dedup.empty() && dedup.back().domain == t.domain &&
-        dedup.back().schema == t.schema && dedup.back().name == t.name) {
-      if (static_cast<uint8_t>(t.mode) >
-          static_cast<uint8_t>(dedup.back().mode)) {
-        dedup.back().mode = t.mode;
-      }
-      continue;
-    }
-    dedup.push_back(std::move(t));
-  }
-
-  const LockWaitPolicy policy =
-      non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
-
-  for (const MdlLockTarget& target : dedup) {
-    const std::string key = EncodeMdlKeyForTarget(target);
-    auto acq = lock_mgr.Acquire(owner_id, session_pid, /*table_id=*/0, key,
-                                target.mode, policy, activity, lock_timeout_ms,
-                                target.kind);
-    if (!acq.ok()) {
-      return acq.status();
-    }
-  }
-  return Status::Ok();
-}
-
-// Builds canonical Phase-1 MDL targets (`SCHEMA(AS)` + `TABLE(child, SUE)`).
-std::vector<MdlLockTarget> BuildPhase1MdlTargets(
-    const TableCatalogEntry& child) {
-  return {
-      MdlLockTarget{LockResourceKind::OBJECT, child.schema_name, "",
-                    RowLockMode::ACCESS_SHARE, MdlObjectDomain::SCHEMA},
-      MdlLockTarget{LockResourceKind::RELATION, child.schema_name,
-                    child.table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                    MdlObjectDomain::TABLE},
-  };
-}
-
-// Builds canonical Phase-2 MDL targets (`SCHEMA(AS)` + `TABLE(parent, SUE)` +
-// `TABLE(child, AE)`).
-std::vector<MdlLockTarget> BuildPhase2MdlTargets(
-    const TableCatalogEntry& parent, const TableCatalogEntry& child) {
-  std::vector<MdlLockTarget> targets;
-  targets.reserve(4);
-  targets.emplace_back(LockResourceKind::OBJECT, parent.schema_name, "",
-                       RowLockMode::ACCESS_SHARE, MdlObjectDomain::SCHEMA);
-  if (child.schema_name != parent.schema_name) {
-    targets.emplace_back(LockResourceKind::OBJECT, child.schema_name, "",
-                         RowLockMode::ACCESS_SHARE, MdlObjectDomain::SCHEMA);
-  }
-  targets.emplace_back(LockResourceKind::RELATION, parent.schema_name,
-                       parent.table_name, RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                       MdlObjectDomain::TABLE);
-  targets.emplace_back(LockResourceKind::RELATION, child.schema_name,
-                       child.table_name, RowLockMode::ACCESS_EXCLUSIVE,
-                       MdlObjectDomain::TABLE);
-  return targets;
-}
-
-// Builds `[0x01[sid], upper(0x01[sid]))` and `[0x04[sid], upper(0x04[sid]))`
-// deferred-drop ranges for a replaced physical table storage generation.
-std::vector<std::pair<std::string, std::string>> BuildOldStorageDropRanges(
-    uint32_t old_storage_id) {
-  const std::string data_prefix = KeyCodec::EncodeTablePrefix(old_storage_id);
-  const std::string blob_prefix =
-      KeyCodec::EncodeBlobTablePrefix(old_storage_id);
-  return {
-      {data_prefix, KeyCodec::PrefixUpperBound(data_prefix)},
-      {blob_prefix, KeyCodec::PrefixUpperBound(blob_prefix)},
-  };
-}
-
-// Builds a `StagedPaxSegmentOp` (`PaxLedgerOpKind::REGISTER_SEGMENT`) from one
-// Phase-1 `BuiltColdSegment`.
-StagedPaxSegmentOp BuildRegisterSegmentOp(const TableCatalogEntry& table,
-                                          uint32_t new_storage_id,
-                                          uint64_t artifact_id,
-                                          const BuiltColdSegment& built) {
-  StagedPaxSegmentOp op;
-  op.op = PaxLedgerOpKind::REGISTER_SEGMENT;
-  op.artifact_id = artifact_id;
-  op.segment_id = built.segment_id;
-  op.table_id = table.table_id;
-  op.storage_id = new_storage_id;
-  op.pax_filename = built.pax_filename;
-  op.staging_file_path = built.full_path;
-  op.row_count = built.meta.total_rows;
-  op.file_size_bytes = built.meta.file_size_bytes;
-  op.is_sorted = built.meta.is_sorted;
-  op.uses_ledger_commit_ts = true;
-  op.order_by_col_id = built.meta.order_by_col_id;
-  op.min_order_key = built.meta.min_order_key;
-  op.max_order_key = built.meta.max_order_key;
-  op.schema_version = table.schema_version;
-  return op;
-}
-
-// Re-encodes one live `RowCodec` payload targeting `new_storage_id` whenever
-// the source row contains external `cf_blob` TOAST pointers (so retiring
-// `0x04[old_storage_id]` never leaves dangling pointers in `S_patch` or
-// `S_hot`). Fast-paths with zero decode/encode when `!HasToastMeta(raw_val)`.
-Status ReencodeTailRowForTargetStorage(
-    const TableCatalogEntry& table, uint32_t new_storage_id,
-    std::string_view raw_val, uint64_t delta_commit_ts, RocksEngine* engine,
-    Transaction* switch_txn, std::string* out_encoded_row,
-    uint64_t* out_blob_bytes = nullptr) {
-  if (!RowCodec::HasToastMeta(raw_val)) {
-    out_encoded_row->assign(raw_val);
-    return Status::Ok();
-  }
-
-  SnapshotToastResolver resolver(engine, delta_commit_ts, kOltpScanReadOptions);
-  auto decoded_res = DecodeFullTableRow(table, raw_val, &resolver);
-  if (!decoded_res.ok()) {
-    return decoded_res.status();
-  }
-
-  std::vector<uint32_t> col_ids;
-  col_ids.reserve(table.columns.size());
-  for (const ColumnDef& col : table.columns) {
-    col_ids.push_back(col.col_id);
-  }
-
-  auto enc_res = ToastCodec::EncodeRowWithToast(
-      table.schema_version, new_storage_id, col_ids, decoded_res.value(),
-      table.toast_options, engine);
-  if (!enc_res.ok()) {
-    return enc_res.status();
-  }
-
-  for (auto& [blob_key, blob_payload] : enc_res.value().new_blobs) {
-    if (out_blob_bytes != nullptr) {
-      *out_blob_bytes += blob_key.size() + blob_payload.size();
-    }
-    if (Status st = switch_txn->BufferPut(blob_key, std::move(blob_payload),
-                                          WriteIntent::INSERT);
-        !st.ok()) {
-      return st;
-    }
-  }
-  *out_encoded_row = std::move(enc_res.value().encoded_row);
-  return Status::Ok();
-}
+constexpr const char* kTieredCrashPointEnvVar =
+    "ROCKSQL_TEST_TIERED_CRASH_POINT";
 
 // Returns true iff `child_v2` preserved all Phase-1 structural invariants so
 // Phase-1's pre-built segments or pre-populated `S_hot` remain valid.
@@ -404,23 +160,6 @@ void CleanupAbortedThawStaging(RocksEngine* engine, uint32_t s_hot,
   }
 }
 
-// Prunes historical `storage_history` entries already below `FullHistoryTsLow`
-// and appends `old_storage_id` for commit-time timestamp stamping.
-void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
-                                     uint32_t old_storage_id,
-                                     uint64_t gc_ts_low) {
-  std::erase_if(updated->storage_history,
-                [gc_ts_low](const StorageGenerationEntry& gen) {
-                  return !gen.pending_commit_ts_stamp &&
-                         gen.replaced_commit_ts <= gc_ts_low;
-                });
-  updated->storage_history.push_back(StorageGenerationEntry{
-      .storage_id = old_storage_id,
-      .replaced_commit_ts = 0,
-      .pending_commit_ts_stamp = true,
-  });
-}
-
 }  // namespace
 
 // =============================================================================
@@ -429,20 +168,7 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
 
 void TieredStorageManager::SetPhase1CompleteHookForTest(
     std::function<void(std::string_view op_name)> hook) {
-  std::lock_guard<std::mutex> lock(test_hook_mu_);
-  phase1_complete_hook_ = std::move(hook);
-}
-
-void TieredStorageManager::InvokePhase1CompleteHookIfSet(
-    std::string_view op_name) const {
-  std::function<void(std::string_view)> hook;
-  {
-    std::lock_guard<std::mutex> lock(test_hook_mu_);
-    hook = phase1_complete_hook_;
-  }
-  if (hook) {
-    hook(op_name);
-  }
+  phase1_hook_.Set(std::move(hook));
 }
 
 // =============================================================================
@@ -509,7 +235,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
     // -------------------------------------------------------------------------
     // Phase 1: Non-Blocking `.pax` Build (`SHARE_UPDATE_EXCLUSIVE` MDL)
     // -------------------------------------------------------------------------
-    ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
+    online_storage_ops::ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
     std::shared_ptr<const TableCatalogEntry> child_v1;
     uint32_t s_old = 0;
     uint64_t artifact_id = 0;
@@ -518,26 +244,28 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
 
     {
       const uint64_t p1_owner = txn_mgr->AllocateLockOwnerId();
-      ScopedLockOwnerRelease p1_mdl{&lock_mgr, p1_owner};
-      if (Status st = AcquireCanonicalMdlTargets(
-              lock_mgr, BuildPhase1MdlTargets(*peek), p1_owner, session_pid,
-              non_blocking_mdl, lock_timeout_ms, activity);
+      online_storage_ops::ScopedLockOwnerRelease p1_mdl{&lock_mgr, p1_owner};
+      const LockWaitPolicy wait_policy =
+          non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+      if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+              lock_mgr, online_storage_ops::BuildPhase1MdlTargets(*peek),
+              p1_owner, session_pid, wait_policy, lock_timeout_ms, activity);
           !st.ok()) {
         return st;
       }
 
       // Open `pin_txn` BEFORE reading catalog & data so `OldestActiveReadTs <=
       // t0` stays pinned across BOTH Phase 1 AND Phase 2 tail replay!
-      pin_guard.txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+      pin_guard.Reset(txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                      AccessMode::READ_ONLY,
-                                     /*deferrable=*/false, session_pid);
-      if (pin_guard.txn == nullptr) {
+                                     /*deferrable=*/false, session_pid));
+      if (!pin_guard) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "TieredStorageManager::SealPartitionToCold: failed to begin "
             "pin_txn");
       }
-      t0 = pin_guard.txn->read_ts();
+      t0 = pin_guard->read_ts();
 
       auto v1_res = catalog->GetTableById(child_table_id);
       if (!v1_res.ok()) {
@@ -593,7 +321,7 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
                 atomic_file::FsyncDirectory(
                     col_mgr->ReplicaDirPath(artifact_id));
             !sync_st.ok()) {
-          UnlinkBuiltSegments(built_segments);
+          online_storage_ops::UnlinkBuiltSegments(built_segments);
           return sync_st;
         }
       }
@@ -601,55 +329,60 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
 
     // Fault-injection point: simulate `SIGKILL` after Phase-1 `.pax` files are
     // durable on disk but BEFORE Phase-2 WAL switchover commits.
-    MaybeTriggerTestCrashPoint("seal_phase1_before_commit");
-    InvokePhase1CompleteHookIfSet("seal");
+    online_storage_ops::MaybeTriggerTestCrashPoint(
+        kTieredCrashPointEnvVar, "seal_phase1_before_commit");
+    phase1_hook_.InvokeIfSet("seal");
 
     // -------------------------------------------------------------------------
     // Phase 2: Brief Atomic Switchover (`ACCESS_EXCLUSIVE` MDL on child)
     // -------------------------------------------------------------------------
     auto parent_peek_res = catalog->GetTableById(child_v1->parent_table_id);
     if (!parent_peek_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return parent_peek_res.status();
     }
     const std::shared_ptr<const TableCatalogEntry>& parent_peek =
         parent_peek_res.value();
 
-    ScopedTxnAbortGuard switch_guard{
+    online_storage_ops::ScopedTxnAbortGuard switch_guard{
         txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
                                 AccessMode::READ_WRITE, /*deferrable=*/false,
                                 session_pid)};
-    if (switch_guard.txn == nullptr) {
-      UnlinkBuiltSegments(built_segments);
+    if (!switch_guard) {
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "TieredStorageManager::SealPartitionToCold: failed to begin "
           "switch_txn");
     }
 
-    if (Status st = AcquireCanonicalMdlTargets(
-            lock_mgr, BuildPhase2MdlTargets(*parent_peek, *child_v1),
-            switch_guard.txn->txn_id(), session_pid, non_blocking_mdl,
-            lock_timeout_ms, activity);
+    const LockWaitPolicy wait_policy =
+        non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+    if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+            lock_mgr,
+            online_storage_ops::BuildPhase2MdlTargets(parent_peek.get(),
+                                                      *child_v1),
+            switch_guard->txn_id(), session_pid, wait_policy, lock_timeout_ms,
+            activity);
         !st.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return st;
     }
 
     // Re-verify parent & child identity and Phase-1 preconditions under AE MDL.
     auto v2_res = catalog->GetTableById(child_table_id);
     if (!v2_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return v2_res.status();
     }
     const std::shared_ptr<const TableCatalogEntry>& child_v2 = v2_res.value();
     auto parent_v2_res = catalog->GetTableById(child_v2->parent_table_id);
     if (!parent_v2_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return parent_v2_res.status();
     }
     if (child_v2->storage_tier == PartitionStorageTier::COLD) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return TierTransitionResult{.transitioned = false};
     }
     if (parent_v2_res.value()->schema_name != parent_peek->schema_name ||
@@ -657,13 +390,13 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
         child_v2->schema_name != child_v1->schema_name ||
         child_v2->table_name != child_v1->table_name ||
         !PreconditionsUnchangedBetweenPhases(*child_v1, *child_v2)) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       continue;  // Concurrent DDL changed schema/options; retry cleanly.
     }
 
     auto s_patch_res = catalog->AllocateStorageId();
     if (!s_patch_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return s_patch_res.status();
     }
     const uint32_t s_patch = s_patch_res.value();
@@ -696,14 +429,16 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
               const std::string_view tomb = RowCodec::ColdPatchTombstoneView();
               tail_patch_bytes += patch_key.size() + tomb.size();
               ++tail_deltas_replayed;
-              return switch_guard.txn->BufferPut(patch_key, std::string(tomb),
-                                                 WriteIntent::UPDATE_OR_DELETE);
+              return switch_guard->BufferPut(patch_key, std::string(tomb),
+                                               WriteIntent::UPDATE_OR_DELETE);
             }
 
             std::string encoded_row;
-            if (Status enc_st = ReencodeTailRowForTargetStorage(
-                    *child_v2, s_patch, value, delta_commit_ts, engine,
-                    switch_guard.txn.get(), &encoded_row, &tail_patch_bytes);
+            if (Status enc_st =
+                    online_storage_ops::ReencodeTailRowForTargetStorage(
+                        *child_v2, s_patch, value, delta_commit_ts, engine,
+                        switch_guard.get(), WriteIntent::INSERT, &encoded_row,
+                        &tail_patch_bytes);
                 !enc_st.ok()) {
               return enc_st;
             }
@@ -713,17 +448,16 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
             // `StageAndValidateTxnWrites` records `net_row_delta = 0`: the
             // original concurrent transaction already accounted for its row
             // delta against the previous storage generation.
-            return switch_guard.txn->BufferPut(patch_key,
-                                               std::move(encoded_row),
-                                               WriteIntent::UPDATE_OR_DELETE);
+            return switch_guard->BufferPut(patch_key, std::move(encoded_row),
+                                             WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
-        UnlinkBuiltSegments(built_segments);
+        online_storage_ops::UnlinkBuiltSegments(built_segments);
         return replay_st;
       }
       if (tail_deltas_replayed > 0) {
-        if (Status st = switch_guard.txn->CommitStatement(); !st.ok()) {
-          UnlinkBuiltSegments(built_segments);
+        if (Status st = switch_guard->CommitStatement(); !st.ok()) {
+          online_storage_ops::UnlinkBuiltSegments(built_segments);
           return st;
         }
       }
@@ -731,23 +465,24 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
 
     // Abort `pin_txn` strictly AFTER tail replay completes and BEFORE
     // committing `switch_txn`.
-    pin_guard.CloseNow();
+    pin_guard.ReleaseNow();
 
     // Stage ledger registrations, `TableCatalogEntry` update, `DeferredDrop` of
     // `S_old` + any retired hot replica in ONE atomic barrier transaction.
     uint64_t total_rows_sealed = 0;
     for (const BuiltColdSegment& seg : built_segments) {
       total_rows_sealed += seg.meta.total_rows;
-      switch_guard.txn->ddl_journal().RecordPaxSegmentOp(
-          BuildRegisterSegmentOp(*child_v2, s_patch, artifact_id, seg));
+      switch_guard->ddl_journal().RecordPaxSegmentOp(
+          online_storage_ops::BuildRegisterSegmentOp(*child_v2, s_patch,
+                                                     artifact_id, seg));
     }
 
     TableCatalogEntry updated = *child_v2;
     updated.storage_tier = PartitionStorageTier::COLD;
     updated.storage_id = s_patch;
     updated.pax_ledger_artifact_id = artifact_id;
-    AppendReplacedStorageGeneration(&updated, s_old,
-                                    engine->FullHistoryTsLow());
+    online_storage_ops::AppendReplacedStorageGeneration(
+        &updated, s_old, engine->FullHistoryTsLow(), /*prune_inclusive=*/true);
 
     TableOverlayMutationFlags mut_flags;
     mut_flags.replica_only = false;  // Bump `schema_epoch` to fence writers.
@@ -760,17 +495,18 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
     updated.columnar_replica.reset();
 
     if (Status st = catalog->StageTableMutationInTxn(
-            switch_guard.txn.get(),
+            switch_guard.get(),
             std::make_shared<const TableCatalogEntry>(std::move(updated)),
             mut_flags);
         !st.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return st;
     }
 
-    switch_guard.txn->ddl_journal().RecordDeferredDrop(
-        BuildOldStorageDropRanges(s_old), /*dropped_committed_table_id=*/0);
-    switch_guard.txn->RecordStorageTableMapping(s_patch, child_table_id);
+    switch_guard->ddl_journal().RecordDeferredDrop(
+        online_storage_ops::BuildOldStorageDropRanges(s_old),
+        /*dropped_committed_table_id=*/0);
+    switch_guard->RecordStorageTableMapping(s_patch, child_table_id);
 
     // Sample pre-swap cold-patch counters while `ACCESS_EXCLUSIVE` MDL still
     // fences all concurrent writers so post-commit saturating subtraction never
@@ -778,15 +514,15 @@ Result<TierTransitionResult> TieredStorageManager::SealPartitionToCold(
     const auto [pre_patch_writes, pre_patch_bytes] =
         catalog->GetColdPatchCounters(child_table_id);
 
-    const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
+    const Status commit_st = txn_mgr->Commit(switch_guard.get(), catalog);
     if (!commit_st.ok()) {
       // `TxnManager::Commit` / `~Transaction` unlinks `staging_file_path`
       // strictly when `!pax_submitted_to_wal_` (never unlinking WAL-submitted
       // segments).
-      switch_guard.txn.reset();
+      switch_guard.Disarm();
       return commit_st;
     }
-    switch_guard.txn.reset();
+    switch_guard.Disarm();
 
     catalog->SubtractColdPatchCounters(child_table_id, pre_patch_writes,
                                        pre_patch_bytes);
@@ -895,7 +631,7 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
     // -------------------------------------------------------------------------
     // Phase 1: Non-Blocking Merged `.pax` Build (`SHARE_UPDATE_EXCLUSIVE` MDL)
     // -------------------------------------------------------------------------
-    ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
+    online_storage_ops::ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
     std::shared_ptr<const TableCatalogEntry> child_v1;
     uint32_t s_patch_old = 0;
     uint64_t artifact_id = 0;
@@ -905,10 +641,12 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
 
     {
       const uint64_t p1_owner = txn_mgr->AllocateLockOwnerId();
-      ScopedLockOwnerRelease p1_mdl{&lock_mgr, p1_owner};
-      if (Status st = AcquireCanonicalMdlTargets(
-              lock_mgr, BuildPhase1MdlTargets(*peek), p1_owner, session_pid,
-              non_blocking_mdl, lock_timeout_ms, activity);
+      online_storage_ops::ScopedLockOwnerRelease p1_mdl{&lock_mgr, p1_owner};
+      const LockWaitPolicy wait_policy =
+          non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+      if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+              lock_mgr, online_storage_ops::BuildPhase1MdlTargets(*peek),
+              p1_owner, session_pid, wait_policy, lock_timeout_ms, activity);
           !st.ok()) {
         return st;
       }
@@ -919,16 +657,16 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
       const auto [pre_t0_writes, pre_t0_bytes] =
           catalog->GetColdPatchCounters(child_table_id);
 
-      pin_guard.txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+      pin_guard.Reset(txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                      AccessMode::READ_ONLY,
-                                     /*deferrable=*/false, session_pid);
-      if (pin_guard.txn == nullptr) {
+                                     /*deferrable=*/false, session_pid));
+      if (!pin_guard) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "TieredStorageManager::CompactColdPartitionPatches: failed to "
             "begin pin_txn");
       }
-      t0 = pin_guard.txn->read_ts();
+      t0 = pin_guard->read_ts();
 
       auto v1_res = catalog->GetTableById(child_table_id);
       if (!v1_res.ok()) {
@@ -976,59 +714,63 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
                 atomic_file::FsyncDirectory(
                     col_mgr->ReplicaDirPath(artifact_id));
             !sync_st.ok()) {
-          UnlinkBuiltSegments(built_segments);
+          online_storage_ops::UnlinkBuiltSegments(built_segments);
           return sync_st;
         }
       }
     }  // Release Phase-1 MDL while keeping `pin_txn` alive!
 
-    InvokePhase1CompleteHookIfSet("compact");
+    phase1_hook_.InvokeIfSet("compact");
 
     // -------------------------------------------------------------------------
     // Phase 2: Brief Atomic Switchover (`ACCESS_EXCLUSIVE` MDL)
     // -------------------------------------------------------------------------
     auto parent_peek_res = catalog->GetTableById(child_v1->parent_table_id);
     if (!parent_peek_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return parent_peek_res.status();
     }
     const std::shared_ptr<const TableCatalogEntry>& parent_peek =
         parent_peek_res.value();
 
-    ScopedTxnAbortGuard switch_guard{
+    online_storage_ops::ScopedTxnAbortGuard switch_guard{
         txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
                                 AccessMode::READ_WRITE, /*deferrable=*/false,
                                 session_pid)};
-    if (switch_guard.txn == nullptr) {
-      UnlinkBuiltSegments(built_segments);
+    if (!switch_guard) {
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "TieredStorageManager::CompactColdPartitionPatches: failed to begin "
           "switch_txn");
     }
 
-    if (Status st = AcquireCanonicalMdlTargets(
-            lock_mgr, BuildPhase2MdlTargets(*parent_peek, *child_v1),
-            switch_guard.txn->txn_id(), session_pid, non_blocking_mdl,
-            lock_timeout_ms, activity);
+    const LockWaitPolicy wait_policy =
+        non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+    if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+            lock_mgr,
+            online_storage_ops::BuildPhase2MdlTargets(parent_peek.get(),
+                                                      *child_v1),
+            switch_guard->txn_id(), session_pid, wait_policy, lock_timeout_ms,
+            activity);
         !st.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return st;
     }
 
     auto v2_res = catalog->GetTableById(child_table_id);
     if (!v2_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return v2_res.status();
     }
     const std::shared_ptr<const TableCatalogEntry>& child_v2 = v2_res.value();
     auto parent_v2_res = catalog->GetTableById(child_v2->parent_table_id);
     if (!parent_v2_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return parent_v2_res.status();
     }
     if (!child_v2->IsTieredCold()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return TierTransitionResult{.transitioned = false};
     }
 
@@ -1053,13 +795,13 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
         child_v2->table_name != child_v1->table_name ||
         !PreconditionsUnchangedBetweenPhases(*child_v1, *child_v2) ||
         !seg_ids_match()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       continue;
     }
 
     auto s_patch_new_res = catalog->AllocateStorageId();
     if (!s_patch_new_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return s_patch_new_res.status();
     }
     const uint32_t s_patch_new = s_patch_new_res.value();
@@ -1092,14 +834,16 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
               const std::string_view tomb = RowCodec::ColdPatchTombstoneView();
               tail_patch_bytes += patch_key.size() + tomb.size();
               ++tail_deltas_replayed;
-              return switch_guard.txn->BufferPut(patch_key, std::string(tomb),
-                                                 WriteIntent::UPDATE_OR_DELETE);
+              return switch_guard->BufferPut(patch_key, std::string(tomb),
+                                               WriteIntent::UPDATE_OR_DELETE);
             }
 
             std::string encoded_row;
-            if (Status enc_st = ReencodeTailRowForTargetStorage(
-                    *child_v2, s_patch_new, value, delta_commit_ts, engine,
-                    switch_guard.txn.get(), &encoded_row, &tail_patch_bytes);
+            if (Status enc_st =
+                    online_storage_ops::ReencodeTailRowForTargetStorage(
+                        *child_v2, s_patch_new, value, delta_commit_ts, engine,
+                        switch_guard.get(), WriteIntent::INSERT, &encoded_row,
+                        &tail_patch_bytes);
                 !enc_st.ok()) {
               return enc_st;
             }
@@ -1109,24 +853,23 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
             // `StageAndValidateTxnWrites` records `net_row_delta = 0`: the
             // original concurrent transaction already accounted for its row
             // delta against the previous storage generation.
-            return switch_guard.txn->BufferPut(patch_key,
-                                               std::move(encoded_row),
-                                               WriteIntent::UPDATE_OR_DELETE);
+            return switch_guard->BufferPut(patch_key, std::move(encoded_row),
+                                             WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
-        UnlinkBuiltSegments(built_segments);
+        online_storage_ops::UnlinkBuiltSegments(built_segments);
         return replay_st;
       }
       if (tail_deltas_replayed > 0) {
-        if (Status st = switch_guard.txn->CommitStatement(); !st.ok()) {
-          UnlinkBuiltSegments(built_segments);
+        if (Status st = switch_guard->CommitStatement(); !st.ok()) {
+          online_storage_ops::UnlinkBuiltSegments(built_segments);
           return st;
         }
       }
     }
 
     // Abort `pin_txn` strictly AFTER tail replay and BEFORE Phase-2 commit.
-    pin_guard.CloseNow();
+    pin_guard.ReleaseNow();
 
     // Stage atomic `RETIRE_SEGMENT` for all `old_segments` + `REGISTER_SEGMENT`
     // for all `built_segments` + `storage_id = s_patch_new` + `DeferredDrop`.
@@ -1138,49 +881,51 @@ Result<TierTransitionResult> TieredStorageManager::CompactColdPartitionPatches(
       retire_op.table_id = old_seg.table_id;
       retire_op.storage_id = old_seg.storage_id;
       retire_op.pax_filename = old_seg.pax_filename;
-      switch_guard.txn->ddl_journal().RecordPaxSegmentOp(std::move(retire_op));
+      switch_guard->ddl_journal().RecordPaxSegmentOp(std::move(retire_op));
     }
 
     uint64_t total_rows_compacted = 0;
     for (const BuiltColdSegment& seg : built_segments) {
       total_rows_compacted += seg.meta.total_rows;
-      switch_guard.txn->ddl_journal().RecordPaxSegmentOp(
-          BuildRegisterSegmentOp(*child_v2, s_patch_new, artifact_id, seg));
+      switch_guard->ddl_journal().RecordPaxSegmentOp(
+          online_storage_ops::BuildRegisterSegmentOp(*child_v2, s_patch_new,
+                                                     artifact_id, seg));
     }
 
     TableCatalogEntry updated = *child_v2;
     updated.storage_id = s_patch_new;
-    AppendReplacedStorageGeneration(&updated, s_patch_old,
-                                    engine->FullHistoryTsLow());
+    online_storage_ops::AppendReplacedStorageGeneration(
+        &updated, s_patch_old, engine->FullHistoryTsLow(),
+        /*prune_inclusive=*/true);
 
     TableOverlayMutationFlags mut_flags;
     mut_flags.replica_only = false;  // Bump `schema_epoch` to fence writers.
     if (Status st = catalog->StageTableMutationInTxn(
-            switch_guard.txn.get(),
+            switch_guard.get(),
             std::make_shared<const TableCatalogEntry>(std::move(updated)),
             mut_flags);
         !st.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return st;
     }
 
-    switch_guard.txn->ddl_journal().RecordDeferredDrop(
-        BuildOldStorageDropRanges(s_patch_old),
+    switch_guard->ddl_journal().RecordDeferredDrop(
+        online_storage_ops::BuildOldStorageDropRanges(s_patch_old),
         /*dropped_committed_table_id=*/0);
-    switch_guard.txn->RecordStorageTableMapping(s_patch_new, child_table_id);
+    switch_guard->RecordStorageTableMapping(s_patch_new, child_table_id);
 
     const auto [pre_patch_writes, pre_patch_bytes] =
         catalog->GetColdPatchCounters(child_table_id);
 
-    const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
+    const Status commit_st = txn_mgr->Commit(switch_guard.get(), catalog);
     if (!commit_st.ok()) {
       // `TxnManager::Commit` / `~Transaction` unlinks `staging_file_path`
       // strictly when `!pax_submitted_to_wal_` (never unlinking WAL-submitted
       // segments).
-      switch_guard.txn.reset();
+      switch_guard.Disarm();
       return commit_st;
     }
-    switch_guard.txn.reset();
+    switch_guard.Disarm();
 
     catalog->SubtractColdPatchCounters(child_table_id, pre_patch_writes,
                                        pre_patch_bytes);
@@ -1272,7 +1017,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     // -------------------------------------------------------------------------
     // Phase 1: Crash-Safe `S_hot` Pre-Population (`SHARE_UPDATE_EXCLUSIVE` MDL)
     // -------------------------------------------------------------------------
-    ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
+    online_storage_ops::ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
     std::shared_ptr<const TableCatalogEntry> child_v1;
     uint32_t s_patch_old = 0;
     uint32_t s_hot = 0;
@@ -1282,10 +1027,12 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
 
     {
       const uint64_t p1_owner = txn_mgr->AllocateLockOwnerId();
-      ScopedLockOwnerRelease p1_mdl{&lock_mgr, p1_owner};
-      if (Status st = AcquireCanonicalMdlTargets(
-              lock_mgr, BuildPhase1MdlTargets(*peek), p1_owner, session_pid,
-              non_blocking_mdl, lock_timeout_ms, activity);
+      online_storage_ops::ScopedLockOwnerRelease p1_mdl{&lock_mgr, p1_owner};
+      const LockWaitPolicy wait_policy =
+          non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+      if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+              lock_mgr, online_storage_ops::BuildPhase1MdlTargets(*peek),
+              p1_owner, session_pid, wait_policy, lock_timeout_ms, activity);
           !st.ok()) {
         return st;
       }
@@ -1293,16 +1040,16 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
       // Open `pin_txn` BEFORE reading catalog/data AND BEFORE stamping `S_hot`
       // keys at `t0`, pinning `FullHistoryTsLow() <= t0` throughout Phase 1
       // and Phase 2 tail replay!
-      pin_guard.txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+      pin_guard.Reset(txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                      AccessMode::READ_ONLY,
-                                     /*deferrable=*/false, session_pid);
-      if (pin_guard.txn == nullptr) {
+                                     /*deferrable=*/false, session_pid));
+      if (!pin_guard) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "TieredStorageManager::ThawPartitionToHot: failed to begin "
             "pin_txn");
       }
-      t0 = pin_guard.txn->read_ts();
+      t0 = pin_guard->read_ts();
 
       auto v1_res = catalog->GetTableById(child_table_id);
       if (!v1_res.ok()) {
@@ -1363,7 +1110,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
       ColumnarScanSession scan(col_mgr);
       TableScanRequest scan_req;
       scan_req.table = child_v1;
-      scan_req.txn = pin_guard.txn.get();
+      scan_req.txn = pin_guard.get();
       scan_req.projected_col_indices = all_col_indices;
       scan_req.read_opts_override = kOlapScanReadOptions;
       scan_req.memory_pool = db_->memory_pool();
@@ -1455,8 +1202,9 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     // Fault-injection point: simulate `SIGKILL` after Phase-1 wrote
     // `thaw_staging:<S_hot>` + partial/full `S_hot` rows, BEFORE Phase-2 WAL
     // commit. Reopening MUST sweep `thaw_staging:<S_hot>` cleanly!
-    MaybeTriggerTestCrashPoint("thaw_phase1_before_commit");
-    InvokePhase1CompleteHookIfSet("thaw");
+    online_storage_ops::MaybeTriggerTestCrashPoint(
+        kTieredCrashPointEnvVar, "thaw_phase1_before_commit");
+    phase1_hook_.InvokeIfSet("thaw");
 
     // -------------------------------------------------------------------------
     // Phase 2: Brief Atomic Switchover (`ACCESS_EXCLUSIVE` MDL)
@@ -1470,11 +1218,11 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     const std::shared_ptr<const TableCatalogEntry>& parent_peek =
         parent_peek_res.value();
 
-    ScopedTxnAbortGuard switch_guard{
+    online_storage_ops::ScopedTxnAbortGuard switch_guard{
         txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
                                 AccessMode::READ_WRITE, /*deferrable=*/false,
                                 session_pid)};
-    if (switch_guard.txn == nullptr) {
+    if (!switch_guard) {
       CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                 db_->config().sync_wal);
       return Status::Error(
@@ -1483,10 +1231,14 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
           "switch_txn");
     }
 
-    if (Status st = AcquireCanonicalMdlTargets(
-            lock_mgr, BuildPhase2MdlTargets(*parent_peek, *child_v1),
-            switch_guard.txn->txn_id(), session_pid, non_blocking_mdl,
-            lock_timeout_ms, activity);
+    const LockWaitPolicy wait_policy =
+        non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+    if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+            lock_mgr,
+            online_storage_ops::BuildPhase2MdlTargets(parent_peek.get(),
+                                                      *child_v1),
+            switch_guard->txn_id(), session_pid, wait_policy, lock_timeout_ms,
+            activity);
         !st.ok()) {
       CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                 db_->config().sync_wal);
@@ -1567,7 +1319,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
                 }
                 for (const ExternalToastPointer& ptr : old_ptrs) {
                   if (Status del_st =
-                          switch_guard.txn->BufferDelete(ptr.BlobKey());
+                          switch_guard->BufferDelete(ptr.BlobKey());
                       !del_st.ok()) {
                     return del_st;
                   }
@@ -1578,19 +1330,20 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
             ++tail_deltas_replayed;
             if (is_delete || RowCodec::IsColdPatchTombstone(value)) {
               tail_hot_bytes += hot_key.size();
-              return switch_guard.txn->BufferDelete(hot_key);
+              return switch_guard->BufferDelete(hot_key);
             }
 
             std::string encoded_row;
-            if (Status enc_st = ReencodeTailRowForTargetStorage(
-                    *child_v2, s_hot, value, delta_commit_ts, engine,
-                    switch_guard.txn.get(), &encoded_row);
+            if (Status enc_st =
+                    online_storage_ops::ReencodeTailRowForTargetStorage(
+                        *child_v2, s_hot, value, delta_commit_ts, engine,
+                        switch_guard.get(), WriteIntent::INSERT, &encoded_row);
                 !enc_st.ok()) {
               return enc_st;
             }
             tail_hot_bytes += hot_key.size() + encoded_row.size();
-            return switch_guard.txn->BufferPut(hot_key, std::move(encoded_row),
-                                               WriteIntent::UPDATE_OR_DELETE);
+            return switch_guard->BufferPut(hot_key, std::move(encoded_row),
+                                             WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
         CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
@@ -1598,7 +1351,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
         return replay_st;
       }
       if (tail_deltas_replayed > 0) {
-        if (Status st = switch_guard.txn->CommitStatement(); !st.ok()) {
+        if (Status st = switch_guard->CommitStatement(); !st.ok()) {
           CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                     db_->config().sync_wal);
           return st;
@@ -1607,26 +1360,27 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     }
 
     // Abort `pin_txn` strictly AFTER tail replay and BEFORE Phase-2 commit.
-    pin_guard.CloseNow();
+    pin_guard.ReleaseNow();
 
     // Atomically delete `cf_sys["thaw_staging:<S_hot>"]` inside the barrier
     // commit batch, retire all active cold ledger segments, flip `storage_tier`
     // to `HOT`, and re-enable `hot_replica` if configured.
-    switch_guard.txn->ddl_journal().RecordSysDelete(
+    switch_guard->ddl_journal().RecordSysDelete(
         std::string(Catalog::kThawStagingKeyPrefix) + std::to_string(s_hot));
 
     if (artifact_id != 0) {
       for (const StagedPaxSegmentOp& retire_op :
            ledger->BuildRetireAllOpsForArtifact(artifact_id)) {
-        switch_guard.txn->ddl_journal().RecordPaxSegmentOp(retire_op);
+        switch_guard->ddl_journal().RecordPaxSegmentOp(retire_op);
       }
     }
 
     TableCatalogEntry updated = *child_v2;
     updated.storage_tier = PartitionStorageTier::HOT;
     updated.storage_id = s_hot;
-    AppendReplacedStorageGeneration(&updated, s_patch_old,
-                                    engine->FullHistoryTsLow());
+    online_storage_ops::AppendReplacedStorageGeneration(
+        &updated, s_patch_old, engine->FullHistoryTsLow(),
+        /*prune_inclusive=*/true);
 
     TableOverlayMutationFlags mut_flags;
     mut_flags.replica_only = false;  // Bump `schema_epoch` to fence writers.
@@ -1647,7 +1401,7 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
     }
 
     if (Status st = catalog->StageTableMutationInTxn(
-            switch_guard.txn.get(),
+            switch_guard.get(),
             std::make_shared<const TableCatalogEntry>(std::move(updated)),
             mut_flags);
         !st.ok()) {
@@ -1656,22 +1410,22 @@ Result<TierTransitionResult> TieredStorageManager::ThawPartitionToHot(
       return st;
     }
 
-    switch_guard.txn->ddl_journal().RecordDeferredDrop(
-        BuildOldStorageDropRanges(s_patch_old),
+    switch_guard->ddl_journal().RecordDeferredDrop(
+        online_storage_ops::BuildOldStorageDropRanges(s_patch_old),
         /*dropped_committed_table_id=*/0);
-    switch_guard.txn->RecordStorageTableMapping(s_hot, child_table_id);
+    switch_guard->RecordStorageTableMapping(s_hot, child_table_id);
 
     const auto [pre_patch_writes, pre_patch_bytes] =
         catalog->GetColdPatchCounters(child_table_id);
 
-    const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
+    const Status commit_st = txn_mgr->Commit(switch_guard.get(), catalog);
     if (!commit_st.ok()) {
-      switch_guard.txn.reset();
+      switch_guard.Disarm();
       CleanupAbortedThawStaging(engine, s_hot, txn_mgr->CurrentTimestamp(),
                                 db_->config().sync_wal);
       return commit_st;
     }
-    switch_guard.txn.reset();
+    switch_guard.Disarm();
 
     catalog->SubtractColdPatchCounters(child_table_id,
                                        pre_patch_writes + tail_deltas_replayed,

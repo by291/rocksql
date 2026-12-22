@@ -5,13 +5,9 @@
 
 #include "server/append_only_storage_manager.hpp"
 
-#include <signal.h>
-
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
-#include <cstdlib>
-#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -39,10 +35,10 @@
 namespace rocksql {
 namespace {
 
-namespace fs = std::filesystem;
-
 constexpr int kMaxAppendOnlyTransitionRetries = 3;
 constexpr size_t kTableKeyPrefixBytes = 6;
+constexpr const char* kAppendOnlyCrashPointEnvVar =
+    "ROCKSQL_TEST_APPEND_ONLY_CRASH_POINT";
 
 // Bounded background compaction window limits (spec §3.5): avoids rewriting
 // huge or already-full segments on every small flush unless `force` or
@@ -55,187 +51,6 @@ constexpr uint64_t kSmallSegmentMaxRows = 2'000'000ULL;
 constexpr uint64_t kMaxCompactionInputBytes = 512ULL * 1024ULL * 1024ULL;
 constexpr size_t kMaxCompactionInputSegments = 64u;
 
-// Optional fault-injection hook for deterministic `fork() + execve()` `SIGKILL`
-// crash-recovery tests (`ROCKSQL_TEST_APPEND_ONLY_CRASH_POINT`).
-void MaybeTriggerTestCrashPoint(std::string_view point_name) noexcept {
-  const char* env_val = std::getenv("ROCKSQL_TEST_APPEND_ONLY_CRASH_POINT");
-  if (env_val != nullptr && std::string_view(env_val) == point_name) {
-    (void)::raise(SIGKILL);
-  }
-}
-
-void UnlinkBuiltSegments(
-    const std::vector<BuiltColdSegment>& segments) noexcept {
-  std::error_code ec;
-  for (const BuiltColdSegment& seg : segments) {
-    if (!seg.full_path.empty()) {
-      fs::remove(seg.full_path, ec);
-    }
-  }
-}
-
-struct ScopedLockOwnerRelease {
-  LockManager* lock_mgr = nullptr;
-  uint64_t owner_id = 0;
-
-  void ReleaseNow() noexcept {
-    if (lock_mgr != nullptr && owner_id != 0) {
-      lock_mgr->ReleaseAll(owner_id);
-      owner_id = 0;
-    }
-  }
-
-  ~ScopedLockOwnerRelease() noexcept { ReleaseNow(); }
-};
-
-struct ScopedTxnAbortGuard {
-  TxnManager* txn_mgr = nullptr;
-  std::unique_ptr<Transaction> txn;
-
-  void CloseNow() noexcept {
-    if (txn_mgr != nullptr && txn != nullptr) {
-      txn_mgr->Abort(txn.get());
-      txn.reset();
-    }
-  }
-
-  ~ScopedTxnAbortGuard() noexcept { CloseNow(); }
-};
-
-std::string EncodeMdlKeyForTarget(const MdlLockTarget& target) {
-  const std::string_view sch = target.schema.empty()
-                                   ? std::string_view{Catalog::kDefaultSchema}
-                                   : std::string_view{target.schema};
-  switch (target.domain) {
-    case MdlObjectDomain::SCHEMA:
-      return LockManager::EncodeSchemaMdlKey(sch);
-    case MdlObjectDomain::TABLE:
-      return LockManager::EncodeTableMdlKey(sch, target.name);
-    case MdlObjectDomain::INDEX:
-      return LockManager::EncodeIndexMdlKey(sch, target.name);
-    case MdlObjectDomain::SEQUENCE:
-      return LockManager::EncodeSequenceMdlKey(sch, target.name);
-    case MdlObjectDomain::TYPE:
-      return LockManager::EncodeTypeMdlKey(sch, target.name);
-    case MdlObjectDomain::STATISTIC:
-      return LockManager::EncodeStatisticMdlKey(sch, target.name);
-  }
-  return LockManager::EncodeTableMdlKey(sch, target.name);
-}
-
-Status AcquireCanonicalMdlTargets(LockManager& lock_mgr,
-                                  std::vector<MdlLockTarget> targets,
-                                  uint64_t owner_id, uint32_t session_pid,
-                                  bool non_blocking_mdl,
-                                  uint64_t lock_timeout_ms,
-                                  SessionActivity* activity) {
-  std::sort(targets.begin(), targets.end(),
-            [](const MdlLockTarget& a, const MdlLockTarget& b) {
-              if (a.domain != b.domain) {
-                return static_cast<uint8_t>(a.domain) <
-                       static_cast<uint8_t>(b.domain);
-              }
-              if (a.schema != b.schema) {
-                return a.schema < b.schema;
-              }
-              return a.name < b.name;
-            });
-
-  std::vector<MdlLockTarget> dedup;
-  dedup.reserve(targets.size());
-  for (MdlLockTarget& t : targets) {
-    if (!dedup.empty() && dedup.back().domain == t.domain &&
-        dedup.back().schema == t.schema && dedup.back().name == t.name) {
-      if (static_cast<uint8_t>(t.mode) >
-          static_cast<uint8_t>(dedup.back().mode)) {
-        dedup.back().mode = t.mode;
-      }
-      continue;
-    }
-    dedup.push_back(std::move(t));
-  }
-
-  const LockWaitPolicy policy =
-      non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
-  for (const MdlLockTarget& target : dedup) {
-    const std::string key = EncodeMdlKeyForTarget(target);
-    auto acq = lock_mgr.Acquire(owner_id, session_pid, /*table_id=*/0, key,
-                                target.mode, policy, activity, lock_timeout_ms,
-                                target.kind);
-    if (!acq.ok()) {
-      return acq.status();
-    }
-  }
-  return Status::Ok();
-}
-
-std::vector<MdlLockTarget> BuildPhase1MdlTargets(
-    const TableCatalogEntry& tbl) {
-  return {
-      MdlLockTarget{LockResourceKind::OBJECT, tbl.schema_name, "",
-                    RowLockMode::ACCESS_SHARE, MdlObjectDomain::SCHEMA},
-      MdlLockTarget{LockResourceKind::RELATION, tbl.schema_name, tbl.table_name,
-                    RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                    MdlObjectDomain::TABLE},
-  };
-}
-
-std::vector<MdlLockTarget> BuildPhase2MdlTargets(
-    const TableCatalogEntry* parent_or_null, const TableCatalogEntry& tbl) {
-  std::vector<MdlLockTarget> targets;
-  targets.reserve(4);
-  if (parent_or_null != nullptr) {
-    targets.emplace_back(LockResourceKind::OBJECT, parent_or_null->schema_name,
-                         "", RowLockMode::ACCESS_SHARE,
-                         MdlObjectDomain::SCHEMA);
-    targets.emplace_back(LockResourceKind::RELATION,
-                         parent_or_null->schema_name,
-                         parent_or_null->table_name,
-                         RowLockMode::SHARE_UPDATE_EXCLUSIVE,
-                         MdlObjectDomain::TABLE);
-  }
-  targets.emplace_back(LockResourceKind::OBJECT, tbl.schema_name, "",
-                       RowLockMode::ACCESS_SHARE, MdlObjectDomain::SCHEMA);
-  targets.emplace_back(LockResourceKind::RELATION, tbl.schema_name,
-                       tbl.table_name, RowLockMode::ACCESS_EXCLUSIVE,
-                       MdlObjectDomain::TABLE);
-  return targets;
-}
-
-std::vector<std::pair<std::string, std::string>> BuildOldStorageDropRanges(
-    uint32_t old_storage_id) {
-  const std::string data_prefix = KeyCodec::EncodeTablePrefix(old_storage_id);
-  const std::string blob_prefix =
-      KeyCodec::EncodeBlobTablePrefix(old_storage_id);
-  return {
-      {data_prefix, KeyCodec::PrefixUpperBound(data_prefix)},
-      {blob_prefix, KeyCodec::PrefixUpperBound(blob_prefix)},
-  };
-}
-
-StagedPaxSegmentOp BuildRegisterSegmentOp(const TableCatalogEntry& table,
-                                          uint32_t storage_id,
-                                          uint64_t artifact_id,
-                                          const BuiltColdSegment& built) {
-  StagedPaxSegmentOp op;
-  op.op = PaxLedgerOpKind::REGISTER_SEGMENT;
-  op.artifact_id = artifact_id;
-  op.segment_id = built.segment_id;
-  op.table_id = table.table_id;
-  op.storage_id = storage_id;
-  op.pax_filename = built.pax_filename;
-  op.staging_file_path = built.full_path;
-  op.row_count = built.meta.total_rows;
-  op.file_size_bytes = built.meta.file_size_bytes;
-  op.is_sorted = built.meta.is_sorted;
-  op.uses_ledger_commit_ts = true;
-  op.order_by_col_id = built.meta.order_by_col_id;
-  op.min_order_key = built.meta.min_order_key;
-  op.max_order_key = built.meta.max_order_key;
-  op.schema_version = table.schema_version;
-  return op;
-}
-
 StagedPaxSegmentOp BuildRetireSegmentOp(const TableCatalogEntry& table,
                                         uint64_t artifact_id,
                                         uint64_t segment_id) {
@@ -245,76 +60,6 @@ StagedPaxSegmentOp BuildRetireSegmentOp(const TableCatalogEntry& table,
   op.segment_id = segment_id;
   op.table_id = table.table_id;
   return op;
-}
-
-// Re-encodes one live `RowCodec` payload targeting `new_storage_id` whenever
-// the source row contains external `cf_blob` TOAST pointers so reclaiming
-// `0x04[old_storage_id]` never leaves dangling pointers in `S_stage_new`.
-Status ReencodeTailRowForTargetStorage(
-    const TableCatalogEntry& table, uint32_t new_storage_id,
-    std::string_view raw_val, uint64_t delta_commit_ts, RocksEngine* engine,
-    Transaction* switch_txn, std::string* out_encoded_row,
-    uint64_t* out_blob_bytes = nullptr) {
-  if (!RowCodec::HasToastMeta(raw_val)) {
-    out_encoded_row->assign(raw_val);
-    return Status::Ok();
-  }
-
-  SnapshotToastResolver resolver(engine, delta_commit_ts, kOltpScanReadOptions);
-  auto decoded_res = DecodeFullTableRow(table, raw_val, &resolver);
-  if (!decoded_res.ok()) {
-    return decoded_res.status();
-  }
-
-  std::vector<uint32_t> col_ids;
-  col_ids.reserve(table.columns.size());
-  for (const ColumnDef& col : table.columns) {
-    col_ids.push_back(col.col_id);
-  }
-
-  auto enc_res = ToastCodec::EncodeRowWithToast(
-      table.schema_version, new_storage_id, col_ids, decoded_res.value(),
-      table.toast_options, switch_txn->storage_access());
-  if (!enc_res.ok()) {
-    return enc_res.status();
-  }
-
-  ToastEncodedRow toast_enc = std::move(enc_res).value();
-  for (auto& [blob_key, blob_payload] : toast_enc.new_blobs) {
-    if (out_blob_bytes != nullptr) {
-      *out_blob_bytes += blob_key.size() + blob_payload.size();
-    }
-    if (Status bst = switch_txn->BufferPut(std::move(blob_key),
-                                           std::move(blob_payload),
-                                           WriteIntent::UPDATE_OR_DELETE);
-        !bst.ok()) {
-      return bst;
-    }
-  }
-  *out_encoded_row = std::move(toast_enc.encoded_row);
-  return Status::Ok();
-}
-
-void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
-                                     uint32_t old_storage_id,
-                                     uint64_t full_history_ts_low) {
-  // Trim historical generations already below `full_history_ts_low` so
-  // `storage_history` stays bounded across repeated `S_stage` swaps.
-  auto& hist = updated->storage_history;
-  hist.erase(std::remove_if(hist.begin(), hist.end(),
-                            [full_history_ts_low](
-                                const StorageGenerationEntry& gen) noexcept {
-                              return !gen.pending_commit_ts_stamp &&
-                                     gen.replaced_commit_ts > 0 &&
-                                     gen.replaced_commit_ts <
-                                         full_history_ts_low;
-                            }),
-             hist.end());
-  hist.push_back(StorageGenerationEntry{
-      .storage_id = old_storage_id,
-      .replaced_commit_ts = 0,
-      .pending_commit_ts_stamp = true,
-  });
 }
 
 [[nodiscard]] bool ColumnarStorageOptionsEqual(
@@ -513,7 +258,7 @@ void AppendReplacedStorageGeneration(TableCatalogEntry* updated,
 int64_t AppendOnlyStorageManager::NowSteadyNs() const noexcept {
   std::function<int64_t()> custom_clock;
   {
-    std::lock_guard<std::mutex> lk(test_hook_mu_);
+    std::lock_guard<std::mutex> lk(clock_mu_);
     custom_clock = clock_for_test_;
   }
   if (custom_clock) {
@@ -526,26 +271,13 @@ int64_t AppendOnlyStorageManager::NowSteadyNs() const noexcept {
 
 void AppendOnlyStorageManager::SetClockForTest(
     std::function<int64_t()> clock_fn) {
-  std::lock_guard<std::mutex> lk(test_hook_mu_);
+  std::lock_guard<std::mutex> lk(clock_mu_);
   clock_for_test_ = std::move(clock_fn);
 }
 
 void AppendOnlyStorageManager::SetPhase1CompleteHookForTest(
     std::function<void(std::string_view op_name)> hook) {
-  std::lock_guard<std::mutex> lk(test_hook_mu_);
-  phase1_complete_hook_ = std::move(hook);
-}
-
-void AppendOnlyStorageManager::InvokePhase1CompleteHookIfSet(
-    std::string_view op_name) const {
-  std::function<void(std::string_view)> hook;
-  {
-    std::lock_guard<std::mutex> lk(test_hook_mu_);
-    hook = phase1_complete_hook_;
-  }
-  if (hook) {
-    hook(op_name);
-  }
+  phase1_hook_.Set(std::move(hook));
 }
 
 void AppendOnlyStorageManager::SeedNonEmptyStagesOnStartup() {
@@ -672,7 +404,7 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
     // -------------------------------------------------------------------------
     // Phase 1: Online Snapshot & Streaming `.pax` Build (`SUE` MDL)
     // -------------------------------------------------------------------------
-    ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
+    online_storage_ops::ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
     std::shared_ptr<const TableCatalogEntry> tbl_v1;
     uint32_t s_stage_old = 0;
     uint64_t artifact_id = 0;
@@ -681,10 +413,13 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
 
     {
       const uint64_t p1_owner = txn_mgr->AllocateLockOwnerId();
-      ScopedLockOwnerRelease p1_lock_guard{&lock_mgr, p1_owner};
-      if (Status st = AcquireCanonicalMdlTargets(
-              lock_mgr, BuildPhase1MdlTargets(*peek_tbl), p1_owner, session_pid,
-              non_blocking_mdl, lock_timeout_ms, activity);
+      online_storage_ops::ScopedLockOwnerRelease p1_lock_guard{&lock_mgr,
+                                                               p1_owner};
+      const LockWaitPolicy wait_policy =
+          non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+      if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+              lock_mgr, online_storage_ops::BuildPhase1MdlTargets(*peek_tbl),
+              p1_owner, session_pid, wait_policy, lock_timeout_ms, activity);
           !st.ok()) {
         return st;
       }
@@ -713,16 +448,16 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
 
       // Open `pin_txn` at `t0` so `FullHistoryTsLow() <= t0` remains pinned
       // across Phase-2 tail-delta replay.
-      pin_guard.txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+      pin_guard.Reset(txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                      AccessMode::READ_ONLY,
-                                     /*deferrable=*/false, session_pid);
-      if (pin_guard.txn == nullptr) {
+                                     /*deferrable=*/false, session_pid));
+      if (!pin_guard) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "AppendOnlyStorageManager::FlushStagingToPax: failed to begin "
             "pin_txn");
       }
-      t0 = pin_guard.txn->read_ts();
+      t0 = pin_guard->read_ts();
 
       // O(1) prefix seek check: if `0x01[s_stage_old]` has zero rows at `t0`,
       // clear stale pre-`t0` staging counters and skip building empty segments.
@@ -762,8 +497,9 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
       built_segments = std::move(built_res).value();
     }  // Release Phase-1 `SUE` MDL while keeping `pin_txn` alive!
 
-    MaybeTriggerTestCrashPoint("stage_flush_phase1_before_commit");
-    InvokePhase1CompleteHookIfSet("stage_flush");
+    online_storage_ops::MaybeTriggerTestCrashPoint(
+        kAppendOnlyCrashPointEnvVar, "stage_flush_phase1_before_commit");
+    phase1_hook_.InvokeIfSet("stage_flush");
 
     // -------------------------------------------------------------------------
     // Phase 2: Brief Atomic `S_stage_old -> S_stage_new` Swap (`AE` MDL)
@@ -772,7 +508,7 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
     if (tbl_v1->IsPartitionChild()) {
       auto p_res = catalog->GetTableById(tbl_v1->parent_table_id);
       if (!p_res.ok() || p_res.value() == nullptr) {
-        UnlinkBuiltSegments(built_segments);
+        online_storage_ops::UnlinkBuiltSegments(built_segments);
         return p_res.ok() ? Status::Error(SqlState::UNDEFINED_TABLE,
                                           "parent table dropped concurrently")
                           : p_res.status();
@@ -780,24 +516,28 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
       parent_peek = p_res.value();
     }
 
-    ScopedTxnAbortGuard switch_guard{
+    online_storage_ops::ScopedTxnAbortGuard switch_guard{
         txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
                                 AccessMode::READ_WRITE, /*deferrable=*/false,
                                 session_pid)};
-    if (switch_guard.txn == nullptr) {
-      UnlinkBuiltSegments(built_segments);
+    if (!switch_guard) {
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "AppendOnlyStorageManager::FlushStagingToPax: failed to begin "
           "switch_txn");
     }
 
-    if (Status st = AcquireCanonicalMdlTargets(
-            lock_mgr, BuildPhase2MdlTargets(parent_peek.get(), *tbl_v1),
-            switch_guard.txn->txn_id(), session_pid, non_blocking_mdl,
-            lock_timeout_ms, activity);
+    const LockWaitPolicy wait_policy =
+        non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+    if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+            lock_mgr,
+            online_storage_ops::BuildPhase2MdlTargets(parent_peek.get(),
+                                                      *tbl_v1),
+            switch_guard->txn_id(), session_pid, wait_policy, lock_timeout_ms,
+            activity);
         !st.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return st;
     }
 
@@ -805,14 +545,14 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
     auto v2_res = catalog->GetTableById(table_id);
     if (!v2_res.ok() || v2_res.value() == nullptr ||
         !v2_res.value()->IsAppendOnly()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return AppendOnlyFlushResult{.flushed = false};
     }
     const std::shared_ptr<const TableCatalogEntry>& tbl_v2 = v2_res.value();
     if (tbl_v2->schema_name != tbl_v1->schema_name ||
         tbl_v2->table_name != tbl_v1->table_name ||
         !FlushPreconditionsUnchanged(*tbl_v1, *tbl_v2)) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       continue;  // Concurrent swap/DDL raced; retry cleanly.
     }
     if (parent_peek != nullptr) {
@@ -820,14 +560,14 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
       if (!pv2_res.ok() || pv2_res.value() == nullptr ||
           pv2_res.value()->schema_name != parent_peek->schema_name ||
           pv2_res.value()->table_name != parent_peek->table_name) {
-        UnlinkBuiltSegments(built_segments);
+        online_storage_ops::UnlinkBuiltSegments(built_segments);
         continue;
       }
     }
 
     auto s_new_res = catalog->AllocateStorageId();
     if (!s_new_res.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return s_new_res.status();
     }
     const uint32_t s_stage_new = s_new_res.value();
@@ -859,9 +599,11 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
             new_key.append(pk_suffix);
 
             std::string encoded_row;
-            if (Status enc_st = ReencodeTailRowForTargetStorage(
-                    *tbl_v2, s_stage_new, value, delta_commit_ts, engine,
-                    switch_guard.txn.get(), &encoded_row, &tail_stage_bytes);
+            if (Status enc_st =
+                    online_storage_ops::ReencodeTailRowForTargetStorage(
+                        *tbl_v2, s_stage_new, value, delta_commit_ts, engine,
+                        switch_guard.get(), WriteIntent::UPDATE_OR_DELETE,
+                        &encoded_row, &tail_stage_bytes);
                 !enc_st.ok()) {
               return enc_st;
             }
@@ -869,36 +611,38 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
             ++tail_deltas_replayed;
             // `WriteIntent::UPDATE_OR_DELETE` keeps `net_row_delta = 0` since
             // the original concurrent transaction already accounted its insert.
-            return switch_guard.txn->BufferPut(std::move(new_key),
-                                               std::move(encoded_row),
-                                               WriteIntent::UPDATE_OR_DELETE);
+            return switch_guard->BufferPut(std::move(new_key),
+                                             std::move(encoded_row),
+                                             WriteIntent::UPDATE_OR_DELETE);
           });
       if (!replay_st.ok()) {
-        UnlinkBuiltSegments(built_segments);
+        online_storage_ops::UnlinkBuiltSegments(built_segments);
         return replay_st;
       }
       if (tail_deltas_replayed > 0) {
-        if (Status st = switch_guard.txn->CommitStatement(); !st.ok()) {
-          UnlinkBuiltSegments(built_segments);
+        if (Status st = switch_guard->CommitStatement(); !st.ok()) {
+          online_storage_ops::UnlinkBuiltSegments(built_segments);
           return st;
         }
       }
     }
 
     // Abort `pin_txn` strictly AFTER tail replay and BEFORE commit.
-    pin_guard.CloseNow();
+    pin_guard.ReleaseNow();
 
     uint64_t total_rows_flushed = 0;
     for (const BuiltColdSegment& seg : built_segments) {
       total_rows_flushed += seg.meta.total_rows;
-      switch_guard.txn->ddl_journal().RecordPaxSegmentOp(
-          BuildRegisterSegmentOp(*tbl_v2, s_stage_new, artifact_id, seg));
+      switch_guard->ddl_journal().RecordPaxSegmentOp(
+          online_storage_ops::BuildRegisterSegmentOp(*tbl_v2, s_stage_new,
+                                                     artifact_id, seg));
     }
 
     TableCatalogEntry updated = *tbl_v2;
     updated.storage_id = s_stage_new;
-    AppendReplacedStorageGeneration(&updated, s_stage_old,
-                                    engine->FullHistoryTsLow());
+    online_storage_ops::AppendReplacedStorageGeneration(
+        &updated, s_stage_old, engine->FullHistoryTsLow(),
+        /*prune_inclusive=*/false);
 
     // `storage_gen_only = true` bumps ONLY `storage_gen_epoch`, leaving
     // `schema_epoch` untouched so concurrent `REPEATABLE READ` / `SERIALIZABLE`
@@ -906,18 +650,18 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
     TableOverlayMutationFlags mut_flags;
     mut_flags.storage_gen_only = true;
     if (Status st = catalog->StageTableMutationInTxn(
-            switch_guard.txn.get(),
+            switch_guard.get(),
             std::make_shared<const TableCatalogEntry>(std::move(updated)),
             mut_flags);
         !st.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return st;
     }
 
-    switch_guard.txn->ddl_journal().RecordDeferredDrop(
-        BuildOldStorageDropRanges(s_stage_old),
+    switch_guard->ddl_journal().RecordDeferredDrop(
+        online_storage_ops::BuildOldStorageDropRanges(s_stage_old),
         /*dropped_committed_table_id=*/0);
-    switch_guard.txn->RecordStorageTableMapping(s_stage_new, table_id);
+    switch_guard->RecordStorageTableMapping(s_stage_new, table_id);
 
     // Sample pre-swap counters under `ACCESS_EXCLUSIVE` MDL so post-commit
     // saturating subtraction clears flushed rows while keeping any replayed
@@ -925,12 +669,12 @@ Result<AppendOnlyFlushResult> AppendOnlyStorageManager::FlushStagingToPax(
     const auto [pre_swap_writes, pre_swap_bytes] =
         catalog->GetColdPatchCounters(table_id);
 
-    const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
+    const Status commit_st = txn_mgr->Commit(switch_guard.get(), catalog);
     if (!commit_st.ok()) {
-      switch_guard.txn.reset();
+      switch_guard.Disarm();
       return commit_st;
     }
-    switch_guard.txn.reset();
+    switch_guard.Disarm();
 
     const uint64_t sub_writes = (pre_swap_writes > tail_deltas_replayed)
                                     ? (pre_swap_writes - tail_deltas_replayed)
@@ -1035,7 +779,7 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
     // -------------------------------------------------------------------------
     // Phase 1: Online Selective Compaction (`SUE` MDL + `pin_txn` at `t0`)
     // -------------------------------------------------------------------------
-    ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
+    online_storage_ops::ScopedTxnAbortGuard pin_guard{txn_mgr, nullptr};
     std::shared_ptr<const TableCatalogEntry> tbl_v1;
     uint64_t artifact_id = 0;
     std::vector<uint64_t> source_segment_ids;
@@ -1043,10 +787,13 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
 
     {
       const uint64_t p1_owner = txn_mgr->AllocateLockOwnerId();
-      ScopedLockOwnerRelease p1_lock_guard{&lock_mgr, p1_owner};
-      if (Status st = AcquireCanonicalMdlTargets(
-              lock_mgr, BuildPhase1MdlTargets(*peek_tbl), p1_owner, session_pid,
-              non_blocking_mdl, lock_timeout_ms, activity);
+      online_storage_ops::ScopedLockOwnerRelease p1_lock_guard{&lock_mgr,
+                                                               p1_owner};
+      const LockWaitPolicy wait_policy =
+          non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+      if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+              lock_mgr, online_storage_ops::BuildPhase1MdlTargets(*peek_tbl),
+              p1_owner, session_pid, wait_policy, lock_timeout_ms, activity);
           !st.ok()) {
         return st;
       }
@@ -1064,16 +811,16 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
       }
       artifact_id = tbl_v1->pax_ledger_artifact_id;
 
-      pin_guard.txn = txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
+      pin_guard.Reset(txn_mgr->Begin(IsolationLevel::REPEATABLE_READ,
                                      AccessMode::READ_ONLY,
-                                     /*deferrable=*/false, session_pid);
-      if (pin_guard.txn == nullptr) {
+                                     /*deferrable=*/false, session_pid));
+      if (!pin_guard) {
         return Status::Error(
             SqlState::INTERNAL_ERROR,
             "AppendOnlyStorageManager::CompactAppendOnlySegments: failed to "
             "begin pin_txn");
       }
-      const uint64_t t0 = pin_guard.txn->read_ts();
+      const uint64_t t0 = pin_guard->read_ts();
 
       const std::vector<PaxLedgerEntry> active_at_t0 =
           ledger->GetActiveSegments(artifact_id, t0);
@@ -1131,14 +878,15 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
               CountOverlappingKeyRangePairs(built_ranges) < source_overlap_pairs;
         }
         if (!overlap_improved) {
-          UnlinkBuiltSegments(built_segments);
+          online_storage_ops::UnlinkBuiltSegments(built_segments);
           return AppendOnlyCompactionResult{.compacted = false};
         }
       }
     }  // Release Phase-1 `SUE` MDL while keeping `pin_txn` alive!
 
-    MaybeTriggerTestCrashPoint("compaction_phase1_before_commit");
-    InvokePhase1CompleteHookIfSet("compact");
+    online_storage_ops::MaybeTriggerTestCrashPoint(
+        kAppendOnlyCrashPointEnvVar, "compaction_phase1_before_commit");
+    phase1_hook_.InvokeIfSet("compact");
 
     // -------------------------------------------------------------------------
     // Phase 2: Atomic Ledger Swap (`AE` MDL, zero `TableCatalogEntry` mutation)
@@ -1147,30 +895,34 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
     if (tbl_v1->IsPartitionChild()) {
       auto p_res = catalog->GetTableById(tbl_v1->parent_table_id);
       if (!p_res.ok() || p_res.value() == nullptr) {
-        UnlinkBuiltSegments(built_segments);
+        online_storage_ops::UnlinkBuiltSegments(built_segments);
         return AppendOnlyCompactionResult{.compacted = false};
       }
       parent_peek = p_res.value();
     }
 
-    ScopedTxnAbortGuard switch_guard{
+    online_storage_ops::ScopedTxnAbortGuard switch_guard{
         txn_mgr, txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
                                 AccessMode::READ_WRITE, /*deferrable=*/false,
                                 session_pid)};
-    if (switch_guard.txn == nullptr) {
-      UnlinkBuiltSegments(built_segments);
+    if (!switch_guard) {
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "AppendOnlyStorageManager::CompactAppendOnlySegments: failed to "
           "begin switch_txn");
     }
 
-    if (Status st = AcquireCanonicalMdlTargets(
-            lock_mgr, BuildPhase2MdlTargets(parent_peek.get(), *tbl_v1),
-            switch_guard.txn->txn_id(), session_pid, non_blocking_mdl,
-            lock_timeout_ms, activity);
+    const LockWaitPolicy wait_policy =
+        non_blocking_mdl ? LockWaitPolicy::NOWAIT : LockWaitPolicy::BLOCK;
+    if (Status st = online_storage_ops::AcquireCanonicalMdlTargets(
+            lock_mgr,
+            online_storage_ops::BuildPhase2MdlTargets(parent_peek.get(),
+                                                      *tbl_v1),
+            switch_guard->txn_id(), session_pid, wait_policy, lock_timeout_ms,
+            activity);
         !st.ok()) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return st;
     }
 
@@ -1178,7 +930,7 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
     if (!v2_res.ok() || v2_res.value() == nullptr ||
         !v2_res.value()->IsAppendOnly() ||
         v2_res.value()->pax_ledger_artifact_id != artifact_id) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       return AppendOnlyCompactionResult{.compacted = false};
     }
     const std::shared_ptr<const TableCatalogEntry>& tbl_v2 = v2_res.value();
@@ -1187,7 +939,7 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
         tbl_v2->schema_version != tbl_v1->schema_version ||
         tbl_v2->parent_table_id != tbl_v1->parent_table_id ||
         !ColumnarStorageOptionsEqual(*tbl_v1, *tbl_v2)) {
-      UnlinkBuiltSegments(built_segments);
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
       continue;
     }
     if (parent_peek != nullptr) {
@@ -1195,7 +947,7 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
       if (!pv2_res.ok() || pv2_res.value() == nullptr ||
           pv2_res.value()->schema_name != parent_peek->schema_name ||
           pv2_res.value()->table_name != parent_peek->table_name) {
-        UnlinkBuiltSegments(built_segments);
+        online_storage_ops::UnlinkBuiltSegments(built_segments);
         continue;
       }
     }
@@ -1218,34 +970,35 @@ AppendOnlyStorageManager::CompactAppendOnlySegments(
       }
     }
     if (!all_still_active) {
-      UnlinkBuiltSegments(built_segments);
-      pin_guard.CloseNow();
+      online_storage_ops::UnlinkBuiltSegments(built_segments);
+      pin_guard.ReleaseNow();
       return AppendOnlyCompactionResult{.compacted = false};
     }
 
     // Abort `pin_txn` strictly BEFORE committing `switch_txn`.
-    pin_guard.CloseNow();
+    pin_guard.ReleaseNow();
 
     // Pure `PaxSegmentLedger` retirement + registration (zero catalog metadata
     // mutation, zero `schema_epoch` bump).
     for (uint64_t src_id : source_segment_ids) {
-      switch_guard.txn->ddl_journal().RecordPaxSegmentOp(
+      switch_guard->ddl_journal().RecordPaxSegmentOp(
           BuildRetireSegmentOp(*tbl_v2, artifact_id, src_id));
     }
     uint64_t total_rows_compacted = 0;
     const uint32_t current_sid = tbl_v2->effective_storage_id();
     for (const BuiltColdSegment& seg : built_segments) {
       total_rows_compacted += seg.meta.total_rows;
-      switch_guard.txn->ddl_journal().RecordPaxSegmentOp(
-          BuildRegisterSegmentOp(*tbl_v2, current_sid, artifact_id, seg));
+      switch_guard->ddl_journal().RecordPaxSegmentOp(
+          online_storage_ops::BuildRegisterSegmentOp(*tbl_v2, current_sid,
+                                                     artifact_id, seg));
     }
 
-    const Status commit_st = txn_mgr->Commit(switch_guard.txn.get(), catalog);
+    const Status commit_st = txn_mgr->Commit(switch_guard.get(), catalog);
     if (!commit_st.ok()) {
-      switch_guard.txn.reset();
+      switch_guard.Disarm();
       return commit_st;
     }
-    switch_guard.txn.reset();
+    switch_guard.Disarm();
 
     RSQL_LOG(COLUMNAR, INFO, "append_only_segments_compacted",
              KV("table_id", table_id), KV("table", tbl_v2->table_name),

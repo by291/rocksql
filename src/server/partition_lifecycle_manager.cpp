@@ -34,6 +34,7 @@
 #include "execution/exec_context.hpp"
 #include "server/database.hpp"
 #include "server/mdl_extractor.hpp"
+#include "server/online_storage_ops.hpp"
 #include "server/sidecar_coordinator.hpp"
 #include "server/tiered_storage_manager.hpp"
 #include "storage/key_codec.hpp"
@@ -46,28 +47,6 @@ namespace rocksql {
 namespace {
 
 constexpr int kMaxAutoPartitionRetries = 6;
-
-// Encodes one `MdlLockTarget` into its canonical `LockManager` key string.
-std::string EncodeMdlKeyForTarget(const MdlLockTarget& target) {
-  const std::string_view sch = target.schema.empty()
-                                   ? std::string_view{Catalog::kDefaultSchema}
-                                   : std::string_view{target.schema};
-  switch (target.domain) {
-    case MdlObjectDomain::SCHEMA:
-      return LockManager::EncodeSchemaMdlKey(sch);
-    case MdlObjectDomain::TABLE:
-      return LockManager::EncodeTableMdlKey(sch, target.name);
-    case MdlObjectDomain::INDEX:
-      return LockManager::EncodeIndexMdlKey(sch, target.name);
-    case MdlObjectDomain::SEQUENCE:
-      return LockManager::EncodeSequenceMdlKey(sch, target.name);
-    case MdlObjectDomain::TYPE:
-      return LockManager::EncodeTypeMdlKey(sch, target.name);
-    case MdlObjectDomain::STATISTIC:
-      return LockManager::EncodeStatisticMdlKey(sch, target.name);
-  }
-  return LockManager::EncodeTableMdlKey(sch, target.name);
-}
 
 // Returns true iff `name` is currently free across the table/view/sequence/
 // composite-type relation namespace in `schema` (latest committed snapshot).
@@ -352,26 +331,6 @@ ddl::DdlContext BuildAutonomousDdlContext(Database* db, Transaction* auto_txn,
   return ddl_ctx;
 }
 
-// Acquires every target in `targets` under `owner_id`, optionally delegating
-// WFG cycle detection to `delegating_owner_id`.
-Status AcquireCanonicalMdlTargets(
-    LockManager& lock_mgr, const std::vector<MdlLockTarget>& targets,
-    uint64_t owner_id, uint32_t session_pid, LockWaitPolicy wait_policy,
-    uint64_t lock_timeout_ms, SessionActivity* activity,
-    uint64_t delegating_owner_id) {
-  for (const MdlLockTarget& target : targets) {
-    const std::string key = EncodeMdlKeyForTarget(target);
-    auto acq = lock_mgr.Acquire(owner_id, session_pid, /*table_id=*/0, key,
-                                target.mode, wait_policy, activity,
-                                lock_timeout_ms, target.kind,
-                                delegating_owner_id);
-    if (!acq.ok()) {
-      return acq.status();
-    }
-  }
-  return Status::Ok();
-}
-
 // Resolves the single `RANGE` key column's `LogicalType` from `parent`.
 Result<LogicalType> ResolveSingleRangeKeyType(const TableCatalogEntry& parent) {
   if (!parent.partition_spec.has_value() ||
@@ -389,22 +348,6 @@ Result<LogicalType> ResolveSingleRangeKeyType(const TableCatalogEntry& parent) {
   }
   return parent.columns[*key_idx].type;
 }
-
-// RAII abort guard ensuring an uncommitted autonomous DDL transaction always
-// releases all its locks cleanly on any error or retry path.
-struct ScopedAutoTxnAbort {
-  TxnManager* txn_mgr = nullptr;
-  std::unique_ptr<Transaction> txn;
-
-  void ReleaseNow() noexcept {
-    if (txn_mgr != nullptr && txn != nullptr) {
-      txn_mgr->Abort(txn.get());
-      txn.reset();
-    }
-  }
-
-  ~ScopedAutoTxnAbort() noexcept { ReleaseNow(); }
-};
 
 }  // namespace
 
@@ -560,7 +503,7 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     //    `name_suffix_hint` and retry with a fresh candidate name.
     bool candidate_name_self_conflict = false;
     for (const MdlLockTarget& target : mdl_targets) {
-      const std::string key = EncodeMdlKeyForTarget(target);
+      const std::string key = online_storage_ops::EncodeMdlKeyForTarget(target);
       if (lock_mgr->OwnerHoldsConflictingMode(caller_txn->txn_id(), target.kind,
                                               key, target.mode)) {
         const bool is_candidate_child_target =
@@ -588,11 +531,11 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     //    acquire all canonical MDL targets with `delegating_owner_id =
     //    caller_txn->txn_id()` so multi-hop cross-owner FIFO deadlocks fail
     //    immediately with `40P01`.
-    ScopedAutoTxnAbort auto_guard{
+    online_storage_ops::ScopedTxnAbortGuard auto_guard{
         txn_mgr,
         txn_mgr->Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE,
                        /*deferrable=*/false, session_pid)};
-    if (auto_guard.txn == nullptr) {
+    if (!auto_guard) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
           "failed to begin autonomous transaction for auto-partition creation");
@@ -620,9 +563,9 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
         }
       }
 
-      const std::string key = EncodeMdlKeyForTarget(target);
+      const std::string key = online_storage_ops::EncodeMdlKeyForTarget(target);
       auto acq = lock_mgr->Acquire(
-          auto_guard.txn->txn_id(), session_pid, /*table_id=*/0, key,
+          auto_guard->txn_id(), session_pid, /*table_id=*/0, key,
           target.mode, LockWaitPolicy::BLOCK, activity, lock_timeout_ms,
           target.kind, /*delegating_owner_id=*/caller_txn->txn_id());
       if (!acq.ok()) {
@@ -719,12 +662,12 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     auto_exec_ctx.services.scheduler = db_->scheduler();
     auto_exec_ctx.services.session_registry = db_->session_registry();
     auto_exec_ctx.services.activity = activity;
-    auto_exec_ctx.config.txn = auto_guard.txn.get();
+    auto_exec_ctx.config.txn = auto_guard.get();
     auto_exec_ctx.config.spill_dir = db_->spill_dir();
     auto_exec_ctx.config.lock_timeout_ms = lock_timeout_ms;
 
     const ddl::DdlContext ddl_ctx = BuildAutonomousDdlContext(
-        db_, auto_guard.txn.get(), &auto_exec_ctx, session_pid, lock_timeout_ms,
+        db_, auto_guard.get(), &auto_exec_ctx, session_pid, lock_timeout_ms,
         activity);
 
     auto ddl_res = ddl::ExecuteCreatePartitionChildInTxn(req, ddl_ctx);
@@ -733,8 +676,7 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     }
 
     auto staged_child_res = catalog->GetTable(
-        req.schema_name, req.table_name,
-        CatalogReadContext{auto_guard.txn.get()});
+        req.schema_name, req.table_name, CatalogReadContext{auto_guard.get()});
     if (!staged_child_res.ok() || staged_child_res.value() == nullptr) {
       return Status::Error(
           SqlState::INTERNAL_ERROR,
@@ -752,7 +694,7 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     const size_t caller_lock_mark =
         lock_mgr->CaptureUndoMark(caller_txn->txn_id());
     if (Status handoff_st = lock_mgr->DowngradeAndCoGrant(
-            auto_guard.txn->txn_id(), caller_txn->txn_id(), session_pid,
+            auto_guard->txn_id(), caller_txn->txn_id(), session_pid,
             created_child_tid, LockResourceKind::RELATION, child_mdl_key,
             RowLockMode::ROW_EXCLUSIVE);
         !handoff_st.ok()) {
@@ -765,13 +707,13 @@ Result<uint32_t> PartitionLifecycleManager::EnsureAutoPartitionForRow(
     //    On commit failure, `TxnManager::Commit` leaves `auto_txn` active with
     //    MDL locks held — explicitly abort via `ReleaseNow()` to avoid leaking
     //    locks or pinning `OldestActiveReadTs()`.
-    const Status commit_st = txn_mgr->Commit(auto_guard.txn.get(), catalog);
+    const Status commit_st = txn_mgr->Commit(auto_guard.get(), catalog);
     if (!commit_st.ok()) {
       auto_guard.ReleaseNow();
       lock_mgr->RollbackToUndoMark(caller_txn->txn_id(), caller_lock_mark);
       return commit_st;
     }
-    auto_guard.txn.reset();
+    auto_guard.Disarm();
 
     // Defensive activation if any prebuilt sidecar backfills were produced.
     if (SidecarCoordinator* sidecars = db_->sidecar_coordinator();
@@ -916,18 +858,18 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         const std::vector<MdlLockTarget> mdl_targets =
             BuildAutoCreateMdlTargets(*catalog, *fresh_parent, child_name);
 
-        ScopedAutoTxnAbort auto_guard{
+        online_storage_ops::ScopedTxnAbortGuard auto_guard{
             txn_mgr,
             txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
                            AccessMode::READ_WRITE, /*deferrable=*/false,
                            /*session_pid=*/0)};
-        if (auto_guard.txn == nullptr) {
+        if (!auto_guard) {
           ++stats.errors;
           break;
         }
 
-        const Status mdl_st = AcquireCanonicalMdlTargets(
-            *lock_mgr, mdl_targets, auto_guard.txn->txn_id(),
+        const Status mdl_st = online_storage_ops::AcquireCanonicalMdlTargets(
+            *lock_mgr, mdl_targets, auto_guard->txn_id(),
             /*session_pid=*/0, LockWaitPolicy::NOWAIT, /*lock_timeout_ms=*/0,
             /*activity=*/nullptr, /*delegating_owner_id=*/0);
         if (!mdl_st.ok()) {
@@ -985,11 +927,11 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         bg_exec_ctx.services.spill_engine = db_->spill_engine();
         bg_exec_ctx.services.scheduler = db_->scheduler();
         bg_exec_ctx.services.session_registry = db_->session_registry();
-        bg_exec_ctx.config.txn = auto_guard.txn.get();
+        bg_exec_ctx.config.txn = auto_guard.get();
         bg_exec_ctx.config.spill_dir = db_->spill_dir();
 
         const ddl::DdlContext ddl_ctx = BuildAutonomousDdlContext(
-            db_, auto_guard.txn.get(), &bg_exec_ctx, /*session_pid=*/0,
+            db_, auto_guard.get(), &bg_exec_ctx, /*session_pid=*/0,
             /*lock_timeout_ms=*/0, /*activity=*/nullptr);
 
         auto ddl_res =
@@ -1003,15 +945,15 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
           continue;
         }
 
-        auto staged_child_res = catalog->GetTable(
-            parent_ver->schema_name, child_name,
-            CatalogReadContext{auto_guard.txn.get()});
+        auto staged_child_res =
+            catalog->GetTable(parent_ver->schema_name, child_name,
+                              CatalogReadContext{auto_guard.get()});
         const uint32_t created_child_tid =
             (staged_child_res.ok() && staged_child_res.value() != nullptr)
                 ? staged_child_res.value()->table_id
                 : 0u;
 
-        const Status commit_st = txn_mgr->Commit(auto_guard.txn.get(), catalog);
+        const Status commit_st = txn_mgr->Commit(auto_guard.get(), catalog);
         if (!commit_st.ok()) {
           auto_guard.ReleaseNow();
           ++stats.errors;
@@ -1021,7 +963,7 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                      KV("child", child_name));
           continue;
         }
-        auto_guard.txn.reset();
+        auto_guard.Disarm();
 
         if (SidecarCoordinator* sidecars = db_->sidecar_coordinator();
             sidecars != nullptr) {
@@ -1114,20 +1056,20 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         const std::vector<MdlLockTarget> drop_targets =
             BuildTtlDropMdlTargets(*parent_now, *child_now, owned_seqs);
 
-        ScopedAutoTxnAbort drop_guard{
+        online_storage_ops::ScopedTxnAbortGuard drop_guard{
             txn_mgr,
             txn_mgr->Begin(IsolationLevel::READ_COMMITTED,
                            AccessMode::READ_WRITE, /*deferrable=*/false,
                            /*session_pid=*/0)};
-        if (drop_guard.txn == nullptr) {
+        if (!drop_guard) {
           ++stats.errors;
           continue;
         }
 
         // Strictly non-blocking (`NOWAIT`): active SELECT/DML on the child or
         // DDL on the parent causes an immediate skip with zero OLTP stalling.
-        const Status mdl_st = AcquireCanonicalMdlTargets(
-            *lock_mgr, drop_targets, drop_guard.txn->txn_id(),
+        const Status mdl_st = online_storage_ops::AcquireCanonicalMdlTargets(
+            *lock_mgr, drop_targets, drop_guard->txn_id(),
             /*session_pid=*/0, LockWaitPolicy::NOWAIT, /*lock_timeout_ms=*/0,
             /*activity=*/nullptr, /*delegating_owner_id=*/0);
         if (!mdl_st.ok()) {
@@ -1223,7 +1165,7 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
         // `SidecarCoordinator::OnDdlOpsCommitted` to retire live child sidecars.
         const Status drop_st = catalog->DropTableInTxn(
             child_ver->schema_name, child_ver->table_name, /*if_exists=*/true,
-            drop_guard.txn.get());
+            drop_guard.get());
         if (!drop_st.ok()) {
           ++stats.errors;
           LogIfError(LogComp::GOVERNANCE, LogLevel::WARN,
@@ -1269,13 +1211,13 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                 next_upper = prev_upper;
               }
             }
-            drop_guard.txn->ddl_journal().RecordSysPut(
+            drop_guard->ddl_journal().RecordSysPut(
                 ttl_key,
                 KeyCodec::EncodeTtlDroppedUpperValue(type_tag, next_upper));
           }
         }
 
-        const Status commit_st = txn_mgr->Commit(drop_guard.txn.get(), catalog);
+        const Status commit_st = txn_mgr->Commit(drop_guard.get(), catalog);
         if (!commit_st.ok()) {
           drop_guard.ReleaseNow();
           ++stats.errors;
@@ -1285,7 +1227,7 @@ PartitionMaintenanceStats PartitionLifecycleManager::RunMaintenancePass(
                      KV("child", child_ver->table_name));
           continue;
         }
-        drop_guard.txn.reset();
+        drop_guard.Disarm();
 
         ++stats.partitions_dropped_ttl;
         std::string upper_text;

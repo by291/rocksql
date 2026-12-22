@@ -49,6 +49,7 @@
 #include <string_view>
 
 #include "common/base/status.hpp"
+#include "server/online_storage_ops.hpp"
 
 namespace rocksql {
 
@@ -135,15 +136,14 @@ class AppendOnlyStorageManager {
 
  private:
   [[nodiscard]] int64_t NowSteadyNs() const noexcept;
-  void InvokePhase1CompleteHookIfSet(std::string_view op_name) const;
 
   Database* db_ = nullptr;
   std::atomic<bool> startup_seed_done_{false};
   std::mutex startup_seed_mu_;
 
-  mutable std::mutex test_hook_mu_;
+  mutable std::mutex clock_mu_;
   std::function<int64_t()> clock_for_test_;
-  std::function<void(std::string_view op_name)> phase1_complete_hook_;
+  online_storage_ops::Phase1HookSlot phase1_hook_;
 };
 
 }  // namespace rocksql

@@ -643,6 +643,7 @@ add_library(rocksql_server STATIC
   src/server/cli_config.cpp
   src/server/database.cpp
   src/server/mdl_extractor.cpp
+  src/server/online_storage_ops.cpp
   src/server/partition_lifecycle_manager.cpp
   src/server/tiered_storage_manager.cpp
   src/server/append_only_storage_manager.cpp
