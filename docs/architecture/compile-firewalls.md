@@ -1,6 +1,6 @@
 # Compile-Time Architecture Firewalls
 
-RockSQL prevents architectural drift mechanically rather than by convention. `CMakeLists.txt` compiles the engine into **7 acyclic static libraries** (`rocksql_sidecars` cleanly separated from `rocksql_execution` and `protobuf`), while the streamlined declarative `scripts/check_layer_deps.py` (`552` LOC, rewritten in `0.2.0` from legacy tombstones) scans **333 headers and 389 translation units** under `src/` (plus `tests/` and `benchmarks/`), computes transitive `#include` closures, runs Tarjan's SCC algorithm over all **24 logical modules**, and exits non-zero on any regression.
+RockSQL prevents architectural drift mechanically rather than by convention. `CMakeLists.txt` compiles the engine into **7 acyclic static libraries** (`rocksql_sidecars` cleanly separated from `rocksql_execution` and `protobuf`), while the streamlined declarative `scripts/check_layer_deps.py` (`746` LOC, rewritten in `0.2.0` from legacy tombstones) scans **333 headers and 389 translation units** under `src/` (plus `tests/` and `benchmarks/`), computes transitive `#include` closures, runs Tarjan's SCC algorithm over all **24 logical modules**, and exits non-zero on any regression.
 
 Related documentation:
 - [System Architecture Overview](./overview.md)
@@ -89,7 +89,7 @@ Excessive transitive fan-in multiplies incremental rebuild blast radius. `script
 
 ## 4. Declarative Invariant Checks (`scripts/check_layer_deps.py`)
 
-In `0.2.0`, `scripts/check_layer_deps.py` was rewritten from 3,124 lines of historical tombstones into a clean **552-line declarative guard** checking:
+In `0.2.0`, `scripts/check_layer_deps.py` was rewritten from 3,124 lines of historical tombstones into a clean **746-line declarative guard** checking:
 
 - **24-module, 7-library DAG & 0 SCCs** via Tarjan's algorithm.
 - **`src/common/` zero-root 4-tier leaf** (`base -> types -> obs -> vector`).

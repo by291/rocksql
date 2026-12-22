@@ -47,6 +47,7 @@ All three layers are orchestrated by a single zero-dependency Python 3 CLI (`ben
                         │                    & metadata alerts         │
                         │  • profiler.py   : EXPLAIN ANALYZE Top-5 +   │
                         │                    macOS sample / Linux perf │
+                        │                    (all 12 micro binaries)   │
                         └──────────────────────────────────────────────┘
 ```
 
@@ -62,7 +63,8 @@ benchmarks/
 │   ├── wire_runner.py                 # rocksql-server lifecycle, SQL init & pgbench/psycopg runner
 │   ├── profiler.py                    # EXPLAIN (ANALYZE, BUFFERS) + macOS sample / Linux perf
 │   └── supervisor.py                  # POSIX process-group isolation, timeouts & 1 Hz watchdog
-├── micro/                             # Layer 1: 12 Google Benchmark suites (all wired in bench.py)
+├── micro/                             # Layer 1: 12 Google Benchmark suites (wired in bench.py & profiler.py)
+│   ├── micro_bench_common.hpp         # Shared GTest-free ScopedBenchDb, MustExec, MakeUniqueTempDir
 │   ├── bench_storage_runtime.cpp      # RowCodec, KeyCodec, TupleDataCollection, SwissTable
 │   ├── bench_columnar_exec.cpp        # PaxCodec matrix, PaxSegment scans, VectorExpr kernels
 │   ├── bench_txn_engine.cpp           # TxnWriteBuffer, LockManager, PointExecutor, PlanCache
@@ -90,7 +92,7 @@ benchmarks/
 │   ├── pgbench_pk_select.sql          # Single-row PK lookup script
 │   ├── pgbench_oltp_rw.sql            # Striped READ COMMITTED transfer script
 │   └── streaming_bench.py             # psycopg3 (%t text binding) 100K-row streaming bench
-├── tests/                             # Python unit tests (pytest + ruff) for benchmarks/lib/
+├── tests/                             # Python unit tests (pytest + ruff via root pyproject.toml) for benchmarks/lib/
 ├── baselines/                         # Named Schema v1 baseline JSONs (gitignored *.json)
 └── results/                           # Timestamped run JSONs, profiles/, .data_cache/ (gitignored)
 ```
@@ -124,6 +126,8 @@ Benchmark targets are local-only engineering binaries governed by `ROCKSQL_BUILD
 | `rocksql_bench_macro` | `benchmarks/macro/{main,macro_harness,workload_oltp,workload_olap,workload_htap}.cpp` | `rocksql_server`, `CLI11::CLI11` | Layer 2 (`--suite macro` + `rocksql_benchmarks`). Defines `ROCKSQL_BENCH_SQL_DIR`. |
 | `rocksql_benchmarks` | Custom meta-target | Depends on `rocksql-server` and all **13 `rocksql_bench_*` targets** (12 micro + 1 macro) | Single-command build: `cmake --build build-bench --target rocksql_benchmarks -j`. |
 
+All 12 micro benchmark binary names are registered once in `benchmarks/lib/schema.py` (`ALL_MICRO_BINARIES`) and consumed by both `benchmarks/bench.py` and `benchmarks/lib/profiler.py`. Embedded `Database` micro suites share `benchmarks/micro/micro_bench_common.hpp` (`ScopedBenchDb`, `OpenOrAbort`, `MustExec`, `MakeUniqueTempDir`).
+
 - **Zero Test or DAG Pollution**: None of the benchmark binaries are registered with `add_test()` / `ctest`. Because all benchmark code lives strictly under `benchmarks/` outside `src/`, `python3 scripts/check_layer_deps.py` stays unaffected.
 
 ---
@@ -152,7 +156,7 @@ Layer 1 isolates RockSQL's highest-leverage C++ internal hot paths using Google 
 
 ### Invocation Flags & Steady-State Discipline
 
-`bench.py` drives the three core Layer 1 binaries with standardized statistical repetition flags:
+`bench.py` drives the three core Layer 1 binaries (`--suite micro`) and all nine specialized Layer 1 binaries (`--suite vector|text|graph|document|spatial|columnar|timeseries|kv`) with standardized statistical repetition flags, and `profiler.py` resolves filters across all 12 micro binaries via `ALL_MICRO_BINARIES`:
 
 ```text
 <binary> --benchmark_format=json --benchmark_out=<tmp.json> \

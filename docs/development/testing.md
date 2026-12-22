@@ -76,15 +76,21 @@ All C++ GoogleTest binaries use `gtest_discover_tests(... DISCOVERY_MODE PRE_TES
 
 | Tier | CMake Target | Linked Layer Boundary | CTest Labels | Scope |
 | :--- | :--- | :--- | :--- | :--- |
-| **Tier 1a (5 unit targets, 148 `.cpp` files)** | `rocksql_{storage_txn,execution,frontend_opt,server_wire,engine_unit}_tests` | See sub-tiers below | `unit;*` | Combined Tier-1a unit test suite (`rocksql_server_wire_tests` is the sole unit binary linking `asio`). |
+| **Tier 1a (5 unit targets, 162 `.cpp` files)** | `rocksql_{storage_txn,execution,frontend_opt,server_wire,engine_unit}_tests` | See sub-tiers below | `unit;*` | Combined Tier-1a unit test suite (`rocksql_server_wire_tests` is the sole unit binary linking `asio`; 8 `.hpp` helpers). |
 | **Tier 1a-1 (Unit)** | `rocksql_storage_txn_tests` | `rocksql_storage` only (zero frontend/exec/server) | `unit;storage_txn` | Common primitives, `CooperativeScheduler`, codecs, `SpillEngine`, `TxnWriteBuffer`, MVCC, `LockManager`, `SsiManager`, `ChangeStream`, catalog/sequence/FK/view overlays. |
 | **Tier 1a-2 (Unit)** | `rocksql_execution_tests` | `rocksql_execution` only (zero frontend/server) | `unit;execution` | `DataChunk`, vectorized kernels, expression engine, SwissTable HashJoin, radix sort/agg, BKA, spillable sort/distinct, parallel execution, sidecar unit kernels. |
 | **Tier 1a-3 (Unit)** | `rocksql_frontend_opt_tests` | `rocksql_frontend` + `rocksql_execution` (zero ddl/server) | `unit;frontend_opt` | Parser, binder, `FunctionRegistry`, parameter binding, equivalence classes, physical properties, `EXPLAIN`, cost/stats, window parser. |
 | **Tier 1a-4 (Unit)** | `rocksql_server_wire_tests` | `rocksql_server` + `asio` (sole unit binary linking Asio) | `unit;server_wire` | CLI/logging/Flight Recorder, MDL extractor, PG v3 wire codec/extended protocol, Asio server, `ResourceScheduler`, `GlobalRuntimeConfigTest`, MVCC GC, `pg_catalog`, `RootMemoryPool`, HTAP isolation, point executor. |
 | **Tier 1a-5 (Unit)** | `rocksql_engine_unit_tests` | `rocksql_server` (zero `asio`) | `unit;engine_unit` | Whitebox optimizer passes (DPhyp, RBO, constraint rewrites, extended stats, eager agg, `PartitionedTopN`, AQE, PSP, Range/AsOf join, PAX columnar manager, Time-Series/CAGG). |
-| **Tier 1b (Integration)** | `rocksql_integration_tests` | `rocksql_server` | `integration` | **109** embedded `Database`/`Session` integration files (shared helper `tests/common/test_db_fixture.hpp`) covering full SQL lifecycle, concurrency, spilling, all 5 sidecars, partitioning/three-mode columnar, time-series/CAGG, KV engine, `COPY`, `LISTEN`/`NOTIFY`, `SIGKILL` crash recovery, and HTAP benchmarks. |
-| **Tier 2 (SLT)** | `sqllogictest_suite` | `rocksql_server` | `slt` | **11 SQL Logic Test suites** under `tests/sqllogictest/suites/*.test`: `agg_sort_limit`, `basic_types_expr`, `joins`, `mvcc_indexes_dml`, `pg_catalog`, `row_locks_for_update`, `serializable_ssi`, `session_timeouts_activity`, `subqueries_ctes`, `transactional_ddl`, `txn_savepoint_readonly`. Running `./build/sqllogictest_suite` auto-discovers new `.test` files with zero recompile. |
-| **Tier 3 (E2E)** | `e2e_pytest` | Spawns live `rocksql-server` over TCP / UDS | `e2e` | **58 pytest modules** under `tests/e2e/test_*.py` exercising `psycopg` (`%t` text format), `psql`, wire framing, Spatial HTAP, Declarative Partitioning & Three-Mode Columnar, Time-Series & Continuous Aggregates, Low-Latency KV (TCP + UDS), `COPY`, `LISTEN`/`NOTIFY`, concurrency, spilling, and sidecar indexes. |
+| **Tier 1b (Integration)** | `rocksql_integration_tests` | `rocksql_server` | `integration` | **111** embedded `Database`/`Session` integration `.cpp` files (plus 1 `.hpp` helper `sigkill_crash_recovery_test_helpers.hpp`) covering full SQL lifecycle, concurrency, spilling, all 5 sidecars, partitioning/three-mode columnar, time-series/CAGG, KV engine, `COPY`, `LISTEN`/`NOTIFY`, `SIGKILL` crash recovery, and HTAP benchmarks. |
+| **Tier 2 (SLT)** | `sqllogictest_suite` | `rocksql_server` | `slt` | **15 SQL Logic Test suites** under `tests/sqllogictest/suites/*.test`: `agg_sort_limit`, `basic_types_expr`, `joins`, `jsonb_sql_json`, `mvcc_indexes_dml`, `partitioning_columnar`, `pg_catalog`, `row_locks_for_update`, `serializable_ssi`, `session_timeouts_activity`, `spatial_geometry`, `subqueries_ctes`, `timeseries_analytics`, `transactional_ddl`, `txn_savepoint_readonly`. Running `./build/sqllogictest_suite` auto-discovers new `.test` files with zero recompile. |
+| **Tier 3 (E2E)** | `e2e_pytest` | Spawns live `rocksql-server` over TCP / UDS | `e2e` | **59 pytest modules** under `tests/e2e/test_*.py` (sharing `tests/e2e/helpers.py`, incl. `test_examples_smoke.py`) exercising `psycopg` (`%t` text format), `psql`, wire framing, runnable examples, Spatial HTAP, Declarative Partitioning & Three-Mode Columnar, Time-Series & Continuous Aggregates, Low-Latency KV (TCP + UDS), `COPY`, `LISTEN`/`NOTIFY`, concurrency, spilling, and sidecar indexes. |
+
+Shared C++ test infrastructure lives under layered `tests/common/` (compiled/included per tier boundary):
+- `tests/common/test_temp_dir.hpp`: zero-`src/`-dependency `ScopedTempDir` RAII helper.
+- `tests/common/test_db_fixture.hpp`: embedded `Database`/`Session` lifecycle, SQL, `EXPLAIN`, and scalar helpers (strictly free of `server/wire/` and `<asio/...>`).
+- `tests/common/test_env_init.cpp`: lightweight GTest global environment registering `EnsureConstEvalRegistered()` (linked into `execution`, `frontend_opt`, `server_wire`, `engine_unit`, and `integration` binaries).
+- `tests/common/catalog_test_helpers.hpp`: transactional DDL wrappers (`RunDdlTxn`, `Create*`/`Drop*`/`Alter*`) around `Catalog::*InTxn(...)`.
 
 ### 2.2 Common Test, Formatting & Static-Analysis Commands
 
@@ -105,19 +111,19 @@ ctest --test-dir build -L engine_unit --output-on-failure -j
 
 # Run ASan+UBSan and TSan suites
 ctest --preset asan-ubsan -LE e2e -j
-ctest --preset tsan -LE e2e -j
+ctest --preset tsan -R "ArtifactIoGateTest|MvccPkDeltaMapTest|SidecarBinaryFrameTest|SidecarResidencyTest|SidecarSyncDriverTest|ResourceSchedulerTest|GlobalRuntimeConfigTest|PgWireTest|StreamingPortal|HnswGraphTest|Bm25SegmentTest|GraphCsrTest|SpatialIndexTest|ColumnarManagerTest|ColumnarTieredStorage|ColumnarAppendOnlyPax|PartitionLifecycle|TimeSeriesContinuousAgg" --output-on-failure -j
 
 # Verify 24-module / 7-library DAG and compile-firewall invariants
 python3 scripts/check_layer_deps.py
 
-# Provision and run live TCP / UDS Python E2E tests (58 modules)
+# Provision and run live TCP / UDS Python E2E tests (59 modules)
 bash scripts/setup-e2e-venv.sh
 ctest --test-dir build -L e2e --timeout 60 --output-on-failure
 # Or directly:
 ROCKSQL_SERVER_BIN=./build/rocksql-server .venv/bin/pytest -v tests/e2e/
 
-# Run benchmark harness Python tests
-PYTHONPATH=. .venv/bin/pytest benchmarks/tests/ -v
+# Run benchmark harness Python tests (pyproject.toml sets pythonpath = ["."])
+.venv/bin/pytest benchmarks/tests/ -v
 
 # Lint & format-check Python sources
 .venv/bin/ruff check tests/e2e scripts examples benchmarks
@@ -143,7 +149,7 @@ clangd --check=src/plan/physical_plan.cpp
 
 ## 3. Real `SIGKILL` Crash-Recovery Harness
 
-`tests/integration/sigkill_crash_recovery_test.cpp` spawns real OS child processes via `fork()` + async-signal-safe `execve()` (self-re-executing `rocksql_integration_tests` with `ROCKSQL_SIGKILL_CHILD=1`), communicates committed sequence markers over an inherited POSIX `pipe()`, delivers real `SIGKILL` (`kill(pid, SIGKILL)` or `raise(SIGKILL)`), reaps via `waitpid()`, reopens the temporary data directory, and verifies 100% durability and consistency.
+The `SigkillCrashRecoveryTest` suite is split across `tests/integration/sigkill_crash_recovery_test.cpp` (core WAL, DDL, sequence, spill, KV), `tests/integration/sigkill_columnar_toast_recovery_test.cpp` (PAX columnar, TOAST, CAGG), and `tests/integration/sigkill_sidecar_recovery_test.cpp` (vector, text, graph, spatial), sharing `tests/integration/sigkill_crash_recovery_test_helpers.hpp`. It spawns real OS child processes via `fork()` + async-signal-safe `execve()` (self-re-executing `rocksql_integration_tests` with `ROCKSQL_SIGKILL_CHILD=1`), communicates committed sequence markers over an inherited POSIX `pipe()`, delivers real `SIGKILL` (`kill(pid, SIGKILL)` or `raise(SIGKILL)`), reaps via `waitpid()`, reopens the temporary data directory, and verifies 100% durability and consistency.
 
 **Why `fork()` + `execve()` instead of bare `fork()`**: `rocksql_integration_tests` runs many suites in a single process, so RocksDB's global `Env::Default()` thread pool is already live. Self-re-exec gives each crashed child a clean process image with zero inherited mutex or thread-pool state.
 

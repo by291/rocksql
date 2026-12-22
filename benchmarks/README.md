@@ -137,6 +137,6 @@ Add a `BENCHMARK(...)` case to the narrowest matching file under `benchmarks/mic
 - **Stale `--reuse-data` cache**: Both `rocksql_bench_macro` (`.bench_fingerprint`) and `wire_runner.py` (`.wire_bench_fingerprint`) automatically wipe and reload cached directories when scale or schema fingerprints change. Run `python3 benchmarks/bench.py clean` anytime to wipe `.data_cache/` manually.
 - **Unit & lint checks**:
   ```bash
-  PYTHONPATH=. .venv/bin/pytest benchmarks/tests/ -v
+  .venv/bin/pytest benchmarks/tests/ -v
   .venv/bin/ruff check benchmarks && .venv/bin/ruff format --check benchmarks
   ```

@@ -76,7 +76,7 @@ Welcome to the RockSQL engineering documentation. Every document covers a single
 ### 8. Development & Performance (`docs/development/`)
 | Guide | Summary |
 | :--- | :--- |
-| [Build System & Testing](./development/testing.md) | CMake presets, 7-library / 24-module DAG, **148** unit / **109** integration `.cpp` files, **11** SLT / **58** live wire E2E suites, `tests/common/test_db_fixture.hpp`, `SIGKILL` harness, and HTAP gates. |
+| [Build System & Testing](./development/testing.md) | CMake presets, 7-library / 24-module DAG, **162** unit / **111** integration `.cpp` files, **15** SLT / **59** live wire E2E suites, layered `tests/common/` fixtures, `SIGKILL` harness, and HTAP gates. |
 | [Engineering Conventions & Extension Recipes](./development/conventions.md) | Global Engine Lock Hierarchy DAG, `src/sidecar/sidecar_engine.hpp` & `SidecarIndexManagerBase`, `GEOS::geos_c` confinement, 7-file TLS allowlist, and step-by-step extension recipes. |
 | [Benchmarking Architecture](./development/benchmarking.md) | 3-layer local benchmark suite (**13 `rocksql_bench_*` targets**: 12 micro + 1 macro wired in `bench.py`), Schema v1 JSON, noise-aware `compare.py`, and `full` vs. `--safe` guardrails. |
 | [CPU & Query Profiling](./development/profiling.md) | `EXPLAIN (ANALYZE, BUFFERS)` + `ScopedRocksPerfGuard`, `bench.py profile`, scalar `SELECT rocksql_dump_diagnostics()`, `rocksql_storage_stats`, and `SET rocksql.log_components`. |

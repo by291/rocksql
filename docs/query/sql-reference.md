@@ -505,7 +505,7 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `lastval()` | 0 | V | Most recent `nextval` result from any sequence in the current session (`55000` if none). |
 | `pg_get_serial_sequence(tbl, col)` | 2 | C | Return schema-qualified name of the sequence owned by `tbl.col`, or `NULL`. |
 
-#### System & `pg_catalog` Introspection (18 functions)
+#### System & `pg_catalog` Introspection (20 functions)
 | Function | Args | Vol | Description |
 | :--- | :---: | :---: | :--- |
 | `version()` | 0 | I | Returns PostgreSQL-compatible RockSQL server version string. |
@@ -519,7 +519,9 @@ Volatility classes control constant folding: `I` = `IMMUTABLE`, `S` = `STABLE`, 
 | `pg_get_constraintdef(con_oid [, pretty])` | 1–2 | C | Reconstructs `PRIMARY KEY (...)`, `UNIQUE (...)`, `CHECK (...)`, `FOREIGN KEY (...)` definition. |
 | `pg_get_viewdef(view_oid_or_name [, pretty])` | 1–2 | C | Returns canonical deparsed `SELECT` definition of a view. |
 | `pg_get_indexdef(idx_oid [, col_no, pretty])` | 1–3 | C | Reconstructs `CREATE [UNIQUE] INDEX ...` definition. |
-| `pg_partition_ancestors(rel_oid)` | 1 | I | Compatibility stub for `psql \d` introspection. |
+| `pg_partition_ancestors(rel_oid)` | 1 | C | Scalar bridge for `psql \d` subqueries returning parent partition OID (or `rel_oid`); full multi-row TVF lives in `table.cpp`. |
+| `pg_get_partkeydef(rel_oid)` | 1 | C | Reconstructs `RANGE (...)` / `LIST (...)` / `HASH (...)` partition key definition from live catalog, or `NULL`. |
+| `pg_get_partition_constraintdef(rel_oid)` | 1 | C | Reconstructs partition bound constraint expression from live catalog, or `NULL`. |
 | `pg_get_statisticsobjdef_columns(stx_oid)` | 1 | I | Column list string for extended statistics objects. |
 | `pg_relation_is_publishable(rel_oid)` | 1 | C | Compatibility helper for `psql \d`. |
 | `pg_backend_pid()` | 0 | V | Current session backend PID (`INT4`). |

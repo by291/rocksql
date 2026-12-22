@@ -84,7 +84,7 @@ RockSQL serves low-latency OLTP transactions, non-MVCC `cf_kv` point/batch opera
 3. **Open-Closed 7-Index-AM Metadata (`pg_am` = 9 Rows)**: `IndexCatalogEntryPb` lifts `sidecar_artifact_id` to top level and uses `oneof am_spec` across `Hnsw`, `Bm25`, `Trigram`, `Graph`, `Gin`, and `Spatial` (`nullptr` for `B-Tree`). `pg_am` exposes 2 table AMs (`heap`, `pax`) + 7 index AMs (`btree`, `hnsw`, `bm25`, `trigram`, `graph`, `gin`, `gist`).
 4. **Unified Memory & 2-Thread Maintenance Governance**: `RootMemoryPool` enforces a single atomic RAM ceiling across **12 `MemoryPoolKind` enums / 10 `rocksql_memory_pools` rows** (including `graph_index` and `spatial_index`). `ResourceScheduler` collapses 6 idle OS threads down to **2 threads** (`maint_coord_thread_` timer-wheel multiplexing 5 `MaintenanceTaskId` slots asynchronously on `L2_OLAP` + dedicated `gc_thread_`).
 5. **Multi-Layer `Session` Facade & `GlobalRuntimeConfig`**: `Session` delegates cleanly to focused collaborators; `GlobalRuntimeConfig` centralizes the 8 non-logging `GLOBAL_ADMIN` atomic knobs with lock-free reads and outside-lock observers.
-6. **Compile-Time Architectural Firewalls**: Built as a **7-library acyclic CMake DAG** while declarative `scripts/check_layer_deps.py` (`552` LOC) enforces **24 logical modules**, **12 third-party confinement rules**, **0 SCCs**, and **0 `> 2,500`-LOC human-authored TUs** (`333` headers / `389` TUs).
+6. **Compile-Time Architectural Firewalls**: Built as a **7-library acyclic CMake DAG** while declarative `scripts/check_layer_deps.py` (`746` LOC) enforces **24 logical modules**, **12 third-party confinement rules**, **0 SCCs**, and **0 `> 2,500`-LOC human-authored TUs** (`333` headers / `389` TUs).
 
 ---
 

@@ -17,7 +17,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Strict PG16 JSONB & array typing**: Enforced strict PostgreSQL 16 bind-time array literal coercion and removed legacy `TEXT` fallbacks in `array_funcs` and JSONB/GIN helpers.
 - **`SidecarBinaryFrame` v2**: Unified all secondary index manifest and segment binary formats on the checksummed `SidecarBinaryFrame` v2 envelope (`XXH3-64` trailer).
 - **Catalog schema & codec cleanup**: Required explicit `storage_id`, `pk_constraint_name`, and `toast_options`; unified `DeferredDrop` and `IndexCatalogEntryPb` oneof schemas; enforced `sidecar_artifact_id` invariants in the catalog codec.
-- **Embedded C++ API**: Collapsed per-sidecar `Database::Flush*` wrappers into `Database::FlushSidecar(SidecarKind)` and exposed centralized `Database::runtime_config()` (`GlobalRuntimeConfig`).
+- **Embedded C++ API**: Collapsed per-sidecar `Database::Flush*` wrappers into `Database::FlushSidecar(SidecarKind)`.
 
 ### Added
 

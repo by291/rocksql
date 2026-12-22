@@ -127,8 +127,8 @@ Measured on `-O3` / `RelWithDebInfo` (Apple Silicon) via the integrated 3-layer 
 - **TPC-H Columnar vs. RowStore**: Q04 **34.9x** (`0.52 ms` vs. `18.13 ms`), Q06 **17.6x** (`0.95 ms`), Q17 **17.3x** (`1.90 ms`), Q03 **12.0x** (`1.05 ms`), Q18 **7.0x** (`7.41 ms` vs. `52.08 ms`), single-fd `HashAgg` spill **28.14 ms** (`-48.2%` vs. multi-fd baseline)
 - **Concurrent OLTP (`sync_wal=true`) P99 latency under continuous OLAP scan load**: **8.11 ms** (`0.69x` isolation ratio, `21.6k` OLAP QPM)
 - **Verification**:
-  - C++ unit (**148** `.cpp` files), integration (**109** `.cpp` files), `SIGKILL` crash-recovery (5/5 sidecars), and **11** SQL Logic Tests (`ctest --test-dir build -LE e2e`)
-  - **58** live TCP & UDS `psycopg3` / `psql` / raw wire E2E suites (`.venv/bin/pytest tests/e2e/`)
+  - C++ unit (**162** `.cpp` files), integration (**111** `.cpp` files), `SIGKILL` crash-recovery (5/5 sidecars), and **15** SQL Logic Tests (`ctest --test-dir build -LE e2e`)
+  - **59** live TCP & UDS `psycopg3` / `psql` / raw wire E2E suites (`.venv/bin/pytest tests/e2e/`)
   - Clean `ASan + UBSan` (`build-asan`) and `TSan` (`build-tsan`) suites with `0` warnings and `0` leaks/races
   - `0` SCCs and `0` `> 2,500`-LOC human-authored TUs across **`24` logical modules / `7` CMake libraries** (`python3 scripts/check_layer_deps.py`)
 
