@@ -1,286 +1,268 @@
-# Native PAX Columnar Replicas
+# Native PAX Columnar Storage (`REPLICA`, `TIERED`, `APPEND_ONLY`)
 
-`src/columnar/` (compiled into `rocksql_execution`) implements an opt-in, per-table native PAX (Partition Attributes Across) columnar replica engine designed for HTAP analytical acceleration. Columnar replicas lag asynchronously behind RockSQL's authoritative RocksDB UDT row store via `ChangeStream`, share `SidecarSyncDriver` and `SidecarEngine` under `SidecarCoordinator`, never block OLTP commits, guarantee full MVCC snapshot consistency (including `REPEATABLE READ`, `SERIALIZABLE` SSI, and same-transaction RYOW), and require zero dedicated WAL for crash recovery.
+`src/columnar/` (compiled into `rocksql_sidecars` inside the 7-library, 24-module acyclic CMake DAG enforced by `scripts/check_layer_deps.py`) implements RockSQL's native **PAX (Partition Attributes Across) v2** columnar engine across **three unified storage modes**:
 
-`src/columnar/` is strictly isolated from `vector_index/`, `text_index/`, `text/`, `notify/`, upper engine layers, `<rocksdb/...>`, and `<asio/...>` (Rule 3c), with `protobuf::libprotobuf`, `lz4`, and `zstd` linked `PRIVATE`.
+1. **`REPLICA` (`columnar_mode = 'replica'`)** — classic opt-in HTAP shadow replica lagging asynchronously behind RocksDB `cf_data` via `ChangeStream`.
+2. **`TIERED` (`columnar_mode = 'tiered'`)** — range-partitioned `HOT` / `COLD` lifecycle storing active partitions in `cf_data` (optionally with an async `hot_replica`) and sealing aged partitions into authoritative immutable `.pax` segments tracked by `PaxSegmentLedger` plus a lightweight `S_patch` delta/tombstone overlay.
+3. **`APPEND_ONLY` (`CREATE TABLE ... USING pax` / `columnar_mode = 'append_only'`)** — pure PAX authoritative storage with zero RocksDB row-store duplication, adaptive dual-path writes (`S_stage` buffering + Direct-to-PAX streaming), and online `L2_OLAP` compaction.
+
+`src/columnar/` depends strictly on `storage_stack` (`common/`, `runtime/`, `storage/`, `txn/`, `catalog/`) and `sidecar/`, with `protobuf::libprotobuf`, `lz4`, and `zstd` linked `PRIVATE` (`.pb.h` confined strictly to `pax_encoder.cpp` and `columnar_manifest.cpp`).
 
 Related documentation:
 - [System Architecture Overview](../architecture/overview.md)
 - [Unified Sidecar Framework](../architecture/sidecar-framework.md)
+- [Declarative Partitioning & Lifecycle](../storage/partitioning.md)
 - [RocksDB Row Store](../storage/row-store.md)
+- [Spatial HTAP Stack (`SpatialZoneMapPb`)](./spatial-htap.md)
 - [Cost-Based Query Optimizer](../query/optimizer.md)
-- [Operational Runbooks](../operations/runbooks.md)
+- [Hands-On Three-Mode Example (`17_partitioning_and_three_mode_columnar.sql`)](../../examples/17_partitioning_and_three_mode_columnar.sql)
 
 ---
 
-## 1. Manual DDL Syntax & `ColumnarReplicaSpec`
+## 1. DDL Surface, Catalog Split & GUCs (`0.2.0`)
 
-Columnar replicas are configured explicitly per table via PostgreSQL-compatible `WITH (...)` / `ALTER TABLE ... SET (...)` / `RESET (...)` storage parameters (`src/binder/bind_ddl.cpp`, `src/binder/bind_ddl_alter.cpp`, `src/catalog/catalog_types.hpp`):
+### 1.1 Storage Modes & DDL Syntax
 
 ```sql
--- Enable at table creation
+-- Mode 1: Classic HTAP async shadow replica
 CREATE TABLE orders (
     id BIGINT PRIMARY KEY,
     region TEXT NOT NULL,
     amount NUMERIC(12, 2),
     created_at TIMESTAMPTZ
 ) WITH (
-    columnar_replica = on,
+    columnar_mode = 'replica',
     columnar_compression = 'zstd',
-    columnar_row_group_rows = 65536
+    columnar_row_group_rows = 65536,
+    columnar_order_by = 'created_at ASC, region ASC'
 );
 
 -- Enable or reconfigure online on an existing table (non-blocking backfill)
-ALTER TABLE orders SET (columnar_replica = on, columnar_compression = 'lz4');
+ALTER TABLE orders SET (columnar_mode = 'replica', columnar_compression = 'lz4');
+ALTER TABLE orders SET (columnar_mode = 'none');
 
--- Disable or reset replica parameters
-ALTER TABLE orders SET (columnar_replica = off);
-ALTER TABLE orders RESET (columnar_replica);
+-- Mode 2: Partitioned HOT / COLD tiered storage
+CREATE TABLE events (
+    ts TIMESTAMPTZ NOT NULL,
+    tenant_id INT NOT NULL,
+    payload JSONB,
+    PRIMARY KEY (ts, tenant_id)
+) PARTITION BY RANGE (ts) WITH (
+    columnar_mode = 'tiered',
+    columnar_hot_replica = true,
+    columnar_tier_after = '7 days',
+    retention = '90 days',
+    columnar_order_by = 'tenant_id ASC, ts ASC'
+);
+
+-- Explicit online child partition tier transitions (single-option ALTER TABLE)
+ALTER TABLE events_2026_12 SET (columnar_tier = 'cold');
+ALTER TABLE events_2026_12 SET (columnar_tier = 'hot');
+
+-- Mode 3: Authoritative APPEND_ONLY PAX table (`USING pax`, pg_am.oid = 3301)
+CREATE TABLE telemetry (
+    ts TIMESTAMPTZ NOT NULL,
+    device_id INT8 NOT NULL,
+    value FLOAT8
+) USING pax WITH (
+    columnar_compression = 'zstd',
+    columnar_order_by = 'device_id ASC, ts ASC'
+);
 ```
 
-### Parameter Specification & Validation Rules
+- **Breaking Change (`0.2.0`)**: The single authoritative storage option is `columnar_mode = 'none' | 'replica' | 'tiered' | 'append_only'` (with `USING pax` as PostgreSQL Table AM sugar for `'append_only'`; `pg_am.oid = 3301` vs `heap = 2`). `pg_class.reloptions` emits `columnar_mode=replica` (etc.) uniformly.
+- **Validation Rules**:
+  - `columnar_compression`: `'zstd'` (default), `'lz4'`, or `'none'` (`22023` otherwise).
+  - `columnar_row_group_rows`: integer in `[1024, 1048576]` (default `65536`).
+  - `columnar_order_by`: up to `kMaxColumnarOrderByColumns = 32` 1D MemComparable scalar columns (`IsColumnarOrderByType()` rejects `GEOMETRY`, `VECTOR`, `JSONB`, `JSONPATH`, `ARRAY`, `STRUCT`).
+  - `columnar_hot_replica`: valid only when `columnar_mode = 'tiered'`.
+  - `columnar_tier_after` / `retention`: valid only on single-column `RANGE` partitioned parents (`columnar_tier_after` requires `TIERED`, and `retention >= columnar_tier_after`).
+  - `columnar_tier = 'cold' | 'hot'`: valid only on a `TIERED` child partition and cannot be combined with other `ALTER TABLE` options.
+  - Secondary indexes and non-PK `UNIQUE` constraints are rejected on `TIERED` and `APPEND_ONLY` tables (`0A000`).
 
-| Option | Accepted Values | Default | Validation / SQLSTATE |
-|---|---|---|---|
-| `columnar_replica` | Boolean (`on`/`off`, `true`/`false`, `1`/`0`, or bare key = `on`) | `off` | `22023` (`INVALID_PARAMETER_VALUE`) on invalid values or duplicate keys |
-| `columnar_compression` | `'zstd'`, `'lz4'`, `'none'` (case-insensitive string) | `'zstd'` | `22023` if non-string, unrecognized, or set while `columnar_replica` is disabled/being disabled |
-| `columnar_row_group_rows` | Integer in `[1024, 1048576]` | `65536` | `22023` if non-integer, out of range, or set while `columnar_replica` is disabled/being disabled |
+### 1.2 Catalog Split: `ColumnarStorageOptions` vs. `ColumnarReplicaRuntime`
 
-- Any unrecognized storage parameter fails with `22023`.
-- `ALTER TABLE ... SET/RESET (columnar_replica ...)` is forbidden inside an explicit multi-statement `BEGIN ... COMMIT` transaction block and raises `25001` (`ACTIVE_SQL_TRANSACTION`).
+`TableCatalogEntryPb` (`src/catalog/proto/catalog.proto`) cleanly separates static configuration from live async replica state (`src/catalog/catalog_partition_types.hpp`):
 
-### Persisted Catalog Descriptor (`ColumnarReplicaSpec`)
+- **`ColumnarStorageOptions` (`TableCatalogEntryPb::columnar_options`, tag `33`)**: Persisted whenever `columnar_mode != NONE` (`REPLICA`, `TIERED`, `APPEND_ONLY`):
+  - `row_group_target_rows` (`65536`), `compression` (`ZSTD`), `order_by_col_ids[]`, `order_by_desc[]`, `hot_replica` (`bool`, `false` outside `TIERED`).
+- **`ColumnarReplicaRuntime` (`TableCatalogEntryPb::columnar_replica`, tag `21`)**: Persisted **only** on concrete non-partitioned tables hosting an active async replica (`REPLICA`, or `TIERED` `HOT` with `hot_replica = true`), always with `replica_id != 0` allocated from the unified monotonic `cf_sys["seq:next_sidecar_artifact_id"]` counter:
+  - `replica_id` (`uint64_t`), `state` (`BACKFILLING = 0`, `READY = 1`, `DROPPING = 2`).
+- **`pax_ledger_artifact_id` (`TableCatalogEntryPb` tag `30`)**: Monotonic artifact ID owning authoritative `.pax` ledger segments for `TIERED` `COLD` and `APPEND_ONLY` tables.
 
-Stored optionally inside `TableCatalogEntry::columnar_replica` (`cf_meta` Protobuf):
+### 1.3 Runtime GUCs (`src/common/base/config.hpp`, `src/server/guc_registry.cpp`)
 
-```cpp
-enum class ColumnarReplicaState : uint8_t { BACKFILLING = 0, READY = 1, DROPPING = 2 };
-enum class ColumnarCompression  : uint8_t { ZSTD = 0, LZ4 = 1, NONE = 2 };
-
-struct ColumnarReplicaSpec {
-  uint64_t replica_id = 0;                 // Monotonic ID from cf_sys["next_columnar_replica_id"]
-  ColumnarReplicaState state = ColumnarReplicaState::BACKFILLING;
-  uint32_t row_group_target_rows = 65536;  // Target rows per PAX RowGroup
-  ColumnarCompression compression = ColumnarCompression::ZSTD;
-  bool auto_managed = false;
-};
-```
+| GUC | Default | Range | Purpose |
+| :--- | :---: | :---: | :--- |
+| `enable_columnar_scan` | `on` | bool | Optimizer toggle for PAX scans |
+| `rocksql.pax_enable_ts_codecs` | `true` | bool (`GLOBAL_ADMIN`) | Enables adaptive `DELTA_OF_DELTA`, `ALP`, and `CHIMP128` selection |
+| `rocksql.tiered_patch_compact_rows` | `8192` | `[1, 100M]` | `S_patch` row count triggering cold re-compaction |
+| `rocksql.tiered_patch_compact_bytes` | `8 MiB` | `[4 KiB, 1 GiB]` | `S_patch` byte size triggering cold re-compaction |
+| `rocksql.pax_direct_write_min_rows` | `4096` | `[0, 10M]` | Row threshold promoting `APPEND_ONLY` writes to Direct-to-PAX (`0` = immediate) |
+| `rocksql.pax_staging_flush_rows` | `16384` | `[1, 100M]` | `S_stage` row count triggering background flush to `.pax` |
+| `rocksql.pax_staging_flush_bytes` | `8 MiB` | `[4 KiB, 4 GiB]` | `S_stage` byte threshold triggering background flush |
+| `rocksql.pax_staging_flush_interval_ms` | `5000` | `[100, 3600000]` | Max `S_stage` age before background flush |
+| `rocksql.pax_compaction_min_segments` | `8` | `[2, 1024]` | Fragmented `.pax` segment count triggering `L2_OLAP` compaction |
 
 ---
 
 ## 2. Format-Agnostic `TableScanSession` Contract
 
-`src/execution/scan/table_scan_session.hpp` defines the unified vectorized scan interface bridging `PhysicalSeqScan` (`src/execution/operators/seq_scan.cpp`) to both `ColumnarScanSession` (`src/execution/scan/columnar_scan_session.cpp`) and `RowStoreScanSession` (`src/execution/scan/row_store_scan_session.cpp`):
+`src/execution/scan/table_scan_session.hpp` bridges `PhysicalSeqScan` to both `ColumnarScanSession` (`src/execution/scan/columnar_scan_session.{hpp,cpp}`) and `RowStoreScanSession`:
 
-- **`TableScanRequest`**: Carries `table`, `projected_col_indices` (empty for zero-column `SELECT COUNT(*)`), `txn`, `pushed_predicates` (`PushedColumnPredicate` supporting `EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `IS_NULL`, `IS_NOT_NULL`, `IN_LIST`, `BETWEEN` with pre-encoded `KeyCodec::EncodeValueAsc` bounds), `pushed_rfs` (`PushedRuntimeFilter` with optional MemComparable `[encoded_min_key, encoded_max_key]` and `always_false` flag), `preserve_order`, `max_batch_rows` (`1,024`), `memory_pool`, `workload_budget`, `activity`, `cancel_flag`, and `catchup_timeout_ms` (default `100 ms`).
-- **Lifecycle**: `Open(req)` -> check `NeedsRowStoreFallback()` -> `RecommendedWorkers(max)` -> parallel `OpenWorker(id, n)` / `NextChunk(id, &out)` / `CloseWorker(id)` -> `Telemetry()` -> `Close()`.
-- **`TableScanTelemetry`**: Reports `rows_scanned`, `rows_filtered_pushed`, `rows_filtered_rf`, `row_groups_total`, `row_groups_pruned_zonemap`, `row_groups_pruned_rf`, `mini_blocks_total`, `mini_blocks_skipped_late_mat`, `delta_rows_merged`, `pax_bytes_read`, and `fell_back_to_row_store` into `EXPLAIN (ANALYZE, BUFFERS)`.
-
----
-
-## 3. On-Disk Directory & File Layout
-
-Each live replica owns an isolated directory keyed by its monotonic `replica_id`:
-
-```text
-<data_dir>/
-  columnar/
-    r_<replica_id>/
-      manifest.pb                  # Atomic Protobuf manifest (ColumnarManifestPb)
-      manifest.pb.tmp.<pid>.<seq>  # Transient atomic staging file (cleaned on crash)
-      seg_<segment_id>.pax         # Immutable PAX columnar segment file
-      seg_<segment_id>.pax.tmp     # Transient staging file during writer Finish()
-      seg_<segment_id>.del         # Optional timestamped delete map (SegmentDeleteMap)
-      seg_<segment_id>.del.tmp     # Transient staging file during SaveAtomic()
-```
-
-Every persistent file (`.pax`, `.del`, `manifest.pb`) uses the strict POSIX atomic publication protocol (`src/common/base/atomic_file.{hpp,cpp}`): write temporary staging file -> `fsync(fd)` -> `close(fd)` -> atomic `rename(tmp, target)` -> `fsync(parent_dir)`. Unfinished `.tmp*` files or orphaned `r_<id>` directories are automatically swept during `ColumnarManager::RecoverOnOpen()`.
+- **`TableScanRequest`**: Carries `table`, `projected_col_indices` (empty for zero-column `COUNT(*)`), `txn`, `pushed_predicates` (`EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `IS_NULL`, `IS_NOT_NULL`, `IN_LIST`, `BETWEEN` with pre-encoded `KeyCodec::EncodeValueAsc` bounds), `pushed_spatial_predicates`, `pushed_rfs` (`PushedRuntimeFilter`), `preserve_order`, `max_batch_rows` (`1,024`), `memory_pool`, `workload_budget`, `activity`, `cancel_flag`, and `catchup_timeout_ms` (`100 ms`).
+- **Morsel Kinds**: `ROW_GROUP`, `DELTA_STORE`, `RYOW_OVERLAY`, `PATCH_OVERLAY` (`TIERED` `COLD`), and `STAGE_SCAN` (`APPEND_ONLY` `S_stage`).
+- **Telemetry**: Reports `rows_scanned`, `rows_filtered_pushed`, `rows_filtered_rf`, `row_groups_total`, `row_groups_pruned_zonemap`, `row_groups_pruned_rf`, `mini_blocks_total`, `mini_blocks_skipped_late_mat`, `delta_rows_merged`, `pax_bytes_read`, and `fell_back_to_row_store` into `EXPLAIN (ANALYZE, BUFFERS)`.
 
 ---
 
-## 4. Native `.pax` Segment Binary Format
+## 3. On-Disk Directory & PAX v2 Segment Format (`kPaxFormatVersion = 2`)
 
-`PaxSegmentWriter` (`src/columnar/pax_segment_writer.{hpp,cpp}`), `PaxSegmentReader` (`src/columnar/pax_segment_reader.{hpp,cpp}`), `pax_format.hpp`, and `src/columnar/proto/columnar.proto` define the immutable `.pax` file layout:
+Artifacts live under `<data_dir>/columnar/r_<artifact_id>/` and publish via `atomic_file::WriteFileAtomically` (`tmp -> fsync -> rename -> dir fsync`):
+- `manifest.pb` (`kColumnarManifestVersion = 2`, `ColumnarManifestPb`) — used by `REPLICA` (and `TIERED` `HOT` replicas).
+- `seg_<segment_id>.pax` — immutable PAX v2 columnar segment (shared across all 3 modes).
+- `seg_<segment_id>.del` — optional timestamped delete map (`SegmentDeleteMap`, magic `"RSDL"`).
 
 ```text
 ┌──────────────────────────────────────────────────────────────────────────────┐
 │ Header (8 bytes)                                                             │
-│   [0..3] Magic "RSPX" (4B)  |  [4..5] version = 1 (u16 LE)  |  [6..7] flags │
+│   [0..3] Magic "RSPX" (4B) | [4..5] version = 2 (u16 LE) | [6..7] flags      │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│ RowGroup 0  (target 65,536 rows; early flush if any varlen col >= 128 MiB)   │
+│ RowGroup 0 .. R-1  (target 65,536 rows; early flush if varlen >= 128 MiB)    │
 │   ColumnChunk(kSystemPkColId = 0xFFFFFFFE):        Mini-Block 0 .. M-1       │
 │   ColumnChunk(kSystemCommitTsColId = 0xFFFFFFFF):  Mini-Block 0 .. M-1       │
-│   ColumnChunk(col_id_0):                           Mini-Block 0 .. M-1       │
-│   ...                                                                        │
-│   ColumnChunk(col_id_{K-1})  (includes _rowid on keyless tables): MB 0..M-1  │
-├──────────────────────────────────────────────────────────────────────────────┤
-│ RowGroup 1 .. R-1                                                            │
+│     (OMITTED = 0B on disk when footer.uses_ledger_commit_ts == true!)        │
+│   ColumnChunk(col_id_0 .. col_id_{K-1}):           Mini-Block 0 .. M-1       │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Footer (variable N bytes): Protobuf `PaxSegmentFooterPb`                     │
-│   format_version, segment_id, table_id, storage_id, schema_version,          │
+│   format_version (2), segment_id, table_id, storage_id, schema_version,      │
 │   total_rows, min_commit_ts, max_commit_ts, repeated RowGroupMetaPb {        │
 │     row_group_id, row_count, base_row_id, mini_block_rows (4096),            │
 │     repeated ColumnChunkMetaPb {                                             │
-│       col_id, type_id, ColumnZoneMapPb, repeated MiniBlockMetaPb {           │
+│       col_id, type_id, ColumnZoneMapPb { ..., SpatialZoneMapPb (tag 6) },    │
+│       repeated MiniBlockMetaPb {                                             │
 │         offset, compressed_size, uncompressed_size, row_count, null_count,   │
-│         encoding, compression, checksum_xxh3 } } }                           │
+│         encoding (0..7), compression, checksum_xxh3,                         │
+│         SpatialZoneMapPb (tag 9) } } },                                      │
+│   order_by_col_ids[], order_by_desc[], is_sorted, uses_ledger_commit_ts      │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │ Trailer (16 bytes)                                                           │
 │   [0..3] footer_len (u32 LE) | [4..11] footer_xxh3 (u64 LE) | [12..15] RSPX  │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Structural Invariants & Safety Caps
+### Key PAX v2 Structural Invariants
 
-- **System Columns**: Every RowGroup stores two reserved internal columns alongside every user column (keyed by immutable `ColumnDef::col_id` so column drops/additions never shift IDs):
-  - `kSystemPkColId` (`0xFFFFFFFE`): raw MemComparable `logical_pk` bytes (`TypeId::BYTEA`) used for `SegmentDeleteMap` lazy PK index construction and `DeltaStore`/RYOW override suppression.
-  - `kSystemCommitTsColId` (`0xFFFFFFFF`): `uint64_t` MVCC `_commit_ts` (`is_unsigned_u64 = true`), typically compressed densely via `DELTA_BITPACK` or `RLE`.
-- **Mini-Block Granularity**: Default `kMiniBlockRows = 4096` rows per Mini-Block (`16` Mini-Blocks per full `65,536`-row RowGroup).
-- **Varlen Early Flush & Decompression Safety Cap**: If any single column's buffered variable-length payload hits `kEarlyFlushVarlenBytes = 128 MiB`, `PaxSegmentWriter` flushes the RowGroup early so no single Mini-Block can ever approach `kMaxMiniBlockUncompressedBytes = 256 MiB` (enforced by `PaxSegmentReader` before allocating decompression buffers).
-- **Validity Bitmap & All-NULL Zero-Byte Optimization**:
-  - When `null_count == row_count` (all-NULL): **0 bytes** written on disk (`PLAIN`, `NONE`).
-  - When `null_count == 0` (all non-NULL): validity bitmap is omitted.
-  - When `0 < null_count < row_count`: Mini-Block payload starts with a `ceil(row_count / 8)`-byte LSB-first validity bitmap (`bit r = 1` iff row `r` is non-NULL), followed by densely packed encoded non-NULL values.
-- **Integrity**: Every Mini-Block payload is protected by `XXH3-64` (`checksum_xxh3` in `MiniBlockMetaPb`), and the serialized footer is protected by `footer_xxh3` in the 16-byte trailer. `PaxSegmentReader::Open()` validates both `"RSPX"` magics, footer checksum, and every Mini-Block offset/length bound before exposing the segment. All reads use stateless, lock-free `::pread`.
+- **Authoritative Ledger Commit-TS Elision (`uses_ledger_commit_ts = true`)**: When all rows in a segment share a single authoritative `PaxLedgerEntry::created_commit_ts` (e.g., `APPEND_ONLY` Direct-to-PAX or `S_stage` flush), `kSystemCommitTsColId` is omitted completely (`0` bytes on disk) and `min_commit_ts = max_commit_ts = 0` in the footer.
+- **Nested `SpatialZoneMapPb` (`columnar.proto`)**: Replaces flat boolean flags using proto3 submessage presence on both `ColumnZoneMapPb` (tag `6`) and `MiniBlockMetaPb` (tag `9`), storing the 40-byte `SpatialZoneMap` (`has_bbox`, `min_x`, `min_y`, `max_x`, `max_y`, `uniform_srid`, `has_empty`) for `TypeId::GEOMETRY` chunks.
+- **Safety Caps & Checksums**: Default `kMiniBlockRows = 4096` (`16`/RowGroup), `kEarlyFlushVarlenBytes = 128 MiB`, `kMaxMiniBlockUncompressedBytes = 256 MiB`, per-Mini-Block `XXH3-64` checksums, footer `XXH3-64` trailer, stateless lock-free `::pread`.
+- **Validity Bitmap**: All-NULL Mini-Blocks write **0 bytes** (`PLAIN`, `NONE`); all-non-NULL omit the bitmap; mixed Mini-Blocks prepend a `ceil(row_count / 8)` LSB-first validity bitmap.
 
 ---
 
-## 5. Adaptive Encodings, Conditional Compression & Type Matrix
+## 4. All 8 Adaptive `PaxEncoding`s & Byte-Cost Selection (`src/columnar/pax_encoder.cpp`, `pax_ts_codecs.{hpp,cpp}`)
 
-`EncodePaxMiniBlock` (`src/columnar/pax_encoder.cpp` / `src/columnar/pax_decoder.cpp`) analyzes each Mini-Block's `n` non-NULL values in a single pass and selects the smallest eligible encoding in strict priority order:
+| Tag | `PaxEncoding` | Eligible Types | Minimum Rows | Wire Payload / Core Mechanism |
+| :---: | :--- | :--- | :---: | :--- |
+| `0` | `PLAIN` | All (direct for `VECTOR`, `GEOMETRY`) | `1` | Contiguous LE elements or `[offsets: (n+1)*u32 LE][flat_bytes]` |
+| `1` | `RLE` | All except `VECTOR`, `GEOMETRY` | `4` | `[num_runs: u32][run_lens][PLAIN run values]` (bit-exact `FLOAT8`/`INTERVAL`) |
+| `2` | `DICTIONARY` | All except `VECTOR`, `GEOMETRY` | `4` | `[dict_size: u32][PLAIN dict][bit_width: u8][bit-packed n codes]`, `distinct <= min(4096, n/2)` |
+| `3` | `FOR_BITPACK` | `INT4`, `DATE`, `INT8`, `TIMESTAMP`, `TIMESTAMPTZ`, `_commit_ts` | `2` | `[min_val: u64 LE][bit_width: u8][bit-packed n (val - min_val)]` |
+| `4` | `DELTA_BITPACK` | Same integer-like types (monotonic) | `2` | `[first_val: u64 LE][bit_width: u8][bit-packed (n-1) non-negative deltas]` |
+| `5` | `DELTA_OF_DELTA` | Same integer-like types (`enable_ts_codecs`) | `3` | Modular 2nd-order delta + UB-free unsigned ZigZag64 + tight BitPack |
+| `6` | `ALP` | `FLOAT8` (`enable_ts_codecs`) | `16` (`<= 65535`) | SIGMOD 2024 Adaptive Lossless Floating-Point (`DecodeAlpDouble` shared by verify & decode; `<= 15%` raw-bit exception patches for `-0.0`, `±Inf`, `NaN`, subnormals, outliers) |
+| `7` | `CHIMP128` | `FLOAT8` (`enable_ts_codecs`) | `16` | VLDB 2022 128-slot ring-buffer + 14-bit LSB hash XOR bitstream |
 
-| Priority | Encoding (`PaxEncoding`) | Selection Criteria | Uncompressed Payload Wire Layout (after optional validity bitmap) |
-|---|---|---|---|
-| 1 | `RLE` | `n >= 4`, `num_runs <= n / 4`, and `rle_size < plain_size` | `[num_runs: u32 LE][run_lens: num_runs * u32 LE][PLAIN run values]` (bit-exact `FLOAT8` and exact `{months, days, usecs}` `INTERVAL`) |
-| 2 | `DICTIONARY` | `n >= 4`, `distinct <= min(4096, n / 2)`, and `dict_size < plain_size` | `[dict_size: u32 LE][PLAIN dict entries][code_bit_width: u8][bit-packed n codes]` |
-| 3 | `DELTA_BITPACK` | Integer-like types (`INT4`, `INT8`, `DATE`, `TIMESTAMP`, `TIMESTAMPTZ`, `_commit_ts`), `n >= 2`, monotonic non-decreasing, `delta_size <= for_size && delta_size < plain_size` | `[first_val: u64 LE][bit_width: u8][bit-packed (n - 1) non-negative deltas]` |
-| 4 | `FOR_BITPACK` | Integer-like types, `n >= 2`, `for_size < plain_size` | `[min_val: u64 LE][bit_width: u8][bit-packed n offsets (val - min_val)]` |
-| 5 | `PLAIN` | Fallback for all types | Fixed-width: contiguous little-endian elements; Varlen: `[offsets: (n + 1) * u32 LE][flat_bytes]` |
+### Unified Byte-Cost Selection Rules
 
-### Key Encoding & Compression Details
-
-- **Bit-Exact `DICTIONARY` Keys**: `FLOAT8` deduplicates on raw `std::bit_cast<uint64_t>(double)`; 16-byte types (`NUMERIC`, `INTERVAL`, `UUID`) deduplicate via `Raw16Key` hashed with `HashRawBytes64`; varlen types deduplicate on zero-copy `std::string_view`.
-- **Tight `0..64`-Bit Packing**: `BitPackU64` / `BitUnpackU64` (`src/columnar/pax_bitpack.cpp`) pack codes, FOR offsets, and deltas tightly (`bit_width = 0` emits 0 bytes for constant sequences).
-- **`PaxDecodeScratch` & `<zstd.h>` Isolation**: Caller-owned, move-only `PaxDecodeScratch` reuses `raw_io_buf`, `decompressed_buf`, selection maps, `dict_views_buf`, and an opaque `ZSTD_DCtx` across Mini-Blocks with zero steady-state allocations and zero `thread_local` state (`<zstd.h>` stays private to `pax_bitpack.cpp`).
-- **Zero-Churn Varlen Decode**: `DICTIONARY` varlen columns intern entries lazily/eagerly into `StringHeap` via `dict_views_buf`; `PLAIN` identity varlen columns allocate a single contiguous slab in `StringHeap` and perform one bulk `std::memcpy`.
-- **Conditional Outer Block Compression (`< 95%` Gate)**: Outer `ZSTD` (level 3) or `LZ4` compression is kept **strictly when `comp_size * 100 < raw.size() * 95`**; otherwise the Mini-Block is stored verbatim (`ColumnarCompression::NONE`). High-entropy `VECTOR(d)` columns default to uncompressed `PLAIN` to avoid wasted compression CPU.
-
-### All 16 SQL Types + `_rowid` Support Matrix
-
-| SQL Type | PAX Physical Storage | Eligible Encodings | RowGroup ZoneMap (`KeyCodec::EncodeValueAsc`) |
-|---|---|---|---|
-| `BOOLEAN` | 1B fixed (`0x00`/`0x01`) | `RLE`, `DICTIONARY`, `PLAIN` | Exact (`<= 128B`) |
-| `INT4`, `DATE` | 4B LE (`i32`; sign-extended to `i64` for bitpack) | All 5 | Exact (5B) |
-| `INT8`, `TIMESTAMP`, `TIMESTAMPTZ`, `_rowid` | 8B LE (`i64`) | All 5 | Exact (9B) |
-| `FLOAT8` | 8B LE (`bit_cast<u64>`, bit-exact `-0.0`/NaN) | `RLE`, `DICTIONARY`, `PLAIN` | Exact (9B, PG float order) |
-| `NUMERIC(p, s)` | 16B LE (`Int128` unscaled) | `RLE`, `DICTIONARY`, `PLAIN` | Exact (17B) |
-| `INTERVAL` | 16B LE (`months:u32 \| days:u32 \| usecs:i64`) | `RLE`, `DICTIONARY`, `PLAIN` | Exact (17B via `IntervalTotalUsecs`) |
-| `UUID` | 16B raw bytes | `RLE`, `DICTIONARY`, `PLAIN` | Exact (17B) |
-| `TEXT`, `BYTEA`, `JSONB` | Varlen `[offsets][flat_bytes]` | `RLE`, `DICTIONARY`, `PLAIN` | Exact if all non-NULL encoded keys `<= 128B`; disabled otherwise |
-| `VECTOR(d)` | Varlen `[offsets][packed float32[d]]` | `PLAIN` | Disabled (non-scalar; relational ZoneMaps still prune before materializing vectors) |
-| `ARRAY`, `STRUCT` | Varlen `[offsets][EncodeCompositeCell bytes]` | `RLE`, `DICTIONARY`, `PLAIN` | Exact if all non-NULL encoded keys `<= 128B`; disabled otherwise |
+1. **`VECTOR` and `GEOMETRY` Fast Path**: Immediately select `PLAIN` (skipping ineffective RLE/dictionary/TS passes on high-entropy `float32[d]` / WKB payloads).
+2. **Dominant `RLE` Fast Path**: If `n >= 4 && num_runs <= n / 4 && rle_size < plain_size`, immediately select `RLE`.
+3. **Byte-Cost Competition (Starting from `best_bytes = plain_size`)**:
+   - Try `DICTIONARY` (`n >= 4`, `distinct <= min(4096, n / 2)`). Update `best_bytes` if strictly smaller.
+   - **Integer-Like Columns**: Pick `DELTA_BITPACK` (if monotonic and `delta_size <= for_size`) or `FOR_BITPACK`. When `enable_ts_codecs` is true and `DELTA_OF_DELTA` is eligible (`n >= 3`), prefer `DELTA_OF_DELTA` over `DELTA_BITPACK` iff **`dod_bytes <= 0.95 * delta_bytes`** (at least 5% savings), and over `FOR_BITPACK`/`PLAIN` whenever strictly smaller.
+   - **`FLOAT8` Columns (`enable_ts_codecs && n >= 16`)**: Try `ALP` (`n <= 65535`, exceptions `<= 15%`). **Skip `CHIMP128` trial when `ALP` already compresses below `30%` of `PLAIN`** (`>= 3.3×`). Compare each candidate against `best_bytes` first; when both beat `best_bytes`, apply a **10% decode-speed tie-break favoring vectorized `ALP`** (`alp_bytes * 100 <= chimp_bytes * 110`).
+4. **Outer Block Compression (`< 95%` Gate)**: Keeps `ZSTD` (level 3) or `LZ4` strictly when `comp_size * 100 < raw.size() * 95`; otherwise stores `NONE`.
+5. **18 SQL Types + `_rowid`**: Supports `BOOLEAN`, `INT4`, `DATE`, `INT8`, `TIMESTAMP`, `TIMESTAMPTZ`, `_rowid`, `FLOAT8`, `NUMERIC(p,s)`, `INTERVAL`, `UUID`, `TEXT`, `BYTEA`, `JSONB`, `JSONPATH`, `VECTOR(d)` (no ZoneMap), `GEOMETRY` (40B `SpatialZoneMap` instead of 1D ZoneMap), `ARRAY`, and `STRUCT`. 1D `ColumnZoneMap` caps MemComparable keys at `kMaxZoneMapKeyBytes = 128`.
 
 ---
 
-## 6. 128-Byte ZoneMap Pruning & O(1) Mini-Block Late Materialization
+## 5. `PaxClusteringSorter` & `PaxSegmentLedger`
 
-### 6.1 RowGroup ZoneMap & Runtime Filter Pruning (`EvaluateZoneMapPruning`)
+### 5.1 Memory-Bounded Spillable `PaxClusteringSorter` (`src/columnar/pax_clustering_sorter.{hpp,cpp}`)
 
-Each `ColumnChunkMeta` stores a `ColumnZoneMap { has_zone_map, has_non_null, null_count, min_encoded_key, max_encoded_key }`. Bounds are MemComparable ascending keys capped at `kMaxZoneMapKeyBytes = 128` bytes. Before reading any Mini-Block of a RowGroup, `PaxSegmentReader::CanPruneRowGroup()` evaluates every `PushedColumnPredicate` (`IS_NULL`, `IS_NOT_NULL`, `EQ`, `NE`, `LT`, `LE`, `GT`, `GE`, `BETWEEN`, `IN_LIST`) and `PushedRuntimeFilter` in O(1). For historical pre-`ADD COLUMN` segments, `SynthesizeMissingColumnZoneMap` synthesizes an exact constant ZoneMap from `col_def.missing_default_value` (or all-NULL).
+Sorts incoming rows globally across all RowGroups of a `.pax` segment according to `columnar_order_by`:
+- **Composite Sort Key**: `[EncodeValueAsc/Desc(col_0)] ... [EncodeValueAsc/Desc(col_k)][pk_bytes][seq_no: u64 BE]`. The trailing monotonic `seq_no` guarantees unique keys so `SortedSpillFile` / `SpillMergeCursor` never deduplicates ties.
+- **Origin Tagging (`PaxSortRowOrigin{src_seg_idx, src_gid}`)**: Preserved through both in-memory sorts and spilled K-Way merges so `ColumnarReplica::Compact()` remaps concurrent Phase-2 deletions to exact post-sort `new_gid`s.
+- **Memory & Cooperative Yielding**: Accounts buffered rows against `RootMemoryPool::COLUMNAR_CACHE`, spills sorted runs at `memory_budget_bytes` (default `32 MiB`), polls `stop_flag`, and yields at `WorkloadTier::L2_OLAP`.
+- **Segment-Wide Bounds**: Stamps `order_by_col_ids`, `order_by_desc`, and `is_sorted = true` into `PaxSegmentFooterPb` and stores ascending bounds of `order_by_col_ids[0]` into `PaxLedgerEntry::{min_order_key, max_order_key}` (regardless of `ASC`/`DESC`).
 
-### 6.2 Two-Stage 4K Mini-Block Late Materialization (`ColumnarScanSession`)
+### 5.2 Authoritative `cf_sys` `PaxSegmentLedger` (`src/catalog/pax_segment_ledger.{hpp,cpp}`)
 
-```text
-  Mini-Block (4,096 rows)
-         │
-         ▼
-  [Step 1] MVCC & Delete Visibility:
-           • Fast path when `footer.max_commit_ts <= read_ts`: skips `_commit_ts` decode entirely.
-           • Historical snapshot path: decodes `_commit_ts` + filters via `SegmentDeleteMap`.
-           • (Only if DeltaStore/RYOW non-empty) Decodes `_pk_bytes` & suppresses overridden PKs
-           ──► mb_sel (0 .. 4,096 visible row offsets)
-         │ (if empty -> skip entire Mini-Block!)
-         ▼
-  [Step 2] Zero-column fast path (`SELECT COUNT(*)` with no filters):
-           emit `pending_zero_col_rows = mb_sel_count` with ZERO user column I/O!
-         │
-         ▼
-  [Step 3] Stage 1 (Filter Columns): For each Stage1ColGroup:
-           • DecodeMiniBlockColumn(..., &mb_sel, mb_sel_count) compactly into [0..mb_sel_count)
-           • EvalPushedPredicateOnVector + single-column RF
-           • Compose surviving local indices into `stage1_out_maps` for projected Stage-1 cols
-           • If 0 survivors: ++mini_blocks_skipped_late_mat -> SKIP ALL STAGE-2 COLUMNS (0 disk I/O!)
-         │
-         ▼
-  [Step 4] Stage 2 (Deferred Payload Columns & Stage-1 Handoff):
-           • Projected Stage-1 columns reuse decoded vectors (zero-copy `std::swap` on 100%
-             pass-through; compact `GatherFlatVector` when narrowed) — zero duplicate disk I/O
-           • Non-Stage-1 payload columns: DecodeMiniBlockColumn ONLY for surviving row offsets
-           • Apply composite Runtime Filters via reusable `w->comp_sel` (cleared per Mini-Block)
-           • Slice out `<= 1,024`-row flat DataChunks (`VectorType::FLAT`)
-```
+Backs both `TIERED` `COLD` partitions and `APPEND_ONLY` (`USING pax`) tables with zero second WAL and zero 2PC:
+
+- **Key & Value Format**: `cf_sys["pax_seg:<20-digit artifact_id>:<20-digit segment_id>"]` (`"pax_seg:%020llu:%020llu"`) -> Protobuf `PaxLedgerEntryPb` (`artifact_id`, `segment_id`, `table_id`, `storage_id`, `pax_filename`, `row_count`, `file_size_bytes`, `created_commit_ts`, `retired_commit_ts`, `is_sorted`, `min_order_key`, `max_order_key`, `schema_version`, `uses_ledger_commit_ts`, `order_by_col_id`).
+- **Concurrency**: 64 cache-line-aligned striped `std::shared_mutex` buckets (`artifact_id & 63`). Each stripe mutex is a **strict leaf mutex** acquired in ascending index order, never held across disk I/O or RocksDB writes.
+- **MVCC Visibility Rule**: A segment is visible at `read_ts` iff `created_commit_ts <= read_ts && (retired_commit_ts == 0 || retired_commit_ts > read_ts)`.
+- **Transactional Operations**: `REGISTER_SEGMENT` and `RETIRE_SEGMENT` write atomically inside RocksDB Group Commit / Barrier WAL batches (`TxnPaxWriteBuffer`). Double-retiring an already retired segment aborts with `40001 SERIALIZATION_FAILURE`. Intra-batch `REGISTER` + `RETIRE` cancels cleanly with zero `cf_sys` writes.
+- **Crash-Safe Reclamation (`ReclaimRetiredSegments`)**: Deletes `cf_sys` keys first, removes in-memory stripe entries second, and unlinks `.pax` files strictly third (a crash in between leaves an unregistered orphan `.pax` swept on reopen).
 
 ---
 
-## 7. Mutable Layer: `SegmentDeleteMap`, `DeltaStore` & `SidecarSyncDriver`
+## 6. Three-Mode Architecture in Detail
 
-### 7.1 `SegmentDeleteMap` (`.del`, `src/columnar/segment_delete_map.{hpp,cpp}`)
+### 6.1 Mode 1: `REPLICA` (Async HTAP Shadow Replica)
 
-Immutable `.pax` segments handle `UPDATE` and `DELETE` via a companion timestamped delete map (`global_row_id -> delete_ts`):
-- **Exact MVCC Visibility**: Physical row `r` with creation timestamp `commit_ts` is visible at `read_ts` iff `commit_ts <= read_ts && (r not in delete_map || delete_map[r] > read_ts)`.
-- **Lazy PK Hash Index**: Built outside `mu_` (serialized by `pk_index_build_mu_`) on the first `MarkPkDeleted` without blocking concurrent scan readers holding `shared_lock(mu_)`.
-- **Binary `.del` Layout**: `[magic "RSDL" (4B) | version = 1 (u16 LE) | flags = 0 (u16 LE) | count (u32 LE)][(global_row_id: u32 LE, delete_ts: u64 LE) × count][xxh3_64 (u64 LE)]`.
+- **Mutable Layer**: `SegmentDeleteMap` (`.del`, `"RSDL"`, lazy PK hash index outside `mu_`), evolution-aware `DeltaStore` (auto-flush at `row_group_target_rows` or `delta_flush_bytes = 16 MiB`), and cooperative `SidecarSyncDriver` (`L1_INTERACTIVE` Dekker wakeup + `L2_OLAP` compaction).
+- **Visibility, SSI & Fallback (`ColumnarScanSession`)**: Registers `SERIALIZABLE` `SIRead` range locks before pruning or fallback, waits up to `catchup_timeout_ms` (`100 ms`), applies Halloween-safe RYOW overlay (capped at `65,536` entries), and runs lock-free parallel RowGroup morsels with 4K Mini-Block Late Materialization (zero-column `COUNT(*)` fast path + Stage-1 filter/RF decode skipping Stage-2 payload I/O when `0` survivors).
+- **3-Step Lock-Free Compaction**: Triggered at `>= 8` segments or `>= 20%` reclaimable deleted rows (`delete_ts <= safe_gc_ts`). Snapshot under `mutate_mu_` -> rewrite off-lock -> atomic swap carrying over concurrent Step-2 deletes via `old_to_new`.
 
-### 7.2 Evolution-Aware `DeltaStore` & Auto-Flush (`src/columnar/delta_store.{hpp,cpp}`)
+### 6.2 Mode 2: `TIERED` (HOT / COLD Partition Lifecycle)
 
-- Maps `logical_pk -> vector<DeltaVersion{commit_ts, is_delete, raw_row_payload}>` ascending by `commit_ts`, preserving each row's 2-byte `RowCodec` `schema_version` header.
-- **Multi-Version Flush (`FlushToPaxSegment`)**: Writes every `PUT` version in a PK's chain into the new `.pax` segment and stamps superseded rows in the new segment's `SegmentDeleteMap` with their successor's `commit_ts`, preserving exact historical `REPEATABLE READ` visibility across flushes.
-- **Auto-Flush**: Triggers once `RowCount() >= row_group_target_rows` (default `65,536`) or `ApproxBytes() >= delta_flush_bytes` (default `16 MiB`), swapping in a brand-new `DeltaStore` so pinned `ReplicaSnapshot` readers stay isolated.
+Each child partition of a `TIERED` parent tracks `PartitionStorageTier`: `HOT (0)`, `SEALING (1)`, `COLD (2)`, `THAWING (3)`:
 
-### 7.3 Cooperative Sync via `SidecarSyncDriver`
+- **Cold Mutation Overlay (`S_patch` & Tombstones)**:
+  - Deleting or updating a row residing in a cold `.pax` segment writes into a lightweight RocksDB prefix `S_patch`:
+    - Updated rows store the new full row payload under `0x01[S_patch][pk]`.
+    - Deleted cold rows write the **2-byte sentinel `kColdPatchTombstoneBytes = {0x00, 0x00}`** (`src/storage/row_codec.hpp`) using `WriteIntent::COLD_DELETE` (or **`WriteIntent::COLD_DELETE_NEW = 3`** when deleting a row inserted earlier inside the same transaction, preserving `{0x00, 0x00}` against older cold `.pax` rows).
+- **Cache-Line `PaxPkBloomFilter` (`src/columnar/pax_pk_bloom.{hpp,cpp}`)**: Attached lazily to immutable `PaxSegmentReader`s for sub-millisecond cold PK lookups (`ColumnarManager::LookupColdRowByPk()`): 64-byte (512-bit) cache-line-aligned blocks, **10 bits/key**, `k = 7` probes per block (~0.95% FP rate, 0% FN), `XXH3-64` + SplitMix64 with zero modulo division.
+- **Cold Outgoing FK Enforcement (`src/execution/fk_enforcer_cold.cpp`)**: Uses `ColumnarScanSession` (`OpenTieredCold()`) with pushed FK equality predicates + `S_patch` overlay (`FindMatchingColdChildRows`), post-lock `VerifyColdChildPostLock` distinguishing unpatched cold rows from `kColdPatchTombstone` deletes (`RC` EPQ / `RR`/`SER` `40001` parity), and `CheckColdChildDestPkUnique`.
+- **Cold Scan Streaming Fallback**: `OpenTieredCold()` overlays `S_patch + RYOW` in memory up to `kDefaultMaxInMemoryPatchBytes = 16 MiB`; beyond that, switches cleanly to O(1)-RAM streaming patch fallback (`IsStreamingPatchFallback()`).
+- **Three Crash-Safe Two-Phase Online Transitions (`src/server/tiered_storage_manager.{hpp,cpp}`)**:
+  1. **`SealPartitionToCold` (`HOT -> COLD`)**: Phase 1 (`SHARE_UPDATE_EXCLUSIVE` MDL) streams `S_old` (clustering via `PaxClusteringSorter` if `columnar_order_by` is set) into `.pax` files under `r_<pax_ledger_artifact_id>/`; Phase 2 (`ACCESS_EXCLUSIVE` MDL) replays `(t0, switch_ts]` tail deltas into fresh `S_patch` (re-externalizing TOAST blobs), flips `storage_tier = COLD`, registers segments in `PaxSegmentLedger`, and enqueues `S_old` (+ retired hot replica) in `DeferredDropQueue`.
+  2. **`CompactColdPartitionPatches` (`COLD -> COLD`)**: Merges active cold `.pax` segments with `S_patch_old` into fresh sorted/PK-ordered `.pax` segments, replays tail deltas into `S_patch_new`, and atomically retires old segments + `S_patch_old`.
+  3. **`ThawPartitionToHot` (`COLD -> HOT`)**: Persists crash-safe `cf_sys["thaw_staging:<S_hot>"]`, populates `S_hot` at `t0`, replays `(t0, switch_ts]` tail deltas, then atomically clears the staging marker, retires all cold ledger segments, flips `storage_tier = HOT`, and reactivates `hot_replica` if configured.
+- **Shared Two-Phase Helpers**: `src/server/online_storage_ops.{hpp,cpp}` deduplicates MDL target acquisition, tail re-encoding, deferred drop ranges, and crash-point test hooks across `TieredStorageManager`, `AppendOnlyStorageManager`, and `PartitionLifecycleManager`.
 
-`ColumnarManager` delegates cooperative `L1_INTERACTIVE` sync wakeups, total-order Dekker `sync_requested_` / `sync_scheduled_` handshakes, coalesced `L2_OLAP` compaction scheduling, and `StopAndDrain()` barriers to `SidecarSyncDriver` (`src/runtime/sidecar_sync_driver.{hpp,cpp}`; see [Unified Sidecar Framework](../architecture/sidecar-framework.md)). On `ChangePollStatus::RESYNC_REQUIRED`, `SyncFromChangeStream` marks `resyncing_ = true` (forcing concurrent scans to fall back immediately), calls `resync_ts = change_stream->ResetCursorToLatest(&sub_)` strictly before rebuilding from RocksDB, and advances `min_visible_snapshot_ts_`.
+### 6.3 Mode 3: `APPEND_ONLY` (`CREATE TABLE ... USING pax`)
 
----
-
-## 8. `ColumnarScanSession`: Visibility, SSI, RYOW & Fallback Matrix
-
-`ColumnarScanSession::Open(req)` (`src/execution/scan/columnar_scan_session.cpp`) enforces a strict 4-step order:
-1. **Mandatory `SERIALIZABLE` SSI Registration**: Unconditionally calls `txn->RecordStorageTableMapping(read_sid, table_id)` and `txn->RecordSsiReadRange(table_prefix, table_prefix_end)` **before** fallback checks or ZoneMap pruning.
-2. **Bounded Catch-Up**: Waits up to `catchup_timeout_ms` (default `100 ms`) via `ColumnarManager::WaitForVisibleTs` under `ScopedBlockingWait` with `10 ms` cancellation polling.
-3. **Halloween-Safe, Spill-Aware RYOW Overlay**: Iterates `txn->NewCommittedDataIterator(...)` (prior committed statements only, capped at `kMaxRyowOverlayEntries = 65,536`).
-4. **Lock-Free Parallel Morsel Queue**: Enqueues one `ROW_GROUP` morsel per `(seg_idx, rg_idx)` plus optional `DELTA_STORE` and `RYOW_OVERLAY` morsels.
-
-| `NeedsRowStoreFallback()` Condition | Reason |
-|---|---|
-| `ColumnarManager == nullptr` or `!table->HasReadyColumnarReplica()` | No ready replica in catalog |
-| `read_ts < table->min_compatible_read_ts` | Historical snapshot predates a storage-rewriting DDL |
-| Replica missing, `replica_id`/`storage_id` mismatch, `DROPPING`, or `RESYNCING` | Active lifecycle transition or rebuild |
-| `WaitForVisibleTs` times out (`catchup_timeout_ms`) | Bounds OLAP tail latency during heavy OLTP bursts |
-| `read_ts < snapshot->min_visible_snapshot_ts` | Historical snapshot predates `TRUNCATE` or `RESYNC_REQUIRED` rebuild |
-| `ryow_overlay_.size() >= 65536` | Avoids unbounded RAM for huge uncommitted write sets |
-| `projected_col_indices.empty() && !composite_rf_indices.empty()` | Zero-column `COUNT(*)` combined with composite Runtime Filter |
+- **Adaptive Dual-Path Writes (`AppendOnlyWriteBuffer`, `src/execution/operators/append_only_write_buffer.{hpp,cpp}`)**:
+  - **Path A (Small Batches, `total_rows < pax_direct_write_min_rows`, default `4,096`)**: Buffers validated rows under `OperatorMemoryPool` and flushes to RocksDB staging prefix `S_stage` with zero row locks and zero secondary index writes.
+  - **Path B (Bulk Loads, `total_rows >= pax_direct_write_min_rows`)**: Promotes seamlessly into `AppendOnlySegmentStream` (PIMPL hiding `PaxSegmentWriter` + `PaxClusteringSorter` from `execution/`), writes immutable `.pax` files (`uses_ledger_commit_ts = true`), `fsync`s files + directory, and stages `REGISTER_SEGMENT` records in `TxnPaxWriteBuffer` for lock-free Group Commit with **zero `cf_data` writes**.
+- **3-Layer Vectorized Scan (`OpenAppendOnly`)**: Reads (1) sealed `PaxSegmentLedger` `.pax` segments, (2) committed `S_stage` rows (`STAGE_SCAN` morsel), and (3) uncommitted same-transaction RYOW buffer (`extra_stage_ryow_rows_` + uncommitted direct `.pax` segments).
+- **Online `S_stage` Flush & `L2_OLAP` Compaction (`src/server/append_only_storage_manager.{hpp,cpp}`)**:
+  - `FlushStagingToPax`: Triggered automatically by row (`16384`), byte (`8 MiB`), or age (`5000 ms`) thresholds, or unconditionally via targeted `VACUUM <table>;`. Phase 2 performs a `storage_gen_only = true` catalog swap (**zero `schema_epoch` bump** -> zero `40001` aborts on concurrent `REPEATABLE READ` writers) and retires `S_stage_old` via `DeferredDropQueue`.
+  - `CompactAppendOnlySegments`: Merges up to 64 fragmented segments / 512 MiB per pass (or re-clusters all active segments when `columnar_order_by` changed, or compacts all `>= 2` segments on `VACUUM <table>;`) with zero `TableCatalogEntry` mutation.
+  - One-time startup recovery (`SeedNonEmptyStagesOnStartup`) performs an O(1) prefix seek on each `APPEND_ONLY` table's `S_stage` so pre-restart staged rows auto-flush within `pax_staging_flush_interval_ms`.
 
 ---
 
-## 9. 3-Step Lock-Free `L2_OLAP` Compactor & Zero-WAL `SIGKILL` Recovery
+## 7. Stage 3 Sidecar Parity, Crash Recovery & Telemetry Views
 
-### 9.1 3-Step Lock-Free Compaction (`ColumnarReplica::Compact`)
+### 7.1 `ColumnarManager` Durability & Control-Plane Parity
 
-Triggered during GC (`L2_OLAP` async) or explicit `VACUUM` (sync) when `segment_count >= 8` or `reclaimable_deleted_rows (delete_ts <= safe_gc_ts) / total_segment_rows >= 0.20`. Lock hierarchy: `mutate_mu_ -> snapshot_mu_` (disk I/O strictly outside `mutate_mu_`):
-1. **Snapshot** (brief `mutate_mu_`): captures `base_segments`, `base_structural_epoch`, `base_schema_version`, reserves `new_seg_id`.
-2. **Rewrite** (outside `mutate_mu_`): streams all Mini-Blocks, purging rows with `del_ts <= safe_gc_ts` while retaining live rows and rows with `del_ts > safe_gc_ts`, writing `seg_<new_seg_id>.pax` atomically.
-3. **Atomic Swap** (re-acquire `mutate_mu_`): aborts cleanly if `DROPPING` or epoch/schema changed; carries over concurrent Step-2 deletes via `old_to_new`, merges newer concurrently flushed segments, commits `manifest.pb`, marks replaced `LiveSegment`s `unlink_on_destroy = true`, and publishes the new `ReplicaSnapshot`.
+While `ColumnarManager` implements `SidecarEngine` directly rather than inheriting the index-keyed CRTP `SidecarIndexManagerBase` (it is table-keyed and BlockCache-backed rather than holding evictable in-memory graphs), it achieves full `0.2.0` durability parity with all four index sidecars:
 
-### 9.2 Zero-WAL `SIGKILL` Recovery (`ColumnarManager::RecoverOnOpen`)
+- **`ArtifactIoGate`** (`src/sidecar/artifact_io_gate.hpp`): Coordinates replica and cold-ledger `.pax`/`.del`/`manifest.pb` writes against `DeferredDropQueue` directory reclamation.
+- **Drop-Tombstone Fencing & Startup Orphan Sweeps**: Sweeps stray `.tmp*` files, orphaned `r_<id>` directories, and unreferenced `.pax`/`.del` files during `RecoverOnOpen()`.
+- **`MinDurableAppliedTs()` Fix**: Pins **every non-`DROPPING` replica** (`BACKFILLING`, `READY`, and `RESYNCING`), preventing MVCC GC from prematurely pruning history needed for delta replay or recovery.
+- **Unified Control Plane**: Prebuild/activate hooks (`PrebuildReplicaSnapshotToDir`, `ActivatePrebuiltBackfill`), `OnDdlOpsCommitted(ops, commit_ts)` coalescing multi-DDL transactions, and `Database::FlushSidecar(SidecarKind::COLUMNAR_REPLICA)`.
+- **Memory Accounting**: Tracked in `RootMemoryPool` under `MemoryPoolKind::COLUMNAR_CACHE` (returns deterministically to `0` on destruction).
 
-1. Sweeps stray `.tmp*` files, orphaned `r_<id>` dirs, and unreferenced `.pax`/`.del` files.
-2. Per `READY` table, subscribes `ChangeStream` **before** sampling `recovered_ts = txn_mgr_->CurrentTimestamp()` (Dekker fence), validates `manifest.pb`, `.pax` footers, and `.del` `XXH3-64` checksums.
-3. **3-Branch Recovery**:
-   - **Branch 1 (`applied_ts == recovered_ts`)**: Registers immediately.
-   - **Branch 2 (`applied_ts < recovered_ts && applied_ts + 1 >= FullHistoryTsLow()`)**: Streams `(applied_ts + 1, recovered_ts]` via `ForEachRawDataDeltaInRange`, applies deltas, and flushes.
-   - **Branch 3 (Missing/corrupt or GC passed `applied_ts + 1`)**: Rebuilds clean `.pax` segments + `manifest.pb` from a live RocksDB snapshot.
+### 7.2 Telemetry Virtual Views (`src/catalog/pg_catalog/rocksql_telemetry_views.cpp`)
 
-### 9.3 Memory Accounting & Telemetry
-
-Every long-lived allocation (`PaxSegmentWriter`, `PaxSegmentReader`, `SegmentDeleteMap`, `DeltaStore`) is tracked in `RootMemoryPool` under `MemoryPoolKind::COLUMNAR_CACHE` and returns deterministically to `0` on destruction. Live per-replica health is exposed via `pg_catalog.rocksql_columnar_replicas`.
+- **`pg_catalog.rocksql_columnar_tables`** (**13 columns** — unified view across `REPLICA`, `TIERED`, `APPEND_ONLY`):
+  `table_id`, `schema_name`, `table_name`, `parent_table_name`, `columnar_mode`, `storage_tier`, `ledger_segments`, `total_rows`, `pax_disk_bytes`, `patch_rows`, `order_by`, `tier_after`, `retention`.
+- **`pg_catalog.rocksql_columnar_replicas`** (**21 columns** — live async replica health):
+  `table_id`, `schema_name`, `table_name`, `replica_id`, `state`, `compression`, `row_group_target_rows`, `applied_ts`, `visible_ts`, `lag_ts`, `segment_count`, `row_group_count`, `live_rows`, `deleted_rows`, `delta_rows`, `compressed_bytes`, `uncompressed_bytes`, `compaction_count`, `order_by`, `sorted_segments`, `ledger_segments`.
+- **`pg_catalog.rocksql_pax_encoding_stats`** (**11 columns** — per-column Mini-Block encoding breakdown):
+  `table_id`, `schema_name`, `table_name`, `columnar_mode`, `column_name`, `encoding`, `mini_block_count`, `row_count`, `encoded_bytes`, `compressed_bytes`, `compression_ratio`.
