@@ -48,6 +48,7 @@
 #include "common/types/value.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/lock_manager.hpp"
 #include "txn/ssi_manager.hpp"
 #include "txn/txn_manager.hpp"
@@ -55,21 +56,6 @@
 using namespace rocksql;
 
 namespace {
-
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
 
 QueryResult MustExecOne(Session* sess, std::string_view sql) {
   auto res = sess->Execute(sql);
@@ -97,18 +83,7 @@ int64_t QueryInt8Scalar(Session* sess, std::string_view sql) {
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {
-  QueryResult qr =
-      MustExecOne(sess, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (size_t i = 0; i < qr.rows.size(); ++i) {
-    if (i > 0) {
-      out.push_back('\n');
-    }
-    if (!qr.rows[i].empty()) {
-      out.append(qr.rows[i][0].GetText());
-    }
-  }
-  return out;
+  return test::ExplainSql(*sess, sql);
 }
 
 }  // namespace
@@ -119,10 +94,10 @@ std::string ExplainText(Session* sess, std::string_view sql) {
 
 TEST(GroupCommitIntegrationTest,
      SyncWalConcurrentSessionsCoalesceAndRecoverOnReopen) {
-  ScopedTempDir tmp("rocksql_gc_int_sync_coalesce");
+  test::ScopedTempDir tmp("rocksql_gc_int_sync_coalesce");
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.group_commit_delay_us = 2000;
@@ -279,10 +254,10 @@ TEST(GroupCommitIntegrationTest,
 
 TEST(GroupCommitIntegrationTest,
      ConcurrentSerializableWriteSkewAndFeketeUnderGroupCommit) {
-  ScopedTempDir tmp("rocksql_gc_int_ssi_skew_fekete");
+  test::ScopedTempDir tmp("rocksql_gc_int_ssi_skew_fekete");
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.group_commit_delay_us = 5000;
@@ -585,10 +560,10 @@ TEST(GroupCommitIntegrationTest,
 
 TEST(GroupCommitIntegrationTest,
      ConcurrentReadCommittedAndRepeatableReadContentionUnderGroupCommit) {
-  ScopedTempDir tmp("rocksql_gc_int_rc_rr_contention");
+  test::ScopedTempDir tmp("rocksql_gc_int_rc_rr_contention");
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.group_commit_delay_us = 2000;
@@ -880,10 +855,10 @@ TEST(GroupCommitIntegrationTest,
 
 TEST(GroupCommitIntegrationTest,
      MixedDmlTransactionalDdlAndCreateIndexBarriers) {
-  ScopedTempDir tmp("rocksql_gc_int_mixed_barriers");
+  test::ScopedTempDir tmp("rocksql_gc_int_mixed_barriers");
 
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
   cfg.group_commit_delay_us = 2000;

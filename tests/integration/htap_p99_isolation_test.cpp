@@ -65,6 +65,7 @@
 #include "server/resource_scheduler.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -82,29 +83,6 @@ constexpr bool kUnderSanitizer = false;
 #else
 constexpr bool kUnderSanitizer = false;
 #endif
-
-// Scoped temporary database directory cleaned up automatically on exit.
-class TempDbDir {
- public:
-  explicit TempDbDir(std::string_view prefix) {
-    const auto stamp =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + std::to_string(stamp));
-    std::filesystem::remove_all(path_);
-    std::filesystem::create_directories(path_);
-  }
-
-  ~TempDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string PathString() const { return path_.string(); }
-
- private:
-  std::filesystem::path path_;
-};
 
 // Percentile summary computed from end-to-end microsecond latencies.
 struct LatencySummary {
@@ -396,7 +374,7 @@ class StormThreadGroup {
 
 TEST(HtapP99IsolationTest,
      MixedOlapStormPreservesOltpTailLatencyAndCacheResidency) {
-  TempDbDir tmp("rocksql_htap_p99_isolation");
+  test::ScopedTempDir tmp("rocksql_htap_p99_isolation");
 
   // Realistic HTAP configuration:
   //   - `sync_wal = true` for durable OLTP commits;
@@ -409,7 +387,7 @@ TEST(HtapP99IsolationTest,
   //     during the storm via `RunAutoAnalyzeNow()` after clearing pending
   //     mutations on `olap_orders` so `olap_orders` stays 100% unanalyzed.
   DbConfig cfg;
-  cfg.data_dir = tmp.PathString();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = true;
   cfg.worker_threads = 4;
   cfg.olap_max_cores = 2;

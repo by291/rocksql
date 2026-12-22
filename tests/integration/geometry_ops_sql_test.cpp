@@ -54,6 +54,7 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -63,20 +64,11 @@ namespace fs = std::filesystem;
 class GeometryOpsSqlTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ = fs::temp_directory_path() /
-                fmt::format("rocksql_geom_ops_sql_{}_{}", info->name(), nonce);
-    db_dir_ = root_dir_ / "db";
+    db_dir_ = root_dir_.path() / "db";
     OpenDb();
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb() {
     db_.reset();
@@ -93,19 +85,11 @@ class GeometryOpsSqlTest : public ::testing::Test {
   }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   Status ExecErr(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected SQL failure, but succeeded: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(sess, sql);
   }
 
   std::string ExplainText(Session& sess, std::string_view sql) {
@@ -176,7 +160,7 @@ class GeometryOpsSqlTest : public ::testing::Test {
     return count;
   }
 
-  fs::path root_dir_;
+  test::ScopedTempDir root_dir_{"rocksql_geom_ops_sql"};
   fs::path db_dir_;
   std::unique_ptr<Database> db_;
   int param_seq_ = 0;

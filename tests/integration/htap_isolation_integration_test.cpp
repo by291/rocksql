@@ -38,36 +38,14 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "server/wire/wire_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class TempDbDir {
- public:
-  explicit TempDbDir(std::string_view prefix) {
-    const auto tag = std::to_string(
-        std::chrono::steady_clock::now().time_since_epoch().count());
-    path_ = std::filesystem::temp_directory_path() /
-            (std::string(prefix) + "_" + tag);
-    std::filesystem::remove_all(path_);
-  }
-
-  ~TempDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] const std::filesystem::path& path() const noexcept {
-    return path_;
-  }
-
- private:
-  std::filesystem::path path_;
-};
-
 TEST(HtapIsolationIntegrationTest,
      MixedHtapStormOltpLatencyCacheGcAndCatalogNonBlocking) {
-  TempDbDir tmp("rocksql_p6_1_htap_int");
+  test::ScopedTempDir tmp("rocksql_htap_isolation");
 
   DbConfig cfg;
   cfg.data_dir = tmp.path().string();

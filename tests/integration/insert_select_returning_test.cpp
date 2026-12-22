@@ -38,33 +38,26 @@
 #include "server/database.hpp"
 #include "server/mdl_extractor.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
 struct P21aTestDb {
-  std::filesystem::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit P21aTestDb(std::string_view suffix) {
-    dir = std::filesystem::temp_directory_path() /
-          ("rocksql_p2_1a_test_" + std::string(suffix));
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
-
-    DbConfig cfg;
-    cfg.data_dir = dir.string();
-    cfg.gc_interval_ms = 0;
-    db = Database::Open(cfg).value();
+  explicit P21aTestDb(std::string_view suffix)
+      : dir("rocksql_insert_select_returning_" + std::string(suffix)) {
+    db = test::OpenTestDb(dir);
+    EXPECT_NE(db, nullptr);
     session = db->CreateSession();
   }
 
   ~P21aTestDb() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(dir, ec);
   }
 };
 

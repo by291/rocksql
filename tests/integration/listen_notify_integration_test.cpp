@@ -37,6 +37,7 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -52,46 +53,22 @@ class ListenNotifyIntegrationTest : public ::testing::Test {
  protected:
   void SetUp() override { OpenDb(DbConfig{}); }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(db_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb(DbConfig cfg) {
     db_.reset();
-    if (db_dir_.empty()) {
-      const auto* info =
-          ::testing::UnitTest::GetInstance()->current_test_info();
-      const auto nonce =
-          std::chrono::steady_clock::now().time_since_epoch().count();
-      db_dir_ = std::filesystem::temp_directory_path() /
-                ("rocksql_notify_integ_" + std::string(info->name()) + "_" +
-                 std::to_string(nonce));
-      std::filesystem::remove_all(db_dir_);
-    }
-    cfg.data_dir = db_dir_.string();
     cfg.gc_interval_ms = 0;
     cfg.auto_analyze_interval_ms = 0;
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res).value();
+    db_ = test::OpenTestDb(db_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   Status ExecErr(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected SQL failure: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(sess, sql);
   }
 
   std::vector<std::string> CollectTextCol(const QueryResult& qr,
@@ -104,7 +81,7 @@ class ListenNotifyIntegrationTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_listen_notify"};
   std::unique_ptr<Database> db_;
 };
 

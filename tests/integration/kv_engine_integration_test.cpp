@@ -30,6 +30,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/kv_store.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -37,15 +38,12 @@ namespace {
 namespace fs = std::filesystem;
 
 struct KvIntegrationEnv {
-  fs::path dir;
+  test::ScopedTempDir dir;
   std::unique_ptr<Database> db;
   std::unique_ptr<Session> session;
 
-  explicit KvIntegrationEnv(const std::string& tag) {
-    dir = fs::temp_directory_path() /
-          ("rocksql_kv_integ_" + tag + "_" + std::to_string(getpid()));
-    std::error_code ec;
-    fs::remove_all(dir, ec);
+  explicit KvIntegrationEnv(const std::string& tag)
+      : dir("rocksql_kv_integ_" + tag) {
     Open();
   }
 
@@ -53,30 +51,20 @@ struct KvIntegrationEnv {
     session.reset();
     db.reset();
     DbConfig cfg;
-    cfg.data_dir = dir.string();
     cfg.sync_wal = sync_wal;
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db = std::move(res).value();
+    db = test::OpenTestDb(dir, cfg);
+    ASSERT_NE(db, nullptr);
     session = db->CreateSession();
   }
 
   ~KvIntegrationEnv() {
     session.reset();
     db.reset();
-    std::error_code ec;
-    fs::remove_all(dir, ec);
   }
 };
 
 QueryResult MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                        << "\n  error: " << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 TEST(KvEngineIntegrationTest, HybridSqlJoinReopenPersistenceAndStorageStats) {

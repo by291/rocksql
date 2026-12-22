@@ -45,6 +45,7 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -52,27 +53,8 @@ namespace {
 
 namespace fs = std::filesystem;
 
-struct ScopedTempDir {
-  fs::path path;
-  explicit ScopedTempDir(const std::string& name)
-      : path(fs::temp_directory_path() / name) {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path, ec);
-  }
-};
-
 QueryResult MustExec(Session* sess, const std::string& sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  err: "
-                        << (res.ok() ? "" : res.status().message());
-  if (!res.ok() || res.value().empty()) {
-    return {};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 void ExpectError(Session* sess, const std::string& sql) {
@@ -161,9 +143,9 @@ const IndexCatalogEntry* FindGraphIndexMeta(const TableCatalogEntry& tbl,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      OnlineCreateIndexConcurrentDmlTxnGuardAndCatalogViews) {
-  ScopedTempDir tmp("rocksql_graph_online_create_test");
+  test::ScopedTempDir tmp("rocksql_graph_online_create_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -318,9 +300,9 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      AlterTableEvolutionTruncateAndTransactionalDrop) {
-  ScopedTempDir tmp("rocksql_graph_alter_truncate_drop_test");
+  test::ScopedTempDir tmp("rocksql_graph_alter_truncate_drop_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -477,9 +459,9 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      MvccCompactionEphemeralFallbackAndZeroLeaks) {
-  ScopedTempDir tmp("rocksql_graph_mvcc_ephemeral_test");
+  test::ScopedTempDir tmp("rocksql_graph_mvcc_ephemeral_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
 
@@ -560,9 +542,9 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      MemorySubCapLruEvictionSingleFlightReloadAndConcurrentDrop) {
-  ScopedTempDir tmp("rocksql_graph_lru_reload_test");
+  test::ScopedTempDir tmp("rocksql_graph_lru_reload_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = false;
   cfg.gc_interval_ms = 0;
   // Enough for 1 small graph index (~18 KiB), too tight for 2 simultaneously.
@@ -654,9 +636,9 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      CorruptManifestAndSegmentRecoverCleanlyOnReopen) {
-  ScopedTempDir tmp("rocksql_graph_corrupt_recover_test");
+  test::ScopedTempDir tmp("rocksql_graph_corrupt_recover_test");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.path().string();
   cfg.sync_wal = true;
   cfg.gc_interval_ms = 0;
 
@@ -750,8 +732,8 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      SameTxnAlterTableAndDmlAndAlterWeightLabelType) {
-  ScopedTempDir tmp("rocksql_graph_same_txn_alter_dml_test");
-  auto db = Database::Open(MakeBaseConfig(tmp.path)).value();
+  test::ScopedTempDir tmp("rocksql_graph_same_txn_alter_dml_test");
+  auto db = Database::Open(MakeBaseConfig(tmp.path())).value();
   auto sess = db->CreateSession();
 
   MustExec(sess.get(),
@@ -814,8 +796,8 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      AheadOfTimelineManifestRebuildsAndEvictedIndexPinsGc) {
-  ScopedTempDir tmp("rocksql_graph_ahead_manifest_gc_pin_test");
-  DbConfig cfg = MakeBaseConfig(tmp.path);
+  test::ScopedTempDir tmp("rocksql_graph_ahead_manifest_gc_pin_test");
+  DbConfig cfg = MakeBaseConfig(tmp.path());
   cfg.sync_wal = true;
 
   fs::path artifact_dir;
@@ -930,8 +912,8 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      StartEvictedTelemetryAndOversizedBudgetPreservesSiblings) {
-  ScopedTempDir tmp("rocksql_graph_start_evicted_telemetry_test");
-  DbConfig cfg = MakeBaseConfig(tmp.path);
+  test::ScopedTempDir tmp("rocksql_graph_start_evicted_telemetry_test");
+  DbConfig cfg = MakeBaseConfig(tmp.path());
 
   uint64_t small_bytes = 0;
   uint64_t large_bytes = 0;
@@ -1023,8 +1005,8 @@ TEST(GraphIndexLifecycleIntegrationTest,
 
 TEST(GraphIndexLifecycleIntegrationTest,
      ConcurrentDropDuringReloadAndCompactionLeaksZeroMemoryAndDisk) {
-  ScopedTempDir tmp("rocksql_graph_concurrent_drop_race_test");
-  auto db = Database::Open(MakeBaseConfig(tmp.path)).value();
+  test::ScopedTempDir tmp("rocksql_graph_concurrent_drop_race_test");
+  auto db = Database::Open(MakeBaseConfig(tmp.path())).value();
   auto sess = db->CreateSession();
 
   MustExec(sess.get(),

@@ -72,27 +72,13 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
 namespace {
-
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
 
 DbConfig MakeSpillDbConfig(const std::filesystem::path& data_dir,
                            uint64_t spill_bytes, uint64_t max_write_bytes) {
@@ -162,18 +148,7 @@ std::string QueryTextScalar(Session* sess, std::string_view sql) {
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {
-  QueryResult qr =
-      MustExecOne(sess, std::string("EXPLAIN ") + std::string(sql));
-  std::string out;
-  for (size_t i = 0; i < qr.rows.size(); ++i) {
-    if (i > 0) {
-      out.push_back('\n');
-    }
-    if (!qr.rows[i].empty()) {
-      out.append(qr.rows[i][0].GetText());
-    }
-  }
-  return out;
+  return test::ExplainSql(*sess, sql);
 }
 
 std::string MakePaddedTag(int id, size_t pad_len, std::string_view prefix) {
@@ -359,10 +334,10 @@ PreparedUpdateRun RunUpdateConsumePhaseOnly(Database* db, Transaction* txn,
 // =============================================================================
 
 TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
-  ScopedTempDir tmp("rocksql_p34_insert_select_create_idx_spill");
-  const std::filesystem::path spill_dir = tmp.path / "tmp";
-  const DbConfig cfg =
-      MakeSpillDbConfig(tmp.path, /*spill_bytes=*/8192, /*max_write_bytes=*/0);
+  test::ScopedTempDir tmp("rocksql_large_txn_insert_idx_spill");
+  const std::filesystem::path spill_dir = tmp.path() / "tmp";
+  const DbConfig cfg = MakeSpillDbConfig(tmp.path(), /*spill_bytes=*/8192,
+                                         /*max_write_bytes=*/0);
 
   // Seed 120 committed rows, then open an explicit transaction, stage
   // and commit-statement another 120 rows (spilling `committed_`), and run a
@@ -547,10 +522,10 @@ TEST(LargeTxnSpillTest, InsertSelectSelfAndCreateIndexBackfillAcrossSpill) {
 
 TEST(LargeTxnSpillTest,
      PhysicalUpdateStreamingFastPathAndSpilledPkUniqueShift) {
-  ScopedTempDir tmp("rocksql_p34_physical_update_spill");
-  const std::filesystem::path spill_dir = tmp.path / "tmp";
-  const DbConfig cfg =
-      MakeSpillDbConfig(tmp.path, /*spill_bytes=*/4096, /*max_write_bytes=*/0);
+  test::ScopedTempDir tmp("rocksql_large_txn_update_spill");
+  const std::filesystem::path spill_dir = tmp.path() / "tmp";
+  const DbConfig cfg = MakeSpillDbConfig(tmp.path(), /*spill_bytes=*/4096,
+                                         /*max_write_bytes=*/0);
 
   constexpr int kRowCount = 600;
 
@@ -739,10 +714,10 @@ TEST(LargeTxnSpillTest,
 
 TEST(LargeTxnSpillTest,
      SpilledSavepointRollbackRestoresCommittedRowsAndRestart) {
-  ScopedTempDir tmp("rocksql_p34_spilled_savepoint_restart");
-  const std::filesystem::path spill_dir = tmp.path / "tmp";
-  const DbConfig cfg =
-      MakeSpillDbConfig(tmp.path, /*spill_bytes=*/4096, /*max_write_bytes=*/0);
+  test::ScopedTempDir tmp("rocksql_large_txn_savepoint_restart");
+  const std::filesystem::path spill_dir = tmp.path() / "tmp";
+  const DbConfig cfg = MakeSpillDbConfig(tmp.path(), /*spill_bytes=*/4096,
+                                         /*max_write_bytes=*/0);
 
   const std::string baseline_note = MakePaddedTag(0, 140, "base");
   const std::string post_sp_note(160, 'Z');
@@ -882,9 +857,9 @@ TEST(LargeTxnSpillTest,
 // =============================================================================
 
 TEST(LargeTxnSpillTest, HardWriteCap53400RollbackAndCrashSpillCleanup) {
-  ScopedTempDir tmp("rocksql_p34_hard_cap_53400_cleanup");
-  const std::filesystem::path spill_dir = tmp.path / "tmp";
-  const DbConfig cfg = MakeSpillDbConfig(tmp.path, /*spill_bytes=*/4096,
+  test::ScopedTempDir tmp("rocksql_large_txn_hard_cap_53400");
+  const std::filesystem::path spill_dir = tmp.path() / "tmp";
+  const DbConfig cfg = MakeSpillDbConfig(tmp.path(), /*spill_bytes=*/4096,
                                          /*max_write_bytes=*/32768);
 
   {
@@ -1036,10 +1011,10 @@ TEST(LargeTxnSpillTest, HardWriteCap53400RollbackAndCrashSpillCleanup) {
 
 TEST(LargeTxnSpillTest,
      SpilledLargeTxnCommitsSoloAlongsideConcurrentSmallWriters) {
-  ScopedTempDir tmp("rocksql_p34_solo_commit_group_commit");
-  const std::filesystem::path spill_dir = tmp.path / "tmp";
+  test::ScopedTempDir tmp("rocksql_large_txn_solo_group_commit");
+  const std::filesystem::path spill_dir = tmp.path() / "tmp";
 
-  DbConfig cfg = MakeSpillDbConfig(tmp.path, /*spill_bytes=*/4096,
+  DbConfig cfg = MakeSpillDbConfig(tmp.path(), /*spill_bytes=*/4096,
                                    /*max_write_bytes=*/0);
   cfg.sync_wal = false;
   cfg.group_commit_delay_us = 2000;
@@ -1248,10 +1223,10 @@ TEST(LargeTxnSpillTest,
 }
 
 TEST(LargeTxnSpillTest, MultiChunkDmlAndDdlCommitWithIndexAndCtas) {
-  ScopedTempDir tmp("rocksql_large_chunked_dml_ddl_it");
-  const auto spill_dir = tmp.path / "tmp";
+  test::ScopedTempDir tmp("rocksql_large_chunked_dml_ddl_it");
+  const auto spill_dir = tmp.path() / "tmp";
 
-  DbConfig cfg = MakeSpillDbConfig(tmp.path, /*spill_bytes=*/32768,
+  DbConfig cfg = MakeSpillDbConfig(tmp.path(), /*spill_bytes=*/32768,
                                    /*max_write_bytes=*/0);
   cfg.txn_commit_chunk_bytes = 64ULL * 1024ULL;
   cfg.sync_wal = true;
@@ -1354,9 +1329,9 @@ TEST(LargeTxnSpillTest, MultiChunkDmlAndDdlCommitWithIndexAndCtas) {
 
 TEST(LargeTxnSpillTest,
      MultiChunkRuntimeRollbackAndDoubleCrashRecoverySqlEndToEnd) {
-  ScopedTempDir tmp("rocksql_large_chunked_recovery_sql_it");
+  test::ScopedTempDir tmp("rocksql_large_chunked_recovery_sql_it");
 
-  DbConfig cfg = MakeSpillDbConfig(tmp.path, /*spill_bytes=*/32768,
+  DbConfig cfg = MakeSpillDbConfig(tmp.path(), /*spill_bytes=*/32768,
                                    /*max_write_bytes=*/0);
   cfg.txn_commit_chunk_bytes = 64ULL * 1024ULL;
   cfg.sync_wal = true;

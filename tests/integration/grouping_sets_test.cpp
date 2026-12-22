@@ -28,17 +28,10 @@
 
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
-
-std::filesystem::path FreshGroupingDir(const std::string& tag) {
-  auto dir =
-      std::filesystem::temp_directory_path() / ("rocksql_p33a_grouping_" + tag);
-  std::filesystem::remove_all(dir);
-  std::filesystem::create_directories(dir);
-  return dir;
-}
 
 size_t CountSpillFiles(const std::filesystem::path& root) {
   size_t count = 0;
@@ -57,39 +50,26 @@ size_t CountSpillFiles(const std::filesystem::path& root) {
 class GroupingSetsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const std::string tag = (info != nullptr) ? info->name() : "db";
-    dir_ = FreshGroupingDir(tag);
-
-    DbConfig cfg;
-    cfg.data_dir = dir_.string();
-    cfg.sync_wal = false;
-    cfg.gc_interval_ms = 0;
-    cfg.auto_analyze_interval_ms = 0;
-    auto db_res = Database::Open(cfg);
-    ASSERT_TRUE(db_res.ok()) << db_res.status().message();
-    db_ = std::move(db_res).value();
+    ASSERT_TRUE(dir_.CreateDir());
+    db_ = test::OpenTestDbWith(dir_, [](DbConfig& cfg) {
+      cfg.sync_wal = false;
+      cfg.auto_analyze_interval_ms = 0;
+    });
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOne(Session& sess, const std::string& sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed [" << sql
-                          << "]: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExecOne(sess, sql);
   }
 
   std::string ExplainText(Session& sess, const std::string& sql,
                           bool analyze = false) {
-    const std::string prefix = analyze ? "EXPLAIN ANALYZE " : "EXPLAIN ";
-    QueryResult qr = ExecOne(sess, prefix + sql);
+    if (!analyze) {
+      return test::ExplainSql(sess, sql);
+    }
+    QueryResult qr = test::MustExecOne(sess, "EXPLAIN ANALYZE " + sql);
     std::string out;
     for (const auto& row : qr.rows) {
       if (!row.empty() && !row[0].IsNull()) {
@@ -102,7 +82,7 @@ class GroupingSetsTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path dir_;
+  test::ScopedTempDir dir_{"rocksql_grouping_sets"};
   std::unique_ptr<Database> db_;
 };
 
@@ -309,7 +289,7 @@ TEST_F(GroupingSetsTest, EmptyTableSemanticsBarrierSafetySpillAndErrors) {
   ASSERT_EQ(grand.rows.size(), 1u);
   EXPECT_EQ(grand.rows[0][0].GetInt8(), 500);
   EXPECT_EQ(grand.rows[0][1].GetInt8(), 10);
-  EXPECT_EQ(CountSpillFiles(dir_), 0u);
+  EXPECT_EQ(CountSpillFiles(dir_.path()), 0u);
 
   // Validation error SQLSTATEs:
   //   - GROUPING(arg) not in GROUP BY -> 42803

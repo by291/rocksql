@@ -56,6 +56,7 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -65,23 +66,9 @@ namespace fs = std::filesystem;
 
 class GraphSqlQueryIntegrationTest : public ::testing::Test {
  protected:
-  void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = fs::temp_directory_path() /
-              ("rocksql_graph_sql_" + std::string(info->name()) + "_" +
-               std::to_string(nonce));
-    std::error_code ec;
-    fs::remove_all(db_dir_, ec);
-    OpenDb();
-  }
+  void SetUp() override { OpenDb(); }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    fs::remove_all(db_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb(const DbConfig* custom_cfg = nullptr) {
     db_.reset();
@@ -89,25 +76,16 @@ class GraphSqlQueryIntegrationTest : public ::testing::Test {
     if (custom_cfg != nullptr) {
       cfg = *custom_cfg;
     }
-    cfg.data_dir = db_dir_.string();
     cfg.sync_wal = false;
     cfg.gc_interval_ms = 0;
-
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res).value();
+    db_ = test::OpenTestDb(db_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
   std::unique_ptr<Session> MakeSession() { return db_->CreateSession(); }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   void ExpectSqlState(Session& sess, std::string_view sql, SqlState expected) {
@@ -148,7 +126,7 @@ class GraphSqlQueryIntegrationTest : public ::testing::Test {
     return std::move(exec_res).value();
   }
 
-  fs::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_graph_sql"};
   std::unique_ptr<Database> db_;
 };
 

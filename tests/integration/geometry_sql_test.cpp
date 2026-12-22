@@ -53,6 +53,7 @@
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
 #include "storage/storage_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -112,22 +113,13 @@ std::string MakeLargePolygonGeoJson(size_t num_segments) {
 class GeometrySqlTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    root_dir_ = fs::temp_directory_path() /
-                fmt::format("rocksql_geom_sql_{}_{}", info->name(), nonce);
-    db_dir_ = root_dir_ / "db";
-    copy_dir_ = root_dir_ / "copy_sandbox";
+    db_dir_ = root_dir_.path() / "db";
+    copy_dir_ = root_dir_.path() / "copy_sandbox";
     fs::create_directories(copy_dir_);
     OpenDb();
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    fs::remove_all(root_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   void OpenDb() {
     db_.reset();
@@ -142,19 +134,11 @@ class GeometrySqlTest : public ::testing::Test {
   }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   Status ExecErr(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected SQL failure, but succeeded: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(sess, sql);
   }
 
   std::string ExplainText(Session& sess, std::string_view sql) {
@@ -200,7 +184,7 @@ class GeometrySqlTest : public ::testing::Test {
     return keys;
   }
 
-  fs::path root_dir_;
+  test::ScopedTempDir root_dir_{"rocksql_geom_sql"};
   fs::path db_dir_;
   fs::path copy_dir_;
   std::unique_ptr<Database> db_;

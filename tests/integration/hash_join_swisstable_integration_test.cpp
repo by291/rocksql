@@ -34,53 +34,24 @@
 #include "runtime/memory_pool.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
 
-class ScopedDbDir {
- public:
-  explicit ScopedDbDir(std::string_view name) {
-    path_ = std::filesystem::temp_directory_path() / std::string(name);
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  ~ScopedDbDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string str() const { return path_.string(); }
-
- private:
-  std::filesystem::path path_;
-};
-
-std::unique_ptr<Database> OpenDb(const std::string& dir,
+std::unique_ptr<Database> OpenDb(const test::ScopedTempDir& dir,
                                  uint32_t max_parallel_workers = 4) {
   DbConfig cfg;
-  cfg.data_dir = dir;
   cfg.max_parallel_workers_per_gather = max_parallel_workers;
-  auto res = Database::Open(cfg);
-  EXPECT_TRUE(res.ok()) << res.status().message();
-  return res.ok() ? std::move(res).value() : nullptr;
+  return test::OpenTestDb(dir, cfg);
 }
 
 void ExecOk(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  ASSERT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
+  test::ExecOk(sess, sql);
 }
 
 QueryResult ExecQuery(Session& sess, std::string_view sql) {
-  auto res = sess.Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n"
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(sess, sql);
 }
 
 std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
@@ -110,8 +81,8 @@ std::vector<std::string> RowsToText(const std::vector<std::vector<Value>>& rows,
 
 TEST(HashJoinSwissTableIntegrationTest,
      MultiBatchAllEightJoinTypesCompositeKeysWidePayloadAndFanOut) {
-  ScopedDbDir dir("rocksql_p53a_all_joins");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
+  test::ScopedTempDir dir("rocksql_hj_swisstable_all_joins");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/0);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
@@ -359,8 +330,8 @@ TEST(HashJoinSwissTableIntegrationTest,
 
 TEST(HashJoinSwissTableIntegrationTest,
      GraceHashSpillParityParallelVsSequentialAndStreamingPortal) {
-  ScopedDbDir dir("rocksql_p53a_spill_par");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
+  test::ScopedTempDir dir("rocksql_hj_swisstable_spill_par");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
@@ -465,8 +436,8 @@ TEST(HashJoinSwissTableIntegrationTest,
 
 TEST(HashJoinSwissTableIntegrationTest,
      DuplicateHeavySemiAntiBuildDeduplicationAndSpillAvoidance) {
-  ScopedDbDir dir("rocksql_semi_anti_dedup");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/0);
+  test::ScopedTempDir dir("rocksql_semi_anti_dedup");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/0);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 
@@ -572,8 +543,8 @@ TEST(HashJoinSwissTableIntegrationTest,
 
 TEST(HashJoinSwissTableIntegrationTest,
      RightSemiAndRightAntiCboFlipParityRfParallelSpillAndTpchQ4Plan) {
-  ScopedDbDir dir("rocksql_right_semi_anti_e2e");
-  auto db = OpenDb(dir.str(), /*max_parallel_workers=*/4);
+  test::ScopedTempDir dir("rocksql_right_semi_anti_e2e");
+  auto db = OpenDb(dir, /*max_parallel_workers=*/4);
   ASSERT_NE(db, nullptr);
   Session sess(db.get());
 

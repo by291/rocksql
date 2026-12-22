@@ -38,6 +38,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/key_codec.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_iterator.hpp"
 #include "txn/txn_manager.hpp"
 
@@ -47,44 +48,23 @@ namespace {
 class JsonbGinDmlDdlTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = std::filesystem::temp_directory_path() /
-              ("rocksql_gin_dml_ddl_" + std::string(info->name()) + "_" +
-               std::to_string(nonce));
-    std::filesystem::remove_all(db_dir_);
-
     DbConfig cfg;
-    cfg.data_dir = db_dir_.string();
     cfg.copy_allowed_dir = db_dir_.string();
     // Tiny spill budget so `UpdatePlanBuffer` spills `old_encoded_row` to disk
     // and exercises `EncodePlan`/`DecodePlan` during PK-swap tests.
     cfg.txn_buffer_spill_bytes = 512;
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res).value();
+    db_ = test::OpenTestDb(db_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(db_dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOk(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  "
-                          << (res.ok() ? "" : res.status().message());
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(s, sql);
   }
 
   Status ExecErr(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_FALSE(res.ok()) << "Expected error for SQL: " << sql;
-    return res.ok() ? Status::Ok() : res.status();
+    return test::ExecErr(s, sql);
   }
 
   // Returns all live `cf_index` keys currently persisted for `(table, index)`.
@@ -155,7 +135,7 @@ class JsonbGinDmlDdlTest : public ::testing::Test {
     return out;
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_jsonb_gin_dml_ddl"};
   std::unique_ptr<Database> db_;
 };
 
@@ -286,7 +266,7 @@ TEST_F(JsonbGinDmlDdlTest, InsertUpsertDeleteCopyAndTwoPhasePkSwapSpill) {
   EXPECT_EQ(ScanTermKeys("docs", "idx_doc_gin", k_shared).size(), 2u);
 
   // 5. COPY FROM:
-  const std::filesystem::path csv_path = db_dir_ / "gin_copy.csv";
+  const std::filesystem::path csv_path = db_dir_.path() / "gin_copy.csv";
   {
     std::ofstream ofs(csv_path);
     ofs << "3,30,\"{\"\"shared\"\":\"\"copy\"\"}\"\n";

@@ -55,6 +55,7 @@
 #include "server/database.hpp"
 #include "server/session.hpp"
 #include "storage/rocks_engine_test_access.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -73,39 +74,8 @@ constexpr bool kUnderSanitizer = false;
 constexpr bool kUnderSanitizer = false;
 #endif
 
-// Scoped temporary database directory cleaned up automatically on teardown.
-class ScopedTempDir {
- public:
-  explicit ScopedTempDir(std::string_view prefix) {
-    const auto stamp =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    path_ = fs::temp_directory_path() /
-            (std::string(prefix) + "_" + std::to_string(stamp));
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-    fs::create_directories(path_, ec);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    fs::remove_all(path_, ec);
-  }
-
-  [[nodiscard]] std::string PathString() const { return path_.string(); }
-
- private:
-  fs::path path_;
-};
-
 QueryResult MustExec(Session* sess, std::string_view sql) {
-  auto res = sess->Execute(sql);
-  EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  ["
-                        << SqlStateCode(res.status().sql_state()) << "] "
-                        << res.status().message();
-  if (!res.ok() || res.value().empty()) {
-    return QueryResult{};
-  }
-  return std::move(res.value().back());
+  return test::MustExec(*sess, sql);
 }
 
 std::string ExplainText(Session* sess, std::string_view sql) {
@@ -346,10 +316,10 @@ std::string BuildPopulateWideTableSql(int start_id, int end_id) {
 
 TEST(HtapColumnarBenchmarkTest,
      WideTableSelectiveAggregationSpeedupIoReductionAndOltpP99Isolation) {
-  ScopedTempDir tmp("rocksql_htap_columnar_bench");
+  test::ScopedTempDir tmp("rocksql_htap_columnar_bench");
 
   DbConfig cfg;
-  cfg.data_dir = tmp.PathString();
+  cfg.data_dir = tmp.string();
   cfg.sync_wal = true;
   cfg.worker_threads = 4;
   cfg.olap_max_cores = 2;

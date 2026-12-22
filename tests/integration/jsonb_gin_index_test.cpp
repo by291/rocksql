@@ -29,6 +29,7 @@
 #include "execution/operators/gin_index_scan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 namespace rocksql {
@@ -37,45 +38,19 @@ namespace {
 class JsonbGinIndexTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = std::filesystem::temp_directory_path() /
-              ("rocksql_gin_idx_" + std::string(info->name()) + "_" +
-               std::to_string(nonce));
-    std::filesystem::remove_all(db_dir_);
-
     DbConfig cfg;
-    cfg.data_dir = db_dir_.string();
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res).value();
+    db_ = test::OpenTestDb(db_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::filesystem::remove_all(db_dir_);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOk(Session& s, std::string_view sql) {
-    auto res = s.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql << "\n  "
-                          << (res.ok() ? "" : res.status().message());
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(s, sql);
   }
 
   std::string ExplainText(Session& s, std::string_view sql) {
-    QueryResult qr = ExecOk(s, "EXPLAIN " + std::string(sql));
-    std::string out;
-    for (const auto& row : qr.rows) {
-      if (!row.empty() && !row[0].IsNull()) {
-        out += row[0].GetText() + "\n";
-      }
-    }
-    return out;
+    return test::ExplainSql(s, sql);
   }
 
   std::vector<int32_t> CollectIds(Session& s, std::string_view sql) {
@@ -107,7 +82,7 @@ class JsonbGinIndexTest : public ::testing::Test {
     EXPECT_EQ(gin_ids, seq_ids) << "Parity mismatch for SQL:\n  " << sql;
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_jsonb_gin_index"};
   std::unique_ptr<Database> db_;
 };
 

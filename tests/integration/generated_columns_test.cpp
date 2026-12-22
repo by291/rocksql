@@ -32,6 +32,7 @@
 #include "common/base/status.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 
 namespace rocksql {
 namespace {
@@ -39,36 +40,16 @@ namespace {
 class GeneratedColumnsTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    const auto* info = ::testing::UnitTest::GetInstance()->current_test_info();
-    const auto nonce =
-        std::chrono::steady_clock::now().time_since_epoch().count();
-    db_dir_ = std::filesystem::temp_directory_path() /
-              ("rocksql_gen_cols_" + std::string(info->name()) + "_" +
-               std::to_string(nonce));
-    std::filesystem::remove_all(db_dir_);
-
     DbConfig cfg;
-    cfg.data_dir = db_dir_.string();
     cfg.copy_allowed_dir = db_dir_.string();
-    auto res = Database::Open(cfg);
-    ASSERT_TRUE(res.ok()) << res.status().message();
-    db_ = std::move(res).value();
+    db_ = test::OpenTestDb(db_dir_, cfg);
+    ASSERT_NE(db_, nullptr);
   }
 
-  void TearDown() override {
-    db_.reset();
-    std::error_code ec;
-    std::filesystem::remove_all(db_dir_, ec);
-  }
+  void TearDown() override { db_.reset(); }
 
   QueryResult ExecOk(Session& sess, std::string_view sql) {
-    auto res = sess.Execute(sql);
-    EXPECT_TRUE(res.ok()) << "SQL failed: " << sql
-                          << "\n  error: " << res.status().message();
-    if (!res.ok() || res.value().empty()) {
-      return QueryResult{};
-    }
-    return std::move(res.value().back());
+    return test::MustExec(sess, sql);
   }
 
   void ExpectError(Session& sess, std::string_view sql, SqlState expected) {
@@ -78,7 +59,7 @@ class GeneratedColumnsTest : public ::testing::Test {
         << "SQL: " << sql << "\n  actual: " << res.status().message();
   }
 
-  std::filesystem::path db_dir_;
+  test::ScopedTempDir db_dir_{"rocksql_generated_columns"};
   std::unique_ptr<Database> db_;
 };
 
@@ -251,7 +232,7 @@ TEST_F(GeneratedColumnsTest, OnConflictCopyFkCascadeAndPaxSync) {
          "  price INT NOT NULL,"
          "  doubled INT GENERATED ALWAYS AS (price * 2) STORED"
          ")");
-  const std::filesystem::path csv_path = db_dir_ / "copy_gen.csv";
+  const std::filesystem::path csv_path = db_dir_.path() / "copy_gen.csv";
   {
     std::ofstream ofs(csv_path);
     ofs << "1,10\n2,25\n3,5\n";

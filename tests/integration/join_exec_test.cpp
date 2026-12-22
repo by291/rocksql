@@ -35,25 +35,12 @@
 #include "plan/physical_plan.hpp"
 #include "server/database.hpp"
 #include "server/session.hpp"
+#include "tests/common/test_db_fixture.hpp"
 #include "txn/txn_manager.hpp"
 
 using namespace rocksql;
 
 namespace {
-
-struct ScopedTempDir {
-  std::filesystem::path path;
-
-  explicit ScopedTempDir(const std::string& name)
-      : path(std::filesystem::temp_directory_path() / name) {
-    std::filesystem::remove_all(path);
-  }
-
-  ~ScopedTempDir() {
-    std::error_code ec;
-    std::filesystem::remove_all(path, ec);
-  }
-};
 
 struct ExecutedJoinQuery {
   std::vector<std::vector<Value>> rows;
@@ -128,9 +115,9 @@ const PhysicalPlanNode* FindPlanNode(const PhysicalPlanNode* node,
 }  // namespace
 
 TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
-  ScopedTempDir tmp("rocksql_m3_join_test");
+  test::ScopedTempDir tmp("rocksql_join_exec_core");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   auto db = Database::Open(cfg).value();
   auto s = db->CreateSession();
@@ -258,9 +245,9 @@ TEST(JoinExecTest, InnerLeftRightFullCrossNonEquiNullKeysAndMultiWayJoins) {
 }
 
 TEST(JoinExecTest, ResidualFiltersCboBuildFlipEmptyTablesAndSpecialKeys) {
-  ScopedTempDir tmp("rocksql_m3_join_edge_test");
+  test::ScopedTempDir tmp("rocksql_join_exec_edge");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   auto db = Database::Open(cfg).value();
   auto s = db->CreateSession();
@@ -522,9 +509,9 @@ TEST(JoinExecTest, ResidualFiltersCboBuildFlipEmptyTablesAndSpecialKeys) {
 }
 
 TEST(JoinExecTest, LargeFanOutDownstreamOperatorsZeroColAndTelemetry) {
-  ScopedTempDir tmp("rocksql_m3_join_fanout_test");
+  test::ScopedTempDir tmp("rocksql_join_exec_fanout");
   DbConfig cfg;
-  cfg.data_dir = tmp.path.string();
+  cfg.data_dir = tmp.string();
   cfg.gc_interval_ms = 0;
   auto db = Database::Open(cfg).value();
   auto s = db->CreateSession();
