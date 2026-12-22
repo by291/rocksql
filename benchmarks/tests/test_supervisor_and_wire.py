@@ -1426,7 +1426,15 @@ def test_bench_suite_choices_cover_all_benchmark_binaries(
     for suite_name, expected_tuple in bench_mod._SPECIALIZED_MICRO_SUITES.items():
         dispatched.clear()
         rc = bench_mod.main(
-            ["run", "--suite", suite_name, "--scale", "quick", "--min-free-disk-gb", "0"]
+            [
+                "run",
+                "--suite",
+                suite_name,
+                "--scale",
+                "quick",
+                "--min-free-disk-gb",
+                "0",
+            ]
         )
         assert rc == 0, f"--suite {suite_name} exited with {rc}"
         assert dispatched == [expected_tuple]

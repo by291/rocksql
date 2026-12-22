@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-
 from conftest import RockSqlServer
 
 
@@ -106,9 +105,7 @@ def test_multirange_and_prefix_like_index_scans(
         )
         assert "IndexScan on docs using idx_docs_title" in like_plan, like_plan
         assert sorted(
-            conn.execute(
-                "SELECT id FROM docs WHERE title LIKE 'alpha_%'"
-            ).fetchall()
+            conn.execute("SELECT id FROM docs WHERE title LIKE 'alpha_%'").fetchall()
         ) == [(3,), (4,), (5,)]
 
         # Escaped `\%` matches literal `'100%real'` ONLY (not `'1000real'`).
@@ -227,9 +224,7 @@ def test_plan_cache_mode_and_prepared_statement_invalidation(
         conn.execute("SET plan_cache_mode = force_generic_plan")
         conn.execute("SAVEPOINT sp1")
         conn.execute("SET LOCAL plan_cache_mode = force_custom_plan")
-        assert conn.execute("SHOW plan_cache_mode").fetchone() == (
-            "force_custom_plan",
-        )
+        assert conn.execute("SHOW plan_cache_mode").fetchone() == ("force_custom_plan",)
         conn.execute("ROLLBACK TO SAVEPOINT sp1")
         assert conn.execute("SHOW plan_cache_mode").fetchone() == (
             "force_generic_plan",
@@ -256,24 +251,18 @@ def test_plan_cache_mode_and_prepared_statement_invalidation(
         # 3. Repeated prepared PK lookup (triggers 5 custom warmups -> generic cache).
         pk_sql = "SELECT balance FROM accounts WHERE id = %t"
         for i in range(1, 12):
-            assert conn.execute(pk_sql, (i,), prepare=True).fetchall() == [
-                (i * 100,)
-            ]
+            assert conn.execute(pk_sql, (i,), prepare=True).fetchall() == [(i * 100,)]
 
         # 4. `EXPLAIN` on `LIKE %t`: `force_custom_plan` uses IndexScan while
         #    `force_generic_plan` keeps `$1` and uses SeqScan.
         like_explain_sql = "EXPLAIN SELECT id FROM accounts WHERE handle LIKE %t"
 
         conn.execute("SET plan_cache_mode = force_generic_plan")
-        gen_plan = _explain_text(
-            conn, like_explain_sql, ("acct-1005%",), prepare=True
-        )
+        gen_plan = _explain_text(conn, like_explain_sql, ("acct-1005%",), prepare=True)
         assert "SeqScan" in gen_plan and "$1" in gen_plan, gen_plan
 
         conn.execute("SET plan_cache_mode = force_custom_plan")
-        cust_plan = _explain_text(
-            conn, like_explain_sql, ("acct-1005%",), prepare=True
-        )
+        cust_plan = _explain_text(conn, like_explain_sql, ("acct-1005%",), prepare=True)
         assert "IndexScan" in cust_plan and "idx_accounts_handle" in cust_plan, (
             cust_plan
         )

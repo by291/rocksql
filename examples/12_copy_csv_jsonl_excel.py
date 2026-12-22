@@ -38,7 +38,6 @@ import struct
 import sys
 import xml.etree.ElementTree as ET
 import zipfile
-from typing import List, Optional, Tuple
 
 
 class PgError(RuntimeError):
@@ -73,7 +72,7 @@ class MiniPgCopyClient:
             remaining -= len(data)
         return b"".join(chunks)
 
-    def _read_msg(self) -> Tuple[str, bytes]:
+    def _read_msg(self) -> tuple[str, bytes]:
         hdr = self._recv_exact(5)
         msg_type = chr(hdr[0])
         length = struct.unpack("!I", hdr[1:5])[0]
@@ -106,17 +105,17 @@ class MiniPgCopyClient:
             if t == "E":
                 raise self._parse_error(payload)
 
-    def query(self, sql: str) -> List[List[Optional[str]]]:
+    def query(self, sql: str) -> list[list[str | None]]:
         data = sql.encode("utf-8") + b"\x00"
         self._sock.sendall(b"Q" + struct.pack("!I", len(data) + 4) + data)
-        rows: List[List[Optional[str]]] = []
-        err: Optional[PgError] = None
+        rows: list[list[str | None]] = []
+        err: PgError | None = None
         while True:
             t, payload = self._read_msg()
             if t == "D":
                 ncols = struct.unpack("!H", payload[:2])[0]
                 pos = 2
-                row: List[Optional[str]] = []
+                row: list[str | None] = []
                 for _ in range(ncols):
                     flen = struct.unpack("!i", payload[pos : pos + 4])[0]
                     pos += 4
@@ -133,12 +132,14 @@ class MiniPgCopyClient:
                     raise err
                 return rows
 
-    def copy_in(self, sql: str, raw_bytes: bytes, chunk_size: int = 16384) -> Tuple[int, str]:
+    def copy_in(
+        self, sql: str, raw_bytes: bytes, chunk_size: int = 16384
+    ) -> tuple[int, str]:
         data = sql.encode("utf-8") + b"\x00"
         self._sock.sendall(b"Q" + struct.pack("!I", len(data) + 4) + data)
         overall_fmt = -1
         tag = ""
-        err: Optional[PgError] = None
+        err: PgError | None = None
 
         while True:
             t, payload = self._read_msg()
@@ -157,13 +158,13 @@ class MiniPgCopyClient:
                     raise err
                 return overall_fmt, tag
 
-    def copy_out(self, sql: str) -> Tuple[int, bytes, str]:
+    def copy_out(self, sql: str) -> tuple[int, bytes, str]:
         data = sql.encode("utf-8") + b"\x00"
         self._sock.sendall(b"Q" + struct.pack("!I", len(data) + 4) + data)
         overall_fmt = -1
-        chunks: List[bytes] = []
+        chunks: list[bytes] = []
         tag = ""
-        err: Optional[PgError] = None
+        err: PgError | None = None
 
         while True:
             t, payload = self._read_msg()
@@ -191,7 +192,9 @@ def run_demo(host: str, port: int) -> None:
         # ---------------------------------------------------------------------
         # Demo A: Streaming CSV Import (HEADER 'match' + ON_ERROR 'ignore' + WHERE)
         # ---------------------------------------------------------------------
-        print("== Demo A: Streaming CSV Import (HEADER 'match', ON_ERROR 'ignore', WHERE) ==")
+        print(
+            "== Demo A: Streaming CSV Import (HEADER 'match', ON_ERROR 'ignore', WHERE) =="
+        )
         client.query(
             """
             CREATE TABLE sales (
@@ -206,13 +209,13 @@ def run_demo(host: str, port: int) -> None:
         )
 
         csv_payload = (
-            "region,product,amount,sale_date\n"
-            "APAC,RockSQL Pro,199.50,2026-10-01\n"
-            "EMEA,Bad Row,not_a_number,2026-10-02\n"
-            "EMEA,RockSQL Cloud,45.00,2026-10-03\n"
-            "NA,RockSQL Enterprise,1250.00,2026-10-04\n"
-            "APAC,RockSQL Vector,420.75,2026-10-05\n"
-        ).encode("utf-8")
+            b"region,product,amount,sale_date\n"
+            b"APAC,RockSQL Pro,199.50,2026-10-01\n"
+            b"EMEA,Bad Row,not_a_number,2026-10-02\n"
+            b"EMEA,RockSQL Cloud,45.00,2026-10-03\n"
+            b"NA,RockSQL Enterprise,1250.00,2026-10-04\n"
+            b"APAC,RockSQL Vector,420.75,2026-10-05\n"
+        )
 
         fmt_code, tag = client.copy_in(
             "COPY sales (region, product, amount, sale_date) FROM STDIN "
@@ -246,37 +249,43 @@ def run_demo(host: str, port: int) -> None:
             );
             """
         )
-        jsonl_in = "\n".join(
-            [
-                json.dumps(
-                    {
-                        "sku": 101,
-                        "title": "Vector Engine",
-                        "attrs": {"tier": "core", "simd": True},
-                        "embedding": [1.0, 0.0, 0.0],
-                        "tags": [1, 2],
-                    }
-                ),
-                json.dumps(
-                    {
-                        "sku": 102,
-                        "title": "Columnar PAX",
-                        "attrs": {"tier": "htap", "codec": "zstd"},
-                        "embedding": [0.0, 1.0, 0.0],
-                        "tags": [3, 4],
-                    }
-                ),
-                json.dumps(
-                    {
-                        "sku": 103,
-                        "title": "Excel COPY Streamer",
-                        "attrs": {"tier": "wire", "formats": ["csv", "jsonl", "xlsx"]},
-                        "embedding": [0.9, 0.1, 0.0],
-                        "tags": [5],
-                    }
-                ),
-            ]
-        ).encode("utf-8") + b"\n"
+        jsonl_in = (
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "sku": 101,
+                            "title": "Vector Engine",
+                            "attrs": {"tier": "core", "simd": True},
+                            "embedding": [1.0, 0.0, 0.0],
+                            "tags": [1, 2],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "sku": 102,
+                            "title": "Columnar PAX",
+                            "attrs": {"tier": "htap", "codec": "zstd"},
+                            "embedding": [0.0, 1.0, 0.0],
+                            "tags": [3, 4],
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "sku": 103,
+                            "title": "Excel COPY Streamer",
+                            "attrs": {
+                                "tier": "wire",
+                                "formats": ["csv", "jsonl", "xlsx"],
+                            },
+                            "embedding": [0.9, 0.1, 0.0],
+                            "tags": [5],
+                        }
+                    ),
+                ]
+            ).encode("utf-8")
+            + b"\n"
+        )
 
         fmt_code, tag = client.copy_in(
             "COPY catalog_items FROM STDIN WITH (FORMAT jsonl)", jsonl_in
@@ -290,7 +299,9 @@ def run_demo(host: str, port: int) -> None:
             "ORDER BY embedding <-> '[1,0,0]'::vector(3) LIMIT 2) "
             "TO STDOUT WITH (FORMAT jsonl)"
         )
-        exported_objs = [json.loads(line) for line in jsonl_out.decode("utf-8").splitlines()]
+        exported_objs = [
+            json.loads(line) for line in jsonl_out.decode("utf-8").splitlines()
+        ]
         print(f"  Exported top-2 nearest items as JSONL ({tag}): {exported_objs}")
         assert [o["sku"] for o in exported_objs] == [101, 103]
 

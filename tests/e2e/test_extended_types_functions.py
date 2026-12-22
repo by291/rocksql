@@ -21,9 +21,8 @@ import subprocess
 import uuid
 
 import pytest
-from psycopg.types.json import Jsonb
-
 from conftest import PgRawClient, RockSqlServer
+from psycopg.types.json import Jsonb
 
 
 def test_five_new_types_psycopg_roundtrip_and_extended_params(
@@ -42,9 +41,7 @@ def test_five_new_types_psycopg_roundtrip_and_extended_params(
         )
 
         item_id = uuid.UUID("550e8400-e29b-41d4-a716-446655440000")
-        created_at = datetime.datetime(
-            2026, 6, 15, 8, 30, 0, tzinfo=datetime.timezone.utc
-        )
+        created_at = datetime.datetime(2026, 6, 15, 8, 30, 0, tzinfo=datetime.UTC)
         ttl = datetime.timedelta(days=3, hours=4, minutes=5, seconds=6)
         blob = b"\x00\x01\xde\xad\xbe\xef\xff\x00"
         doc = {"user": "alice", "tags": ["db", "sql"], "score": 99.5}
@@ -71,7 +68,7 @@ def test_five_new_types_psycopg_roundtrip_and_extended_params(
         meta = conn.execute(
             "SELECT doc ->> 'user', "
             "       doc #>> ARRAY['tags', '0'], "
-            "       doc @> '{\"user\": \"alice\"}'::jsonb, "
+            '       doc @> \'{"user": "alice"}\'::jsonb, '
             "       jsonb_array_length(doc -> 'tags'), "
             "       encode(blob, 'hex'), "
             "       length(blob) "

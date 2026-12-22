@@ -28,7 +28,6 @@ import argparse
 import socket
 import struct
 import sys
-from typing import List, Optional, Tuple
 
 
 class PgError(RuntimeError):
@@ -63,7 +62,7 @@ class MiniPgClient:
             remaining -= len(data)
         return b"".join(chunks)
 
-    def _read_msg(self) -> Tuple[str, bytes]:
+    def _read_msg(self) -> tuple[str, bytes]:
         header = self._recv_exact(5)
         msg_type = chr(header[0])
         length = struct.unpack("!I", header[1:5])[0]
@@ -96,17 +95,17 @@ class MiniPgClient:
             idx = end + 1
         return PgError(fields.get("C", "?????"), fields.get("M", "unknown error"))
 
-    def query(self, sql: str) -> List[List[Optional[str]]]:
+    def query(self, sql: str) -> list[list[str | None]]:
         data = sql.encode("utf-8") + b"\x00"
         self._sock.sendall(b"Q" + struct.pack("!I", len(data) + 4) + data)
-        rows: List[List[Optional[str]]] = []
-        err: Optional[PgError] = None
+        rows: list[list[str | None]] = []
+        err: PgError | None = None
         while True:
             t, payload = self._read_msg()
             if t == "D":  # DataRow
                 ncols = struct.unpack("!H", payload[:2])[0]
                 pos = 2
-                row: List[Optional[str]] = []
+                row: list[str | None] = []
                 for _ in range(ncols):
                     flen = struct.unpack("!i", payload[pos : pos + 4])[0]
                     pos += 4
@@ -136,8 +135,7 @@ def run_demo_ssi(host: str, port: int) -> None:
         ")"
     )
     setup.query(
-        "INSERT INTO oncall_doctors VALUES "
-        "(1, 'Dr. Alice', true), (2, 'Dr. Bob', true)"
+        "INSERT INTO oncall_doctors VALUES (1, 'Dr. Alice', true), (2, 'Dr. Bob', true)"
     )
     setup.close()
 
@@ -149,14 +147,24 @@ def run_demo_ssi(host: str, port: int) -> None:
         tx_a.query("BEGIN ISOLATION LEVEL SERIALIZABLE")
         tx_b.query("BEGIN ISOLATION LEVEL SERIALIZABLE")
 
-        cnt_a = tx_a.query("SELECT COUNT(*) FROM oncall_doctors WHERE on_call = true")[0][0]
-        cnt_b = tx_b.query("SELECT COUNT(*) FROM oncall_doctors WHERE on_call = true")[0][0]
-        print(f"  [Session A] Observed on-call count = {cnt_a} (>= 2, safe to go off duty)")
-        print(f"  [Session B] Observed on-call count = {cnt_b} (>= 2, safe to go off duty)")
+        cnt_a = tx_a.query("SELECT COUNT(*) FROM oncall_doctors WHERE on_call = true")[
+            0
+        ][0]
+        cnt_b = tx_b.query("SELECT COUNT(*) FROM oncall_doctors WHERE on_call = true")[
+            0
+        ][0]
+        print(
+            f"  [Session A] Observed on-call count = {cnt_a} (>= 2, safe to go off duty)"
+        )
+        print(
+            f"  [Session B] Observed on-call count = {cnt_b} (>= 2, safe to go off duty)"
+        )
 
         tx_a.query("UPDATE oncall_doctors SET on_call = false WHERE doc_id = 1")
         tx_b.query("UPDATE oncall_doctors SET on_call = false WHERE doc_id = 2")
-        print("  [Session A] Marks Dr. Alice off duty; [Session B] Marks Dr. Bob off duty (disjoint rows)")
+        print(
+            "  [Session A] Marks Dr. Alice off duty; [Session B] Marks Dr. Bob off duty (disjoint rows)"
+        )
 
         tx_a.query("COMMIT")
         print("  [Session A] COMMIT succeeded.")
@@ -170,8 +178,12 @@ def run_demo_ssi(host: str, port: int) -> None:
 
         check = MiniPgClient(host, port)
         check.query("SET search_path TO concurrency")
-        remaining = check.query("SELECT doc_id, name, on_call FROM oncall_doctors ORDER BY doc_id")
-        print(f"  [Verified] Final schedule (at least 1 doctor remains on call): {remaining}")
+        remaining = check.query(
+            "SELECT doc_id, name, on_call FROM oncall_doctors ORDER BY doc_id"
+        )
+        print(
+            f"  [Verified] Final schedule (at least 1 doctor remains on call): {remaining}"
+        )
         check.close()
     finally:
         tx_a.close()
@@ -225,7 +237,9 @@ def run_demo_skip_locked(host: str, port: int) -> None:
 
         check = MiniPgClient(host, port)
         check.query("SET search_path TO concurrency")
-        final_rows = check.query("SELECT job_id, payload, state FROM job_queue ORDER BY job_id")
+        final_rows = check.query(
+            "SELECT job_id, payload, state FROM job_queue ORDER BY job_id"
+        )
         print(f"  [Verified] Final job queue state: {final_rows}")
         check.query("RESET search_path")
         check.query("DROP SCHEMA concurrency CASCADE")
@@ -236,7 +250,9 @@ def run_demo_skip_locked(host: str, port: int) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="RockSQL dual-connection concurrency demo")
+    parser = argparse.ArgumentParser(
+        description="RockSQL dual-connection concurrency demo"
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7654)
     args = parser.parse_args()

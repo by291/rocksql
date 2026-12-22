@@ -17,9 +17,8 @@
 
 from __future__ import annotations
 
-from psycopg.types.json import Jsonb
-
 from conftest import RockSqlServer
+from psycopg.types.json import Jsonb
 
 
 def test_jsonb_subscripting_batched_update_and_upsert_wire(
@@ -52,9 +51,7 @@ def test_jsonb_subscripting_batched_update_and_upsert_wire(
         conn.execute(
             "UPDATE doc_profiles SET doc['scores'][2] = '42'::jsonb WHERE id = 2"
         )
-        row2 = conn.execute(
-            "SELECT doc FROM doc_profiles WHERE id = 2"
-        ).fetchone()
+        row2 = conn.execute("SELECT doc FROM doc_profiles WHERE id = 2").fetchone()
         assert row2 == ({"scores": [None, None, 42]},)
 
         # ON CONFLICT DO UPDATE subscript assignment referencing EXCLUDED.
@@ -78,8 +75,8 @@ def test_jsonb_tvfs_ordinality_aggregates_and_is_json_wire(
         conn.execute("CREATE TABLE orders_doc (id INT PRIMARY KEY, payload JSONB)")
         conn.execute(
             "INSERT INTO orders_doc VALUES "
-            "(1, '{\"items\": [{\"sku\": \"A\", \"qty\": 2}, {\"sku\": \"B\", \"qty\": 5}]}'), "
-            "(2, '{\"items\": [{\"sku\": \"C\", \"qty\": 1}]}')"
+            '(1, \'{"items": [{"sku": "A", "qty": 2}, {"sku": "B", "qty": 5}]}\'), '
+            '(2, \'{"items": [{"sku": "C", "qty": 1}]}\')'
         )
 
         # LATERAL jsonb_to_recordset + WITH ORDINALITY.
@@ -99,7 +96,7 @@ def test_jsonb_tvfs_ordinality_aggregates_and_is_json_wire(
         # jsonb_each_text + jsonb_agg + jsonb_object_agg.
         agg_row = conn.execute(
             "SELECT jsonb_agg(k), jsonb_object_agg(k, v) "
-            "FROM jsonb_each_text('{\"b\": \"2\", \"a\": \"1\"}'::jsonb) AS t(k, v)"
+            'FROM jsonb_each_text(\'{"b": "2", "a": "1"}\'::jsonb) AS t(k, v)'
         ).fetchone()
         assert agg_row is not None
         assert sorted(agg_row[0]) == ["a", "b"]
@@ -108,8 +105,8 @@ def test_jsonb_tvfs_ordinality_aggregates_and_is_json_wire(
         # IS [NOT] JSON + WITH UNIQUE KEYS.
         is_json_row = conn.execute(
             "SELECT "
-            "  '{\"a\":1,\"a\":2}' IS JSON WITHOUT UNIQUE KEYS, "
-            "  '{\"a\":1,\"a\":2}' IS JSON WITH UNIQUE KEYS, "
+            '  \'{"a":1,"a":2}\' IS JSON WITHOUT UNIQUE KEYS, '
+            '  \'{"a":1,"a":2}\' IS JSON WITH UNIQUE KEYS, '
             "  '{broken' IS NOT JSON, "
             "  (NULL::text) IS JSON"
         ).fetchone()

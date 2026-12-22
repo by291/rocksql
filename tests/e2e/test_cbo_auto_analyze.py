@@ -66,7 +66,9 @@ def test_auto_analyze_skewed_mcv_outer_join_and_ec(
                     break
                 time.sleep(0.05)
 
-            assert reltuples == 250, f"AUTO-ANALYZE did not update reltuples: {reltuples}"
+            assert reltuples == 250, (
+                f"AUTO-ANALYZE did not update reltuples: {reltuples}"
+            )
 
             # 2. Verify MCV-driven plan flip: 'hot' -> SeqScan, 'cold_240' -> IndexScan!
             hot_plan = _explain_text(

@@ -93,9 +93,7 @@ _TEXT_SUITES: tuple[tuple[str, str], ...] = (
     ("bm25_search", "rocksql_bench_bm25_search"),
 )
 
-_GRAPH_SUITES: tuple[tuple[str, str], ...] = (
-    ("graph_csr", "rocksql_bench_graph_csr"),
-)
+_GRAPH_SUITES: tuple[tuple[str, str], ...] = (("graph_csr", "rocksql_bench_graph_csr"),)
 
 _DOCUMENT_SUITES: tuple[tuple[str, str], ...] = (
     ("document_db", "rocksql_bench_document_db"),

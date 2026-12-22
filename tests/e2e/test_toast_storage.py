@@ -24,7 +24,6 @@ import string
 
 import psycopg
 import pytest
-
 from conftest import RockSqlServer
 
 
@@ -109,8 +108,7 @@ def test_toast_reloptions_large_wire_roundtrip_and_sql_json_e2e(
                 "toast_threshold = 8192)"
             )
             mid_opts = conn.execute(
-                "SELECT reloptions::text FROM pg_class "
-                "WHERE relname = 'toast_docs'"
+                "SELECT reloptions::text FROM pg_class WHERE relname = 'toast_docs'"
             ).fetchone()[0]
             assert "toast_threshold=8192" in mid_opts
             assert "toast_compression=none" in mid_opts

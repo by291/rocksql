@@ -19,8 +19,6 @@ from __future__ import annotations
 import datetime
 from decimal import Decimal
 
-import pytest
-
 from conftest import PgRawClient, RockSqlServer
 
 
@@ -56,8 +54,7 @@ def test_large_result_streaming_simple_and_extended(
 
         # 2. 50,000-row streaming over Simple Query (multi-batch `SendRawBytes`).
         simple_rows = conn.execute(
-            "SELECT g, 'row_' || g::text, g * 2 "
-            "FROM generate_series(1, 50000) AS g"
+            "SELECT g, 'row_' || g::text, g * 2 FROM generate_series(1, 50000) AS g"
         ).fetchall()
         assert len(simple_rows) == 50000
         assert simple_rows[0] == (1, "row_1", 2)
@@ -66,8 +63,7 @@ def test_large_result_streaming_simple_and_extended(
 
         # 3. 50,000-row streaming over Extended Query (`prepare=True`, `max_rows=0`).
         ext_rows = conn.execute(
-            "SELECT g, 'ext_' || g::text "
-            "FROM generate_series(1, %t) AS g",
+            "SELECT g, 'ext_' || g::text FROM generate_series(1, %t) AS g",
             (50000,),
             prepare=True,
         ).fetchall()

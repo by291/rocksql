@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-
 from conftest import PgRawClient, RockSqlServer
 
 
@@ -31,117 +30,104 @@ def _explain(cur: psycopg.Cursor, sql: str, analyze: bool = False) -> str:
 def test_star_join_rf_parallel_explain_and_gucs_wire(
     server: RockSqlServer,
 ) -> None:
-    with server.connect(autocommit=True) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "CREATE TABLE fact ("
-                "  id INT PRIMARY KEY, da_id INT, db_id INT, val INT"
-                ")"
-            )
-            cur.execute(
-                "CREATE TABLE dim_a (id INT PRIMARY KEY, grp TEXT)"
-            )
-            cur.execute(
-                "CREATE TABLE dim_b (id INT PRIMARY KEY, active BOOLEAN)"
-            )
-            cur.execute(
-                "INSERT INTO fact "
-                "SELECT g, (g % 200) + 1, (g % 100) + 1, (g * 7) % 500 "
-                "FROM generate_series(1, 4800) AS g"
-            )
-            cur.execute(
-                "INSERT INTO dim_a "
-                "SELECT g, CASE WHEN g <= 10 THEN 'hot' ELSE 'cold' END "
-                "FROM generate_series(1, 200) AS g"
-            )
-            cur.execute(
-                "INSERT INTO dim_b "
-                "SELECT g, (g % 10 = 0) FROM generate_series(1, 100) AS g"
-            )
-            cur.execute("ANALYZE fact")
-            cur.execute("ANALYZE dim_a")
-            cur.execute("ANALYZE dim_b")
+    with server.connect(autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute(
+            "CREATE TABLE fact (  id INT PRIMARY KEY, da_id INT, db_id INT, val INT)"
+        )
+        cur.execute("CREATE TABLE dim_a (id INT PRIMARY KEY, grp TEXT)")
+        cur.execute("CREATE TABLE dim_b (id INT PRIMARY KEY, active BOOLEAN)")
+        cur.execute(
+            "INSERT INTO fact "
+            "SELECT g, (g % 200) + 1, (g % 100) + 1, (g * 7) % 500 "
+            "FROM generate_series(1, 4800) AS g"
+        )
+        cur.execute(
+            "INSERT INTO dim_a "
+            "SELECT g, CASE WHEN g <= 10 THEN 'hot' ELSE 'cold' END "
+            "FROM generate_series(1, 200) AS g"
+        )
+        cur.execute(
+            "INSERT INTO dim_b SELECT g, (g % 10 = 0) FROM generate_series(1, 100) AS g"
+        )
+        cur.execute("ANALYZE fact")
+        cur.execute("ANALYZE dim_a")
+        cur.execute("ANALYZE dim_b")
 
-            sql = (
-                "SELECT a.id, COUNT(*), SUM(f.val) "
-                "FROM fact f "
-                "JOIN dim_a a ON f.da_id = a.id "
-                "JOIN dim_b b ON f.db_id = b.id "
-                "WHERE a.grp = 'hot' AND b.active "
-                "GROUP BY a.id ORDER BY a.id"
-            )
+        sql = (
+            "SELECT a.id, COUNT(*), SUM(f.val) "
+            "FROM fact f "
+            "JOIN dim_a a ON f.da_id = a.id "
+            "JOIN dim_b b ON f.db_id = b.id "
+            "WHERE a.grp = 'hot' AND b.active "
+            "GROUP BY a.id ORDER BY a.id"
+        )
 
-            cur.execute("SET max_parallel_workers_per_gather = 4")
-            cur.execute("SET enable_runtime_filter = on")
+        cur.execute("SET max_parallel_workers_per_gather = 4")
+        cur.execute("SET enable_runtime_filter = on")
 
-            plan = _explain(cur, sql, analyze=True)
-            assert "rf_build=" in plan, plan
-            assert "rf=" in plan, plan
-            assert "rf_filtered=" in plan, plan
-            assert "workers=" in plan, plan
+        plan = _explain(cur, sql, analyze=True)
+        assert "rf_build=" in plan, plan
+        assert "rf=" in plan, plan
+        assert "rf_filtered=" in plan, plan
+        assert "workers=" in plan, plan
 
-            cur.execute(sql)
-            par_rf_rows = cur.fetchall()
-            assert len(par_rf_rows) > 0
+        cur.execute(sql)
+        par_rf_rows = cur.fetchall()
+        assert len(par_rf_rows) > 0
 
-            cur.execute("SET enable_runtime_filter = off")
-            cur.execute("SET max_parallel_workers_per_gather = 0")
-            seq_plan = _explain(cur, sql, analyze=True)
-            assert "workers=" not in seq_plan, seq_plan
-            assert "rf_filtered=" not in seq_plan, seq_plan
+        cur.execute("SET enable_runtime_filter = off")
+        cur.execute("SET max_parallel_workers_per_gather = 0")
+        seq_plan = _explain(cur, sql, analyze=True)
+        assert "workers=" not in seq_plan, seq_plan
+        assert "rf_filtered=" not in seq_plan, seq_plan
 
-            cur.execute(sql)
-            assert cur.fetchall() == par_rf_rows
+        cur.execute(sql)
+        assert cur.fetchall() == par_rf_rows
 
-            # GUC SHOW / RESET / validation over wire.
-            cur.execute("SHOW max_parallel_workers_per_gather")
-            assert cur.fetchone() == ("0",)
-            cur.execute("SHOW enable_runtime_filter")
-            assert cur.fetchone() == ("off",)
+        # GUC SHOW / RESET / validation over wire.
+        cur.execute("SHOW max_parallel_workers_per_gather")
+        assert cur.fetchone() == ("0",)
+        cur.execute("SHOW enable_runtime_filter")
+        assert cur.fetchone() == ("off",)
 
-            cur.execute("RESET max_parallel_workers_per_gather")
-            cur.execute("RESET enable_runtime_filter")
-            cur.execute("SHOW enable_runtime_filter")
-            assert cur.fetchone() == ("on",)
+        cur.execute("RESET max_parallel_workers_per_gather")
+        cur.execute("RESET enable_runtime_filter")
+        cur.execute("SHOW enable_runtime_filter")
+        assert cur.fetchone() == ("on",)
 
-            with pytest.raises(psycopg.errors.InvalidParameterValue):
-                cur.execute("SET max_parallel_workers_per_gather = 99")
-            with pytest.raises(psycopg.errors.InvalidParameterValue):
-                cur.execute("SET enable_runtime_filter = invalid_bool")
+        with pytest.raises(psycopg.errors.InvalidParameterValue):
+            cur.execute("SET max_parallel_workers_per_gather = 99")
+        with pytest.raises(psycopg.errors.InvalidParameterValue):
+            cur.execute("SET enable_runtime_filter = invalid_bool")
 
 
 def test_parallel_spill_and_streaming_cursor_wire(
     server: RockSqlServer,
 ) -> None:
-    with server.connect(autocommit=True) as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "CREATE TABLE sp ("
-                "  id INT PRIMARY KEY, k INT, val INT, pad TEXT"
-                ")"
-            )
-            cur.execute(
-                "INSERT INTO sp "
-                "SELECT g, g % 400, (g * 13) % 1000, repeat('Z', 120) "
-                "FROM generate_series(1, 2500) AS g"
-            )
-            cur.execute("ANALYZE sp")
+    with server.connect(autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute("CREATE TABLE sp (  id INT PRIMARY KEY, k INT, val INT, pad TEXT)")
+        cur.execute(
+            "INSERT INTO sp "
+            "SELECT g, g % 400, (g * 13) % 1000, repeat('Z', 120) "
+            "FROM generate_series(1, 2500) AS g"
+        )
+        cur.execute("ANALYZE sp")
 
-            agg_sql = (
-                "SELECT k, COUNT(*), SUM(val), MIN(val), MAX(val) "
-                "FROM sp GROUP BY k ORDER BY k"
-            )
+        agg_sql = (
+            "SELECT k, COUNT(*), SUM(val), MIN(val), MAX(val) "
+            "FROM sp GROUP BY k ORDER BY k"
+        )
 
-            cur.execute("SET work_mem = '64kB'")
-            cur.execute("SET max_parallel_workers_per_gather = 0")
-            cur.execute(agg_sql)
-            seq_rows = cur.fetchall()
+        cur.execute("SET work_mem = '64kB'")
+        cur.execute("SET max_parallel_workers_per_gather = 0")
+        cur.execute(agg_sql)
+        seq_rows = cur.fetchall()
 
-            cur.execute("SET max_parallel_workers_per_gather = 4")
-            cur.execute(agg_sql)
-            par_rows = cur.fetchall()
-            assert par_rows == seq_rows
-            assert len(par_rows) == 400
+        cur.execute("SET max_parallel_workers_per_gather = 4")
+        cur.execute(agg_sql)
+        par_rows = cur.fetchall()
+        assert par_rows == seq_rows
+        assert len(par_rows) == 400
 
     # Verify streaming Extended Query Portal (`Execute(max_rows=50)`) pulling
     # incremental `PortalSuspended` batches after parallel dependency pipelines

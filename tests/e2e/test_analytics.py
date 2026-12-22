@@ -200,8 +200,7 @@ def test_analytical_join_agg_sort_limit_analyze_explain_analyze(
             assert expected in ea_text, ea_text
 
         ea_distinct_text = "\n".join(
-            row[0]
-            for row in conn.execute(f"EXPLAIN ANALYZE {distinct_sql}").fetchall()
+            row[0] for row in conn.execute(f"EXPLAIN ANALYZE {distinct_sql}").fetchall()
         )
         for expected in (
             "Distinct",

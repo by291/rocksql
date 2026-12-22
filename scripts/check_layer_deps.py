@@ -48,9 +48,20 @@ SIDECAR_MODS: frozenset[str] = frozenset(
         "spatial_index",
     }
 )
-ENGINE_LOWER: frozenset[str] = STORAGE_STACK | SIDECAR_MODS | {
-    "notify", "text", "function", "plan", "parser", "binder", "optimizer", "execution",
-}
+ENGINE_LOWER: frozenset[str] = (
+    STORAGE_STACK
+    | SIDECAR_MODS
+    | {
+        "notify",
+        "text",
+        "function",
+        "plan",
+        "parser",
+        "binder",
+        "optimizer",
+        "execution",
+    }
+)
 
 # Allowed transitive module dependencies matching the 7-library CMake DAG
 # (every module implicitly allows self-includes within itself).
@@ -80,9 +91,12 @@ MODULE_ALLOWED_DEPS: dict[str, set[str]] = {
     # 5. rocksql_frontend
     "parser": {"common/base", "common/types"},
     "binder": set(STORAGE_STACK) | {"function", "parser"},
-    "optimizer": set(STORAGE_STACK) | {"notify", "text", "function", "plan", "parser", "binder"},
+    "optimizer": set(STORAGE_STACK)
+    | {"notify", "text", "function", "plan", "parser", "binder"},
     # 6. rocksql_execution
-    "execution": set(STORAGE_STACK) | SIDECAR_MODS | {"notify", "text", "function", "plan"},
+    "execution": set(STORAGE_STACK)
+    | SIDECAR_MODS
+    | {"notify", "text", "function", "plan"},
     # 7. rocksql_server
     "ddl": set(ENGINE_LOWER),
     "server": set(ENGINE_LOWER) | {"ddl"},
@@ -103,19 +117,27 @@ THIRD_PARTY_CONFINEMENT: tuple[ThirdPartyRule, ...] = (
         "<rocksdb/...>",
         ("rocksdb/*",),
         (
-            "storage/rocks_engine.cpp", "storage/rocks_engine_io.cpp",
-            "storage/rocks_engine_range.cpp", "storage/storage_perf.cpp",
-            "storage/rocks_engine_internal.hpp", "storage/rocks_engine_test_access.hpp",
+            "storage/rocks_engine.cpp",
+            "storage/rocks_engine_io.cpp",
+            "storage/rocks_engine_range.cpp",
+            "storage/storage_perf.cpp",
+            "storage/rocks_engine_internal.hpp",
+            "storage/rocks_engine_test_access.hpp",
         ),
     ),
-    ("<pg_query.h>", ("pg_query.h", "pg_query.pb-c.h", "*/pg_query.h", "*/pg_query.pb-c.h"), ("parser/",)),
+    (
+        "<pg_query.h>",
+        ("pg_query.h", "pg_query.pb-c.h", "*/pg_query.h", "*/pg_query.pb-c.h"),
+        ("parser/",),
+    ),
     ("<asio/...>", ("asio/*", "asio.hpp"), ("server/wire/",)),
     (
         "protobuf (.pb.h / <google/protobuf/...>)",
         ("google/protobuf/*", "*.pb.h"),
         (
             "catalog/catalog_codec*.cpp",
-            "columnar/pax_encoder.cpp", "columnar/columnar_manifest.cpp",
+            "columnar/pax_encoder.cpp",
+            "columnar/columnar_manifest.cpp",
         ),
     ),
     ("<spdlog/...>", ("spdlog/*",), ("common/obs/logging.cpp",)),
@@ -123,16 +145,34 @@ THIRD_PARTY_CONFINEMENT: tuple[ThirdPartyRule, ...] = (
     ("<geos/...> (banned C++ API)", ("geos/*", "geos.h"), ()),
     ("<simdjson.h>", ("simdjson.h", "simdjson/*"), ("common/types/",)),
     ("<re2/...>", ("re2/*",), ("common/base/text_utils.cpp",)),
-    ("<lz4.h>/<zstd.h>", ("lz4*", "zstd*"), ("common/", "runtime/", "storage/", "text/", "columnar/")),
-    ("<zip.h>/<expat.h>/<zlib.h>", ("zip.h", "expat.h", "zlib.h"), ("server/copy/copy_xlsx.cpp",)),
+    (
+        "<lz4.h>/<zstd.h>",
+        ("lz4*", "zstd*"),
+        ("common/", "runtime/", "storage/", "text/", "columnar/"),
+    ),
+    (
+        "<zip.h>/<expat.h>/<zlib.h>",
+        ("zip.h", "expat.h", "zlib.h"),
+        ("server/copy/copy_xlsx.cpp",),
+    ),
     ("<CLI/...>", ("CLI/*",), ("server/cli_config.cpp",)),
 )
 
 # Non-wire CMake unit-test targets -> forbidden modules (all listed targets forbid `<asio/...>`).
 UNIT_TARGET_RULES: dict[str, set[str]] = {
-    "rocksql_storage_txn_tests": set(SIDECAR_MODS) | {
-        "common/vector", "notify", "text", "function",
-        "parser", "binder", "plan", "optimizer", "execution", "ddl", "server",
+    "rocksql_storage_txn_tests": set(SIDECAR_MODS)
+    | {
+        "common/vector",
+        "notify",
+        "text",
+        "function",
+        "parser",
+        "binder",
+        "plan",
+        "optimizer",
+        "execution",
+        "ddl",
+        "server",
     },
     "rocksql_execution_tests": {"parser", "binder", "optimizer", "ddl", "server"},
     "rocksql_frontend_opt_tests": {"ddl", "server"},
@@ -140,15 +180,17 @@ UNIT_TARGET_RULES: dict[str, set[str]] = {
 }
 
 # Mechanical runtime/PRNG/scratch `thread_local` allowlist (zero session/query TLS).
-THREAD_LOCAL_ALLOWLIST: frozenset[str] = frozenset({
-    "common/obs/blocking_wait_scope.cpp",
-    "common/obs/logging.cpp",
-    "common/types/geometry_geos.cpp",
-    "common/types/jsonb_codec.cpp",
-    "function/builtins/bytea_uuid.cpp",
-    "function/builtins/math.cpp",
-    "runtime/cooperative_scheduler.cpp",
-})
+THREAD_LOCAL_ALLOWLIST: frozenset[str] = frozenset(
+    {
+        "common/obs/blocking_wait_scope.cpp",
+        "common/obs/logging.cpp",
+        "common/types/geometry_geos.cpp",
+        "common/types/jsonb_codec.cpp",
+        "function/builtins/bytea_uuid.cpp",
+        "function/builtins/math.cpp",
+        "runtime/cooperative_scheduler.cpp",
+    }
+)
 
 GENERATED_PROTO_HEADERS: frozenset[str] = frozenset(
     {"catalog/proto/catalog.pb.h", "columnar/proto/columnar.pb.h"}
@@ -182,7 +224,11 @@ def module_of(rel_path: str) -> str:
     if len(parts) <= 1:
         return "<root>"
     if parts[0] == "common":
-        return f"common/{parts[1]}" if len(parts) >= 3 and parts[1] in COMMON_TIERS else "common/<unexpected>"
+        return (
+            f"common/{parts[1]}"
+            if len(parts) >= 3 and parts[1] in COMMON_TIERS
+            else "common/<unexpected>"
+        )
     return parts[0]
 
 
@@ -243,7 +289,16 @@ def build_dep_graph(src_root: pathlib.Path = SRC_ROOT) -> DepGraph:
         direct_local[rel], direct_sys[rel] = parse_includes_from_lines(lines)
 
     memo_local, memo_sys = compute_closures(known_headers, direct_local, direct_sys)
-    return DepGraph(direct_local, direct_sys, memo_local, memo_sys, known_headers, cpp_rels, tu_loc, all_files)
+    return DepGraph(
+        direct_local,
+        direct_sys,
+        memo_local,
+        memo_sys,
+        known_headers,
+        cpp_rels,
+        tu_loc,
+        all_files,
+    )
 
 
 def tarjan_scc(nodes: set[str], edges: dict[str, set[str]]) -> list[list[str]]:
@@ -278,28 +333,44 @@ def tarjan_scc(nodes: set[str], edges: dict[str, set[str]]) -> list[list[str]]:
     return sccs
 
 
-def parse_cmake_executable_sources(cmake_path: pathlib.Path, target_name: str) -> list[str] | None:
+def parse_cmake_executable_sources(
+    cmake_path: pathlib.Path, target_name: str
+) -> list[str] | None:
     """Extract concrete source paths from a multi-line `add_executable(...)` block."""
     cleaned = "\n".join(
         line.split("#", 1)[0]
-        for line in cmake_path.read_text(encoding="utf-8", errors="replace").splitlines()
+        for line in cmake_path.read_text(
+            encoding="utf-8", errors="replace"
+        ).splitlines()
     )
     match = re.search(
-        r'\badd_executable\s*\(\s*"?' + re.escape(target_name) + r'"?(?=\s|\))([^)]*)\)',
+        r'\badd_executable\s*\(\s*"?'
+        + re.escape(target_name)
+        + r'"?(?=\s|\))([^)]*)\)',
         cleaned,
         re.DOTALL,
     )
     if not match:
         return None
     suffixes = (".cpp", ".cc", ".cxx", ".c", ".hpp", ".h")
-    return [tok.strip('"') for tok in match.group(1).split() if tok.strip('"').endswith(suffixes)]
+    return [
+        tok.strip('"')
+        for tok in match.group(1).split()
+        if tok.strip('"').endswith(suffixes)
+    ]
 
 
-def _collect_test_tu_closures(src_path: pathlib.Path, g: DepGraph) -> tuple[set[str], set[str]]:
+def _collect_test_tu_closures(
+    src_path: pathlib.Path, g: DepGraph
+) -> tuple[set[str], set[str]]:
     """Compute transitive local and system include closures for one test TU."""
     tu_local: set[str] = set()
     tu_sys: set[str] = set()
-    visited, worklist, tests_root = {src_path.resolve()}, [src_path], TESTS_ROOT.resolve()
+    visited, worklist, tests_root = (
+        {src_path.resolve()},
+        [src_path],
+        TESTS_ROOT.resolve(),
+    )
     while worklist:
         cur = worklist.pop()
         loc_incs, sys_incs = parse_includes_from_lines(
@@ -314,7 +385,11 @@ def _collect_test_tu_closures(src_path: pathlib.Path, g: DepGraph) -> tuple[set[
                 continue
             for cand in (cur.parent / inc, REPO_ROOT / inc):
                 resolved = cand.resolve()
-                if resolved.is_file() and resolved not in visited and tests_root in resolved.parents:
+                if (
+                    resolved.is_file()
+                    and resolved not in visited
+                    and tests_root in resolved.parents
+                ):
                     visited.add(resolved)
                     worklist.append(resolved)
                     break
@@ -336,22 +411,34 @@ def _report(ok: bool, ok_msg: str, fail_msg: str, failures: list[str]) -> None:
 def check_fan_in(g: DepGraph, failures: list[str]) -> None:
     """Enforce transitive `.cpp` fan-in ceilings for heavy headers and RocksDB."""
     total = len(g.cpp_rels)
-    print(f"Scanned {len(g.known_headers)} headers and {total} translation units under src/.")
+    print(
+        f"Scanned {len(g.known_headers)} headers and {total} translation units under src/."
+    )
     print("\nHeader fan-in across src/**/*.cpp:")
     rows = [
         (hdr, sum(1 for c in g.cpp_rels if hdr in g.memo_local.get(c, ())), lim)
         for hdr, lim in FAN_IN_CEILINGS_PCT.items()
-    ] + [(
-        "<rocksdb/...>",
-        sum(1 for c in g.cpp_rels if any(i.startswith("rocksdb/") for i in g.memo_sys.get(c, ()))),
-        ROCKSDB_FAN_IN_CEILING_PCT,
-    )]
+    ] + [
+        (
+            "<rocksdb/...>",
+            sum(
+                1
+                for c in g.cpp_rels
+                if any(i.startswith("rocksdb/") for i in g.memo_sys.get(c, ()))
+            ),
+            ROCKSDB_FAN_IN_CEILING_PCT,
+        )
+    ]
     for label, count, lim in rows:
         pct = (100.0 * count / total) if total else 0.0
         status = "OK" if pct <= lim else "FAIL"
-        print(f"  [{status}] {label:<26s}: {count:3d}/{total} ({pct:5.1f}%, limit <= {lim:.1f}%)")
+        print(
+            f"  [{status}] {label:<26s}: {count:3d}/{total} ({pct:5.1f}%, limit <= {lim:.1f}%)"
+        )
         if pct > lim:
-            failures.append(f"{label} fan-in {pct:.1f}% ({count}/{total}) exceeds {lim:.1f}%")
+            failures.append(
+                f"{label} fan-in {pct:.1f}% ({count}/{total}) exceeds {lim:.1f}%"
+            )
 
 
 def check_module_dag(
@@ -372,12 +459,21 @@ def check_module_dag(
                     if (dst := module_of(i)) != src_mod and dst not in allowed
                 )
         if rel.startswith("execution/stats/"):
-            stats_leaks.extend(f"{rel} -> {i}" for i in sorted(incs) if i.startswith(("optimizer/", "server/")))
+            stats_leaks.extend(
+                f"{rel} -> {i}"
+                for i in sorted(incs)
+                if i.startswith(("optimizer/", "server/"))
+            )
         if not rel.startswith("server/wire/") and rel != "main.cpp":
-            wire_leaks.extend(f"{rel} -> {i}" for i in sorted(incs) if i.startswith("server/wire/"))
+            wire_leaks.extend(
+                f"{rel} -> {i}" for i in sorted(incs) if i.startswith("server/wire/")
+            )
         if rel.startswith("execution/") and "storage/rocks_engine.hpp" in incs:
             rocks_leaks.append(f"{rel} -> storage/rocks_engine.hpp")
-        if rel != "storage/rocks_engine.cpp" and "storage/rocks_engine_test_access.hpp" in incs:
+        if (
+            rel != "storage/rocks_engine.cpp"
+            and "storage/rocks_engine_test_access.hpp" in incs
+        ):
             rocks_leaks.append(f"{rel} -> storage/rocks_engine_test_access.hpp")
 
     common_bad = (
@@ -389,11 +485,36 @@ def check_module_dag(
         if src_root is not None and (src_root / "common").is_dir()
         else []
     )
-    _report(not dag_leaks, f"24-module 7-library DAG enforced ({len(MODULE_ALLOWED_DEPS)} modules)", f"Module DAG violations: {dag_leaks}", failures)
-    _report(not common_bad, "src/common/ zero-root 4-tier leaf enforced (base -> types -> obs -> vector)", f"Unexpected src/common/ entries: {common_bad}", failures)
-    _report(not stats_leaks, "src/execution/stats/ has zero optimizer/ or server/ transitive includes", f"execution/stats/ leaks: {stats_leaks}", failures)
-    _report(not wire_leaks, "server/wire/* strictly isolated to src/server/wire/ and src/main.cpp", f"server/wire/ leaks: {wire_leaks}", failures)
-    _report(not rocks_leaks, "storage/rocks_engine.hpp forbidden in execution/ & test_access confined", f"RocksEngine header violations: {rocks_leaks}", failures)
+    _report(
+        not dag_leaks,
+        f"24-module 7-library DAG enforced ({len(MODULE_ALLOWED_DEPS)} modules)",
+        f"Module DAG violations: {dag_leaks}",
+        failures,
+    )
+    _report(
+        not common_bad,
+        "src/common/ zero-root 4-tier leaf enforced (base -> types -> obs -> vector)",
+        f"Unexpected src/common/ entries: {common_bad}",
+        failures,
+    )
+    _report(
+        not stats_leaks,
+        "src/execution/stats/ has zero optimizer/ or server/ transitive includes",
+        f"execution/stats/ leaks: {stats_leaks}",
+        failures,
+    )
+    _report(
+        not wire_leaks,
+        "server/wire/* strictly isolated to src/server/wire/ and src/main.cpp",
+        f"server/wire/ leaks: {wire_leaks}",
+        failures,
+    )
+    _report(
+        not rocks_leaks,
+        "storage/rocks_engine.hpp forbidden in execution/ & test_access confined",
+        f"RocksEngine header violations: {rocks_leaks}",
+        failures,
+    )
 
 
 def check_third_party_confinement(g: DepGraph, failures: list[str]) -> None:
@@ -410,9 +531,16 @@ def check_third_party_confinement(g: DepGraph, failures: list[str]) -> None:
             ):
                 continue
             incs = g.memo_sys.get(rel, set()) | g.memo_local.get(rel, set())
-            if hits := sorted(i for i in incs if any(fnmatchcase(i, pat) for pat in patterns)):
+            if hits := sorted(
+                i for i in incs if any(fnmatchcase(i, pat) for pat in patterns)
+            ):
                 leaks.append(f"{name}: {rel} -> {hits}")
-    _report(not leaks, f"Third-party confinement enforced ({len(THIRD_PARTY_CONFINEMENT)} library rules)", f"Third-party leaks: {leaks}", failures)
+    _report(
+        not leaks,
+        f"Third-party confinement enforced ({len(THIRD_PARTY_CONFINEMENT)} library rules)",
+        f"Third-party leaks: {leaks}",
+        failures,
+    )
 
 
 def check_internal_header_privacy(g: DepGraph, failures: list[str]) -> None:
@@ -425,10 +553,18 @@ def check_internal_header_privacy(g: DepGraph, failures: list[str]) -> None:
         and inc != rel
         and (
             module_of(rel) != module_of(inc)
-            or (inc == "server/session_internal.hpp" and (rel.startswith("server/wire/") or rel == "server/session.hpp"))
+            or (
+                inc == "server/session_internal.hpp"
+                and (rel.startswith("server/wire/") or rel == "server/session.hpp")
+            )
         )
     ]
-    _report(not leaks, "Convention-based *_internal.hpp privacy enforced (incl. session_internal vs wire/)", f"Internal header privacy leaks: {leaks}", failures)
+    _report(
+        not leaks,
+        "Convention-based *_internal.hpp privacy enforced (incl. session_internal vs wire/)",
+        f"Internal header privacy leaks: {leaks}",
+        failures,
+    )
 
 
 def check_unit_target_isolation(
@@ -447,19 +583,40 @@ def check_unit_target_isolation(
                 missing.append(f"{target}:{rel_src}")
                 continue
             tu_local, tu_sys = _collect_test_tu_closures(src_path, g)
-            leaks.extend(f"{target} ({rel_src}) -> {i}" for i in sorted(tu_local) if module_of(i) in forbidden_mods)
-            leaks.extend(f"{target} ({rel_src}) -> <{i}>" for i in sorted(tu_local | tu_sys) if i == "asio.hpp" or i.startswith("asio/"))
-    _report(not missing and not leaks, f"Unit-test target isolation enforced ({len(UNIT_TARGET_RULES)} CMake targets)", f"Unit-test isolation violations: missing={missing}, leaks={leaks}", failures)
+            leaks.extend(
+                f"{target} ({rel_src}) -> {i}"
+                for i in sorted(tu_local)
+                if module_of(i) in forbidden_mods
+            )
+            leaks.extend(
+                f"{target} ({rel_src}) -> <{i}>"
+                for i in sorted(tu_local | tu_sys)
+                if i == "asio.hpp" or i.startswith("asio/")
+            )
+    _report(
+        not missing and not leaks,
+        f"Unit-test target isolation enforced ({len(UNIT_TARGET_RULES)} CMake targets)",
+        f"Unit-test isolation violations: missing={missing}, leaks={leaks}",
+        failures,
+    )
 
 
-def check_cpp_hygiene(g: DepGraph, failures: list[str], src_root: pathlib.Path = SRC_ROOT) -> None:
+def check_cpp_hygiene(
+    g: DepGraph, failures: list[str], src_root: pathlib.Path = SRC_ROOT
+) -> None:
     """Enforce canonical includes, zero `dynamic_cast<`, POSIX I/O, and TLS bounds."""
     non_canonical = [
         f'{rel} -> "{inc}"'
         for rel, incs in sorted(g.direct_local.items())
         for inc in incs
-        if inc.startswith(("./", "../")) or "/../" in inc or "/./" in inc
-        or (bool(g.known_headers) and inc not in g.known_headers and inc not in GENERATED_PROTO_HEADERS)
+        if inc.startswith(("./", "../"))
+        or "/../" in inc
+        or "/./" in inc
+        or (
+            bool(g.known_headers)
+            and inc not in g.known_headers
+            and inc not in GENERATED_PROTO_HEADERS
+        )
     ] + [
         f"{rel} -> <{inc}> (use quoted include for project header)"
         for rel, incs in sorted(g.direct_sys.items())
@@ -469,8 +626,15 @@ def check_cpp_hygiene(g: DepGraph, failures: list[str], src_root: pathlib.Path =
     dyn_hits, posix_hits, raw_spdlog, unexpected_tls = [], [], [], set()
     for path in g.all_files:
         rel = path.relative_to(src_root).as_posix()
-        code = COMMENT_RE.sub(lambda m: "\n" * m.group(0).count("\n"), path.read_text(encoding="utf-8", errors="replace"))
-        check_posix, check_tls, check_spdlog = rel.startswith(("ddl/", "execution/")), rel not in THREAD_LOCAL_ALLOWLIST, rel != "common/obs/logging.cpp"
+        code = COMMENT_RE.sub(
+            lambda m: "\n" * m.group(0).count("\n"),
+            path.read_text(encoding="utf-8", errors="replace"),
+        )
+        check_posix, check_tls, check_spdlog = (
+            rel.startswith(("ddl/", "execution/")),
+            rel not in THREAD_LOCAL_ALLOWLIST,
+            rel != "common/obs/logging.cpp",
+        )
         for lineno, line in enumerate(code.splitlines(), 1):
             if DYNAMIC_CAST_RE.search(line):
                 dyn_hits.append(f"{rel}:{lineno}")
@@ -481,10 +645,30 @@ def check_cpp_hygiene(g: DepGraph, failures: list[str], src_root: pathlib.Path =
             if check_spdlog and RAW_SPDLOG_CALL_RE.search(line):
                 raw_spdlog.append(f"{rel}:{lineno}")
 
-    _report(not non_canonical, "Canonical src/-relative local #includes enforced (zero '../', './', or <repo_hdr>)", f"Non-canonical/relative #includes: {non_canonical}", failures)
-    _report(not dyn_hits, "Zero dynamic_cast<...> uses across src/", f"RTTI dynamic_cast<...> violations: {dyn_hits}", failures)
-    _report(not posix_hits, "Zero raw POSIX ::open/::lseek/::pread/::pwrite in ddl/ and execution/", f"Raw POSIX I/O violations: {posix_hits}", failures)
-    _report(not unexpected_tls and not raw_spdlog, f"thread_local confined to {len(THREAD_LOCAL_ALLOWLIST)}-file allowlist & zero raw spdlog::*", f"TLS/logging hygiene violations: tls={sorted(unexpected_tls)}, spdlog={raw_spdlog}", failures)
+    _report(
+        not non_canonical,
+        "Canonical src/-relative local #includes enforced (zero '../', './', or <repo_hdr>)",
+        f"Non-canonical/relative #includes: {non_canonical}",
+        failures,
+    )
+    _report(
+        not dyn_hits,
+        "Zero dynamic_cast<...> uses across src/",
+        f"RTTI dynamic_cast<...> violations: {dyn_hits}",
+        failures,
+    )
+    _report(
+        not posix_hits,
+        "Zero raw POSIX ::open/::lseek/::pread/::pwrite in ddl/ and execution/",
+        f"Raw POSIX I/O violations: {posix_hits}",
+        failures,
+    )
+    _report(
+        not unexpected_tls and not raw_spdlog,
+        f"thread_local confined to {len(THREAD_LOCAL_ALLOWLIST)}-file allowlist & zero raw spdlog::*",
+        f"TLS/logging hygiene violations: tls={sorted(unexpected_tls)}, spdlog={raw_spdlog}",
+        failures,
+    )
 
 
 def check_module_sccs(g: DepGraph, failures: list[str]) -> None:
@@ -513,13 +697,23 @@ def check_module_sccs(g: DepGraph, failures: list[str]) -> None:
 def check_tu_sizes(g: DepGraph) -> None:
     """Emit non-blocking advisory warnings for human-authored TUs > 2,500 LOC."""
     oversized = sorted(
-        ((loc, rel) for rel, loc in g.tu_loc.items() if rel not in GENERATED_BINARY_ASSETS and loc > SOFT_TU_LOC_LIMIT),
+        (
+            (loc, rel)
+            for rel, loc in g.tu_loc.items()
+            if rel not in GENERATED_BINARY_ASSETS and loc > SOFT_TU_LOC_LIMIT
+        ),
         reverse=True,
     )
-    print(f"\nTranslation-unit size advisory (non-blocking warning > {SOFT_TU_LOC_LIMIT} lines):")
-    print(f"  [OK]   excluded {len(GENERATED_BINARY_ASSETS)} generated binary asset(s) from human-authored LOC advisory")
+    print(
+        f"\nTranslation-unit size advisory (non-blocking warning > {SOFT_TU_LOC_LIMIT} lines):"
+    )
+    print(
+        f"  [OK]   excluded {len(GENERATED_BINARY_ASSETS)} generated binary asset(s) from human-authored LOC advisory"
+    )
     for loc, rel in oversized:
-        print(f"  [WARN] src/{rel}: {loc} lines (exceeds {SOFT_TU_LOC_LIMIT}-line guideline; consider decomposing)")
+        print(
+            f"  [WARN] src/{rel}: {loc} lines (exceeds {SOFT_TU_LOC_LIMIT}-line guideline; consider decomposing)"
+        )
     if not oversized:
         print(f"  [OK]   zero translation units exceed {SOFT_TU_LOC_LIMIT} lines")
 

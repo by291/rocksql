@@ -30,7 +30,6 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-
 from conftest import RockSqlServer
 
 
@@ -47,11 +46,11 @@ def test_sql_json_query_functions_and_extended_params_e2e(
         conn.execute("CREATE TABLE orders_j (id INT PRIMARY KEY, doc JSONB)")
         conn.execute(
             "INSERT INTO orders_j VALUES "
-            "(1, '{\"sku\":\"A1\",\"qty\":3,\"tags\":[\"fast\",\"new\"],"
-            "      \"meta\":{\"vip\":true},\"note\":null}'),"
-            "(2, '{\"sku\":\"B2\",\"qty\":10,\"tags\":[\"std\"],"
-            "      \"meta\":{\"vip\":false}}'),"
-            "(3, '{\"sku\":\"C3\",\"qty\":\"bad\",\"tags\":[]}')"
+            '(1, \'{"sku":"A1","qty":3,"tags":["fast","new"],'
+            '      "meta":{"vip":true},"note":null}\'),'
+            '(2, \'{"sku":"B2","qty":10,"tags":["std"],'
+            '      "meta":{"vip":false}}\'),'
+            '(3, \'{"sku":"C3","qty":"bad","tags":[]}\')'
         )
 
         # JSON_EXISTS + PASSING + ON ERROR + Extended Query `$1` JSONPATH & param.
@@ -132,8 +131,8 @@ def test_sql_json_constructors_subquery_and_is_json_e2e(
             "  JSON('{\"k\":1}' WITH UNIQUE KEYS), "
             "  JSON_SCALAR(42), "
             "  JSON_SERIALIZE('{\"z\":true}'::jsonb RETURNING TEXT), "
-            "  '{\"a\":1,\"a\":2}' IS JSON OBJECT WITH UNIQUE KEYS, "
-            "  '{\"a\":1,\"b\":2}'::bytea IS JSON OBJECT WITH UNIQUE KEYS"
+            '  \'{"a":1,"a":2}\' IS JSON OBJECT WITH UNIQUE KEYS, '
+            '  \'{"a":1,"b":2}\'::bytea IS JSON OBJECT WITH UNIQUE KEYS'
         ).fetchone()
         assert row is not None
         assert row[0] == {"a": 1}
@@ -185,7 +184,15 @@ def test_sql_json_aggregates_and_general_order_by_e2e(
             "FROM items_a GROUP BY grp ORDER BY grp"
         ).fetchall()
         assert rows == [
-            (1, [20, 10], [10, 20, None], {"a": 10, "b": 20}, ["a", "b", "c"], "c-b-a", ["c", "b", "a"]),
+            (
+                1,
+                [20, 10],
+                [10, 20, None],
+                {"a": 10, "b": 20},
+                ["a", "b", "c"],
+                "c-b-a",
+                ["c", "b", "a"],
+            ),
             (2, [2, 1], [1, 2], {"dup": 2}, ["dup", "dup"], "dup-dup", ["dup"]),
         ]
 
@@ -217,11 +224,11 @@ def test_sql_json_ddl_views_and_gin_cbo_e2e(
         )
         conn.execute(
             "INSERT INTO docs_ddl (id, raw) VALUES "
-            "(1, '{\"tag\":\"alpha\",\"status\":\"rare\"}'), "
-            "(2, '{\"status\":\"common\"}')"
+            '(1, \'{"tag":"alpha","status":"rare"}\'), '
+            '(2, \'{"status":"common"}\')'
         )
         with pytest.raises(psycopg.errors.CheckViolation):
-            conn.execute("INSERT INTO docs_ddl (id, raw) VALUES (3, '{\"a\":1,\"a\":2}')")
+            conn.execute('INSERT INTO docs_ddl (id, raw) VALUES (3, \'{"a":1,"a":2}\')')
 
         conn.execute(
             "CREATE VIEW v_docs_summary AS "
@@ -234,11 +241,13 @@ def test_sql_json_ddl_views_and_gin_cbo_e2e(
 
         # GIN index acceleration + CBO crossover for `JSON_EXISTS`.
         conn.execute("CREATE TABLE events_je (id INT PRIMARY KEY, doc JSONB)")
-        vals = [f"({i}, '{{\"status\":\"common\",\"n\":{i}}}')" for i in range(1, 399)]
-        vals.append("(399, '{\"status\":\"rare\",\"n\":399}')")
+        vals = [f'({i}, \'{{"status":"common","n":{i}}}\')' for i in range(1, 399)]
+        vals.append('(399, \'{"status":"rare","n":399}\')')
         vals.append("(400, '{}')")
         conn.execute("INSERT INTO events_je VALUES " + ",".join(vals))
-        conn.execute("CREATE INDEX idx_ev_je ON events_je USING gin (doc jsonb_path_ops)")
+        conn.execute(
+            "CREATE INDEX idx_ev_je ON events_je USING gin (doc jsonb_path_ops)"
+        )
         conn.execute("ANALYZE events_je")
 
         q_rare = (
@@ -254,7 +263,9 @@ def test_sql_json_ddl_views_and_gin_cbo_e2e(
             "WHERE JSON_EXISTS(doc, '$.status ? (@ == \"common\")')"
         )
         plan_common = _explain_text(conn, q_common)
-        assert "SeqScan" in plan_common and "GinIndexScan" not in plan_common, plan_common
+        assert "SeqScan" in plan_common and "GinIndexScan" not in plan_common, (
+            plan_common
+        )
 
         # `ON ERROR TRUE` must NOT drop rows missing the key (`id = 400`).
         q_err_true = (

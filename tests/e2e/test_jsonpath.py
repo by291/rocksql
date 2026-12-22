@@ -24,7 +24,6 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-
 from conftest import RockSqlServer
 
 
@@ -113,10 +112,10 @@ def test_jsonpath_operators_and_all_ten_functions_e2e(
         )
         conn.execute(
             "INSERT INTO catalog_docs VALUES "
-            "(1, '{\"sku\":\"A1\",\"price\":19.5,\"tags\":[\"go\",\"cpp\"],"
-            "      \"ts\":\"2026-06-01T00:00:00Z\"}', '$.sku'),"
-            "(2, '{\"sku\":\"B2\",\"price\":null,\"tags\":[\"rust\"],"
-            "      \"ts\":\"2026-06-01T12:00:00Z\"}', '$.missing'),"
+            '(1, \'{"sku":"A1","price":19.5,"tags":["go","cpp"],'
+            '      "ts":"2026-06-01T00:00:00Z"}\', \'$.sku\'),'
+            '(2, \'{"sku":"B2","price":null,"tags":["rust"],'
+            '      "ts":"2026-06-01T12:00:00Z"}\', \'$.missing\'),'
             "(3, '{}', '$.sku')"
         )
 
@@ -139,7 +138,7 @@ def test_jsonpath_operators_and_all_ten_functions_e2e(
         # Extended Query parameterized `$1` inferred as `jsonpath` (OID 4072).
         rows = conn.execute(
             "SELECT id FROM catalog_docs WHERE doc @? %s ORDER BY id",
-            ("$.tags[*] ? (@ == \"cpp\")",),
+            ('$.tags[*] ? (@ == "cpp")',),
             prepare=True,
         ).fetchall()
         assert rows == [(1,)]
@@ -148,7 +147,7 @@ def test_jsonpath_operators_and_all_ten_functions_e2e(
         # (LATERAL + WITH ORDINALITY) + RE2 flags + PG 17 methods.
         row = conn.execute(
             "SELECT "
-            "  jsonb_path_exists(doc, '$.tags[*] ? (@ like_regex \"^c\" flag \"i\")'), "
+            '  jsonb_path_exists(doc, \'$.tags[*] ? (@ like_regex "^c" flag "i")\'), '
             "  jsonb_path_match(doc, '$.price >= $p', '{\"p\":15}'::jsonb), "
             "  jsonb_path_query_array(doc, '$.tags[*]'), "
             "  jsonb_path_query_first(doc, '$.price.decimal(6, 2)') "
@@ -178,12 +177,9 @@ def test_jsonpath_operators_and_all_ten_functions_e2e(
                 "SELECT jsonb_path_exists('{}'::jsonb, 'strict $.x', '{}'::jsonb, false)"
             )
         assert exc_strict.value.sqlstate == "2203A"
-        assert (
-            conn.execute(
-                "SELECT jsonb_path_exists('{}'::jsonb, 'strict $.x', '{}'::jsonb, true)"
-            ).fetchone()
-            == (False,)
-        )
+        assert conn.execute(
+            "SELECT jsonb_path_exists('{}'::jsonb, 'strict $.x', '{}'::jsonb, true)"
+        ).fetchone() == (False,)
 
         # Timezone-aware `_tz` vs non-`_tz` immutability guard (`22023` & `42P17`).
         with pytest.raises(psycopg.errors.InvalidParameterValue) as exc_tz:
@@ -240,9 +236,9 @@ def test_jsonpath_gin_pushdown_and_cbo_crossover_e2e(
         # 400 rows: 396 common + 2 scalar rare + 2 array-unwrapped rare.
         values = []
         for i in range(1, 397):
-            values.append(f"({i}, '{{\"status\":\"common\",\"n\":{i}}}')")
-        values.append("(397, '{\"status\":\"rare\",\"code\":\"X\"}')")
-        values.append("(398, '{\"status\":[\"rare\",\"alt\"]}')")
+            values.append(f'({i}, \'{{"status":"common","n":{i}}}\')')
+        values.append('(397, \'{"status":"rare","code":"X"}\')')
+        values.append('(398, \'{"status":["rare","alt"]}\')')
         values.append("(399, '{}')")
         values.append("(400, NULL)")
         conn.execute("INSERT INTO jp_events VALUES " + ",".join(values))
@@ -265,9 +261,7 @@ def test_jsonpath_gin_pushdown_and_cbo_crossover_e2e(
             ]
 
             # Common (99%) -> SeqScan via CBO structural stats.
-            q_common = (
-                "SELECT id FROM jp_events WHERE doc @@ '$.status == \"common\"'"
-            )
+            q_common = "SELECT id FROM jp_events WHERE doc @@ '$.status == \"common\"'"
             plan_common = _explain_text(conn, q_common)
             assert "SeqScan" in plan_common and "GinIndexScan" not in plan_common, (
                 f"{opclass}: {plan_common}"

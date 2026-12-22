@@ -414,9 +414,9 @@ def test_subqueries_ctes_and_decorrelated_explain(
 
         semi_plan = "\n".join(row[0] for row in conn.execute(semi_ea_sql).fetchall())
         anti_plan = "\n".join(row[0] for row in conn.execute(anti_ea_sql).fetchall())
-        assert (
-            "HashJoin [SEMI]" in semi_plan or "MergeJoin [SEMI]" in semi_plan
-        ), semi_plan
+        assert "HashJoin [SEMI]" in semi_plan or "MergeJoin [SEMI]" in semi_plan, (
+            semi_plan
+        )
         assert "actual rows=" in semi_plan, semi_plan
         assert "HashJoin [ANTI]" in anti_plan, anti_plan
         assert "actual rows=" in anti_plan, anti_plan
@@ -428,11 +428,7 @@ def test_parameterized_index_scans_and_limit_offset(
     """Verify parameterized IndexScan, EXPLAIN, LIMIT/OFFSET, and correlated inner index lookup over PG wire."""
     with server.connect(autocommit=True) as conn:
         conn.execute(
-            "CREATE TABLE products ("
-            "  id INT PRIMARY KEY,"
-            "  price INT,"
-            "  title TEXT"
-            ")"
+            "CREATE TABLE products (  id INT PRIMARY KEY,  price INT,  title TEXT)"
         )
         conn.execute("CREATE INDEX idx_price ON products (price)")
         conn.execute("CREATE TABLE empty_tbl (id INT PRIMARY KEY)")
@@ -474,12 +470,14 @@ def test_parameterized_index_scans_and_limit_offset(
         assert conn.execute(
             "SELECT title FROM products WHERE id = %t", (7,)
         ).fetchall() == [("item_7",)]
-        assert conn.execute(
-            "SELECT title FROM products WHERE id = %t", (999,)
-        ).fetchall() == []
-        assert conn.execute(
-            "SELECT title FROM products WHERE id = %t", (None,)
-        ).fetchall() == []
+        assert (
+            conn.execute("SELECT title FROM products WHERE id = %t", (999,)).fetchall()
+            == []
+        )
+        assert (
+            conn.execute("SELECT title FROM products WHERE id = %t", (None,)).fetchall()
+            == []
+        )
 
         # 3. Parameterized secondary range scan + dynamic LIMIT/OFFSET slices.
         range_sql = (
@@ -532,11 +530,7 @@ def test_aggregate_and_table_function_registries(
     """Verify unified AggregateFunction & TableFunction registries over PG wire."""
     with server.connect(autocommit=True) as conn:
         conn.execute(
-            "CREATE TABLE p1_3_flags ("
-            "  id INT PRIMARY KEY,"
-            "  grp TEXT,"
-            "  flag BOOLEAN"
-            ")"
+            "CREATE TABLE p1_3_flags (  id INT PRIMARY KEY,  grp TEXT,  flag BOOLEAN)"
         )
         conn.execute("CREATE TABLE p1_3_empty (flag BOOLEAN)")
 
@@ -612,21 +606,13 @@ def test_planner_subquery_preplanning_and_nested_explain(
 ) -> None:
     """Verify eager subquery pre-planning and nested InitPlan/SubPlan EXPLAIN ANALYZE over PG wire."""
     with server.connect(autocommit=True) as conn:
-        conn.execute(
-            "CREATE TABLE p1_4_outer (id INT PRIMARY KEY, ref_id INT)"
-        )
-        conn.execute(
-            "CREATE TABLE p1_4_inner (id INT PRIMARY KEY, label TEXT)"
-        )
-        conn.execute(
-            "CREATE TABLE p1_4_empty (id INT PRIMARY KEY, ref_id INT)"
-        )
+        conn.execute("CREATE TABLE p1_4_outer (id INT PRIMARY KEY, ref_id INT)")
+        conn.execute("CREATE TABLE p1_4_inner (id INT PRIMARY KEY, label TEXT)")
+        conn.execute("CREATE TABLE p1_4_empty (id INT PRIMARY KEY, ref_id INT)")
         conn.execute(
             "INSERT INTO p1_4_outer VALUES (1, 10), (2, 20), (3, NULL), (4, 99)"
         )
-        conn.execute(
-            "INSERT INTO p1_4_inner VALUES (10, 'ten'), (20, 'twenty')"
-        )
+        conn.execute("INSERT INTO p1_4_inner VALUES (10, 'ten'), (20, 'twenty')")
 
         # 1. EXPLAIN on correlated scalar subquery (pinned to `SubPlan` via
         #    `OFFSET 0`) exposes `SCALAR(SubPlan 1)` and the inner PK
@@ -642,9 +628,7 @@ def test_planner_subquery_preplanning_and_nested_explain(
         )
         assert "SCALAR(SubPlan 1)" in explain_corr, explain_corr
         assert "SubPlan 1" in explain_corr, explain_corr
-        assert "IndexScan on p1_4_inner using PRIMARY" in explain_corr, (
-            explain_corr
-        )
+        assert "IndexScan on p1_4_inner using PRIMARY" in explain_corr, explain_corr
         assert "cond=[id = outer#ref_id]" in explain_corr, explain_corr
 
         # 2. EXPLAIN ANALYZE reports correlated `loops=4` and summed `actual rows=2`.
@@ -700,15 +684,9 @@ def test_planner_subquery_preplanning_and_nested_explain(
 def test_insert_select_and_dml_returning(server: RockSqlServer) -> None:
     """Verify INSERT... SELECT and INSERT/UPDATE/DELETE... RETURNING over PG wire."""
     with server.connect(autocommit=True) as conn:
-        conn.execute(
-            "CREATE TABLE p2_1a_src (id INT PRIMARY KEY, label TEXT)"
-        )
-        conn.execute(
-            "CREATE TABLE p2_1a_dst (id INT PRIMARY KEY, label TEXT)"
-        )
-        conn.execute(
-            "INSERT INTO p2_1a_src VALUES (1, 'a'), (2, 'b'), (3, 'c')"
-        )
+        conn.execute("CREATE TABLE p2_1a_src (id INT PRIMARY KEY, label TEXT)")
+        conn.execute("CREATE TABLE p2_1a_dst (id INT PRIMARY KEY, label TEXT)")
+        conn.execute("INSERT INTO p2_1a_src VALUES (1, 'a'), (2, 'b'), (3, 'c')")
 
         # 1. Parameterized `INSERT ... SELECT ... RETURNING` over Extended Query.
         cur = conn.execute(
@@ -723,9 +701,7 @@ def test_insert_select_and_dml_returning(server: RockSqlServer) -> None:
 
         # 2. Halloween-safe self-insert `INSERT INTO dst SELECT ... FROM dst RETURNING`.
         cur_self = conn.execute(
-            "INSERT INTO p2_1a_dst "
-            "SELECT id + 10, label FROM p2_1a_dst "
-            "RETURNING id"
+            "INSERT INTO p2_1a_dst SELECT id + 10, label FROM p2_1a_dst RETURNING id"
         )
         assert sorted(r[0] for r in cur_self.fetchall()) == [12, 13]
         assert cur_self.statusmessage == "INSERT 0 2"
@@ -764,8 +740,7 @@ def test_insert_select_and_dml_returning(server: RockSqlServer) -> None:
         ea_text = "\n".join(
             row[0]
             for row in conn.execute(
-                "EXPLAIN ANALYZE INSERT INTO p2_1a_dst VALUES (50, 'ea') "
-                "RETURNING *"
+                "EXPLAIN ANALYZE INSERT INTO p2_1a_dst VALUES (50, 'ea') RETURNING *"
             ).fetchall()
         )
         assert "Insert into p2_1a_dst (returning=true)" in ea_text, ea_text
@@ -774,9 +749,7 @@ def test_insert_select_and_dml_returning(server: RockSqlServer) -> None:
         # 7. Aggregates in `RETURNING` fail cleanly with `42803` leaving the
         #    connection healthy.
         with pytest.raises(psycopg.errors.GroupingError) as grp_exc:
-            conn.execute(
-                "INSERT INTO p2_1a_dst VALUES (51, 'bad') RETURNING COUNT(*)"
-            )
+            conn.execute("INSERT INTO p2_1a_dst VALUES (51, 'bad') RETURNING COUNT(*)")
         assert grp_exc.value.sqlstate == "42803"
         assert conn.execute("SELECT 1").fetchall() == [(1,)]
 
@@ -787,12 +760,9 @@ def test_upsert_and_update_from_delete_using(
     """Verify UPSERT (ON CONFLICT), UPDATE FROM, DELETE USING, and WITH DML over PG wire."""
     with server.connect(autocommit=True) as conn:
         conn.execute(
-            "CREATE TABLE p2_1b_users ("
-            "id INT PRIMARY KEY, email TEXT, score INT)"
+            "CREATE TABLE p2_1b_users (id INT PRIMARY KEY, email TEXT, score INT)"
         )
-        conn.execute(
-            "CREATE UNIQUE INDEX uq_p2_1b_email ON p2_1b_users (email)"
-        )
+        conn.execute("CREATE UNIQUE INDEX uq_p2_1b_email ON p2_1b_users (email)")
 
         # 1. `ON CONFLICT DO NOTHING` (omitted arbiter) catches both PK and
         #    unique secondary index conflicts and emits authentic `INSERT 0 N`.
@@ -835,9 +805,7 @@ def test_upsert_and_update_from_delete_using(
 
         # 4. `UPDATE ... FROM ... RETURNING` (with duplicate FROM row dedup and
         #    parameterized predicate) + `WITH ... UPDATE ... FROM`.
-        conn.execute(
-            "CREATE TABLE p2_1b_deltas (uid INT, delta INT, tag TEXT)"
-        )
+        conn.execute("CREATE TABLE p2_1b_deltas (uid INT, delta INT, tag TEXT)")
         conn.execute(
             "INSERT INTO p2_1b_deltas VALUES "
             "(1, 100, 'first'), (1, 999, 'dup'), (3, 50, 'boost')"
@@ -872,9 +840,7 @@ def test_upsert_and_update_from_delete_using(
         assert cur_cte_upd.statusmessage == "UPDATE 1"
 
         # 6. `DELETE ... USING ... RETURNING` with duplicate USING rows.
-        conn.execute(
-            "CREATE TABLE p2_1b_rm (uid INT, reason TEXT)"
-        )
+        conn.execute("CREATE TABLE p2_1b_rm (uid INT, reason TEXT)")
         conn.execute(
             "INSERT INTO p2_1b_rm VALUES (3, 'obsolete'), (3, 'dup_rm'), "
             "(20, 'archived')"
@@ -1043,9 +1009,7 @@ def test_alter_truncate_ctas_and_foreign_keys(
             "  note TEXT"
             ")"
         )
-        conn.execute(
-            "INSERT INTO p2_2b_raw VALUES (1, 10, 'a'), (2, 20, 'b')"
-        )
+        conn.execute("INSERT INTO p2_2b_raw VALUES (1, 10, 'a'), (2, 20, 'b')")
         conn.execute("ALTER TABLE p2_2b_raw RENAME TO p2_2b_prod")
         conn.execute("ALTER TABLE p2_2b_prod RENAME COLUMN price TO cost")
         conn.execute(
@@ -1058,9 +1022,7 @@ def test_alter_truncate_ctas_and_foreign_keys(
         ).fetchall() == [(1, 1000, 5), (2, 2000, 5)]
 
         conn.execute("ALTER TABLE p2_2b_prod DROP COLUMN note")
-        conn.execute(
-            "ALTER TABLE p2_2b_prod ADD CONSTRAINT uq_prod_cost UNIQUE (cost)"
-        )
+        conn.execute("ALTER TABLE p2_2b_prod ADD CONSTRAINT uq_prod_cost UNIQUE (cost)")
         conn.execute("ALTER TABLE p2_2b_prod DROP CONSTRAINT uq_prod_cost")
 
         # Transactional ALTER TABLE rollback leaves schema untouched.
@@ -1100,10 +1062,7 @@ def test_alter_truncate_ctas_and_foreign_keys(
         #    `SET DEFAULT`, `ON UPDATE CASCADE`, `23503`) + `TRUNCATE ...
         #    RESTART IDENTITY CASCADE` + rollback.
         conn.execute(
-            "CREATE TABLE p2_2b_parent ("
-            "  id SERIAL PRIMARY KEY, "
-            "  label TEXT"
-            ")"
+            "CREATE TABLE p2_2b_parent (  id SERIAL PRIMARY KEY,   label TEXT)"
         )
         conn.execute(
             "INSERT INTO p2_2b_parent (label) VALUES ('zero'), ('one'), ('two')"
@@ -1225,10 +1184,13 @@ def test_views_multi_schema_search_path_and_pg_catalog(
             "INSERT INTO accounts VALUES "
             "(10, 'Alice', 500, 'vip'), (20, 'Bob', 50, 'std')"
         )
-        assert conn.execute(
-            "CREATE VIEW vip_accounts (aid, aname, abal) AS "
-            "SELECT id, name, balance FROM accounts WHERE balance >= 100"
-        ).statusmessage == "CREATE VIEW"
+        assert (
+            conn.execute(
+                "CREATE VIEW vip_accounts (aid, aname, abal) AS "
+                "SELECT id, name, balance FROM accounts WHERE balance >= 100"
+            ).statusmessage
+            == "CREATE VIEW"
+        )
 
         # Parameterized query (`%t`) through inline-expanded view + CBO PK IndexScan!
         assert conn.execute(
@@ -1263,13 +1225,16 @@ def test_views_multi_schema_search_path_and_pg_catalog(
         conn.execute(
             "CREATE VIEW analytics.vip_names AS SELECT aname FROM app.vip_accounts"
         )
-        assert conn.execute(
-            "CREATE OR REPLACE VIEW app.vip_accounts (aid, aname, abal, anote) AS "
-            "SELECT id, name, balance, note FROM app.accounts WHERE balance >= 100"
-        ).statusmessage == "CREATE VIEW"
-        assert conn.execute(
-            "SELECT aid, anote FROM app.vip_accounts"
-        ).fetchall() == [(10, "vip")]
+        assert (
+            conn.execute(
+                "CREATE OR REPLACE VIEW app.vip_accounts (aid, aname, abal, anote) AS "
+                "SELECT id, name, balance, note FROM app.accounts WHERE balance >= 100"
+            ).statusmessage
+            == "CREATE VIEW"
+        )
+        assert conn.execute("SELECT aid, anote FROM app.vip_accounts").fetchall() == [
+            (10, "vip")
+        ]
 
         # Live `pg_catalog`: `pg_namespace`, `pg_class` (`relkind='v'`), `pg_views`,
         # and `pg_get_viewdef`.
@@ -1315,20 +1280,23 @@ def test_views_multi_schema_search_path_and_pg_catalog(
         conn.execute("SET LOCAL search_path = app")
         assert conn.execute("SELECT current_schema()").fetchone() == ("app",)
         conn.execute("DROP SCHEMA app CASCADE")
-        assert conn.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_views"
-        ).fetchone() == (0,)
+        assert conn.execute("SELECT COUNT(*) FROM pg_catalog.pg_views").fetchone() == (
+            0,
+        )
         conn.execute("ROLLBACK")
         # Both schemas & views restored cleanly on ROLLBACK; search_path restored too.
         assert conn.execute("SELECT current_schema()").fetchone() == ("analytics",)
-        assert conn.execute(
-            "SELECT COUNT(*) FROM pg_catalog.pg_views"
-        ).fetchone() == (2,)
+        assert conn.execute("SELECT COUNT(*) FROM pg_catalog.pg_views").fetchone() == (
+            2,
+        )
 
         # `ALTER VIEW RENAME TO` & `DROP SCHEMA CASCADE` final cleanup.
-        assert conn.execute(
-            "ALTER VIEW analytics.vip_names RENAME TO vip_labels"
-        ).statusmessage == "ALTER VIEW"
+        assert (
+            conn.execute(
+                "ALTER VIEW analytics.vip_names RENAME TO vip_labels"
+            ).statusmessage
+            == "ALTER VIEW"
+        )
         assert conn.execute("SELECT aname FROM analytics.vip_labels").fetchall() == [
             ("Alice",)
         ]
@@ -1579,7 +1547,9 @@ def test_native_bm25_fulltext_and_hybrid_rrf_psql_and_psycopg(
         ex_hybrid = "\n".join(
             row[0] for row in conn.execute("EXPLAIN " + hybrid_sql).fetchall()
         )
-        assert "VectorIndexScan on hybrid_docs using idx_hd_vec_sq8" in ex_hybrid, ex_hybrid
+        assert "VectorIndexScan on hybrid_docs using idx_hd_vec_sq8" in ex_hybrid, (
+            ex_hybrid
+        )
         assert "Bm25IndexScan on hybrid_docs using idx_hd_bm25f" in ex_hybrid, ex_hybrid
 
         rrf_rows = conn.execute(hybrid_sql).fetchall()
@@ -1592,7 +1562,11 @@ def test_native_bm25_fulltext_and_hybrid_rrf_psql_and_psycopg(
         #    user-facing showcase.
         from pathlib import Path
 
-        ex_path = Path(__file__).resolve().parents[2] / "examples" / "10_hybrid_search_rag.sql"
+        ex_path = (
+            Path(__file__).resolve().parents[2]
+            / "examples"
+            / "10_hybrid_search_rag.sql"
+        )
         ex_sql = "\\set ON_ERROR_STOP on\n" + ex_path.read_text(encoding="utf-8")
         rc_ex, out_ex = server.run_psql(ex_sql, aligned=True, timeout=30.0)
         assert rc_ex == 0, out_ex
@@ -1619,9 +1593,7 @@ def test_native_listen_notify_async_push_psql_and_psycopg(
     # 1. Setup test table for commit-before-notify MVCC visibility verification.
     with server.connect(autocommit=True) as setup:
         setup.execute("DROP TABLE IF EXISTS e2e_notify_jobs")
-        setup.execute(
-            "CREATE TABLE e2e_notify_jobs (id INT PRIMARY KEY, body TEXT)"
-        )
+        setup.execute("CREATE TABLE e2e_notify_jobs (id INT PRIMARY KEY, body TEXT)")
 
     # 2. Real-time async push to an idle psycopg3 listener WITHOUT client polling,
     #    combined with commit-before-notify MVCC row visibility & savepoint rollback.
@@ -1631,9 +1603,9 @@ def test_native_listen_notify_async_push_psql_and_psycopg(
     ):
         pub_pid = publisher.info.backend_pid
         listener.execute("LISTEN job_events")
-        assert listener.execute(
-            "SELECT * FROM pg_listening_channels()"
-        ).fetchall() == [("job_events",)]
+        assert listener.execute("SELECT * FROM pg_listening_channels()").fetchall() == [
+            ("job_events",)
+        ]
 
         def publish_txn() -> None:
             time.sleep(0.08)
@@ -1660,9 +1632,7 @@ def test_native_listen_notify_async_push_psql_and_psycopg(
         t = threading.Thread(target=publish_txn, daemon=True)
         t.start()
 
-        received = []
-        for notif in listener.notifies(timeout=3.0, stop_after=1):
-            received.append(notif)
+        received = list(listener.notifies(timeout=3.0, stop_after=1))
         t.join(timeout=3.0)
 
         assert len(received) == 1
@@ -1691,10 +1661,7 @@ def test_native_listen_notify_async_push_psql_and_psycopg(
         # `UNLISTEN *` removes all subscriptions cleanly.
         listener.execute("UNLISTEN *")
         assert (
-            listener.execute(
-                "SELECT * FROM pg_listening_channels()"
-            ).fetchall()
-            == []
+            listener.execute("SELECT * FROM pg_listening_channels()").fetchall() == []
         )
 
     # 3. Verify `psql` renders PostgreSQL's native `Asynchronous notification`
@@ -1710,9 +1677,7 @@ def test_native_listen_notify_async_push_psql_and_psycopg(
     # 4. Run the user-facing `examples/11_listen_notify_pubsub.py` showcase live
     #    against this server to guarantee zero example regressions.
     demo_path = (
-        Path(__file__).resolve().parents[2]
-        / "examples"
-        / "11_listen_notify_pubsub.py"
+        Path(__file__).resolve().parents[2] / "examples" / "11_listen_notify_pubsub.py"
     )
     proc = subprocess.run(
         [
@@ -1780,19 +1745,21 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
 
         # 2. psycopg3 `cur.copy()` streaming CSV IN (with HEADER + ON_ERROR 'ignore'
         #    + WHERE) and JSONL OUT.
-        with conn.cursor() as cur:
-            with cur.copy(
+        with (
+            conn.cursor() as cur,
+            cur.copy(
                 "COPY e2e_copy_items FROM STDIN "
                 "WITH (FORMAT csv, HEADER true, ON_ERROR 'ignore') "
                 "WHERE price >= 10.00"
-            ) as copy:
-                copy.write(
-                    "id,name,price,sale_date,active\n"
-                    "1,Alpha,99.95,2026-06-15,true\n"
-                    "bad_id,Broken,12.00,2026-06-15,true\n"
-                    "2,Cheap,5.00,2026-06-16,false\n"
-                    "3,\"Beta, Inc.\",250.00,2026-06-17,false\n"
-                )
+            ) as copy,
+        ):
+            copy.write(
+                "id,name,price,sale_date,active\n"
+                "1,Alpha,99.95,2026-06-15,true\n"
+                "bad_id,Broken,12.00,2026-06-15,true\n"
+                "2,Cheap,5.00,2026-06-16,false\n"
+                '3,"Beta, Inc.",250.00,2026-06-17,false\n'
+            )
         assert conn.execute(
             "SELECT id, name, price::text, sale_date::text, active "
             "FROM e2e_copy_items ORDER BY id"
@@ -1803,13 +1770,15 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
 
         # JSONL export via psycopg3 `cur.copy()`.
         jsonl_chunks: list[bytes] = []
-        with conn.cursor() as cur:
-            with cur.copy(
+        with (
+            conn.cursor() as cur,
+            cur.copy(
                 "COPY (SELECT id, name, active FROM e2e_copy_items ORDER BY id) "
                 "TO STDOUT WITH (FORMAT jsonl)"
-            ) as copy:
-                for chunk in copy:
-                    jsonl_chunks.append(bytes(chunk))
+            ) as copy,
+        ):
+            for chunk in copy:
+                jsonl_chunks.append(bytes(chunk))
         parsed_jsonl = [
             json.loads(line)
             for line in b"".join(jsonl_chunks).decode("utf-8").splitlines()
@@ -1821,14 +1790,16 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
 
         # 3. Binary Excel `.xlsx` COPY OUT + COPY IN via psycopg3 `cur.copy()`!
         xlsx_chunks: list[bytes] = []
-        with conn.cursor() as cur:
-            with cur.copy(
+        with (
+            conn.cursor() as cur,
+            cur.copy(
                 "COPY (SELECT id, name, price, sale_date, active "
                 "FROM e2e_copy_items ORDER BY id) "
                 "TO STDOUT WITH (FORMAT xlsx, HEADER true, SHEET 'Orders')"
-            ) as copy:
-                for chunk in copy:
-                    xlsx_chunks.append(bytes(chunk))
+            ) as copy,
+        ):
+            for chunk in copy:
+                xlsx_chunks.append(bytes(chunk))
         xlsx_bytes = b"".join(xlsx_chunks)
         assert xlsx_bytes[:2] == b"PK"
 
@@ -1841,12 +1812,14 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
             ]
             assert sheets == ["Orders"]
 
-        with conn.cursor() as cur:
-            with cur.copy(
+        with (
+            conn.cursor() as cur,
+            cur.copy(
                 "COPY e2e_copy_roundtrip FROM STDIN "
                 "WITH (FORMAT xlsx, HEADER true, SHEET 'Orders')"
-            ) as copy:
-                copy.write(xlsx_bytes)
+            ) as copy,
+        ):
+            copy.write(xlsx_bytes)
         assert conn.execute(
             "SELECT id, name, price::text, sale_date::text, active "
             "FROM e2e_copy_roundtrip ORDER BY id"
@@ -1857,18 +1830,20 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
 
         # 4. Transactional COPY IN rollback via psycopg3.
         with server.connect(autocommit=False) as tx_conn:
-            with tx_conn.cursor() as cur:
-                with cur.copy(
+            with (
+                tx_conn.cursor() as cur,
+                cur.copy(
                     "COPY e2e_copy_roundtrip FROM STDIN WITH (FORMAT csv)"
-                ) as copy:
-                    copy.write("99,Temp,1.00,2026-01-01,true\n")
+                ) as copy,
+            ):
+                copy.write("99,Temp,1.00,2026-01-01,true\n")
             assert tx_conn.execute(
                 "SELECT count(*) FROM e2e_copy_roundtrip"
             ).fetchone() == (3,)
             tx_conn.rollback()
-        assert conn.execute(
-            "SELECT count(*) FROM e2e_copy_roundtrip"
-        ).fetchone() == (2,)
+        assert conn.execute("SELECT count(*) FROM e2e_copy_roundtrip").fetchone() == (
+            2,
+        )
 
     # 5. Live `psql \copy` for TEXT, CSV, JSONL, AND native binary `.xlsx`!
     psql_csv = tmp_path / "psql_out.csv"
@@ -1892,9 +1867,7 @@ def test_extended_copy_protocol_text_csv_jsonl_xlsx(
 
     # 6. Run the user-facing `examples/12_copy_csv_jsonl_excel.py` demo live.
     demo_path = (
-        Path(__file__).resolve().parents[2]
-        / "examples"
-        / "12_copy_csv_jsonl_excel.py"
+        Path(__file__).resolve().parents[2] / "examples" / "12_copy_csv_jsonl_excel.py"
     )
     proc = subprocess.run(
         [
@@ -1955,9 +1928,7 @@ def test_native_trigram_index_like_regex_similarity_psql_and_psycopg(
             "(1003, 'order_paid_2026 kernel_hook.c')"
         )
         conn.execute("ANALYZE e2e_trgm_logs")
-        conn.execute(
-            "CREATE INDEX idx_e2e_trgm ON e2e_trgm_logs USING trigram (body)"
-        )
+        conn.execute("CREATE INDEX idx_e2e_trgm ON e2e_trgm_logs USING trigram (body)")
 
         # 1. Parameterized Extended Query (`%s` -> `$1`) across LIKE, CJK, and regex.
         like_rows = conn.execute(
@@ -2007,10 +1978,8 @@ def test_native_trigram_index_like_regex_similarity_psql_and_psycopg(
         ex_sql = "\\set ON_ERROR_STOP on\n" + ex_path.read_text(encoding="utf-8")
         rc_ex, out_ex = server.run_psql(ex_sql, aligned=True, timeout=30.0)
         assert rc_ex == 0, out_ex
-        assert "TrigramIndexScan on service_logs using idx_logs_msg_trgm" in out_ex, out_ex
+        assert "TrigramIndexScan on service_logs using idx_logs_msg_trgm" in out_ex, (
+            out_ex
+        )
 
         conn.execute("DROP TABLE e2e_trgm_logs")
-
-
-
-

@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-
 from conftest import RockSqlServer
 
 
@@ -36,7 +35,7 @@ def test_json_table_columns_nested_union_and_ordinality_e2e(
         rows = conn.execute(
             "SELECT c1, c2, c3, c4, c5, c6 "
             "FROM JSON_TABLE("
-            "  '[{\"id\":1,\"tag\":\"hi\",\"arr\":[1,2]},{\"id\":2,\"tag\":\"lo\"}]'::jsonb, "
+            '  \'[{"id":1,"tag":"hi","arr":[1,2]},{"id":2,"tag":"lo"}]\'::jsonb, '
             "  '$[*]' PASSING 1 AS min_id "
             "  COLUMNS ("
             "    rn FOR ORDINALITY, "
@@ -59,9 +58,9 @@ def test_json_table_columns_nested_union_and_ordinality_e2e(
             "SELECT o_rn, oid, a_rn, sku, b_rn, note "
             "FROM JSON_TABLE("
             "  '["
-            "    {\"oid\":1,\"items\":[\"s1\",\"s2\"],\"notes\":[\"n1\",\"n2\",\"n3\"]},"
-            "    {\"oid\":2,\"items\":[\"s3\",\"s4\"],\"notes\":[]},"
-            "    {\"oid\":3,\"items\":[],\"notes\":[]}"
+            '    {"oid":1,"items":["s1","s2"],"notes":["n1","n2","n3"]},'
+            '    {"oid":2,"items":["s3","s4"],"notes":[]},'
+            '    {"oid":3,"items":[],"notes":[]}'
             "  ]'::jsonb, "
             "  '$[*]' COLUMNS ("
             "    o_rn FOR ORDINALITY, "
@@ -153,7 +152,7 @@ def test_json_table_lateral_params_dml_views_and_explain_e2e(
         conn.execute("CREATE TABLE jt_orders (id INT PRIMARY KEY, doc JSONB, fb INT)")
         conn.execute(
             "INSERT INTO jt_orders VALUES "
-            "(1, '{\"items\":[{\"v\":10},{\"v\":20}]}', 99), "
+            '(1, \'{"items":[{"v":10},{"v":20}]}\', 99), '
             "(2, '{\"items\":[]}', 88), "
             "(3, NULL, 77), "
             "(4, '{\"items\":[{}]}', 66)"
@@ -189,7 +188,7 @@ def test_json_table_lateral_params_dml_views_and_explain_e2e(
         conn.execute("INSERT INTO jt_prices VALUES (1, 10), (2, 20)")
         conn.execute(
             "UPDATE jt_prices SET price = jt.p "
-            "FROM JSON_TABLE('[{\"id\":1,\"p\":111},{\"id\":2,\"p\":222}]'::jsonb, "
+            'FROM JSON_TABLE(\'[{"id":1,"p":111},{"id":2,"p":222}]\'::jsonb, '
             "'$[*]' COLUMNS (id INT, p INT)) AS jt WHERE jt_prices.id = jt.id"
         )
         assert conn.execute(

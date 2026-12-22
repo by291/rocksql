@@ -34,7 +34,6 @@ import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Tuple
 
 
 class PgError(RuntimeError):
@@ -57,7 +56,7 @@ class MiniPgNotifyClient:
     def __init__(self, host: str, port: int, user: str = "postgres") -> None:
         self._sock = socket.create_connection((host, port), timeout=10.0)
         self.backend_pid: int = 0
-        self.notifications: List[PgNotification] = []
+        self.notifications: list[PgNotification] = []
         self._startup(user)
 
     def close(self) -> None:
@@ -78,7 +77,7 @@ class MiniPgNotifyClient:
             remaining -= len(data)
         return b"".join(chunks)
 
-    def _read_msg(self) -> Tuple[str, bytes]:
+    def _read_msg(self) -> tuple[str, bytes]:
         header = self._recv_exact(5)
         msg_type = chr(header[0])
         length = struct.unpack("!I", header[1:5])[0]
@@ -122,11 +121,11 @@ class MiniPgNotifyClient:
             elif t == "E":
                 raise self._parse_error(payload)
 
-    def query(self, sql: str) -> List[List[Optional[str]]]:
+    def query(self, sql: str) -> list[list[str | None]]:
         data = sql.encode("utf-8") + b"\x00"
         self._sock.sendall(b"Q" + struct.pack("!I", len(data) + 4) + data)
-        rows: List[List[Optional[str]]] = []
-        err: Optional[PgError] = None
+        rows: list[list[str | None]] = []
+        err: PgError | None = None
         while True:
             t, payload = self._read_msg()
             if t == "A":  # NotificationResponse
@@ -134,7 +133,7 @@ class MiniPgNotifyClient:
             elif t == "D":  # DataRow
                 ncols = struct.unpack("!H", payload[:2])[0]
                 pos = 2
-                row: List[Optional[str]] = []
+                row: list[str | None] = []
                 for _ in range(ncols):
                     flen = struct.unpack("!i", payload[pos : pos + 4])[0]
                     pos += 4
@@ -175,7 +174,9 @@ def run_demo_transactional_pubsub(host: str, port: int) -> None:
     publisher = MiniPgNotifyClient(host, port)
     try:
         listener.query("LISTEN order_events")
-        channels = [r[0] for r in listener.query("SELECT * FROM pg_listening_channels()")]
+        channels = [
+            r[0] for r in listener.query("SELECT * FROM pg_listening_channels()")
+        ]
         print(f"  [Listener pid={listener.backend_pid}] Active channels: {channels}")
         assert channels == ["order_events"]
 
@@ -202,19 +203,27 @@ def run_demo_transactional_pubsub(host: str, port: int) -> None:
         n2 = listener.wait_notification(timeout=3.0)
         t.join(timeout=3.0)
 
-        print(f"  [Listener] Pushed #1: pid={n1.sender_pid} ch={n1.channel!r} payload={n1.payload!r}")
-        print(f"  [Listener] Pushed #2: pid={n2.sender_pid} ch={n2.channel!r} payload={n2.payload!r}")
+        print(
+            f"  [Listener] Pushed #1: pid={n1.sender_pid} ch={n1.channel!r} payload={n1.payload!r}"
+        )
+        print(
+            f"  [Listener] Pushed #2: pid={n2.sender_pid} ch={n2.channel!r} payload={n2.payload!r}"
+        )
         assert n1.sender_pid == publisher.backend_pid
         assert n1.payload == "order-1001:created"
         assert n2.payload == "order-1001:paid"
-        print("  -> Verified: rolled-back & savepoint-aborted notifications suppressed; committed pair pushed live.")
+        print(
+            "  -> Verified: rolled-back & savepoint-aborted notifications suppressed; committed pair pushed live."
+        )
     finally:
         listener.close()
         publisher.close()
 
 
 def run_demo_reactive_job_queue(host: str, port: int) -> None:
-    print("\n=== Demo B: Reactive Job Queue (LISTEN/NOTIFY + FOR UPDATE SKIP LOCKED) ===")
+    print(
+        "\n=== Demo B: Reactive Job Queue (LISTEN/NOTIFY + FOR UPDATE SKIP LOCKED) ==="
+    )
     setup = MiniPgNotifyClient(host, port)
     setup.query("DROP SCHEMA IF EXISTS pubsub_demo CASCADE")
     setup.query("CREATE SCHEMA pubsub_demo")
@@ -233,7 +242,9 @@ def run_demo_reactive_job_queue(host: str, port: int) -> None:
         producer.query("SET search_path TO pubsub_demo")
 
         worker.query("LISTEN job_queue_ch")
-        print(f"  [Worker pid={worker.backend_pid}] Parked idle waiting on channel 'job_queue_ch'...")
+        print(
+            f"  [Worker pid={worker.backend_pid}] Parked idle waiting on channel 'job_queue_ch'..."
+        )
 
         def enqueue_job() -> None:
             time.sleep(0.08)
@@ -250,7 +261,9 @@ def run_demo_reactive_job_queue(host: str, port: int) -> None:
         # Worker wakes immediately on async `'A'` frame with zero polling.
         notif = worker.wait_notification(timeout=3.0)
         t.join(timeout=3.0)
-        print(f"  [Worker] Woke up on async push: channel={notif.channel!r} job_id={notif.payload!r}")
+        print(
+            f"  [Worker] Woke up on async push: channel={notif.channel!r} job_id={notif.payload!r}"
+        )
         assert notif.payload == "42"
 
         # Commit-before-notify MVCC visibility guarantees the inserted row is
@@ -286,7 +299,9 @@ def run_demo_reactive_job_queue(host: str, port: int) -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="RockSQL LISTEN/NOTIFY Pub/Sub Showcase")
+    parser = argparse.ArgumentParser(
+        description="RockSQL LISTEN/NOTIFY Pub/Sub Showcase"
+    )
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=7654)
     args = parser.parse_args()

@@ -18,7 +18,6 @@ from collections.abc import Callable
 
 import psycopg
 import pytest
-
 from conftest import RockSqlServer
 
 
@@ -54,11 +53,7 @@ def test_work_mem_guc_and_spilled_sort_distinct_e2e(
             conn.execute("SET work_mem = '32kB'")
 
         conn.execute(
-            "CREATE TABLE p31a_spill ("
-            "  id INT PRIMARY KEY, "
-            "  grp INT, "
-            "  payload TEXT"
-            ")"
+            "CREATE TABLE p31a_spill (  id INT PRIMARY KEY,   grp INT,   payload TEXT)"
         )
         conn.execute(
             "INSERT INTO p31a_spill "

@@ -20,7 +20,6 @@ import subprocess
 import sys
 import tempfile
 
-
 RJBD_MAGIC = 0x44424A52  # "RJBD" little-endian
 RJBD_VERSION = 1
 MIN_HMM_SENTINEL = -1.0e30
@@ -45,9 +44,11 @@ def parse_dict_file(path: pathlib.Path) -> tuple[list[tuple[bytes, int]], int]:
                 continue
             word = parts[0]
             try:
-                freq = int(round(float(parts[1])))
+                freq = round(float(parts[1]))
             except ValueError as exc:
-                raise ValueError(f"{path}:{line_no}: invalid freq {parts[1]!r}") from exc
+                raise ValueError(
+                    f"{path}:{line_no}: invalid freq {parts[1]!r}"
+                ) from exc
             if freq <= 0:
                 continue
             wb = word.encode("utf-8")
@@ -90,8 +91,7 @@ def parse_hmm_file(
     trans_probs: list[list[float]] = []
     for row_idx in range(4):
         row = [
-            clamp_hmm_float(float(x))
-            for x in non_comment_lines[1 + row_idx].split()
+            clamp_hmm_float(float(x)) for x in non_comment_lines[1 + row_idx].split()
         ]
         if len(row) != 4:
             raise ValueError(
@@ -175,7 +175,15 @@ def compress_zstd(raw: bytes, level: int = 19) -> bytes:
         out_path = pathlib.Path(td) / "rjbd.bin.zst"
         in_path.write_bytes(raw)
         subprocess.run(
-            ["zstd", f"-{level}", "--quiet", "--force", str(in_path), "-o", str(out_path)],
+            [
+                "zstd",
+                f"-{level}",
+                "--quiet",
+                "--force",
+                str(in_path),
+                "-o",
+                str(out_path),
+            ],
             check=True,
         )
         compressed = out_path.read_bytes()
@@ -207,8 +215,10 @@ def emit_cpp(
         "// MIT-licensed `jieba.dict.utf8` and `hmm_model.utf8` (see",
         "// `third_party/jieba/LICENSE`). Do NOT edit by hand.",
         f"//   - Dictionary words : {word_count}",
-        f"//   - HMM emit entries : B={emit_counts[0]}, E={emit_counts[1]}, "
-        f"M={emit_counts[2]}, S={emit_counts[3]}",
+        (
+            f"//   - HMM emit entries : B={emit_counts[0]}, E={emit_counts[1]}, "
+            f"M={emit_counts[2]}, S={emit_counts[3]}"
+        ),
         f"//   - Uncompressed RJBD: {raw_size} bytes",
         f"//   - Zstd compressed  : {len(compressed)} bytes",
         "// =============================================================================",
@@ -264,9 +274,7 @@ def main() -> int:
 
     entries, total_freq = parse_dict_file(args.dict)
     start_probs, trans_probs, emit_tables = parse_hmm_file(args.hmm)
-    raw = build_rjbd_payload(
-        entries, total_freq, start_probs, trans_probs, emit_tables
-    )
+    raw = build_rjbd_payload(entries, total_freq, start_probs, trans_probs, emit_tables)
     compressed = compress_zstd(raw, level=args.zstd_level)
     emit_cpp(
         args.out_cpp,

@@ -21,7 +21,6 @@ import concurrent.futures
 from collections.abc import Callable
 
 import psycopg
-
 from conftest import PgRawClient, RockSqlServer
 
 
@@ -36,38 +35,35 @@ def test_zero_copy_wire_mem_arb_and_disk_window(
     server = server_factory(extra_args=["--max-query-memory", "524288"])
 
     # 1. Seed tables + verify large multi-chunk result delivery & TIMESTAMPTZ.
-    with server.connect(autocommit=True) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SET TIME ZONE '+08:00'")
-            cur.execute(
-                "CREATE TABLE p55a_wire ("
-                "  id INT PRIMARY KEY,"
-                "  part_id INT NOT NULL,"
-                "  grp INT NOT NULL,"
-                "  val INT NOT NULL,"
-                "  ts TIMESTAMPTZ NOT NULL,"
-                "  tag TEXT NOT NULL,"
-                "  pad TEXT NOT NULL"
-                ")"
-            )
-            cur.execute(
-                "INSERT INTO p55a_wire "
-                "SELECT g, (g % 4) + 1, (g / 4) % 250, (g % 31) - 10,"
-                "       TIMESTAMP WITH TIME ZONE '2025-07-01 00:00:00+00',"
-                "       't' || (g % 13)::TEXT,"
-                "       repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), 220) || g::TEXT "
-                "FROM generate_series(1, 3200) AS g"
-            )
+    with server.connect(autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute("SET TIME ZONE '+08:00'")
+        cur.execute(
+            "CREATE TABLE p55a_wire ("
+            "  id INT PRIMARY KEY,"
+            "  part_id INT NOT NULL,"
+            "  grp INT NOT NULL,"
+            "  val INT NOT NULL,"
+            "  ts TIMESTAMPTZ NOT NULL,"
+            "  tag TEXT NOT NULL,"
+            "  pad TEXT NOT NULL"
+            ")"
+        )
+        cur.execute(
+            "INSERT INTO p55a_wire "
+            "SELECT g, (g % 4) + 1, (g / 4) % 250, (g % 31) - 10,"
+            "       TIMESTAMP WITH TIME ZONE '2025-07-01 00:00:00+00',"
+            "       't' || (g % 13)::TEXT,"
+            "       repeat(substr('ABCDEFGHIJKLMNOPQRSTUVWXYZ', (g % 26) + 1, 1), 220) || g::TEXT "
+            "FROM generate_series(1, 3200) AS g"
+        )
 
-            # Large multi-chunk query verifying exact row count and `+08:00` TZ.
-            cur.execute(
-                "SELECT id, ts::TEXT, length(pad) FROM p55a_wire ORDER BY id"
-            )
-            rows = cur.fetchall()
-            assert len(rows) == 3200
-            assert rows[0][0] == 1
-            assert rows[0][1] == "2025-07-01 08:00:00+08"
-            assert rows[-1][0] == 3200
+        # Large multi-chunk query verifying exact row count and `+08:00` TZ.
+        cur.execute("SELECT id, ts::TEXT, length(pad) FROM p55a_wire ORDER BY id")
+        rows = cur.fetchall()
+        assert len(rows) == 3200
+        assert rows[0][0] == 1
+        assert rows[0][1] == "2025-07-01 08:00:00+08"
+        assert rows[-1][0] == 3200
 
     # 2. Suspended Extended Query portal materialized by interleaved DML, then
     #    resumed to EOF and re-executed cleanly over raw PostgreSQL v3 wire.
@@ -142,21 +138,19 @@ def test_zero_copy_wire_mem_arb_and_disk_window(
     ]
 
     expected_by_q: list[list[tuple]] = []
-    with server.connect(autocommit=True) as ref_conn:
-        with ref_conn.cursor() as cur:
-            cur.execute("SET work_mem = '512KB'")
-            for q in queries:
-                cur.execute(q)
-                expected_by_q.append(cur.fetchall())
+    with server.connect(autocommit=True) as ref_conn, ref_conn.cursor() as cur:
+        cur.execute("SET work_mem = '512KB'")
+        for q in queries:
+            cur.execute(q)
+            expected_by_q.append(cur.fetchall())
 
     def _run_worker(worker_idx: int) -> None:
-        with server.connect(autocommit=True) as wconn:
-            with wconn.cursor() as wcur:
-                wcur.execute("SET work_mem = '512KB'")
-                for r in range(2):
-                    qi = (worker_idx + r) % len(queries)
-                    wcur.execute(queries[qi])
-                    assert wcur.fetchall() == expected_by_q[qi]
+        with server.connect(autocommit=True) as wconn, wconn.cursor() as wcur:
+            wcur.execute("SET work_mem = '512KB'")
+            for r in range(2):
+                qi = (worker_idx + r) % len(queries)
+                wcur.execute(queries[qi])
+                assert wcur.fetchall() == expected_by_q[qi]
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         futs = [pool.submit(_run_worker, i) for i in range(4)]
@@ -186,20 +180,19 @@ def test_zero_copy_wire_mem_arb_and_disk_window(
         "FROM p55a_wire ORDER BY id"
     )
 
-    with server.connect(autocommit=True) as conn:
-        with conn.cursor() as cur:
-            cur.execute("SET max_parallel_workers_per_gather = 0")
-            cur.execute("SET work_mem = '64MB'")
-            cur.execute(win_sql)
-            expected_win = cur.fetchall()
+    with server.connect(autocommit=True) as conn, conn.cursor() as cur:
+        cur.execute("SET max_parallel_workers_per_gather = 0")
+        cur.execute("SET work_mem = '64MB'")
+        cur.execute(win_sql)
+        expected_win = cur.fetchall()
 
-            cur.execute("SET work_mem = '64KB'")
-            cur.execute(win_sql)
-            assert cur.fetchall() == expected_win
+        cur.execute("SET work_mem = '64KB'")
+        cur.execute(win_sql)
+        assert cur.fetchall() == expected_win
 
-            cur.execute("SET max_parallel_workers_per_gather = 4")
-            cur.execute(win_sql)
-            assert cur.fetchall() == expected_win
+        cur.execute("SET max_parallel_workers_per_gather = 4")
+        cur.execute(win_sql)
+        assert cur.fetchall() == expected_win
 
-            plan = _explain(cur, win_sql)
-            assert "spill=" in plan, f"Expected spill= in EXPLAIN ANALYZE:\n{plan}"
+        plan = _explain(cur, win_sql)
+        assert "spill=" in plan, f"Expected spill= in EXPLAIN ANALYZE:\n{plan}"

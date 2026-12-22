@@ -25,7 +25,6 @@ from __future__ import annotations
 
 import psycopg
 import pytest
-
 from conftest import RockSqlServer
 
 
@@ -49,11 +48,11 @@ def test_generated_stored_columns_e2e(server: RockSqlServer) -> None:
         # INSERT omitting generated columns + explicit DEFAULT.
         conn.execute(
             "INSERT INTO gen_docs (id, doc) VALUES "
-            "(1, '{\"email\": \"Alice@Example.COM\", \"age\": 29}'::jsonb)"
+            '(1, \'{"email": "Alice@Example.COM", "age": 29}\'::jsonb)'
         )
         conn.execute(
             "INSERT INTO gen_docs VALUES "
-            "(2, '{\"email\": \"Bob@Example.COM\", \"age\": 41}'::jsonb, DEFAULT, DEFAULT)"
+            '(2, \'{"email": "Bob@Example.COM", "age": 41}\'::jsonb, DEFAULT, DEFAULT)'
         )
         rows = conn.execute(
             "SELECT id, email, age_plus FROM gen_docs ORDER BY id"
@@ -67,7 +66,7 @@ def test_generated_stored_columns_e2e(server: RockSqlServer) -> None:
         with pytest.raises(psycopg.errors.GeneratedAlways) as exc_ins:
             conn.execute(
                 "INSERT INTO gen_docs (id, doc, email) VALUES "
-                "(3, '{\"email\":\"x@y.com\",\"age\":10}'::jsonb, 'forced@y.com')"
+                '(3, \'{"email":"x@y.com","age":10}\'::jsonb, \'forced@y.com\')'
             )
         assert exc_ins.value.sqlstate == "428C9"
 
@@ -83,7 +82,9 @@ def test_generated_stored_columns_e2e(server: RockSqlServer) -> None:
         assert row == ("carol@example.com", 30)
 
         # COPY FROM STDIN populates generated columns automatically.
-        with conn.cursor().copy("COPY gen_docs (id, doc) FROM STDIN WITH (FORMAT csv)") as cp:
+        with conn.cursor().copy(
+            "COPY gen_docs (id, doc) FROM STDIN WITH (FORMAT csv)"
+        ) as cp:
             cp.write('3,"{""email"":""Dave@Example.COM"",""age"":19}"\n')
         row3 = conn.execute(
             "SELECT email, age_plus FROM gen_docs WHERE id = 3"
@@ -110,14 +111,12 @@ def test_generated_stored_columns_e2e(server: RockSqlServer) -> None:
             "ALTER TABLE gen_docs "
             "ADD COLUMN domain TEXT GENERATED ALWAYS AS (split_part(doc->>'email', '@', 2)) STORED"
         )
-        doms = conn.execute(
-            "SELECT id, domain FROM gen_docs ORDER BY id"
-        ).fetchall()
+        doms = conn.execute("SELECT id, domain FROM gen_docs ORDER BY id").fetchall()
         assert doms == [(1, "Example.COM"), (2, "Example.COM"), (3, "Example.COM")]
 
         conn.execute("ALTER TABLE gen_docs RENAME COLUMN doc TO payload")
         conn.execute(
-            "UPDATE gen_docs SET payload = '{\"email\":\"Eve@New.ORG\",\"age\":50}'::jsonb "
+            'UPDATE gen_docs SET payload = \'{"email":"Eve@New.ORG","age":50}\'::jsonb '
             "WHERE id = 2"
         )
         row2 = conn.execute(
@@ -130,9 +129,9 @@ def test_generated_stored_columns_e2e(server: RockSqlServer) -> None:
         )
         # Now `domain` is a regular column and accepts direct UPDATEs.
         conn.execute("UPDATE gen_docs SET domain = 'custom.io' WHERE id = 1")
-        assert conn.execute(
-            "SELECT domain FROM gen_docs WHERE id = 1"
-        ).fetchone() == ("custom.io",)
+        assert conn.execute("SELECT domain FROM gen_docs WHERE id = 1").fetchone() == (
+            "custom.io",
+        )
 
 
 def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
@@ -163,7 +162,9 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
                     city = f"rare_{rare_seq:03d}"
                 else:
                     city = "common"
-                created_at = f"2026-01-{(i % 28) + 1:02d}T{(i % 24):02d}:{i % 60:02d}:{i:04d}"
+                created_at = (
+                    f"2026-01-{(i % 28) + 1:02d}T{(i % 24):02d}:{i % 60:02d}:{i:04d}"
+                )
                 email = f"user{i}@example.com"
                 conn.execute(
                     "INSERT INTO events VALUES (%t, %t, %t, %t::jsonb)",
@@ -210,7 +211,7 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
         # Upsert targeting the partial unique arbiter.
         up_row = conn.execute(
             "INSERT INTO events VALUES "
-            "(2003, true, 'ACT_2', '{\"city\":\"rare_002\",\"updated\":true}'::jsonb) "
+            '(2003, true, \'ACT_2\', \'{"city":"rare_002","updated":true}\'::jsonb) '
             "ON CONFLICT (code) WHERE active = true DO UPDATE "
             "SET doc = EXCLUDED.doc "
             "RETURNING id, doc->>'updated'"
@@ -246,12 +247,11 @@ def test_expr_and_partial_btree_indexes_e2e(server: RockSqlServer) -> None:
         # 4. Compact partial index beats full index when `active = true` is implied.
         plan_partial = _explain_text(
             conn,
-            "SELECT id FROM events "
-            "WHERE active = true AND doc->>'city' = 'rare_001'",
+            "SELECT id FROM events WHERE active = true AND doc->>'city' = 'rare_001'",
         )
-        assert (
-            "IndexScan" in plan_partial and "idx_ev_active_city" in plan_partial
-        ), plan_partial
+        assert "IndexScan" in plan_partial and "idx_ev_active_city" in plan_partial, (
+            plan_partial
+        )
 
         # 5. Localized expression ORDER BY sort elision (zero Sort / TopN).
         plan_ord = _explain_text(
@@ -328,9 +328,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
         conn.execute(
             "CREATE INDEX idx_g_path ON gin_events USING gin (doc jsonb_path_ops)"
         )
-        conn.execute(
-            "CREATE INDEX idx_g_tags ON gin_events USING gin ((doc->'tags'))"
-        )
+        conn.execute("CREATE INDEX idx_g_tags ON gin_events USING gin ((doc->'tags'))")
         conn.execute(
             "CREATE INDEX idx_g_active_path ON gin_events "
             "USING gin (doc jsonb_path_ops) WHERE active = true"
@@ -341,33 +339,33 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
         #    `idx_g_active_path` when `active = true` is implied.
         plan_contains = _explain_text(
             conn,
-            "SELECT id FROM gin_events WHERE doc @> '{\"tier\": \"vip\"}'::jsonb",
+            'SELECT id FROM gin_events WHERE doc @> \'{"tier": "vip"}\'::jsonb',
         )
-        assert (
-            "GinIndexScan" in plan_contains and "idx_g_path" in plan_contains
-        ), plan_contains
+        assert "GinIndexScan" in plan_contains and "idx_g_path" in plan_contains, (
+            plan_contains
+        )
         assert conn.execute(
-            "SELECT id FROM gin_events WHERE doc @> '{\"tier\": \"vip\"}'::jsonb "
+            'SELECT id FROM gin_events WHERE doc @> \'{"tier": "vip"}\'::jsonb '
             "ORDER BY id"
         ).fetchall() == [(i,) for i in range(1, 9)]
 
         plan_partial = _explain_text(
             conn,
             "SELECT id FROM gin_events "
-            "WHERE active = true AND doc @> '{\"tier\": \"vip\"}'::jsonb",
+            'WHERE active = true AND doc @> \'{"tier": "vip"}\'::jsonb',
         )
-        assert (
-            "GinIndexScan" in plan_partial and "idx_g_active_path" in plan_partial
-        ), plan_partial
+        assert "GinIndexScan" in plan_partial and "idx_g_active_path" in plan_partial, (
+            plan_partial
+        )
 
         # 2. `?`, `?|`, `?&` use `jsonb_ops` for selective keys, while 95%
         #    `common_key` falls back to `SeqScan` driven by JSONB CBO stats.
         plan_rare_exists = _explain_text(
             conn, "SELECT id FROM gin_events WHERE doc ? 'rare_key'"
         )
-        assert (
-            "GinIndexScan" in plan_rare_exists and "idx_g_ops" in plan_rare_exists
-        ), plan_rare_exists
+        assert "GinIndexScan" in plan_rare_exists and "idx_g_ops" in plan_rare_exists, (
+            plan_rare_exists
+        )
         assert conn.execute(
             "SELECT id FROM gin_events WHERE doc ? 'rare_key' ORDER BY id"
         ).fetchall() == [(i,) for i in range(1, 7)]
@@ -376,8 +374,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
             conn, "SELECT id FROM gin_events WHERE doc ? 'common_key'"
         )
         assert (
-            "SeqScan" in plan_common_exists
-            and "GinIndexScan" not in plan_common_exists
+            "SeqScan" in plan_common_exists and "GinIndexScan" not in plan_common_exists
         ), plan_common_exists
 
         assert conn.execute(
@@ -390,9 +387,9 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
             conn,
             "SELECT id FROM gin_events WHERE (doc->'tags') @> '[\"gin\"]'::jsonb",
         )
-        assert (
-            "GinIndexScan" in plan_expr_gin and "idx_g_tags" in plan_expr_gin
-        ), plan_expr_gin
+        assert "GinIndexScan" in plan_expr_gin and "idx_g_tags" in plan_expr_gin, (
+            plan_expr_gin
+        )
         assert conn.execute(
             "SELECT id FROM gin_events "
             "WHERE (doc->'tags') @> '[\"gin\"]'::jsonb ORDER BY id"
@@ -402,9 +399,7 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
         #    selective value, `'{}'` (`FULL_SCAN_REQUIRED`), and `NULL` (`EMPTY_MATCH`).
         with server.connect(autocommit=True) as prep_conn:
             prep_conn.execute("SET plan_cache_mode = 'force_generic_plan'")
-            sql_prep = (
-                "SELECT id FROM gin_events WHERE doc @> %t::jsonb ORDER BY id"
-            )
+            sql_prep = "SELECT id FROM gin_events WHERE doc @> %t::jsonb ORDER BY id"
             for _ in range(3):
                 assert prep_conn.execute(
                     sql_prep, ('{"tier": "vip"}',), prepare=True
@@ -413,22 +408,19 @@ def test_jsonb_gin_indexes_e2e(server: RockSqlServer) -> None:
                 len(prep_conn.execute(sql_prep, ("{}",), prepare=True).fetchall())
                 == 400
             )
-            assert (
-                prep_conn.execute(sql_prep, (None,), prepare=True).fetchall()
-                == []
-            )
+            assert prep_conn.execute(sql_prep, (None,), prepare=True).fetchall() == []
 
         # 5. Inline transactional RYOW + SAVEPOINT / ROLLBACK TO SAVEPOINT.
         with server.connect(autocommit=True) as tx_conn:
             tx_conn.execute("BEGIN")
             tx_conn.execute(
                 "INSERT INTO gin_events VALUES "
-                "(901, true, '{\"tier\":\"vip\",\"rare_key\":1}'::jsonb)"
+                '(901, true, \'{"tier":"vip","rare_key":1}\'::jsonb)'
             )
             tx_conn.execute("SAVEPOINT sp1")
             tx_conn.execute(
                 "INSERT INTO gin_events VALUES "
-                "(902, true, '{\"tier\":\"vip\",\"rare_key\":1}'::jsonb)"
+                '(902, true, \'{"tier":"vip","rare_key":1}\'::jsonb)'
             )
             assert (902,) in tx_conn.execute(
                 "SELECT id FROM gin_events WHERE doc ? 'rare_key'"
