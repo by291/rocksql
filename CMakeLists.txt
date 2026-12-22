@@ -757,6 +757,7 @@ if(BUILD_TESTING)
     tests/unit/catalog_partition_epoch_test.cpp
     tests/unit/txn_pax_write_buffer_test.cpp
     tests/unit/pax_segment_ledger_test.cpp
+    tests/unit/memory_pool_test.cpp
   )
   target_link_libraries(rocksql_storage_txn_tests
     PRIVATE
@@ -811,6 +812,10 @@ if(BUILD_TESTING)
     tests/unit/spatial_join_operator_test.cpp
     tests/unit/pax_clustering_sorter_test.cpp
     tests/unit/pax_pk_bloom_test.cpp
+    tests/unit/jieba_tokenizer_test.cpp
+    tests/unit/trigram_query_test.cpp
+    tests/unit/columnar_pax_test.cpp
+    tests/unit/pax_ts_codecs_test.cpp
   )
   target_link_libraries(rocksql_execution_tests
     PRIVATE
@@ -884,26 +889,15 @@ if(BUILD_TESTING)
   # ---------------------------------------------------------------------------
   add_executable(rocksql_server_wire_tests
     tests/common/test_env_init.cpp
-    tests/unit/logging_cli_test.cpp
-    tests/unit/global_runtime_config_test.cpp
-    tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
     tests/unit/extended_wire_test.cpp
     tests/unit/kv_wire_test.cpp
     tests/unit/asio_server_test.cpp
-    tests/unit/resource_scheduler_test.cpp
-    tests/unit/temp_block_manager_test.cpp
-    tests/unit/mvcc_gc_test.cpp
-    tests/unit/virtual_catalog_test.cpp
-    tests/unit/stats_analyze_test.cpp
     tests/unit/types_codec_test.cpp
     tests/unit/window_paged_spill_test.cpp
     tests/unit/htap_isolation_test.cpp
     tests/unit/oltp_fast_path_test.cpp
     tests/unit/point_executor_test.cpp
-    tests/unit/memory_governance_test.cpp
-    tests/unit/memory_pool_test.cpp
-    tests/unit/concurrency_mdl_analyze_test.cpp
   )
   target_link_libraries(rocksql_server_wire_tests
     PRIVATE
@@ -957,15 +951,21 @@ if(BUILD_TESTING)
     tests/unit/exec_hardening_telemetry_test.cpp
     tests/unit/radix_dag_gather_parallel_test.cpp
     tests/unit/range_asof_join_rf_test.cpp
-    tests/unit/columnar_pax_test.cpp
-    tests/unit/pax_ts_codecs_test.cpp
     tests/unit/columnar_manager_test.cpp
     tests/unit/copy_codecs_test.cpp
-    tests/unit/jieba_tokenizer_test.cpp
-    tests/unit/trigram_query_test.cpp
     tests/unit/timeseries_functions_test.cpp
     tests/unit/cagg_unit_test.cpp
     tests/unit/kv_sql_unit_test.cpp
+    tests/unit/logging_cli_test.cpp
+    tests/unit/global_runtime_config_test.cpp
+    tests/unit/mdl_extractor_test.cpp
+    tests/unit/resource_scheduler_test.cpp
+    tests/unit/temp_block_manager_test.cpp
+    tests/unit/mvcc_gc_test.cpp
+    tests/unit/virtual_catalog_test.cpp
+    tests/unit/stats_analyze_test.cpp
+    tests/unit/memory_governance_test.cpp
+    tests/unit/concurrency_mdl_analyze_test.cpp
   )
   target_link_libraries(rocksql_engine_unit_tests
     PRIVATE
