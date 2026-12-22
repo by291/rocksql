@@ -1306,7 +1306,10 @@ asio::awaitable<Status> SendParameterStatus(BufferedAsyncStream& stream,
                                             std::string_view key,
                                             std::string_view val) {
   AppendParameterStatus(stream, key, val);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Result<FrontendMessage>> ReadMessage(
@@ -1361,15 +1364,20 @@ asio::awaitable<Status> SendQueryResult(BufferedAsyncStream& stream,
         wire_detail::AppendDataChunkRows(&buf, chunk, off, end, tz);
         off = end;
 
-        if (Status st = co_await stream.FlushIfAboveThreshold(); !st.ok()) {
-          co_return st;
+        if (stream.ShouldFlushOutput()) {
+          if (Status st = co_await stream.Flush(); !st.ok()) {
+            co_return st;
+          }
         }
       }
     }
   }
 
   wire_detail::AppendCommandComplete(&buf, res.command_tag);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendRawBytes(BufferedAsyncStream& stream,
@@ -1378,22 +1386,34 @@ asio::awaitable<Status> SendRawBytes(BufferedAsyncStream& stream,
     co_return Status::Ok();
   }
   AppendRawBytes(stream, bytes);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendParseComplete(BufferedAsyncStream& stream) {
   AppendParseComplete(stream);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendBindComplete(BufferedAsyncStream& stream) {
   AppendBindComplete(stream);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendCloseComplete(BufferedAsyncStream& stream) {
   AppendCloseComplete(stream);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendParameterDescription(
@@ -1401,29 +1421,44 @@ asio::awaitable<Status> SendParameterDescription(
   if (Status st = AppendParameterDescription(stream, param_types); !st.ok()) {
     co_return st;
   }
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendRowDescription(
     BufferedAsyncStream& stream, const std::vector<ColumnSchema>& columns) {
   AppendRowDescription(stream, columns);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendNoData(BufferedAsyncStream& stream) {
   AppendNoData(stream);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendEmptyQueryResponse(BufferedAsyncStream& stream) {
   AppendEmptyQueryResponse(stream);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendErrorResponse(BufferedAsyncStream& stream,
                                           const Status& err) {
   AppendErrorResponse(stream, err);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 asio::awaitable<Status> SendFatalErrorResponse(BufferedAsyncStream& stream,
@@ -1435,7 +1470,10 @@ asio::awaitable<Status> SendFatalErrorResponse(BufferedAsyncStream& stream,
 asio::awaitable<Status> SendReadyForQuery(BufferedAsyncStream& stream,
                                           char txn_status) {
   AppendReadyForQuery(stream, txn_status);
-  co_return co_await stream.FlushIfAboveThreshold();
+  if (!stream.ShouldFlushOutput()) {
+    co_return Status::Ok();
+  }
+  co_return co_await stream.Flush();
 }
 
 }  // namespace wire_async

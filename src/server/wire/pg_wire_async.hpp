@@ -125,6 +125,9 @@ class BufferedAsyncStream {
   [[nodiscard]] bool HasBufferedOutput() const noexcept {
     return !write_buf_.empty();
   }
+  [[nodiscard]] bool ShouldFlushOutput() const noexcept {
+    return write_buf_.size() >= kWriteFlushThresholdBytes;
+  }
 
   // Writes all buffered outbound bytes in a single `asio::async_write()` call
   // and clears `write_buf_`. No-op if `write_buf_` is empty.

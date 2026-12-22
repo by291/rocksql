@@ -674,6 +674,21 @@ add_library(rocksql_server STATIC
   src/server/wire/pg_connection_copy_notify.cpp
   src/server/wire/pg_server.cpp
 )
+# Define Asio recycling allocator tuning and macOS aligned_alloc consistently
+# across all TUs in `rocksql_server` to prevent header-order ODR mismatches
+# (e.g., `pg_connection.cpp` including `<asio/awaitable.hpp>` before
+# `<Availability.h>` while `pg_wire.cpp`/`pg_server.cpp` include POSIX headers
+# first) and avoid thrashing the default 2-slot cache under 6-deep coroutines.
+target_compile_definitions(rocksql_server
+  PRIVATE
+    ASIO_RECYCLING_ALLOCATOR_CACHE_SIZE=16
+)
+if(APPLE)
+  target_compile_definitions(rocksql_server
+    PRIVATE
+      ASIO_HAS_STD_ALIGNED_ALLOC=1
+  )
+endif()
 target_compile_options(rocksql_server PRIVATE -Wall -Wextra -Wpedantic)
 target_link_libraries(rocksql_server
   PUBLIC
@@ -922,6 +937,18 @@ if(BUILD_TESTING)
   target_include_directories(rocksql_server_wire_tests SYSTEM PRIVATE
     $<TARGET_PROPERTY:RocksDB::rocksdb,INTERFACE_INCLUDE_DIRECTORIES>
   )
+  # Match `rocksql_server`'s Asio allocator definitions so `thread_info_base`
+  # layout and `aligned_alloc` / `free` pairing stay identical across TUs.
+  target_compile_definitions(rocksql_server_wire_tests
+    PRIVATE
+      ASIO_RECYCLING_ALLOCATOR_CACHE_SIZE=16
+  )
+  if(APPLE)
+    target_compile_definitions(rocksql_server_wire_tests
+      PRIVATE
+        ASIO_HAS_STD_ALIGNED_ALLOC=1
+    )
+  endif()
   target_compile_options(rocksql_server_wire_tests PRIVATE -Wall -Wextra -Wpedantic)
 
   gtest_discover_tests(rocksql_server_wire_tests

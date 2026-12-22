@@ -61,11 +61,17 @@ void PgConnection::AppendNotificationsAndReadyForQuery(char txn_status) {
 asio::awaitable<bool> PgConnection::SendNotificationsAndReadyForQuery(
     char txn_status) {
   AppendNotificationsAndReadyForQuery(txn_status);
-  co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::FlushPendingNotificationsIfIdle() {
   AppendPendingNotificationsIfIdle();
+  if (!stream_->HasBufferedOutput()) {
+    co_return true;
+  }
   co_return (co_await stream_->Flush()).ok();
 }
 
@@ -152,7 +158,7 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyInLoop(
       co_return SimpleStmtOutcome::DISCONNECT;
     }
     if (std::holds_alternative<FlushMsg>(msg)) {
-      if (!(co_await stream_->Flush()).ok()) {
+      if (stream_->HasBufferedOutput() && !(co_await stream_->Flush()).ok()) {
         co_await abort_copy(/*fail_in_txn=*/false, "io_error");
         disconnect_reason_ = "io_error";
         co_return SimpleStmtOutcome::DISCONNECT;
@@ -175,7 +181,8 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyInLoop(
           scheduler_, inflight_tracker_, io_counters_, CurrentTaskTier(),
           /*fair_key=*/0, /*bypass_queue_cap=*/true,
           [this, &cd]() { return session_->FeedCopyInChunk(cd->data); });
-      if (co_await TerminateIfFatal(feed_st)) {
+      if (ShouldTerminateForStatus(feed_st) &&
+          co_await TerminateIfFatal(feed_st)) {
         co_await abort_copy(/*fail_in_txn=*/false, "terminated");
         co_return SimpleStmtOutcome::DISCONNECT;
       }
@@ -206,18 +213,19 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyInLoop(
           scheduler_, inflight_tracker_, io_counters_, CurrentTaskTier(),
           /*fair_key=*/0, /*bypass_queue_cap=*/true,
           [this]() { return session_->FinishCopyIn(); });
-      if (co_await TerminateIfFatal(fin_res.status())) {
+      if (ShouldTerminateForStatus(fin_res.status()) &&
+          co_await TerminateIfFatal(fin_res.status())) {
         co_return SimpleStmtOutcome::DISCONNECT;
       }
       if (!fin_res.ok()) {
         co_return co_await finish_copy_error(fin_res.status());
       }
-      if (!co_await SyncReportedTimeZone()) {
+      if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
         disconnect_reason_ = "io_error";
         co_return SimpleStmtOutcome::DISCONNECT;
       }
       wire_async::AppendCommandComplete(*stream_, fin_res.value().command_tag);
-      if (!(co_await stream_->FlushIfAboveThreshold()).ok()) {
+      if (stream_->ShouldFlushOutput() && !(co_await stream_->Flush()).ok()) {
         disconnect_reason_ = "io_error";
         co_return SimpleStmtOutcome::DISCONNECT;
       }
@@ -291,7 +299,8 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyOutLoop(
         [this, &chunk_bytes, &command_tag]() {
           return session_->PullCopyOutChunk(&chunk_bytes, &command_tag);
         });
-    if (co_await TerminateIfFatal(pull_res.status())) {
+    if (ShouldTerminateForStatus(pull_res.status()) &&
+        co_await TerminateIfFatal(pull_res.status())) {
       co_await abort_copy(/*fail_in_txn=*/false);
       co_return SimpleStmtOutcome::DISCONNECT;
     }
@@ -318,13 +327,13 @@ asio::awaitable<PgConnection::SimpleStmtOutcome> PgConnection::RunCopyOutLoop(
     }
 
     if (pull_res.value()) {
-      if (!co_await SyncReportedTimeZone()) {
+      if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
         disconnect_reason_ = "io_error";
         co_return SimpleStmtOutcome::DISCONNECT;
       }
       wire_async::AppendCopyDone(*stream_);
       wire_async::AppendCommandComplete(*stream_, command_tag);
-      if (!(co_await stream_->FlushIfAboveThreshold()).ok()) {
+      if (stream_->ShouldFlushOutput() && !(co_await stream_->Flush()).ok()) {
         disconnect_reason_ = "io_error";
         co_return SimpleStmtOutcome::DISCONNECT;
       }

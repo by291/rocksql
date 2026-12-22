@@ -158,6 +158,9 @@ class PgConnection {
   // Emits `ParameterStatus('TimeZone', ...)` ('S') whenever `session_`'s
   // effective `TimeZone` changed (via `SET`, `RESET`, `ROLLBACK`, or savepoint
   // rollback), keeping wire drivers (`psql`/`psycopg`/JDBC) synchronized.
+  // Callers guard the coroutine invocation with `NeedsTimeZoneSync()` so the
+  // steady-state hot path allocates zero coroutine frames.
+  [[nodiscard]] bool NeedsTimeZoneSync() const noexcept;
   [[nodiscard]] asio::awaitable<bool> SyncReportedTimeZone();
 
   // Drains queued `LISTEN / NOTIFY` messages and appends PostgreSQL v3
@@ -180,10 +183,10 @@ class PgConnection {
 
   // Checks after a `scheduler_` operation whether `25P03` (idle-in-txn
   // timeout) or `57P01` / `activity_->IsTerminated()` (administrator terminate)
-  // occurred. If so, offloads any open transaction abort to `scheduler_`
-  // (`L0_TXN_CONTROL`), sends a single `FATAL` `ErrorResponse` ('E') with NO
-  // `ReadyForQuery`, sets `disconnect_reason_`, and returns `true` so the
-  // caller terminates the connection loop.
+  // occurred. Callers guard `co_await TerminateIfFatal(st)` with the inline
+  // `ShouldTerminateForStatus(st)` check so normal queries skip allocating a
+  // child coroutine frame while still catching self-termination when `st.ok()`.
+  [[nodiscard]] bool ShouldTerminateForStatus(const Status& st) const noexcept;
   [[nodiscard]] asio::awaitable<bool> TerminateIfFatal(const Status& st);
 
   // Emits `FATAL 57P01` after offloading `AbortForTerminationAsync()`, sets

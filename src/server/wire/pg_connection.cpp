@@ -388,12 +388,16 @@ asio::awaitable<void> PgConnection::Serve(
 
         // PostgreSQL `pq_flush()` invariant: flush all coalesced outbound
         // frames strictly BEFORE suspending on socket read so clients never
-        // stall waiting for a buffered reply.
-        if (Status flush_st = co_await conn.stream_->Flush(); !flush_st.ok()) {
-          conn.disconnect_reason_ =
-              stop_requested.load(std::memory_order_acquire) ? "shutdown"
-                                                             : "io_error";
-          break;
+        // stall waiting for a buffered reply. Skip entering `Flush()` when the
+        // outbound buffer is already empty.
+        if (conn.stream_->HasBufferedOutput()) {
+          if (Status flush_st = co_await conn.stream_->Flush();
+              !flush_st.ok()) {
+            conn.disconnect_reason_ =
+                stop_requested.load(std::memory_order_acquire) ? "shutdown"
+                                                               : "io_error";
+            break;
+          }
         }
 
         if (stop_requested.load(std::memory_order_acquire)) {
@@ -595,21 +599,26 @@ asio::awaitable<void> PgConnection::Serve(
 
 asio::awaitable<bool> PgConnection::EmitExtendedError(const Status& err) {
   in_extended_error_ = true;
-  if (!co_await SyncReportedTimeZone()) {
+  if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
     co_return false;
   }
-  co_return (co_await wire_async::SendErrorResponse(*stream_, err)).ok();
+  wire_async::AppendErrorResponse(*stream_, err);
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::EmitSimpleErrorAndReady(const Status& err) {
-  if (!co_await SyncReportedTimeZone()) {
+  if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
     co_return false;
   }
-  if (!(co_await wire_async::SendErrorResponse(*stream_, err)).ok()) {
-    co_return false;
+  wire_async::AppendErrorResponse(*stream_, err);
+  AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
   }
-  co_return co_await SendNotificationsAndReadyForQuery(
-      session_->TransactionStatusChar());
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<Result<FrontendMessage>> PgConnection::ReadNextMessage() {
@@ -639,7 +648,7 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
   };
 
   if (!stmt.is_streaming) {
-    if (!co_await SyncReportedTimeZone()) {
+    if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
       co_await abort_simple_on_io_error();
       co_return SimpleStmtOutcome::DISCONNECT;
     }
@@ -658,28 +667,24 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
     // First batch already succeeded inside `ExecuteSimpleQueryFirstStep`, so
     // error deferral is preserved: write `RowDescription` ('T') followed by
     // the pre-encoded first wire batch.
-    if (!(co_await wire_async::SendRowDescription(*stream_, stmt.columns))
-             .ok()) {
-      co_await abort_simple_on_io_error();
-      co_return SimpleStmtOutcome::DISCONNECT;
-    }
+    wire_async::AppendRowDescription(*stream_, stmt.columns);
     sent_row_desc = true;
 
     if (!first_wire_bytes.empty()) {
-      if (!(co_await wire_async::SendRawBytes(*stream_, first_wire_bytes))
-               .ok()) {
-        co_await abort_simple_on_io_error();
-        co_return SimpleStmtOutcome::DISCONNECT;
-      }
+      wire_async::AppendRawBytes(*stream_, first_wire_bytes);
     }
 
     if (first_status.finished) {
+      if (stream_->ShouldFlushOutput() && !(co_await stream_->Flush()).ok()) {
+        co_await abort_simple_on_io_error();
+        co_return SimpleStmtOutcome::DISCONNECT;
+      }
       co_return SimpleStmtOutcome::OK;
     }
 
     // Flush batch 1 immediately before pulling batch 2 to preserve genuine TCP
     // kernel send-buffer backpressure across multi-batch streaming queries.
-    if (!(co_await stream_->Flush()).ok()) {
+    if (stream_->HasBufferedOutput() && !(co_await stream_->Flush()).ok()) {
       co_await abort_simple_on_io_error();
       co_return SimpleStmtOutcome::DISCONNECT;
     }
@@ -704,7 +709,8 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
         scheduler_, inflight_tracker_, io_counters_, cont_tier, stream_fair_key,
         /*bypass_queue_cap=*/true,
         [&]() { return session_->FetchNextSimpleBatch(batch_sink); });
-    if (co_await TerminateIfFatal(batch_res.status())) {
+    if (ShouldTerminateForStatus(batch_res.status()) &&
+        co_await TerminateIfFatal(batch_res.status())) {
       co_return SimpleStmtOutcome::DISCONNECT;
     }
 
@@ -717,27 +723,24 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
     }
 
     if (!sent_row_desc) {
-      if (!(co_await wire_async::SendRowDescription(*stream_, stmt.columns))
-               .ok()) {
-        co_await abort_simple_on_io_error();
-        co_return SimpleStmtOutcome::DISCONNECT;
-      }
+      wire_async::AppendRowDescription(*stream_, stmt.columns);
       sent_row_desc = true;
     }
 
     const std::string wire_bytes = batch_sink.TakeWireBytes();
     if (!wire_bytes.empty()) {
-      if (!(co_await wire_async::SendRawBytes(*stream_, wire_bytes)).ok()) {
-        co_await abort_simple_on_io_error();
-        co_return SimpleStmtOutcome::DISCONNECT;
-      }
+      wire_async::AppendRawBytes(*stream_, wire_bytes);
     }
 
     if (batch_res.value().finished) {
+      if (stream_->ShouldFlushOutput() && !(co_await stream_->Flush()).ok()) {
+        co_await abort_simple_on_io_error();
+        co_return SimpleStmtOutcome::DISCONNECT;
+      }
       co_return SimpleStmtOutcome::OK;
     }
 
-    if (!(co_await stream_->Flush()).ok()) {
+    if (stream_->HasBufferedOutput() && !(co_await stream_->Flush()).ok()) {
       co_await abort_simple_on_io_error();
       co_return SimpleStmtOutcome::DISCONNECT;
     }
@@ -769,6 +772,12 @@ asio::awaitable<void> PgConnection::EmitTerminationFatalAndAbort() {
       Status::Error(SqlState::ADMIN_SHUTDOWN,
                     "terminating connection due to administrator command"));
   disconnect_reason_ = "terminated";
+}
+
+bool PgConnection::ShouldTerminateForStatus(const Status& st) const noexcept {
+  return st.sql_state() == SqlState::IDLE_IN_TRANSACTION_SESSION_TIMEOUT ||
+         st.sql_state() == SqlState::ADMIN_SHUTDOWN ||
+         (session_->activity() && session_->activity()->IsTerminated());
 }
 
 asio::awaitable<bool> PgConnection::TerminateIfFatal(const Status& st) {
@@ -860,6 +869,10 @@ asio::awaitable<bool> PgConnection::DispatchMessageResult(
 // Per-Message Coroutine Handlers
 // -----------------------------------------------------------------------------
 
+bool PgConnection::NeedsTimeZoneSync() const noexcept {
+  return session_->effective_timezone_name() != last_reported_timezone_;
+}
+
 asio::awaitable<bool> PgConnection::SyncReportedTimeZone() {
   const std::string& cur_tz = session_->effective_timezone_name();
   if (cur_tz == last_reported_timezone_) {
@@ -893,13 +906,17 @@ asio::awaitable<bool> PgConnection::Handle(const ParseMsg& msg) {
       /*fair_key=*/0, /*bypass_queue_cap=*/false, [&]() {
         return session_->Parse(msg.stmt_name, msg.query, msg.param_oids);
       });
-  if (co_await TerminateIfFatal(st)) {
+  if (ShouldTerminateForStatus(st) && co_await TerminateIfFatal(st)) {
     co_return false;
   }
   if (!st.ok()) {
     co_return co_await EmitExtendedError(st);
   }
-  co_return (co_await wire_async::SendParseComplete(*stream_)).ok();
+  wire_async::AppendParseComplete(*stream_);
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
@@ -984,21 +1001,26 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
   // emit `ErrorResponse` + `ReadyForQuery` since the fused `Sync` was already
   // consumed from `lookahead_`.
   if (!hop_res.ok()) {
-    if (co_await TerminateIfFatal(hop_res.status())) {
+    if (ShouldTerminateForStatus(hop_res.status()) &&
+        co_await TerminateIfFatal(hop_res.status())) {
       co_return false;
     }
-    if (!co_await SyncReportedTimeZone()) {
+    if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
       co_return false;
     }
     wire_async::AppendErrorResponse(*stream_, hop_res.status());
     session_->Sync();
     in_extended_error_ = false;
     AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
-    co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+    if (!stream_->ShouldFlushOutput()) {
+      co_return true;
+    }
+    co_return (co_await stream_->Flush()).ok();
   }
 
   FusedBindExecResult res = std::move(hop_res).value();
-  if (co_await TerminateIfFatal(res.error)) {
+  if (ShouldTerminateForStatus(res.error) &&
+      co_await TerminateIfFatal(res.error)) {
     co_return false;
   }
 
@@ -1016,13 +1038,16 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
         wire_async::AppendNoData(*stream_);
       }
     }
-    if (!co_await SyncReportedTimeZone()) {
+    if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
       co_return false;
     }
     wire_async::AppendErrorResponse(*stream_, res.error);
     in_extended_error_ = false;
     AppendNotificationsAndReadyForQuery(res.txn_status);
-    co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+    if (!stream_->ShouldFlushOutput()) {
+      co_return true;
+    }
+    co_return (co_await stream_->Flush()).ok();
   }
 
   wire_async::AppendBindComplete(*stream_);
@@ -1036,24 +1061,30 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
 
   if (res.batch_status.empty_query) {
     wire_async::AppendEmptyQueryResponse(*stream_);
-    if (!co_await SyncReportedTimeZone()) {
+    if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
       co_return false;
     }
     AppendNotificationsAndReadyForQuery(res.txn_status);
-    co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+    if (!stream_->ShouldFlushOutput()) {
+      co_return true;
+    }
+    co_return (co_await stream_->Flush()).ok();
   }
 
   if (res.batch_status.finished) {
     // Fast single-batch completion: sync `TimeZone` strictly BEFORE the final
     // `CommandComplete` frame, then coalesce `'D'...'C'` + `'A'*` + `'Z'` into
     // `write_buf_` so the entire pipeline goes out in 1 `async_write` syscall.
-    if (!co_await SyncReportedTimeZone()) {
+    if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
       co_return false;
     }
     const std::string first_wire_bytes = first_sink.TakeWireBytes();
     wire_async::AppendRawBytes(*stream_, first_wire_bytes);
     AppendNotificationsAndReadyForQuery(res.txn_status);
-    co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+    if (!stream_->ShouldFlushOutput()) {
+      co_return true;
+    }
+    co_return (co_await stream_->Flush()).ok();
   }
 
   // Multi-batch streaming fallback (> 4,096 rows / 64 KiB): flush batch 1
@@ -1061,7 +1092,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
   // the portal's demoted `PortalWorkloadTier()` with `bypass_queue_cap = true`.
   const std::string first_wire_bytes = first_sink.TakeWireBytes();
   wire_async::AppendRawBytes(*stream_, first_wire_bytes);
-  if (!(co_await stream_->Flush()).ok()) {
+  if (stream_->HasBufferedOutput() && !(co_await stream_->Flush()).ok()) {
     co_await RunControlCleanupOnScheduler(scheduler_, inflight_tracker_, [&]() {
       session_->AbortActivePortalExecute(msg.portal_name);
     });
@@ -1082,28 +1113,31 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
                                               &rows_fetched, sink);
         });
 
-    if (co_await TerminateIfFatal(batch_res.status())) {
+    if (ShouldTerminateForStatus(batch_res.status()) &&
+        co_await TerminateIfFatal(batch_res.status())) {
       co_return false;
     }
     if (!batch_res.ok()) {
       co_await RunControlCleanupOnScheduler(
           scheduler_, inflight_tracker_,
           [&]() { session_->AbortActivePortalExecute(msg.portal_name); });
-      if (!co_await SyncReportedTimeZone()) {
+      if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
         co_return false;
       }
       wire_async::AppendErrorResponse(*stream_, batch_res.status());
       session_->Sync();
       in_extended_error_ = false;
       AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
-      co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+      if (!stream_->ShouldFlushOutput()) {
+        co_return true;
+      }
+      co_return (co_await stream_->Flush()).ok();
     }
 
     const StreamBatchStatus& status = batch_res.value();
-    if (status.finished) {
-      if (!co_await SyncReportedTimeZone()) {
-        co_return false;
-      }
+    if (status.finished && NeedsTimeZoneSync() &&
+        !co_await SyncReportedTimeZone()) {
+      co_return false;
     }
 
     const std::string wire_bytes = sink.TakeWireBytes();
@@ -1112,10 +1146,13 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     if (status.finished) {
       session_->Sync();
       AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
-      co_return (co_await stream_->FlushIfAboveThreshold()).ok();
+      if (!stream_->ShouldFlushOutput()) {
+        co_return true;
+      }
+      co_return (co_await stream_->Flush()).ok();
     }
 
-    if (!(co_await stream_->Flush()).ok()) {
+    if (stream_->HasBufferedOutput() && !(co_await stream_->Flush()).ok()) {
       co_await RunControlCleanupOnScheduler(
           scheduler_, inflight_tracker_,
           [&]() { session_->AbortActivePortalExecute(msg.portal_name); });
@@ -1195,13 +1232,17 @@ asio::awaitable<bool> PgConnection::Handle(const BindMsg& msg) {
                   msg.param_values, msg.result_formats, tz);
             });
       });
-  if (co_await TerminateIfFatal(st)) {
+  if (ShouldTerminateForStatus(st) && co_await TerminateIfFatal(st)) {
     co_return false;
   }
   if (!st.ok()) {
     co_return co_await EmitExtendedError(st);
   }
-  co_return (co_await wire_async::SendBindComplete(*stream_)).ok();
+  wire_async::AppendBindComplete(*stream_);
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
@@ -1214,7 +1255,8 @@ asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
         return (msg.target == 'S') ? session_->DescribeStatement(msg.name)
                                    : session_->DescribePortal(msg.name);
       });
-  if (co_await TerminateIfFatal(desc_res.status())) {
+  if (ShouldTerminateForStatus(desc_res.status()) &&
+      co_await TerminateIfFatal(desc_res.status())) {
     co_return false;
   }
   if (!desc_res.ok()) {
@@ -1222,17 +1264,23 @@ asio::awaitable<bool> PgConnection::Handle(const DescribeMsg& msg) {
   }
 
   const StatementDescription& desc = desc_res.value();
-  if (msg.target == 'S' && !(co_await wire_async::SendParameterDescription(
-                                 *stream_, desc.param_types))
-                                .ok()) {
-    co_return false;
+  if (msg.target == 'S') {
+    if (Status param_st =
+            wire_async::AppendParameterDescription(*stream_, desc.param_types);
+        !param_st.ok()) {
+      co_return false;
+    }
   }
 
-  const Status row_st =
-      desc.returns_rows
-          ? co_await wire_async::SendRowDescription(*stream_, desc.columns)
-          : co_await wire_async::SendNoData(*stream_);
-  co_return row_st.ok();
+  if (desc.returns_rows) {
+    wire_async::AppendRowDescription(*stream_, desc.columns);
+  } else {
+    wire_async::AppendNoData(*stream_);
+  }
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
@@ -1244,7 +1292,8 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
         scheduler_, inflight_tracker_, io_counters_, CurrentTaskTier(),
         /*fair_key=*/0, /*bypass_queue_cap=*/false,
         [&]() { return session_->StartPortalCopy(msg.portal_name); });
-    if (co_await TerminateIfFatal(start_res.status())) {
+    if (ShouldTerminateForStatus(start_res.status()) &&
+        co_await TerminateIfFatal(start_res.status())) {
       co_return false;
     }
     if (!start_res.ok()) {
@@ -1298,7 +1347,8 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
                                 });
     is_first_batch = false;
 
-    if (co_await TerminateIfFatal(batch_res.status())) {
+    if (ShouldTerminateForStatus(batch_res.status()) &&
+        co_await TerminateIfFatal(batch_res.status())) {
       co_return false;
     }
     if (!batch_res.ok()) {
@@ -1313,38 +1363,42 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
 
     const StreamBatchStatus& status = batch_res.value();
     if (status.empty_query) {
-      co_return (co_await wire_async::SendEmptyQueryResponse(*stream_)).ok();
+      wire_async::AppendEmptyQueryResponse(*stream_);
+      if (!stream_->ShouldFlushOutput()) {
+        co_return true;
+      }
+      co_return (co_await stream_->Flush()).ok();
     }
 
-    if (status.finished) {
+    if (status.finished && NeedsTimeZoneSync() &&
+        !co_await SyncReportedTimeZone()) {
       // Sync `ParameterStatus('TimeZone', ...)` strictly BEFORE flushing the
       // final `CommandComplete` frame so drivers observe the updated GUC ahead
       // of completion (matching PostgreSQL and `SimpleQueryMsg`).
-      if (!co_await SyncReportedTimeZone()) {
-        co_return false;
-      }
+      co_return false;
     }
 
     const std::string wire_bytes = sink.TakeWireBytes();
     if (!wire_bytes.empty()) {
-      if (!(co_await wire_async::SendRawBytes(*stream_, wire_bytes)).ok()) {
-        // Client socket reset or external termination mid-stream: release any
-        // open portal iterators and disarm statement activity immediately via
-        // `L0_TXN_CONTROL` so backpressure can never block resource cleanup.
+      wire_async::AppendRawBytes(*stream_, wire_bytes);
+    }
+
+    if (status.finished) {
+      if (!stream_->ShouldFlushOutput()) {
+        co_return true;
+      }
+      if (!(co_await stream_->Flush()).ok()) {
         co_await RunControlCleanupOnScheduler(
             scheduler_, inflight_tracker_,
             [&]() { session_->AbortActivePortalExecute(msg.portal_name); });
         co_return false;
       }
-    }
-
-    if (status.finished) {
       co_return true;
     }
 
     // Flush intermediate batch immediately before pulling batch `k+1` to
     // preserve real TCP kernel send-buffer backpressure.
-    if (!(co_await stream_->Flush()).ok()) {
+    if (stream_->HasBufferedOutput() && !(co_await stream_->Flush()).ok()) {
       co_await RunControlCleanupOnScheduler(
           scheduler_, inflight_tracker_,
           [&]() { session_->AbortActivePortalExecute(msg.portal_name); });
@@ -1363,16 +1417,23 @@ asio::awaitable<bool> PgConnection::Handle(const CloseMsg& msg) {
         return (msg.target == 'S') ? session_->CloseStatement(msg.name)
                                    : session_->ClosePortal(msg.name);
       });
-  if (co_await TerminateIfFatal(st)) {
+  if (ShouldTerminateForStatus(st) && co_await TerminateIfFatal(st)) {
     co_return false;
   }
   if (!st.ok()) {
     co_return co_await EmitExtendedError(st);
   }
-  co_return (co_await wire_async::SendCloseComplete(*stream_)).ok();
+  wire_async::AppendCloseComplete(*stream_);
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::Handle(const FlushMsg& /*msg*/) {
+  if (!stream_->HasBufferedOutput()) {
+    co_return true;
+  }
   co_return (co_await stream_->Flush()).ok();
 }
 
@@ -1381,7 +1442,11 @@ asio::awaitable<bool> PgConnection::Handle(const SyncMsg& /*msg*/) {
   const char txn_status = session_->TransactionStatusChar();
   RSQL_LOG(SQL, TRACE, "wire_sync", KV("conn_id", conn_id_),
            KV("txn_state", txn_status));
-  co_return co_await SendNotificationsAndReadyForQuery(txn_status);
+  AppendNotificationsAndReadyForQuery(txn_status);
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
@@ -1397,7 +1462,8 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
       /*fair_key=*/0, /*bypass_queue_cap=*/false, [&]() {
         return session_->ExecuteSimpleQueryFirstStep(msg.query, first_sink);
       });
-  if (co_await TerminateIfFatal(first_res.status())) {
+  if (ShouldTerminateForStatus(first_res.status()) &&
+      co_await TerminateIfFatal(first_res.status())) {
     co_return false;
   }
 
@@ -1409,7 +1475,8 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
   bool has_more_statements = first.has_more_statements;
 
   if (first.empty_query) {
-    if (!(co_await wire_async::SendEmptyQueryResponse(*stream_)).ok()) {
+    wire_async::AppendEmptyQueryResponse(*stream_);
+    if (stream_->ShouldFlushOutput() && !(co_await stream_->Flush()).ok()) {
       co_return false;
     }
     has_more_statements = false;
@@ -1440,7 +1507,8 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
         scheduler_, inflight_tracker_, io_counters_, CurrentTaskTier(),
         /*fair_key=*/0, /*bypass_queue_cap=*/true,
         [&]() { return session_->StartNextSimpleStatement(); });
-    if (co_await TerminateIfFatal(start_res.status())) {
+    if (ShouldTerminateForStatus(start_res.status()) &&
+        co_await TerminateIfFatal(start_res.status())) {
       co_return false;
     }
 
@@ -1454,7 +1522,8 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     const SimpleStatementStart& start = start_res.value();
     has_more_statements = start.has_more_statements;
     if (start.empty_query) {
-      if (!(co_await wire_async::SendEmptyQueryResponse(*stream_)).ok()) {
+      wire_async::AppendEmptyQueryResponse(*stream_);
+      if (stream_->ShouldFlushOutput() && !(co_await stream_->Flush()).ok()) {
         co_return false;
       }
       break;
@@ -1474,8 +1543,11 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
   }
 
-  co_return co_await SendNotificationsAndReadyForQuery(
-      session_->TransactionStatusChar());
+  AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
+  }
+  co_return (co_await stream_->Flush()).ok();
 }
 
 asio::awaitable<bool> PgConnection::Handle(const UnknownMsg& msg) {
@@ -1486,11 +1558,12 @@ asio::awaitable<bool> PgConnection::Handle(const UnknownMsg& msg) {
   const Status unsupported = Status::Errorf(
       SqlState::FEATURE_NOT_SUPPORTED,
       "unsupported PostgreSQL frontend message type {}", formatted);
-  if (!(co_await wire_async::SendErrorResponse(*stream_, unsupported)).ok()) {
-    co_return false;
+  wire_async::AppendErrorResponse(*stream_, unsupported);
+  AppendNotificationsAndReadyForQuery(session_->TransactionStatusChar());
+  if (!stream_->ShouldFlushOutput()) {
+    co_return true;
   }
-  co_return co_await SendNotificationsAndReadyForQuery(
-      session_->TransactionStatusChar());
+  co_return (co_await stream_->Flush()).ok();
 }
 
 }  // namespace rocksql
