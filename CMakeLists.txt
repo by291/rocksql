@@ -959,6 +959,8 @@ if(BUILD_TESTING)
     tests/unit/radix_dag_gather_parallel_test.cpp
     tests/unit/range_asof_join_rf_test.cpp
     tests/unit/columnar_manager_test.cpp
+    tests/unit/columnar_replica_residency_test.cpp
+    tests/unit/columnar_scan_session_test.cpp
     tests/unit/copy_codecs_test.cpp
     tests/unit/timeseries_functions_test.cpp
     tests/unit/cagg_unit_test.cpp
