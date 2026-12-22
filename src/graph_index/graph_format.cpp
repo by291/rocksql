@@ -24,35 +24,11 @@ namespace {
 inline constexpr std::string_view kSegmentMagic = "RSQGRPH2";
 inline constexpr std::string_view kManifestMagic = "RSQGMAN2";
 
-void AppendRawBytes(std::vector<uint8_t>* out, const void* data, size_t n) {
-  if (n == 0u) {
-    return;
-  }
-  const auto* p = static_cast<const uint8_t*>(data);
-  out->insert(out->end(), p, p + n);
-}
-
-void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
-  uint8_t tmp[4];
-  binary_codec::EncodeU32Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
-
-void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
-  uint8_t tmp[8];
-  binary_codec::EncodeU64Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
-
-void AppendI64Le(std::vector<uint8_t>* out, int64_t v) {
-  AppendU64Le(out, static_cast<uint64_t>(v));
-}
-
-void AppendF64Le(std::vector<uint8_t>* out, double v) {
-  uint8_t tmp[8];
-  binary_codec::EncodeF64Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
+using binary_codec::AppendF64Le;
+using binary_codec::AppendI64Le;
+using binary_codec::AppendRawBytes;
+using binary_codec::AppendU32Le;
+using binary_codec::AppendU64Le;
 
 inline constexpr uint32_t kFlagDirected = 1u << 0;
 inline constexpr uint32_t kFlagHasWeights = 1u << 1;

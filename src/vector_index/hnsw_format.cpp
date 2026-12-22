@@ -20,31 +20,10 @@ namespace {
 constexpr std::string_view kGraphMagic = "RSQHNSW2";
 constexpr std::string_view kManifestMagic = "RSQVMAN2";
 
-void AppendRawBytes(std::vector<uint8_t>* out, const void* data, size_t n) {
-  if (n == 0u) {
-    return;
-  }
-  const auto* p = static_cast<const uint8_t*>(data);
-  out->insert(out->end(), p, p + n);
-}
-
-void AppendU16Le(std::vector<uint8_t>* out, uint16_t v) {
-  uint8_t tmp[2];
-  binary_codec::EncodeU16Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
-
-void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
-  uint8_t tmp[4];
-  binary_codec::EncodeU32Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
-
-void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
-  uint8_t tmp[8];
-  binary_codec::EncodeU64Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
+using binary_codec::AppendRawBytes;
+using binary_codec::AppendU16Le;
+using binary_codec::AppendU32Le;
+using binary_codec::AppendU64Le;
 
 [[nodiscard]] bool DecodeMetric(uint8_t raw,
                                 VectorDistanceMetric* out) noexcept {

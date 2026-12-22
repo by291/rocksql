@@ -703,6 +703,15 @@ Result<std::shared_ptr<GraphIndex>> GraphIndexManager::ActivatePrebuiltInternal(
       gidx->subscription() = std::move(fresh_sub);
     }
     if (tail_end > backfill_read_ts) {
+      if (storage_ == nullptr ||
+          backfill_read_ts + 1u < storage_->FullHistoryTsLow()) {
+        slk.unlock();
+        gidx->MarkDroppingAndClose();
+        return Status::Error(
+            SqlState::INTERNAL_ERROR,
+            "graph activation tail history pruned; caller must fall back to "
+            "post-commit rebuild");
+      }
       if (Status st = ReplayDeltaTailIntoIndex(
               gidx, replay_tbl, backfill_read_ts + 1u, tail_end);
           !st.ok()) {

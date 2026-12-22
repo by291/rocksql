@@ -34,37 +34,11 @@ constexpr size_t kManifestFixedPayloadBytes = 44u;  // 5*u64 + u32 filename_len
 constexpr size_t kMaxTreeFilenameBytes = 4096;
 constexpr size_t kMaxStrTreeItems = static_cast<size_t>(1u) << 30;
 
-void AppendRawBytes(std::vector<uint8_t>* out, const void* data, size_t n) {
-  if (n == 0u) {
-    return;
-  }
-  const auto* p = static_cast<const uint8_t*>(data);
-  out->insert(out->end(), p, p + n);
-}
-
-void AppendU16Le(std::vector<uint8_t>* out, uint16_t v) {
-  uint8_t tmp[2];
-  binary_codec::EncodeU16Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
-
-void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
-  uint8_t tmp[4];
-  binary_codec::EncodeU32Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
-
-void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
-  uint8_t tmp[8];
-  binary_codec::EncodeU64Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
-
-void AppendF64Le(std::vector<uint8_t>* out, double v) {
-  uint8_t tmp[8];
-  binary_codec::EncodeF64Le(v, tmp);
-  out->insert(out->end(), tmp, tmp + sizeof(tmp));
-}
+using binary_codec::AppendF64Le;
+using binary_codec::AppendRawBytes;
+using binary_codec::AppendU16Le;
+using binary_codec::AppendU32Le;
+using binary_codec::AppendU64Le;
 
 [[nodiscard]] bool IsValidSridSummary(int32_t srid) noexcept {
   return srid == -1 || IsValidGeometrySrid(srid);

@@ -141,6 +141,54 @@ inline void EncodeF64Le(double v, char* dst) noexcept {
 }
 
 // -----------------------------------------------------------------------------
+// Little-Endian Byte-Vector Writers
+// -----------------------------------------------------------------------------
+
+inline void AppendRawBytes(std::vector<uint8_t>* out, const void* data,
+                           size_t n) {
+  if (n == 0u) {
+    return;
+  }
+
+  const auto* p = static_cast<const uint8_t*>(data);
+  out->insert(out->end(), p, p + n);
+}
+
+inline void AppendU16Le(std::vector<uint8_t>* out, uint16_t v) {
+  uint8_t tmp[2];
+  EncodeU16Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+inline void AppendU32Le(std::vector<uint8_t>* out, uint32_t v) {
+  uint8_t tmp[4];
+  EncodeU32Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+inline void AppendU64Le(std::vector<uint8_t>* out, uint64_t v) {
+  uint8_t tmp[8];
+  EncodeU64Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+inline void AppendI64Le(std::vector<uint8_t>* out, int64_t v) {
+  AppendU64Le(out, static_cast<uint64_t>(v));
+}
+
+inline void AppendF32Le(std::vector<uint8_t>* out, float v) {
+  uint8_t tmp[4];
+  EncodeF32Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+inline void AppendF64Le(std::vector<uint8_t>* out, double v) {
+  uint8_t tmp[8];
+  EncodeF64Le(v, tmp);
+  out->insert(out->end(), tmp, tmp + sizeof(tmp));
+}
+
+// -----------------------------------------------------------------------------
 // Raw Pointer Decoders (Caller Guarantees Buffer Length)
 // -----------------------------------------------------------------------------
 
