@@ -289,7 +289,7 @@ GraphIndex::GraphIndex(
     uint64_t initial_delta_bytes, ChangeStream::Subscription subscription,
     uint64_t initial_min_visible_snapshot_ts,
     std::optional<GraphDeltaStore> initial_delta, bool start_evicted,
-    std::shared_ptr<GraphArtifactIoGate> io_gate, uint64_t initial_node_count,
+    std::shared_ptr<ArtifactIoGate> io_gate, uint64_t initial_node_count,
     uint64_t initial_live_edge_count, uint64_t initial_deleted_edge_count)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
@@ -814,10 +814,10 @@ Status GraphIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   GraphSegment new_seg = std::move(compacted_res).value();
 
   // Phase 3: Durably persist `seg_<next_gen>.graph` + atomic `manifest.bin`
-  // BEFORE swapping in memory or unlinking `seg_<old_gen>.graph`. Hold a
-  // `GraphArtifactIoGate` write guard so concurrent `DROP` + `VACUUM`
-  // reclamation can never race with disk writes and leave an orphan directory.
-  GraphArtifactIoGate::ScopedWriteGuard io_guard;
+  // BEFORE swapping in memory or unlinking `seg_<old_gen>.graph`. Hold an
+  // `ArtifactIoGate` write guard so concurrent `DROP` + `VACUUM` reclamation
+  // can never race with disk writes and leave an orphan directory.
+  ArtifactIoGate::ScopedWriteGuard io_guard;
   if (io_gate_ != nullptr) {
     io_guard = io_gate_->TryBeginWrite(artifact_id_);
     if (!io_guard || dropping_.load(std::memory_order_acquire)) {
@@ -997,8 +997,8 @@ bool GraphIndex::TryBeginResync(uint64_t* resync_epoch_out) noexcept {
 }
 
 void GraphIndex::AbortResyncToEvicted(uint64_t resync_epoch) noexcept {
+  // Caller holds `sync_mu_`, preserving lock ordering `sync_mu_ -> mu_`.
   {
-    std::lock_guard<std::mutex> slk(sync_mu_);
     std::unique_lock<std::shared_mutex> lk(mu_);
     residency_gate_.AbortResyncToEvicted(resync_epoch);
     if (residency_gate_.state() == SidecarResidencyState::EVICTED) {
