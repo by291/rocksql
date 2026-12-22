@@ -156,8 +156,7 @@ const char* WorkloadTierName(WorkloadTier tier) noexcept {
 // FairRing (Per-Query DRR Round-Robin Queue)
 // -----------------------------------------------------------------------------
 
-void CooperativeScheduler::FairRing::Push(uint64_t fair_key,
-                                          std::function<void()> task) {
+void CooperativeScheduler::FairRing::Push(uint64_t fair_key, Task task) {
   for (FairSlot& slot : active_slots) {
     if (slot.fair_key == fair_key) {
       slot.tasks.push_back(std::move(task));
@@ -173,7 +172,7 @@ void CooperativeScheduler::FairRing::Push(uint64_t fair_key,
   ++queued_count;
 }
 
-bool CooperativeScheduler::FairRing::Pop(std::function<void()>* out_task) {
+bool CooperativeScheduler::FairRing::Pop(Task* out_task) {
   if (queued_count == 0 || active_slots.empty()) {
     return false;
   }
@@ -522,8 +521,7 @@ uint32_t CooperativeScheduler::SpinningWorkersForTest() const noexcept {
 // -----------------------------------------------------------------------------
 
 CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
-    WorkloadTier tier, std::function<void()> task, uint64_t fair_key,
-    bool bypass_queue_cap) {
+    WorkloadTier tier, Task task, uint64_t fair_key, bool bypass_queue_cap) {
   // Lock-free `L0_OLTP` direct handoff fast path: bypasses `mu_` and
   // `general_cv_` when the pool is running, no `L0` slow-path queues are
   // waiting, queue backpressure permits admission, and a core slot is spinning.
@@ -648,7 +646,7 @@ CooperativeScheduler::SubmitStatus CooperativeScheduler::TrySubmit(
 }
 
 bool CooperativeScheduler::SubmitAsync(WorkloadTier tier, uint64_t fair_key,
-                                       std::function<void()> task) {
+                                       Task task) {
   if (!task) {
     return false;
   }

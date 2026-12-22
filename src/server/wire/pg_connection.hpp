@@ -36,6 +36,7 @@
 #include "runtime/cooperative_scheduler.hpp"
 #include "server/wire/pg_wire.hpp"
 #include "server/wire/pg_wire_async.hpp"
+#include "server/wire/wire_codec.hpp"
 
 namespace rocksql {
 
@@ -137,10 +138,13 @@ class PgConnection {
 
   // Drains a single Simple Query statement (non-streaming result, streaming
   // `RowDescription` + batches, or wire `COPY IN`/`COPY OUT` sub-protocol)
-  // shared identically by statement #1 and statements #2..N.
+  // shared identically by statement #1 and statements #2..N. When
+  // `has_pre_pulled_first_batch` is true, the first batch bytes reside in
+  // `batch_sink_` (written strictly on the worker before returning to the
+  // reactor) and are drained directly before issuing batch 2.
   [[nodiscard]] asio::awaitable<SimpleStmtOutcome> DrainSimpleStatement(
-      const SimpleStatementStart& stmt, std::string first_wire_bytes,
-      StreamBatchStatus first_status, bool has_pre_pulled_first_batch);
+      const SimpleStatementStart& stmt, StreamBatchStatus first_status,
+      bool has_pre_pulled_first_batch);
 
   // Reads the next frontend message, draining `lookahead_` strictly before
   // reading from `stream_`.
@@ -241,6 +245,11 @@ class PgConnection {
   std::shared_ptr<InflightWireTaskTracker> inflight_tracker_;
   std::shared_ptr<wire_async::WireIoCounters> io_counters_;
   std::deque<Result<FrontendMessage>> lookahead_;
+  // Reusable per-connection wire batch encoder. Concurrency invariant: reset
+  // strictly on the reactor before `RunOnScheduler(...)`, mutated exclusively
+  // by the single active worker task, and drained/reset back on the reactor
+  // strictly after `co_await RunOnScheduler(...)` resumes.
+  wire_detail::PgWireBatchSink batch_sink_;
   bool in_extended_error_ = false;
   std::string last_reported_timezone_ = "UTC";
   std::string_view disconnect_reason_ = "io_error";

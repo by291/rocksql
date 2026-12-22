@@ -165,8 +165,7 @@ bool CooperativeScheduler::HasSpinnerSlotAvailable() const noexcept {
   return static_cast<uint32_t>(std::popcount(cur_mask)) < max_spinners;
 }
 
-bool CooperativeScheduler::TryDirectHandoffL0Oltp(
-    std::function<void()>* task) noexcept {
+bool CooperativeScheduler::TryDirectHandoffL0Oltp(Task* task) noexcept {
   if (task == nullptr) {
     return false;
   }
@@ -231,8 +230,7 @@ bool CooperativeScheduler::TryDirectHandoffL0Oltp(
 }
 
 CooperativeScheduler::HandoffResult CooperativeScheduler::SpinForHandoff(
-    uint32_t slot_idx, uint32_t local_reconfig_epoch,
-    std::function<void()>* out_task) noexcept {
+    uint32_t slot_idx, uint32_t local_reconfig_epoch, Task* out_task) noexcept {
   assert(slot_idx < kMaxHandoffSlots);
   assert(out_task != nullptr);
 
@@ -660,8 +658,8 @@ bool CooperativeScheduler::ShouldWakeYieldedLocked() const noexcept {
   return false;
 }
 
-bool CooperativeScheduler::TryPopGeneralTaskLocked(
-    std::function<void()>* out_task, WorkloadTier* out_tier) {
+bool CooperativeScheduler::TryPopGeneralTaskLocked(Task* out_task,
+                                                   WorkloadTier* out_tier) {
   if (stopping_) {
     if (!l0_control_queue_.empty()) {
       *out_task = std::move(l0_control_queue_.front());
@@ -1071,7 +1069,7 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
   };
 
   for (;;) {
-    std::function<void()> task;
+    Task task;
     bool stay_permanent = false;
 
     // Stage 1: Acquire a task under `mu_` (or via single-shot idle direct-
@@ -1186,7 +1184,7 @@ void CooperativeScheduler::GeneralWorkerLoop(uint64_t worker_id, bool is_core,
       // destruction of user captures occur outside `mu_` and uncaught
       // exceptions never leak compute/tier tokens.
       try {
-        std::function<void()> local_task = std::move(task);
+        Task local_task = std::move(task);
         if (local_task) {
           local_task();
         }
@@ -1316,7 +1314,7 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
       continue;
     }
 
-    std::function<void()> task = std::move(l0_control_queue_.front());
+    Task task = std::move(l0_control_queue_.front());
     l0_control_queue_.pop_front();
     ++control_running_;
     handoff_hot_.active_compute.fetch_add(1, std::memory_order_acq_rel);
@@ -1327,7 +1325,7 @@ void CooperativeScheduler::ControlWorkerLoop(uint64_t worker_id) {
     lk.unlock();
 
     try {
-      std::function<void()> local_task = std::move(task);
+      Task local_task = std::move(task);
       if (local_task) {
         local_task();
       }

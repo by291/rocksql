@@ -61,6 +61,7 @@
 #include <thread>
 #include <vector>
 
+#include "common/base/small_function.hpp"
 #include "common/base/status.hpp"
 
 namespace rocksql {
@@ -190,13 +191,16 @@ class CooperativeScheduler {
   // already started.
   void ReconfigureLimits(const CooperativeSchedulerConfig& cfg);
 
+  // Move-only inline-buffered task callable (zero heap allocation for
+  // captures `<= 64` bytes with nothrow move construction).
+  using Task = SmallFunction<void(), 64>;
+
   // Enqueues `task` onto the requested MLFQ tier without ever constructing or
   // joining OS threads under `mu_` and without ever blocking on thread joins.
   // `fair_key` groups `L1_INTERACTIVE` / `L2_OLAP` tasks into round-robin DRR
   // slots. `L0_TXN_CONTROL` and `bypass_queue_cap == true` bypass
   // `max_queued_tasks`.
-  [[nodiscard]] SubmitStatus TrySubmit(WorkloadTier tier,
-                                       std::function<void()> task,
+  [[nodiscard]] SubmitStatus TrySubmit(WorkloadTier tier, Task task,
                                        uint64_t fair_key = 0,
                                        bool bypass_queue_cap = false);
 
@@ -204,7 +208,7 @@ class CooperativeScheduler {
   // bypassing the normal queue cap for already-admitted queries and running
   // with `InParallelWorker() == true`. Returns `false` if `!task` or stopping.
   [[nodiscard]] bool SubmitAsync(WorkloadTier tier, uint64_t fair_key,
-                                 std::function<void()> task);
+                                 Task task);
 
   // Executes `worker_fn(worker_id)` across `[0, requested_workers)` with
   // caller-participates dispatch (`worker_id = 0`) and `ScopedBlockingWait`
@@ -278,7 +282,7 @@ class CooperativeScheduler {
 
   struct FairSlot {
     uint64_t fair_key = 0;
-    std::deque<std::function<void()>> tasks;
+    std::deque<Task> tasks;
   };
 
   struct FairRing {
@@ -286,8 +290,8 @@ class CooperativeScheduler {
     size_t rr_cursor = 0;
     size_t queued_count = 0;
 
-    void Push(uint64_t fair_key, std::function<void()> task);
-    bool Pop(std::function<void()>* out_task);
+    void Push(uint64_t fair_key, Task task);
+    bool Pop(Task* out_task);
     [[nodiscard]] bool Empty() const noexcept { return queued_count == 0; }
   };
 
@@ -367,10 +371,12 @@ class CooperativeScheduler {
   // 4. Per-core-worker isolated direct handoff slot (64 * 128B = 8 KiB).
   struct alignas(kSlotAlignment) CoreWorkerSlot {
     std::atomic<uint8_t> state{static_cast<uint8_t>(HandoffSlotState::IDLE)};
-    std::function<void()> task;
     std::atomic<uint64_t> direct_handoffs{
         0};  // Per-slot counter, summed in GetStats()
+    Task task;
   };
+  static_assert(sizeof(CoreWorkerSlot) == kSlotAlignment,
+                "CoreWorkerSlot must fit within a single 128B cache line");
 
   struct ResolvedLimits {
     uint32_t compute_cores = 4;
@@ -395,11 +401,10 @@ class CooperativeScheduler {
 
   [[nodiscard]] bool TryAcquireComputeToken(uint32_t limit) noexcept;
   [[nodiscard]] bool HasSpinnerSlotAvailable() const noexcept;
-  [[nodiscard]] bool TryDirectHandoffL0Oltp(
-      std::function<void()>* task) noexcept;
-  [[nodiscard]] HandoffResult SpinForHandoff(
-      uint32_t slot_idx, uint32_t local_reconfig_epoch,
-      std::function<void()>* out_task) noexcept;
+  [[nodiscard]] bool TryDirectHandoffL0Oltp(Task* task) noexcept;
+  [[nodiscard]] HandoffResult SpinForHandoff(uint32_t slot_idx,
+                                             uint32_t local_reconfig_epoch,
+                                             Task* out_task) noexcept;
   void SyncColdConfigLocked() noexcept;
   void SyncSlowPathHintsLocked() noexcept;
   void IncrementTierCounterLocked(WorkloadTier tier) noexcept;
@@ -423,7 +428,7 @@ class CooperativeScheduler {
   [[nodiscard]] bool IsStrandingPreventionTriggeredLocked(
       bool is_control, uint32_t general_running) const noexcept;
   [[nodiscard]] bool ShouldWakeYieldedLocked() const noexcept;
-  [[nodiscard]] bool TryPopGeneralTaskLocked(std::function<void()>* out_task,
+  [[nodiscard]] bool TryPopGeneralTaskLocked(Task* out_task,
                                              WorkloadTier* out_tier);
 
   void ReserveInitialCoreThreadsLocked(std::vector<SpawnTicket>* out_tickets);
@@ -475,8 +480,8 @@ class CooperativeScheduler {
   uint32_t spin_before_park_us_ = 40;
   std::chrono::milliseconds idle_shrink_timeout_{30'000};
 
-  std::deque<std::function<void()>> l0_control_queue_;
-  std::deque<std::function<void()>> l0_oltp_queue_;
+  std::deque<Task> l0_control_queue_;
+  std::deque<Task> l0_oltp_queue_;
   FairRing l1_ring_;
   FairRing l2_ring_;
 

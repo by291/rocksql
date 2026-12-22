@@ -54,10 +54,24 @@ class PacketBuffer {
   void Reserve(size_t bytes) { buf_.reserve(bytes); }
 
   [[nodiscard]] size_t size() const noexcept { return buf_.size(); }
+  [[nodiscard]] size_t capacity() const noexcept { return buf_.capacity(); }
   [[nodiscard]] bool empty() const noexcept { return buf_.empty(); }
   [[nodiscard]] const std::string& data() const noexcept { return buf_; }
+  [[nodiscard]] std::string_view view() const noexcept { return buf_; }
   [[nodiscard]] std::string TakeData() noexcept { return std::move(buf_); }
+  void Swap(PacketBuffer& other) noexcept { buf_.swap(other.buf_); }
   void Clear() noexcept { buf_.clear(); }
+  void ResetAndShrinkIfLarge(size_t max_retained_bytes,
+                             size_t reserve_bytes = 0) {
+    if (buf_.capacity() > max_retained_bytes) {
+      std::string{}.swap(buf_);
+      if (reserve_bytes > 0) {
+        buf_.reserve(reserve_bytes);
+      }
+    } else {
+      buf_.clear();
+    }
+  }
 
   void AppendByte(char c) { buf_.push_back(c); }
   void AppendBytes(std::string_view sv) { buf_.append(sv.data(), sv.size()); }
@@ -170,6 +184,25 @@ class PgWireBatchSink final : public ResultBatchSink {
 
   void OnPortalSuspended() override;
   void OnCommandComplete(std::string_view command_tag) override;
+
+  // Upper bound above which `Reset()` releases oversized buffer capacity so
+  // idle connections never hoard multi-megabyte buffers after a large result.
+  static constexpr size_t kMaxRetainedBufferBytes = 1024u * 1024u;
+  // Minimum payload size eligible for zero-copy buffer swap into an empty
+  // destination `PacketBuffer` in `DrainTo()`.
+  static constexpr size_t kSwapMinBytes = 16u * 1024u;
+
+  // Resets row counter and clears the internal `PacketBuffer` for reuse across
+  // queries/batches while preserving allocated capacity (shrinking only when
+  // capacity exceeds `kMaxRetainedBufferBytes`).
+  void Reset(size_t max_rows = kWireStreamBatchMaxRows,
+             size_t target_bytes = kWireStreamBatchTargetBytes);
+
+  // Transfers all accumulated PostgreSQL v3 wire bytes into `dst` and resets
+  // this sink for reuse. Swaps storage zero-copy when `dst` is empty and the
+  // batch size lies in `[kSwapMinBytes, kMaxRetainedBufferBytes]`; otherwise
+  // appends in place so small OLTP replies keep `pkt_` capacity warm.
+  void DrainTo(PacketBuffer* dst);
 
   // Moves accumulated encoded PostgreSQL v3 wire bytes out of the internal
   // `PacketBuffer` and resets the row counter for reuse.

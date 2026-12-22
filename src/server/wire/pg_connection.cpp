@@ -632,7 +632,6 @@ asio::awaitable<Result<FrontendMessage>> PgConnection::ReadNextMessage() {
 
 asio::awaitable<PgConnection::SimpleStmtOutcome>
 PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
-                                   std::string first_wire_bytes,
                                    StreamBatchStatus first_status,
                                    bool has_pre_pulled_first_batch) {
   if (stmt.copy_start.mode == copy::CopyProtocolMode::COPY_IN) {
@@ -670,8 +669,10 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
     wire_async::AppendRowDescription(*stream_, stmt.columns);
     sent_row_desc = true;
 
-    if (!first_wire_bytes.empty()) {
-      wire_async::AppendRawBytes(*stream_, first_wire_bytes);
+    if (batch_sink_.buffered_bytes() > 0) {
+      batch_sink_.DrainTo(&stream_->write_buf());
+    } else {
+      batch_sink_.Reset();
     }
 
     if (first_status.finished) {
@@ -696,7 +697,7 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
   const uint64_t stream_fair_key = scheduler_.NextFairKey();
 
   while (true) {
-    wire_detail::PgWireBatchSink batch_sink;
+    batch_sink_.Reset();
 
     // Dispatch streaming continuations at the query's ACTUAL runtime workload
     // tier (`L0_OLTP`, `L1_INTERACTIVE`, or `L2_OLAP`) with
@@ -708,7 +709,7 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
     auto batch_res = co_await RunOnScheduler(
         scheduler_, inflight_tracker_, io_counters_, cont_tier, stream_fair_key,
         /*bypass_queue_cap=*/true,
-        [&]() { return session_->FetchNextSimpleBatch(batch_sink); });
+        [&]() { return session_->FetchNextSimpleBatch(batch_sink_); });
     if (ShouldTerminateForStatus(batch_res.status()) &&
         co_await TerminateIfFatal(batch_res.status())) {
       co_return SimpleStmtOutcome::DISCONNECT;
@@ -727,10 +728,7 @@ PgConnection::DrainSimpleStatement(const SimpleStatementStart& stmt,
       sent_row_desc = true;
     }
 
-    const std::string wire_bytes = batch_sink.TakeWireBytes();
-    if (!wire_bytes.empty()) {
-      wire_async::AppendRawBytes(*stream_, wire_bytes);
-    }
+    batch_sink_.DrainTo(&stream_->write_buf());
 
     if (batch_res.value().finished) {
       if (stream_->ShouldFlushOutput() && !(co_await stream_->Flush()).ok()) {
@@ -935,7 +933,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     Status error = Status::Ok();
   };
 
-  wire_detail::PgWireBatchSink first_sink;
+  batch_sink_.Reset();
   uint64_t rows_fetched = 0;
 
   auto hop_res = co_await RunOnScheduler(
@@ -977,7 +975,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
         // 3. First bounded batch of `Execute(portal_name, max_rows = 0)`.
         auto exec_res = session_->ExecutePortalBatch(
             msg.portal_name, /*max_rows=*/0, /*is_first_batch=*/true,
-            &rows_fetched, first_sink);
+            &rows_fetched, batch_sink_);
         if (!exec_res.ok()) {
           out.error = std::move(exec_res).status();
           session_->Sync();
@@ -1078,8 +1076,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
     if (NeedsTimeZoneSync() && !co_await SyncReportedTimeZone()) {
       co_return false;
     }
-    const std::string first_wire_bytes = first_sink.TakeWireBytes();
-    wire_async::AppendRawBytes(*stream_, first_wire_bytes);
+    batch_sink_.DrainTo(&stream_->write_buf());
     AppendNotificationsAndReadyForQuery(res.txn_status);
     if (!stream_->ShouldFlushOutput()) {
       co_return true;
@@ -1090,8 +1087,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
   // Multi-batch streaming fallback (> 4,096 rows / 64 KiB): flush batch 1
   // immediately to enforce real TCP backpressure, then stream batches 2..N at
   // the portal's demoted `PortalWorkloadTier()` with `bypass_queue_cap = true`.
-  const std::string first_wire_bytes = first_sink.TakeWireBytes();
-  wire_async::AppendRawBytes(*stream_, first_wire_bytes);
+  batch_sink_.DrainTo(&stream_->write_buf());
   if (stream_->HasBufferedOutput() && !(co_await stream_->Flush()).ok()) {
     co_await RunControlCleanupOnScheduler(scheduler_, inflight_tracker_, [&]() {
       session_->AbortActivePortalExecute(msg.portal_name);
@@ -1101,7 +1097,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
 
   const uint64_t portal_fair_key = scheduler_.NextFairKey();
   while (true) {
-    wire_detail::PgWireBatchSink sink;
+    batch_sink_.Reset();
     const WorkloadTier portal_tier =
         session_->PortalWorkloadTier(msg.portal_name);
 
@@ -1110,7 +1106,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
         portal_fair_key, /*bypass_queue_cap=*/true, [&]() {
           return session_->ExecutePortalBatch(msg.portal_name, /*max_rows=*/0,
                                               /*is_first_batch=*/false,
-                                              &rows_fetched, sink);
+                                              &rows_fetched, batch_sink_);
         });
 
     if (ShouldTerminateForStatus(batch_res.status()) &&
@@ -1140,8 +1136,7 @@ asio::awaitable<bool> PgConnection::ExecuteFusedBindExecuteSync(
       co_return false;
     }
 
-    const std::string wire_bytes = sink.TakeWireBytes();
-    wire_async::AppendRawBytes(*stream_, wire_bytes);
+    batch_sink_.DrainTo(&stream_->write_buf());
 
     if (status.finished) {
       session_->Sync();
@@ -1316,7 +1311,7 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
   // apply genuine TCP backpressure without materializing full result sets in
   // server RAM.
   while (true) {
-    wire_detail::PgWireBatchSink sink;
+    batch_sink_.Reset();
     const bool batch_is_first = is_first_batch;
 
     // Dispatch continuation batches (`!batch_is_first`) — and subsequent
@@ -1338,13 +1333,13 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       fair_key = portal_fair_key;
     }
 
-    auto batch_res =
-        co_await RunOnScheduler(scheduler_, inflight_tracker_, io_counters_,
-                                dispatch_tier, fair_key, bypass_cap, [&]() {
-                                  return session_->ExecutePortalBatch(
-                                      msg.portal_name, msg.max_rows,
-                                      batch_is_first, &rows_fetched, sink);
-                                });
+    auto batch_res = co_await RunOnScheduler(
+        scheduler_, inflight_tracker_, io_counters_, dispatch_tier, fair_key,
+        bypass_cap, [&]() {
+          return session_->ExecutePortalBatch(msg.portal_name, msg.max_rows,
+                                              batch_is_first, &rows_fetched,
+                                              batch_sink_);
+        });
     is_first_batch = false;
 
     if (ShouldTerminateForStatus(batch_res.status()) &&
@@ -1378,10 +1373,7 @@ asio::awaitable<bool> PgConnection::Handle(const ExecuteMsg& msg) {
       co_return false;
     }
 
-    const std::string wire_bytes = sink.TakeWireBytes();
-    if (!wire_bytes.empty()) {
-      wire_async::AppendRawBytes(*stream_, wire_bytes);
-    }
+    batch_sink_.DrainTo(&stream_->write_buf());
 
     if (status.finished) {
       if (!stream_->ShouldFlushOutput()) {
@@ -1456,11 +1448,11 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
   //   task. Single-statement OLTP point `SELECT` and DML complete in 1 hop;
   //   multi-batch large `SELECT`s and multi-statement scripts reuse the exact
   //   same `DrainSimpleStatement` flow below.
-  wire_detail::PgWireBatchSink first_sink;
+  batch_sink_.Reset();
   auto first_res = co_await RunOnScheduler(
       scheduler_, inflight_tracker_, io_counters_, TaskTierForSql(msg.query),
       /*fair_key=*/0, /*bypass_queue_cap=*/false, [&]() {
-        return session_->ExecuteSimpleQueryFirstStep(msg.query, first_sink);
+        return session_->ExecuteSimpleQueryFirstStep(msg.query, batch_sink_);
       });
   if (ShouldTerminateForStatus(first_res.status()) &&
       co_await TerminateIfFatal(first_res.status())) {
@@ -1488,8 +1480,7 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     stmt1.non_streaming_result = std::move(first.non_streaming_result);
 
     const SimpleStmtOutcome outcome = co_await DrainSimpleStatement(
-        stmt1, first_sink.TakeWireBytes(), first.first_batch,
-        /*has_pre_pulled_first_batch=*/true);
+        stmt1, first.first_batch, /*has_pre_pulled_first_batch=*/true);
     if (outcome == SimpleStmtOutcome::DISCONNECT) {
       co_return false;
     }
@@ -1533,8 +1524,7 @@ asio::awaitable<bool> PgConnection::Handle(const SimpleQueryMsg& msg) {
     }
 
     const SimpleStmtOutcome outcome = co_await DrainSimpleStatement(
-        start, /*first_wire_bytes=*/{}, StreamBatchStatus{},
-        /*has_pre_pulled_first_batch=*/false);
+        start, StreamBatchStatus{}, /*has_pre_pulled_first_batch=*/false);
     if (outcome == SimpleStmtOutcome::DISCONNECT) {
       co_return false;
     }

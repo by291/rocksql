@@ -634,7 +634,9 @@ void AppendDataRow(PacketBuffer* buf, std::span<const Value> row,
   const size_t row_frame = buf->BeginFrame('D');
   buf->AppendUInt16(static_cast<uint16_t>(row.size()));
 
-  char int_buf[32];
+  // Stack scratch buffer for zero-allocation INT4 / INT8 / FLOAT8 / NUMERIC
+  // formatting.
+  char fmt_buf[64];
   for (const Value& val : row) {
     if (val.IsNull()) {
       buf->AppendInt32(-1);
@@ -649,21 +651,37 @@ void AppendDataRow(PacketBuffer* buf, std::span<const Value> row,
 
       case TypeId::INT4: {
         const auto [ptr, ec] =
-            std::to_chars(int_buf, int_buf + sizeof(int_buf), val.GetInt4());
+            std::to_chars(fmt_buf, fmt_buf + sizeof(fmt_buf), val.GetInt4());
         (void)ec;
-        const size_t len = static_cast<size_t>(ptr - int_buf);
+        const size_t len = static_cast<size_t>(ptr - fmt_buf);
         buf->AppendInt32(static_cast<int32_t>(len));
-        buf->AppendBytes(std::string_view(int_buf, len));
+        buf->AppendBytes(std::string_view(fmt_buf, len));
         break;
       }
 
       case TypeId::INT8: {
         const auto [ptr, ec] =
-            std::to_chars(int_buf, int_buf + sizeof(int_buf), val.GetInt8());
+            std::to_chars(fmt_buf, fmt_buf + sizeof(fmt_buf), val.GetInt8());
         (void)ec;
-        const size_t len = static_cast<size_t>(ptr - int_buf);
+        const size_t len = static_cast<size_t>(ptr - fmt_buf);
         buf->AppendInt32(static_cast<int32_t>(len));
-        buf->AppendBytes(std::string_view(int_buf, len));
+        buf->AppendBytes(std::string_view(fmt_buf, len));
+        break;
+      }
+
+      case TypeId::FLOAT8: {
+        const std::string_view sv =
+            scalar_cast::FormatFloat8ToBuf(val.GetFloat8(), fmt_buf);
+        buf->AppendInt32(static_cast<int32_t>(sv.size()));
+        buf->AppendBytes(sv);
+        break;
+      }
+
+      case TypeId::NUMERIC: {
+        const std::string_view sv = scalar_cast::FormatNumericToBuf(
+            val.GetNumeric(), val.Type().scale, fmt_buf);
+        buf->AppendInt32(static_cast<int32_t>(sv.size()));
+        buf->AppendBytes(sv);
         break;
       }
 
@@ -691,8 +709,9 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
   const size_t col_count = chunk.column_count();
   const size_t clamped_end = std::min(end_row, chunk.size());
 
-  // Stack scratch buffer for zero-allocation `INT4` / `INT8` formatting.
-  char int_buf[32];
+  // Stack scratch buffer for zero-allocation INT4 / INT8 / FLOAT8 / NUMERIC
+  // formatting.
+  char fmt_buf[64];
 
   for (size_t r = start_row; r < clamped_end; ++r) {
     const size_t row_frame = buf->BeginFrame('D');
@@ -713,21 +732,37 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
 
         case TypeId::INT4: {
           const auto [ptr, ec] =
-              std::to_chars(int_buf, int_buf + sizeof(int_buf), vec.GetInt4(r));
+              std::to_chars(fmt_buf, fmt_buf + sizeof(fmt_buf), vec.GetInt4(r));
           (void)ec;
-          const size_t len = static_cast<size_t>(ptr - int_buf);
+          const size_t len = static_cast<size_t>(ptr - fmt_buf);
           buf->AppendInt32(static_cast<int32_t>(len));
-          buf->AppendBytes(std::string_view(int_buf, len));
+          buf->AppendBytes(std::string_view(fmt_buf, len));
           break;
         }
 
         case TypeId::INT8: {
           const auto [ptr, ec] =
-              std::to_chars(int_buf, int_buf + sizeof(int_buf), vec.GetInt8(r));
+              std::to_chars(fmt_buf, fmt_buf + sizeof(fmt_buf), vec.GetInt8(r));
           (void)ec;
-          const size_t len = static_cast<size_t>(ptr - int_buf);
+          const size_t len = static_cast<size_t>(ptr - fmt_buf);
           buf->AppendInt32(static_cast<int32_t>(len));
-          buf->AppendBytes(std::string_view(int_buf, len));
+          buf->AppendBytes(std::string_view(fmt_buf, len));
+          break;
+        }
+
+        case TypeId::FLOAT8: {
+          const std::string_view sv =
+              scalar_cast::FormatFloat8ToBuf(vec.GetFloat8(r), fmt_buf);
+          buf->AppendInt32(static_cast<int32_t>(sv.size()));
+          buf->AppendBytes(sv);
+          break;
+        }
+
+        case TypeId::NUMERIC: {
+          const std::string_view sv = scalar_cast::FormatNumericToBuf(
+              vec.GetNumeric(r), vec.type().scale, fmt_buf);
+          buf->AppendInt32(static_cast<int32_t>(sv.size()));
+          buf->AppendBytes(sv);
           break;
         }
 
@@ -775,8 +810,6 @@ void AppendDataChunkRows(PacketBuffer* buf, const DataChunk& chunk,
           break;
         }
 
-        case TypeId::FLOAT8:
-        case TypeId::NUMERIC:
         case TypeId::DATE:
         case TypeId::TIMESTAMP:
         case TypeId::TIMESTAMPTZ:

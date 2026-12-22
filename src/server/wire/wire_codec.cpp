@@ -255,6 +255,25 @@ void PgWireBatchSink::OnCommandComplete(std::string_view command_tag) {
   AppendCommandComplete(&pkt_, command_tag);
 }
 
+void PgWireBatchSink::Reset(size_t max_rows, size_t target_bytes) {
+  max_rows_ = max_rows;
+  target_bytes_ = target_bytes;
+  rows_emitted_ = 0;
+  pkt_.ResetAndShrinkIfLarge(kMaxRetainedBufferBytes, /*reserve_bytes=*/4096);
+}
+
+void PgWireBatchSink::DrainTo(PacketBuffer* dst) {
+  if (dst != nullptr && !pkt_.empty()) {
+    if (dst->empty() && pkt_.size() >= kSwapMinBytes &&
+        pkt_.size() <= kMaxRetainedBufferBytes) {
+      pkt_.Swap(*dst);
+    } else {
+      dst->AppendBytes(pkt_.view());
+    }
+  }
+  Reset();
+}
+
 std::string PgWireBatchSink::TakeWireBytes() noexcept {
   rows_emitted_ = 0;
   return pkt_.TakeData();
