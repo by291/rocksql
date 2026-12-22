@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <utility>
 
 #include "common/types/vector_ops.hpp"
 
@@ -40,50 +41,6 @@ constexpr float kPosInf = std::numeric_limits<float>::infinity();
 
 }  // namespace
 
-void VectorDeltaStore::InsertVersion(std::string_view logical_pk,
-                                     VectorDeltaVersion ver) {
-  auto it = chains_.find(logical_pk);
-  if (it == chains_.end()) {
-    std::string key_copy(logical_pk);
-    const uint64_t entry_bytes = key_copy.capacity() +
-                                 sizeof(VectorDeltaVersion) +
-                                 ver.vec.capacity() * sizeof(float) + 64u;
-    std::vector<VectorDeltaVersion> chain;
-    chain.push_back(std::move(ver));
-    chains_.emplace(std::move(key_copy), std::move(chain));
-    ++version_count_;
-    estimated_bytes_ += entry_bytes;
-    return;
-  }
-
-  auto& chain = it->second;
-  // Deduplicate identical `commit_ts` retries (e.g. idempotent tail replay).
-  for (VectorDeltaVersion& existing : chain) {
-    if (existing.commit_ts == ver.commit_ts) {
-      const uint64_t old_vec_bytes = existing.vec.capacity() * sizeof(float);
-      const uint64_t new_vec_bytes = ver.vec.capacity() * sizeof(float);
-      existing = std::move(ver);
-      if (new_vec_bytes >= old_vec_bytes) {
-        estimated_bytes_ += (new_vec_bytes - old_vec_bytes);
-      } else {
-        estimated_bytes_ -= (old_vec_bytes - new_vec_bytes);
-      }
-      return;
-    }
-  }
-
-  const uint64_t added_bytes =
-      sizeof(VectorDeltaVersion) + ver.vec.capacity() * sizeof(float);
-  // Keep chain sorted by descending `commit_ts` (newest version at front).
-  auto pos = std::find_if(chain.begin(), chain.end(),
-                          [ts = ver.commit_ts](const VectorDeltaVersion& v) {
-                            return v.commit_ts < ts;
-                          });
-  chain.insert(pos, std::move(ver));
-  ++version_count_;
-  estimated_bytes_ += added_bytes;
-}
-
 void VectorDeltaStore::ApplyPut(std::string_view logical_pk, uint64_t commit_ts,
                                 std::optional<std::span<const float>> vec) {
   VectorDeltaVersion ver;
@@ -95,7 +52,7 @@ void VectorDeltaStore::ApplyPut(std::string_view logical_pk, uint64_t commit_ts,
   } else {
     ver.is_null_vec = true;
   }
-  InsertVersion(logical_pk, std::move(ver));
+  map_.InsertVersion(logical_pk, std::move(ver));
 }
 
 void VectorDeltaStore::ApplyDelete(std::string_view logical_pk,
@@ -104,21 +61,12 @@ void VectorDeltaStore::ApplyDelete(std::string_view logical_pk,
   ver.commit_ts = commit_ts;
   ver.is_delete = true;
   ver.is_null_vec = true;
-  InsertVersion(logical_pk, std::move(ver));
+  map_.InsertVersion(logical_pk, std::move(ver));
 }
 
 const VectorDeltaVersion* VectorDeltaStore::ResolveVisible(
     std::string_view logical_pk, uint64_t read_ts) const noexcept {
-  const auto it = chains_.find(logical_pk);
-  if (it == chains_.end()) {
-    return nullptr;
-  }
-  for (const VectorDeltaVersion& v : it->second) {
-    if (v.commit_ts <= read_ts) {
-      return &v;
-    }
-  }
-  return nullptr;
+  return map_.ResolveVisible(logical_pk, read_ts);
 }
 
 void VectorDeltaStore::CollectVisibleCandidates(
@@ -129,11 +77,11 @@ void VectorDeltaStore::CollectVisibleCandidates(
   if (superseded_pks_out != nullptr) {
     superseded_pks_out->clear();
   }
-  if (chains_.empty()) {
+  if (map_.Empty()) {
     return;
   }
 
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     const VectorDeltaVersion* visible = nullptr;
     for (const VectorDeltaVersion& v : chain) {
       if (v.commit_ts <= read_ts) {
@@ -169,8 +117,8 @@ void VectorDeltaStore::CollectVisibleCandidates(
 std::vector<std::pair<std::string, VectorDeltaVersion>>
 VectorDeltaStore::SnapshotChronologicalUpTo(uint64_t max_ts) const {
   std::vector<std::pair<std::string, VectorDeltaVersion>> out;
-  out.reserve(version_count_);
-  for (const auto& [pk, chain] : chains_) {
+  out.reserve(map_.VersionCount());
+  for (const auto& [pk, chain] : map_.chains()) {
     for (const VectorDeltaVersion& ver : chain) {
       if (ver.commit_ts <= max_ts) {
         out.emplace_back(pk, ver);
@@ -185,34 +133,9 @@ VectorDeltaStore::SnapshotChronologicalUpTo(uint64_t max_ts) const {
 }
 
 void VectorDeltaStore::PruneAtOrBelow(uint64_t cutoff_ts) noexcept {
-  for (auto it = chains_.begin(); it != chains_.end();) {
-    auto& chain = it->second;
-    std::erase_if(chain, [cutoff_ts](const VectorDeltaVersion& v) noexcept {
-      return v.commit_ts <= cutoff_ts;
-    });
-    if (chain.empty()) {
-      it = chains_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
-  version_count_ = 0;
-  estimated_bytes_ = 0;
-  for (const auto& [pk, chain] : chains_) {
-    estimated_bytes_ += pk.capacity() + 64u;
-    for (const VectorDeltaVersion& ver : chain) {
-      ++version_count_;
-      estimated_bytes_ +=
-          sizeof(VectorDeltaVersion) + ver.vec.capacity() * sizeof(float);
-    }
-  }
+  map_.PruneAtOrBelow(cutoff_ts);
 }
 
-void VectorDeltaStore::Clear() noexcept {
-  chains_.clear();
-  version_count_ = 0;
-  estimated_bytes_ = 0;
-}
+void VectorDeltaStore::Clear() noexcept { map_.Clear(); }
 
 }  // namespace rocksql

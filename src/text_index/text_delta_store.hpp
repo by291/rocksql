@@ -6,9 +6,10 @@
 //
 // Buffers committed post-checkpoint `PUT` (tokenized document or all-NULL) and
 // `DELETE` mutations per logical primary key with full descending `commit_ts`
-// version chains so older `REPEATABLE READ` / `SERIALIZABLE` snapshots observe
-// exact pre-mutation documents while newer queries observe freshly committed
-// documents immediately with zero full-segment rebuilds.
+// version chains (backed by `MvccPkDeltaMap`) so older `REPEATABLE READ` /
+// `SERIALIZABLE` snapshots observe exact pre-mutation documents while newer
+// queries observe freshly committed documents immediately with zero
+// full-segment rebuilds.
 // =============================================================================
 
 #include <cstddef>
@@ -21,6 +22,7 @@
 
 #include <ankerl/unordered_dense.h>
 
+#include "sidecar/mvcc_pk_delta_map.hpp"
 #include "text/text_query.hpp"
 #include "text/trigram_query.hpp"
 #include "text_index/bm25_segment.hpp"
@@ -32,6 +34,12 @@ struct TextDeltaVersion {
   uint64_t commit_ts = 0;
   bool is_delete = false;
   text_query::TokenizedDocument doc;
+};
+
+// Heap-byte estimator for `TextDeltaVersion::doc` (excludes `sizeof(VersionT)`
+// which `MvccPkDeltaMap` accounts for automatically).
+struct TextDeltaExtraBytes {
+  [[nodiscard]] uint64_t operator()(const TextDeltaVersion& ver) const noexcept;
 };
 
 // One matching candidate produced by `TextDeltaStore::CollectVisibleMatches`.
@@ -114,30 +122,24 @@ class TextDeltaStore {
 
   void Clear() noexcept;
 
-  [[nodiscard]] size_t VersionCount() const noexcept { return version_count_; }
-  [[nodiscard]] bool Empty() const noexcept { return chains_.empty(); }
+  [[nodiscard]] size_t VersionCount() const noexcept {
+    return map_.VersionCount();
+  }
+  [[nodiscard]] bool Empty() const noexcept { return map_.Empty(); }
   [[nodiscard]] uint64_t EstimatedMemoryBytes() const noexcept {
-    return estimated_bytes_;
+    return map_.EstimatedBytes();
   }
 
   // Iterates all stored `(logical_pk, descending_chain)` entries (used by
   // `Bm25Segment::Compact` to fold delta versions `<= compact_ts`).
-  [[nodiscard]] const ankerl::unordered_dense::map<
-      std::string, std::vector<TextDeltaVersion>,
-      TransparentStringHash, std::equal_to<>>&
+  [[nodiscard]] const MvccPkDeltaMap<TextDeltaVersion,
+                                     TextDeltaExtraBytes>::ChainMap&
   chains() const noexcept {
-    return chains_;
+    return map_.chains();
   }
 
  private:
-  static uint64_t EstimateVersionBytes(const TextDeltaVersion& ver) noexcept;
-  void InsertVersion(std::string_view logical_pk, TextDeltaVersion ver);
-
-  ankerl::unordered_dense::map<std::string, std::vector<TextDeltaVersion>,
-                               TransparentStringHash, std::equal_to<>>
-      chains_;
-  size_t version_count_ = 0;
-  uint64_t estimated_bytes_ = 0;
+  MvccPkDeltaMap<TextDeltaVersion, TextDeltaExtraBytes> map_;
 };
 
 }  // namespace rocksql

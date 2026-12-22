@@ -8,54 +8,22 @@
 #include <utility>
 
 namespace rocksql {
+namespace {
 
-uint64_t TextDeltaStore::EstimateVersionBytes(
-    const TextDeltaVersion& ver) noexcept {
-  uint64_t bytes = sizeof(TextDeltaVersion);
-  bytes += ver.doc.postings.bucket_count() * 32u;
-  for (const auto& [term, posting] : ver.doc.postings) {
+[[nodiscard]] uint64_t EstimateTokenizedDocumentBytes(
+    const text_query::TokenizedDocument& doc) noexcept {
+  uint64_t bytes = doc.postings.bucket_count() * 32u;
+  for (const auto& [term, posting] : doc.postings) {
     bytes += term.capacity() + posting.positions.capacity() * sizeof(uint32_t);
   }
   return bytes;
 }
 
-void TextDeltaStore::InsertVersion(std::string_view logical_pk,
-                                   TextDeltaVersion ver) {
-  const uint64_t ver_bytes = EstimateVersionBytes(ver);
-  auto it = chains_.find(logical_pk);
-  if (it == chains_.end()) {
-    std::string key_copy(logical_pk);
-    const uint64_t key_bytes = key_copy.capacity() + 64u;
-    std::vector<TextDeltaVersion> chain;
-    chain.push_back(std::move(ver));
-    chains_.emplace(std::move(key_copy), std::move(chain));
-    ++version_count_;
-    estimated_bytes_ += key_bytes + ver_bytes;
-    return;
-  }
+}  // namespace
 
-  auto& chain = it->second;
-  for (TextDeltaVersion& existing : chain) {
-    if (existing.commit_ts == ver.commit_ts) {
-      const uint64_t old_bytes = EstimateVersionBytes(existing);
-      existing = std::move(ver);
-      if (ver_bytes >= old_bytes) {
-        estimated_bytes_ += (ver_bytes - old_bytes);
-      } else {
-        estimated_bytes_ -= (old_bytes - ver_bytes);
-      }
-      return;
-    }
-  }
-
-  // Keep per-PK version chain ordered by descending `commit_ts` (newest first).
-  auto pos = std::find_if(chain.begin(), chain.end(),
-                          [ts = ver.commit_ts](const TextDeltaVersion& v) {
-                            return v.commit_ts < ts;
-                          });
-  chain.insert(pos, std::move(ver));
-  ++version_count_;
-  estimated_bytes_ += ver_bytes;
+uint64_t TextDeltaExtraBytes::operator()(
+    const TextDeltaVersion& ver) const noexcept {
+  return EstimateTokenizedDocumentBytes(ver.doc);
 }
 
 void TextDeltaStore::ApplyPut(std::string_view logical_pk, uint64_t commit_ts,
@@ -64,7 +32,7 @@ void TextDeltaStore::ApplyPut(std::string_view logical_pk, uint64_t commit_ts,
   ver.commit_ts = commit_ts;
   ver.is_delete = false;
   ver.doc = std::move(doc);
-  InsertVersion(logical_pk, std::move(ver));
+  map_.InsertVersion(logical_pk, std::move(ver));
 }
 
 void TextDeltaStore::ApplyDelete(std::string_view logical_pk,
@@ -73,21 +41,12 @@ void TextDeltaStore::ApplyDelete(std::string_view logical_pk,
   ver.commit_ts = commit_ts;
   ver.is_delete = true;
   ver.doc.is_all_null = true;
-  InsertVersion(logical_pk, std::move(ver));
+  map_.InsertVersion(logical_pk, std::move(ver));
 }
 
 const TextDeltaVersion* TextDeltaStore::ResolveVisible(
     std::string_view logical_pk, uint64_t read_ts) const noexcept {
-  const auto it = chains_.find(logical_pk);
-  if (it == chains_.end()) {
-    return nullptr;
-  }
-  for (const TextDeltaVersion& v : it->second) {
-    if (v.commit_ts <= read_ts) {
-      return &v;
-    }
-  }
-  return nullptr;
+  return map_.ResolveVisible(logical_pk, read_ts);
 }
 
 TextDeltaStatsSummary TextDeltaStore::SummarizeVisibleAt(
@@ -95,9 +54,9 @@ TextDeltaStatsSummary TextDeltaStore::SummarizeVisibleAt(
     const TextDeltaPkSet* exclude_pks) const {
   TextDeltaStatsSummary out;
   out.term_dfs.assign(unique_positive_terms.size(), 0u);
-  out.superseded_pks.reserve(chains_.size());
+  out.superseded_pks.reserve(map_.KeyCount());
 
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     if (exclude_pks != nullptr && exclude_pks->contains(pk)) {
       continue;
     }
@@ -139,7 +98,7 @@ void TextDeltaStore::CollectVisibleMatches(
     return;
   }
 
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     if (exclude_pks != nullptr && exclude_pks->contains(pk)) {
       continue;
     }
@@ -193,7 +152,7 @@ void TextDeltaStore::CollectVisibleTrigramDnfMatches(
   out_matches->clear();
   out_superseded_pks->clear();
 
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     const TextDeltaVersion* vis = nullptr;
     for (const TextDeltaVersion& v : chain) {
       if (v.commit_ts <= read_ts) {
@@ -230,7 +189,7 @@ void TextDeltaStore::CollectVisibleTrigramSimilarityMatches(
   out_superseded_pks->clear();
 
   const double q_cnt = static_cast<double>(query_grams.size());
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     const TextDeltaVersion* vis = nullptr;
     for (const TextDeltaVersion& v : chain) {
       if (v.commit_ts <= read_ts) {
@@ -284,34 +243,9 @@ void TextDeltaStore::CollectVisibleTrigramSimilarityMatches(
 }
 
 void TextDeltaStore::PruneAtOrBelow(uint64_t compact_ts) {
-  for (auto it = chains_.begin(); it != chains_.end();) {
-    auto& chain = it->second;
-    std::erase_if(chain, [compact_ts](const TextDeltaVersion& v) {
-      return v.commit_ts <= compact_ts;
-    });
-    if (chain.empty()) {
-      it = chains_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
-  // Recompute exact counters & byte footprint after pruning.
-  version_count_ = 0;
-  estimated_bytes_ = 0;
-  for (const auto& [pk, chain] : chains_) {
-    estimated_bytes_ += pk.capacity() + 64u;
-    for (const TextDeltaVersion& v : chain) {
-      ++version_count_;
-      estimated_bytes_ += EstimateVersionBytes(v);
-    }
-  }
+  map_.PruneAtOrBelow(compact_ts);
 }
 
-void TextDeltaStore::Clear() noexcept {
-  chains_.clear();
-  version_count_ = 0;
-  estimated_bytes_ = 0;
-}
+void TextDeltaStore::Clear() noexcept { map_.Clear(); }
 
 }  // namespace rocksql

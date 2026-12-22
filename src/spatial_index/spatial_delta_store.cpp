@@ -5,103 +5,53 @@
 #include "spatial_index/spatial_delta_store.hpp"
 
 #include <algorithm>
-#include <utility>
 
 namespace rocksql {
-namespace {
-
-constexpr uint64_t kPerKeyMapOverheadBytes = 64u;
-
-}  // namespace
-
-void SpatialDeltaStore::InsertVersion(std::string_view logical_pk,
-                                      SpatialDeltaVersion ver) {
-  auto it = chains_.find(logical_pk);
-  if (it == chains_.end()) {
-    std::string key_copy(logical_pk);
-    const uint64_t entry_bytes = key_copy.capacity() +
-                                 kPerKeyMapOverheadBytes +
-                                 sizeof(SpatialDeltaVersion);
-    std::vector<SpatialDeltaVersion> chain;
-    chain.push_back(ver);
-    chains_.emplace(std::move(key_copy), std::move(chain));
-    ++version_count_;
-    estimated_bytes_ += entry_bytes;
-    return;
-  }
-
-  auto& chain = it->second;
-  // Deduplicate identical `commit_ts` retries (idempotent tail replay).
-  for (SpatialDeltaVersion& existing : chain) {
-    if (existing.commit_ts == ver.commit_ts) {
-      existing = ver;
-      return;
-    }
-  }
-
-  // Keep per-PK version chain ordered by descending `commit_ts`.
-  auto pos = std::find_if(chain.begin(), chain.end(),
-                          [ts = ver.commit_ts](const SpatialDeltaVersion& v) {
-                            return v.commit_ts < ts;
-                          });
-  chain.insert(pos, ver);
-  ++version_count_;
-  estimated_bytes_ += sizeof(SpatialDeltaVersion);
-}
 
 void SpatialDeltaStore::ApplyPut(std::string_view logical_pk,
                                  uint64_t commit_ts, int32_t srid,
                                  const BBox2D& bbox) {
-  InsertVersion(logical_pk, SpatialDeltaVersion{
-                                .commit_ts = commit_ts,
-                                .op = SpatialDeltaOp::PUT,
-                                .srid = srid,
-                                .bbox = bbox,
-                            });
+  map_.InsertVersion(logical_pk, SpatialDeltaVersion{
+                                     .commit_ts = commit_ts,
+                                     .op = SpatialDeltaOp::PUT,
+                                     .srid = srid,
+                                     .bbox = bbox,
+                                 });
 }
 
 void SpatialDeltaStore::ApplyEmpty(std::string_view logical_pk,
                                    uint64_t commit_ts, int32_t srid) {
-  InsertVersion(logical_pk, SpatialDeltaVersion{
-                                .commit_ts = commit_ts,
-                                .op = SpatialDeltaOp::EMPTY_VAL,
-                                .srid = srid,
-                                .bbox = EmptySpatialBBox(),
-                            });
+  map_.InsertVersion(logical_pk, SpatialDeltaVersion{
+                                     .commit_ts = commit_ts,
+                                     .op = SpatialDeltaOp::EMPTY_VAL,
+                                     .srid = srid,
+                                     .bbox = EmptySpatialBBox(),
+                                 });
 }
 
 void SpatialDeltaStore::ApplyNull(std::string_view logical_pk,
                                   uint64_t commit_ts) {
-  InsertVersion(logical_pk, SpatialDeltaVersion{
-                                .commit_ts = commit_ts,
-                                .op = SpatialDeltaOp::NULL_VAL,
-                                .srid = 0,
-                                .bbox = EmptySpatialBBox(),
-                            });
+  map_.InsertVersion(logical_pk, SpatialDeltaVersion{
+                                     .commit_ts = commit_ts,
+                                     .op = SpatialDeltaOp::NULL_VAL,
+                                     .srid = 0,
+                                     .bbox = EmptySpatialBBox(),
+                                 });
 }
 
 void SpatialDeltaStore::ApplyDelete(std::string_view logical_pk,
                                     uint64_t commit_ts) {
-  InsertVersion(logical_pk, SpatialDeltaVersion{
-                                .commit_ts = commit_ts,
-                                .op = SpatialDeltaOp::DELETE_ROW,
-                                .srid = 0,
-                                .bbox = EmptySpatialBBox(),
-                            });
+  map_.InsertVersion(logical_pk, SpatialDeltaVersion{
+                                     .commit_ts = commit_ts,
+                                     .op = SpatialDeltaOp::DELETE_ROW,
+                                     .srid = 0,
+                                     .bbox = EmptySpatialBBox(),
+                                 });
 }
 
 const SpatialDeltaVersion* SpatialDeltaStore::ResolveVisible(
     std::string_view logical_pk, uint64_t read_ts) const noexcept {
-  const auto it = chains_.find(logical_pk);
-  if (it == chains_.end()) {
-    return nullptr;
-  }
-  for (const SpatialDeltaVersion& v : it->second) {
-    if (v.commit_ts <= read_ts) {
-      return &v;
-    }
-  }
-  return nullptr;
+  return map_.ResolveVisible(logical_pk, read_ts);
 }
 
 void SpatialDeltaStore::CollectVisibleSnapshot(
@@ -134,7 +84,7 @@ void SpatialDeltaStore::CollectVisibleSnapshot(
     *extent_bbox_out = EmptySpatialBBox();
   }
 
-  if (chains_.empty()) {
+  if (map_.Empty()) {
     return;
   }
 
@@ -142,7 +92,7 @@ void SpatialDeltaStore::CollectVisibleSnapshot(
   int32_t srid_summary = 0;
   BBox2D extent = EmptySpatialBBox();
 
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     const SpatialDeltaVersion* visible = nullptr;
     for (const SpatialDeltaVersion& v : chain) {
       if (v.commit_ts <= read_ts) {
@@ -203,9 +153,9 @@ void SpatialDeltaStore::CollectVisibleSnapshot(
 std::vector<SpatialDeltaKeyState> SpatialDeltaStore::SnapshotLatestUpTo(
     uint64_t max_ts) const {
   std::vector<SpatialDeltaKeyState> out;
-  out.reserve(chains_.size());
+  out.reserve(map_.KeyCount());
 
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     for (const SpatialDeltaVersion& v : chain) {
       if (v.commit_ts <= max_ts) {
         out.push_back(SpatialDeltaKeyState{
@@ -225,7 +175,7 @@ std::vector<SpatialDeltaKeyState> SpatialDeltaStore::SnapshotLatestUpTo(
 }
 
 bool SpatialDeltaStore::HasMutationUpTo(uint64_t max_ts) const noexcept {
-  for (const auto& [pk, chain] : chains_) {
+  for (const auto& [pk, chain] : map_.chains()) {
     (void)pk;
     // Chains are ordered descending by `commit_ts`; check oldest at back.
     if (!chain.empty() && chain.back().commit_ts <= max_ts) {
@@ -236,31 +186,9 @@ bool SpatialDeltaStore::HasMutationUpTo(uint64_t max_ts) const noexcept {
 }
 
 void SpatialDeltaStore::PruneAtOrBelow(uint64_t cutoff_ts) noexcept {
-  for (auto it = chains_.begin(); it != chains_.end();) {
-    auto& chain = it->second;
-    std::erase_if(chain, [cutoff_ts](const SpatialDeltaVersion& v) noexcept {
-      return v.commit_ts <= cutoff_ts;
-    });
-    if (chain.empty()) {
-      it = chains_.erase(it);
-    } else {
-      ++it;
-    }
-  }
-
-  version_count_ = 0;
-  estimated_bytes_ = 0;
-  for (const auto& [pk, chain] : chains_) {
-    estimated_bytes_ += pk.capacity() + kPerKeyMapOverheadBytes;
-    version_count_ += chain.size();
-    estimated_bytes_ += chain.size() * sizeof(SpatialDeltaVersion);
-  }
+  map_.PruneAtOrBelow(cutoff_ts);
 }
 
-void SpatialDeltaStore::Clear() noexcept {
-  chains_.clear();
-  version_count_ = 0;
-  estimated_bytes_ = 0;
-}
+void SpatialDeltaStore::Clear() noexcept { map_.Clear(); }
 
 }  // namespace rocksql

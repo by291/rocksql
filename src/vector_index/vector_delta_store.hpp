@@ -6,7 +6,8 @@
 //
 // Mirrors `columnar/delta_store.hpp` for HNSW vector indexes: stores recent
 // post-checkpoint committed vector mutations (`PUT`, `NULL`-vector `PUT`, and
-// `DELETE`) as per-PK version chains ordered by descending `commit_ts`.
+// `DELETE`) as per-PK version chains ordered by descending `commit_ts`, backed
+// by `MvccPkDeltaMap`.
 //
 // Why Multi-Version Chains Matter:
 //   - Concurrent `REPEATABLE READ` / `SERIALIZABLE` queries reading at an older
@@ -28,6 +29,7 @@
 
 #include "catalog/catalog_types.hpp"
 #include "common/base/hash_utils.hpp"
+#include "sidecar/mvcc_pk_delta_map.hpp"
 
 namespace rocksql {
 
@@ -40,6 +42,13 @@ struct VectorDeltaVersion {
   bool is_delete = false;
   bool is_null_vec = false;
   std::vector<float> vec;
+};
+
+struct VectorDeltaExtraBytes {
+  [[nodiscard]] uint64_t operator()(
+      const VectorDeltaVersion& ver) const noexcept {
+    return static_cast<uint64_t>(ver.vec.capacity()) * sizeof(float);
+  }
 };
 
 struct VectorDeltaCandidate {
@@ -97,21 +106,17 @@ class VectorDeltaStore {
   // checkpointed `HnswGraph`).
   void Clear() noexcept;
 
-  [[nodiscard]] size_t KeyCount() const noexcept { return chains_.size(); }
-  [[nodiscard]] size_t VersionCount() const noexcept { return version_count_; }
-  [[nodiscard]] uint64_t EstimatedMemoryBytes() const noexcept {
-    return estimated_bytes_;
+  [[nodiscard]] size_t KeyCount() const noexcept { return map_.KeyCount(); }
+  [[nodiscard]] size_t VersionCount() const noexcept {
+    return map_.VersionCount();
   }
-  [[nodiscard]] bool Empty() const noexcept { return chains_.empty(); }
+  [[nodiscard]] uint64_t EstimatedMemoryBytes() const noexcept {
+    return map_.EstimatedBytes();
+  }
+  [[nodiscard]] bool Empty() const noexcept { return map_.Empty(); }
 
  private:
-  void InsertVersion(std::string_view logical_pk, VectorDeltaVersion ver);
-
-  ankerl::unordered_dense::map<std::string, std::vector<VectorDeltaVersion>,
-                               TransparentStringHash, std::equal_to<>>
-      chains_;
-  size_t version_count_ = 0;
-  uint64_t estimated_bytes_ = 0;
+  MvccPkDeltaMap<VectorDeltaVersion, VectorDeltaExtraBytes> map_;
 };
 
 }  // namespace rocksql

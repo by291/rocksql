@@ -6,7 +6,7 @@
 //
 // Stores post-checkpoint committed geometry mutations (`PUT`, `EMPTY_VAL`,
 // `NULL_VAL`, `DELETE_ROW`) as per-PK version chains sorted by descending
-// `commit_ts`.
+// `commit_ts`, backed by `MvccPkDeltaMap`.
 //
 // Design Invariants:
 //   - Zero polygon bloat: stores ONLY 32-byte `BBox2D` + 4-byte `srid` +
@@ -32,6 +32,7 @@
 
 #include "common/base/hash_utils.hpp"
 #include "common/types/geometry_types.hpp"
+#include "sidecar/mvcc_pk_delta_map.hpp"
 #include "spatial_index/spatial_segment.hpp"
 
 namespace rocksql {
@@ -86,21 +87,8 @@ class SpatialDeltaStore {
   SpatialDeltaStore() = default;
   SpatialDeltaStore(const SpatialDeltaStore&) = default;
   SpatialDeltaStore& operator=(const SpatialDeltaStore&) = default;
-
-  SpatialDeltaStore(SpatialDeltaStore&& other) noexcept
-      : chains_(std::move(other.chains_)),
-        version_count_(std::exchange(other.version_count_, 0u)),
-        estimated_bytes_(std::exchange(other.estimated_bytes_, 0u)) {}
-
-  SpatialDeltaStore& operator=(SpatialDeltaStore&& other) noexcept {
-    if (this != &other) {
-      chains_ = std::move(other.chains_);
-      version_count_ = std::exchange(other.version_count_, 0u);
-      estimated_bytes_ = std::exchange(other.estimated_bytes_, 0u);
-    }
-    return *this;
-  }
-
+  SpatialDeltaStore(SpatialDeltaStore&&) = default;
+  SpatialDeltaStore& operator=(SpatialDeltaStore&&) = default;
   ~SpatialDeltaStore() = default;
 
   // Appends a committed non-NULL, non-EMPTY geometry mutation.
@@ -154,21 +142,17 @@ class SpatialDeltaStore {
   // Clears all stored delta versions and resets byte accounting.
   void Clear() noexcept;
 
-  [[nodiscard]] size_t KeyCount() const noexcept { return chains_.size(); }
-  [[nodiscard]] size_t VersionCount() const noexcept { return version_count_; }
-  [[nodiscard]] uint64_t EstimatedMemoryBytes() const noexcept {
-    return estimated_bytes_;
+  [[nodiscard]] size_t KeyCount() const noexcept { return map_.KeyCount(); }
+  [[nodiscard]] size_t VersionCount() const noexcept {
+    return map_.VersionCount();
   }
-  [[nodiscard]] bool Empty() const noexcept { return chains_.empty(); }
+  [[nodiscard]] uint64_t EstimatedMemoryBytes() const noexcept {
+    return map_.EstimatedBytes();
+  }
+  [[nodiscard]] bool Empty() const noexcept { return map_.Empty(); }
 
  private:
-  void InsertVersion(std::string_view logical_pk, SpatialDeltaVersion ver);
-
-  ankerl::unordered_dense::map<std::string, std::vector<SpatialDeltaVersion>,
-                               TransparentStringHash, std::equal_to<>>
-      chains_;
-  size_t version_count_ = 0;
-  uint64_t estimated_bytes_ = 0;
+  MvccPkDeltaMap<SpatialDeltaVersion> map_;
 };
 
 }  // namespace rocksql
