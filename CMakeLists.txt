@@ -255,7 +255,9 @@ add_library(rocksql_storage STATIC
   src/catalog/catalog.cpp
   src/catalog/catalog_codec.cpp
   src/catalog/catalog_codec_matview.cpp
+  src/catalog/catalog_codec_objects.cpp
   src/catalog/catalog_codec_partition.cpp
+  src/catalog/catalog_codec_stats.cpp
   src/catalog/catalog_ddl_commit.cpp
   src/catalog/catalog_ddl_index_seq.cpp
   src/catalog/catalog_ddl_matview.cpp

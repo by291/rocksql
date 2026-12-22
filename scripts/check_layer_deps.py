@@ -107,8 +107,7 @@ THIRD_PARTY_CONFINEMENT: tuple[ThirdPartyRule, ...] = (
         "protobuf (.pb.h / <google/protobuf/...>)",
         ("google/protobuf/*", "*.pb.h"),
         (
-            "catalog/catalog_codec.cpp", "catalog/catalog_codec_matview.cpp",
-            "catalog/catalog_codec_partition.cpp",
+            "catalog/catalog_codec*.cpp",
             "columnar/pax_encoder.cpp", "columnar/columnar_manifest.cpp",
         ),
         True,
@@ -397,7 +396,7 @@ def check_third_party_confinement(g: DepGraph, failures: list[str]) -> None:
     all_rels = sorted(set(g.memo_sys) | set(g.memo_local))
     for name, patterns, allowed, check_local in THIRD_PARTY_CONFINEMENT:
         for rel in all_rels:
-            if any(rel.startswith(p) if p.endswith("/") else rel == p for p in allowed):
+            if any(rel.startswith(p) if p.endswith("/") else fnmatchcase(rel, p) for p in allowed):
                 continue
             incs = g.memo_sys.get(rel, set()) | (g.memo_local.get(rel, set()) if check_local else set())
             if hits := sorted(i for i in incs if any(fnmatchcase(i, pat) for pat in patterns)):
