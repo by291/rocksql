@@ -1933,3 +1933,126 @@ TEST(RocksEngineTest,
   eng.reset();
   std::filesystem::remove_all(tmp);
 }
+
+namespace {
+
+struct ScopedFormatTestDir {
+  std::filesystem::path path;
+
+  explicit ScopedFormatTestDir(std::string_view name)
+      : path(std::filesystem::temp_directory_path() / name) {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+
+  ~ScopedFormatTestDir() {
+    std::error_code ec;
+    std::filesystem::remove_all(path, ec);
+  }
+};
+
+}  // namespace
+
+TEST(RocksEngineTest, FormatVersionGuardFreshDbAndReopen) {
+  ScopedFormatTestDir tmp("rocksql_format_version_fresh_reopen");
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+
+  {
+    auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+    ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+    auto engine = std::move(engine_res).value();
+
+    auto ver_res = engine->GetSys(RocksEngine::kSysFormatVersionKey);
+    ASSERT_TRUE(ver_res.ok()) << ver_res.status().message();
+    ASSERT_TRUE(ver_res.value().has_value());
+    EXPECT_EQ(*ver_res.value(), RocksEngine::kCurrentOnDiskFormatVersion);
+    EXPECT_EQ(*ver_res.value(), "2");
+  }
+
+  // Reopening an initialized v2 directory must succeed and retain the marker.
+  {
+    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    ASSERT_TRUE(reopen_res.ok()) << reopen_res.status().message();
+    auto engine = std::move(reopen_res).value();
+
+    auto ver_res = engine->GetSys(RocksEngine::kSysFormatVersionKey);
+    ASSERT_TRUE(ver_res.ok()) << ver_res.status().message();
+    ASSERT_TRUE(ver_res.value().has_value());
+    EXPECT_EQ(*ver_res.value(), "2");
+  }
+}
+
+TEST(RocksEngineTest, FormatVersionGuardRejectsPre020Db) {
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+
+  // Case 1: existing DB containing `cf_sys` metadata (e.g., `blob_id:next_lease`
+  // or `meta:schemas_initialized`) but missing `meta:format_version`.
+  {
+    ScopedFormatTestDir tmp("rocksql_format_version_pre020_sys");
+    {
+      auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+      ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+      auto engine = std::move(engine_res).value();
+
+      ASSERT_TRUE(engine->PutSys("meta:schemas_initialized", "1").ok());
+      ASSERT_TRUE(engine->DeleteSys(RocksEngine::kSysFormatVersionKey).ok());
+    }
+
+    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    ASSERT_FALSE(reopen_res.ok());
+    EXPECT_EQ(reopen_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+    EXPECT_NE(reopen_res.status().message().find("0.2.0"), std::string::npos)
+        << reopen_res.status().message();
+  }
+
+  // Case 2: existing DB containing `cf_data` row data but missing
+  // `meta:format_version` (and even with `blob_id:next_lease` absent).
+  {
+    ScopedFormatTestDir tmp("rocksql_format_version_pre020_data");
+    {
+      auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+      ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+      auto engine = std::move(engine_res).value();
+
+      const std::string key = KeyCodec::EncodeTableLogicalKey(
+          100, std::vector<Value>{Value::MakeInt4(1)});
+      StorageWriteBatch batch = engine->NewWriteBatch();
+      batch.PutUdt(key, 1, "legacy_row");
+      batch.DeleteSys(RocksEngine::kSysFormatVersionKey);
+      batch.DeleteSys("blob_id:next_lease");
+      ASSERT_TRUE(engine->WriteBatch(&batch, /*sync_wal=*/false).ok());
+    }
+
+    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    ASSERT_FALSE(reopen_res.ok());
+    EXPECT_EQ(reopen_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+    EXPECT_NE(reopen_res.status().message().find("0.2.0"), std::string::npos)
+        << reopen_res.status().message();
+  }
+}
+
+TEST(RocksEngineTest, FormatVersionGuardRejectsMismatchedVersion) {
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+
+  for (const std::string_view bad_version : {"1", "99"}) {
+    ScopedFormatTestDir tmp(std::string("rocksql_format_version_bad_") +
+                            std::string(bad_version));
+    {
+      auto engine_res = RocksEngine::Open(tmp.path.string(), opts);
+      ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
+      auto engine = std::move(engine_res).value();
+
+      ASSERT_TRUE(
+          engine->PutSys(RocksEngine::kSysFormatVersionKey, bad_version).ok());
+    }
+
+    auto reopen_res = RocksEngine::Open(tmp.path.string(), opts);
+    ASSERT_FALSE(reopen_res.ok()) << "bad_version=" << bad_version;
+    EXPECT_EQ(reopen_res.status().sql_state(), SqlState::INTERNAL_ERROR);
+    EXPECT_NE(reopen_res.status().message().find("0.2.0"), std::string::npos)
+        << reopen_res.status().message();
+  }
+}

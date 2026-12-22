@@ -606,12 +606,11 @@ TEST(ToastStorageTest, AllocateBlobIdConcurrentAndCrashRestartMonotonic) {
   }
 }
 
-TEST(ToastStorageTest, PreStage5DatabaseAutoCreatesCfBlobAndHarmonizesTsLow) {
-  ScopedDir tmp("rocksql_toast_prestage5");
+TEST(ToastStorageTest, Pre020DatabaseMissingCfBlobIsRejected) {
+  ScopedDir tmp("rocksql_toast_pre020_missing_cf_blob");
 
-  // Create a pre-Stage-5 DB containing ONLY default, cf_meta, cf_data,
-  // cf_index, cf_sys and advance `full_history_ts_low` to 500 on the 3 old UDT
-  // CFs before closing.
+  // Create a pre-0.2.0 5-CF directory containing ONLY default, cf_meta,
+  // cf_data, cf_index, and cf_sys (no `cf_blob` or `cf_kv`).
   {
     rocksdb::DBOptions db_opts;
     db_opts.create_if_missing = true;
@@ -647,27 +646,25 @@ TEST(ToastStorageTest, PreStage5DatabaseAutoCreatesCfBlobAndHarmonizesTsLow) {
     ASSERT_TRUE(db->Close().ok());
   }
 
-  // Reopen with Stage 5 `RocksEngine::Open` -> auto-creates non-UDT `cf_blob`
-  // while preserving `full_history_ts_low == 500` across the 3 UDT CFs.
+  // RockSQL 0.2.0 disables `create_missing_column_families` on existing DBs,
+  // so opening the pre-0.2.0 5-CF layout must fail cleanly without creating
+  // `cf_blob` or `cf_kv`.
   RocksEngineOptions opts;
   opts.sync_wal = false;
   auto engine_res = RocksEngine::Open(tmp.dir, opts);
-  ASSERT_TRUE(engine_res.ok()) << engine_res.status().message();
-  auto engine = std::move(engine_res).value();
+  ASSERT_FALSE(engine_res.ok());
+  EXPECT_EQ(engine_res.status().sql_state(), SqlState::INTERNAL_ERROR);
 
-  EXPECT_EQ(engine->FullHistoryTsLow(), 500u);
-  ASSERT_NE(RocksEngineTestAccess::CfBlob(engine.get()), nullptr);
-
-  // Verify the newly auto-created `cf_blob` accepts reads & writes immediately.
-  const std::string bk = KeyCodec::EncodeBlobKey(1, 2, 1);
-  const std::string payload = MakeIncompressibleBytes(8192, 42);
-  StorageWriteBatch wb = engine->NewWriteBatch();
-  wb.PutUdt(bk, 501, payload);
-  ASSERT_TRUE(engine->WriteBatch(&wb, /*sync_wal=*/false).ok());
-  auto got = engine->GetBlobAtTimestamp(bk, 501);
-  ASSERT_TRUE(got.ok());
-  ASSERT_TRUE(got.value().has_value());
-  EXPECT_EQ(*got.value(), payload);
+  std::vector<std::string> cf_names;
+  ASSERT_TRUE(
+      rocksdb::DB::ListColumnFamilies(rocksdb::DBOptions(), tmp.dir, &cf_names)
+          .ok());
+  EXPECT_EQ(std::find(cf_names.begin(), cf_names.end(),
+                      RocksEngine::kCfBlobName),
+            cf_names.end());
+  EXPECT_EQ(
+      std::find(cf_names.begin(), cf_names.end(), RocksEngine::kCfKvName),
+      cf_names.end());
 }
 
 TEST(ToastStorageTest, ForcedBlobDbGcReclaimsDeletedBlobsOnCompact) {

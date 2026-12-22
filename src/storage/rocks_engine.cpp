@@ -656,9 +656,23 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     statistics->set_stats_level(rocksdb::StatsLevel::kExceptDetailedTimers);
   }
 
+  // Distinguish fresh directories from existing RocksDB databases strictly via
+  // the `CURRENT` manifest pointer BEFORE `create_directories` / `DB::Open`.
+  // Existing directories disable `create_missing_column_families` so pre-0.2.0
+  // layouts missing `cf_blob` or `cf_kv` fail fast without silent auto-creation.
+  std::error_code exists_ec;
+  const bool db_existed_before_open = std::filesystem::exists(
+      std::filesystem::path(data_dir) / "CURRENT", exists_ec);
+  if (exists_ec) {
+    return Status::Error(
+        SqlState::INTERNAL_ERROR,
+        "RocksEngine::Open: failed to inspect '" + data_dir +
+            "/CURRENT': " + exists_ec.message());
+  }
+
   rocksdb::DBOptions db_options;
   db_options.create_if_missing = true;
-  db_options.create_missing_column_families = true;
+  db_options.create_missing_column_families = !db_existed_before_open;
   db_options.write_buffer_manager = write_buffer_manager;
   db_options.statistics = statistics;
   db_options.max_background_jobs = static_cast<int>(eff_bg_jobs);
@@ -921,6 +935,31 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   rocksdb::ColumnFamilyHandle* cf_blob = handles[5];
   rocksdb::ColumnFamilyHandle* cf_kv = handles[6];
 
+  // Reject pre-0.2.0 or mismatched on-disk formats before any metadata or
+  // `full_history_ts_low` mutation runs against an existing database.
+  if (db_existed_before_open) {
+    std::string format_version;
+    const rocksdb::Status ver_st = db->Get(
+        rocksdb::ReadOptions(), cf_sys,
+        rocksdb::Slice(kSysFormatVersionKey.data(),
+                       kSysFormatVersionKey.size()),
+        &format_version);
+    if (!ver_st.ok() && !ver_st.IsNotFound()) {
+      cleanup_handles();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "RocksEngine::Open: failed to read meta:format_version: " +
+              ver_st.ToString());
+    }
+    if (ver_st.IsNotFound() || format_version != kCurrentOnDiskFormatVersion) {
+      cleanup_handles();
+      return Status::Error(
+          SqlState::INTERNAL_ERROR,
+          "Incompatible pre-0.2.0 on-disk format: RockSQL 0.2.0 requires "
+          "format version 2 (fresh data directory)");
+    }
+  }
+
   // Recover MANIFEST-persisted `full_history_ts_low` across all three UDT
   // column families (`cf_data`, `cf_index`, `cf_meta`) and harmonize any
   // lagging CF after a mid-advancement crash.
@@ -999,29 +1038,35 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
   // Initialize the crash-safe monotonic `BlobId` lease allocator from `cf_sys`
   // and durably advance the lease ceiling before returning so any subsequent
   // `SIGKILL` can never reuse a previously issued `blob_id`.
+  //
+  // On a fresh database, `meta:format_version = "2"` and the initial
+  // `blob_id:next_lease` are written together in a single `WriteBatch` so a
+  // crash can never leave `CURRENT` on disk without its format marker.
   uint64_t blob_lease_base = 1u;
   {
-    std::string lease_val;
-    const rocksdb::Status lease_get_st = db->Get(
-        rocksdb::ReadOptions(), cf_sys,
-        rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
-                       Impl::kSysBlobIdLeaseKey.size()),
-        &lease_val);
-    if (lease_get_st.ok()) {
-      if (lease_val.size() != sizeof(uint64_t)) {
+    if (db_existed_before_open) {
+      std::string lease_val;
+      const rocksdb::Status lease_get_st = db->Get(
+          rocksdb::ReadOptions(), cf_sys,
+          rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
+                         Impl::kSysBlobIdLeaseKey.size()),
+          &lease_val);
+      if (lease_get_st.ok()) {
+        if (lease_val.size() != sizeof(uint64_t)) {
+          cleanup_handles();
+          return Status::Error(
+              SqlState::INTERNAL_ERROR,
+              "RocksEngine::Open: corrupt blob_id:next_lease payload length");
+        }
+        blob_lease_base = std::max<uint64_t>(
+            1u, binary_codec::DecodeU64Le(lease_val.data()));
+      } else if (!lease_get_st.IsNotFound()) {
         cleanup_handles();
         return Status::Error(
             SqlState::INTERNAL_ERROR,
-            "RocksEngine::Open: corrupt blob_id:next_lease payload length");
+            "RocksEngine::Open: failed to read blob_id:next_lease: " +
+                lease_get_st.ToString());
       }
-      blob_lease_base =
-          std::max<uint64_t>(1u, binary_codec::DecodeU64Le(lease_val.data()));
-    } else if (!lease_get_st.IsNotFound()) {
-      cleanup_handles();
-      return Status::Error(
-          SqlState::INTERNAL_ERROR,
-          "RocksEngine::Open: failed to read blob_id:next_lease: " +
-              lease_get_st.ToString());
     }
 
     const uint64_t new_lease_end = blob_lease_base + Impl::kBlobIdLeaseStride;
@@ -1030,17 +1075,26 @@ Result<std::unique_ptr<RocksEngine>> RocksEngine::Open(
     rocksdb::WriteOptions lease_wopts;
     lease_wopts.sync = opts.sync_wal;
     lease_wopts.disableWAL = false;
-    const rocksdb::Status lease_put_st = db->Put(
-        lease_wopts, cf_sys,
-        rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
-                       Impl::kSysBlobIdLeaseKey.size()),
-        rocksdb::Slice(lease_buf, sizeof(lease_buf)));
-    if (!lease_put_st.ok()) {
+
+    rocksdb::WriteBatch init_batch;
+    if (!db_existed_before_open) {
+      init_batch.Put(cf_sys,
+                     rocksdb::Slice(kSysFormatVersionKey.data(),
+                                    kSysFormatVersionKey.size()),
+                     rocksdb::Slice(kCurrentOnDiskFormatVersion.data(),
+                                    kCurrentOnDiskFormatVersion.size()));
+    }
+    init_batch.Put(cf_sys,
+                   rocksdb::Slice(Impl::kSysBlobIdLeaseKey.data(),
+                                  Impl::kSysBlobIdLeaseKey.size()),
+                   rocksdb::Slice(lease_buf, sizeof(lease_buf)));
+    const rocksdb::Status init_st = db->Write(lease_wopts, &init_batch);
+    if (!init_st.ok()) {
       cleanup_handles();
       return Status::Error(
           SqlState::INTERNAL_ERROR,
-          "RocksEngine::Open: failed to persist blob_id:next_lease: " +
-              lease_put_st.ToString());
+          "RocksEngine::Open: failed to persist initial sys metadata: " +
+              init_st.ToString());
     }
   }
 

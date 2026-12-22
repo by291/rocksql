@@ -170,6 +170,13 @@ class RocksEngine final : public StorageAccess {
   static constexpr const char* kCfBlobName = "cf_blob";
   static constexpr const char* kCfKvName = "cf_kv";
 
+  // Durable `cf_sys` on-disk format version marker enforced by `Open()`.
+  // RockSQL 0.2.0 writes `"2"` atomically on fresh initialization and rejects
+  // existing directories missing this key or carrying any other version.
+  static constexpr std::string_view kSysFormatVersionKey =
+      "meta:format_version";
+  static constexpr std::string_view kCurrentOnDiskFormatVersion = "2";
+
   ~RocksEngine() override;
 
   RocksEngine(const RocksEngine&) = delete;
@@ -177,10 +184,12 @@ class RocksEngine final : public StorageAccess {
   RocksEngine(RocksEngine&&) = delete;
   RocksEngine& operator=(RocksEngine&&) = delete;
 
-  // Opens an existing RocksDB directory or initializes a fresh one with the
-  // `default`, `cf_meta`, `cf_data`, `cf_index`, and `cf_sys` column families.
-  // Recovers and harmonizes `full_history_ts_low` across all UDT CFs from
-  // RocksDB MANIFEST metadata.
+  // Opens an existing RocksDB format-v2 directory or initializes a fresh one
+  // with `default`, `cf_meta`, `cf_data`, `cf_index`, `cf_sys`, `cf_blob`, and
+  // `cf_kv`. Rejects existing directories missing any column family or whose
+  // `cf_sys["meta:format_version"]` is missing or not `"2"`. Recovers and
+  // harmonizes `full_history_ts_low` across all UDT CFs from RocksDB MANIFEST
+  // metadata.
   [[nodiscard]] static Result<std::unique_ptr<RocksEngine>> Open(
       const std::string& data_dir, const RocksEngineOptions& opts = {});
 
