@@ -514,7 +514,7 @@ TEST_F(SpatialJoinIntegrationTest,
 
   ASSERT_EQ(ListLiveBlobKeysForTable("sj_left").size(), 4u);
   ASSERT_EQ(ListLiveBlobKeysForTable("sj_right").size(), 4u);
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE sj_left");
   ExecOk(*sess, "ANALYZE sj_right");
 

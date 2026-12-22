@@ -1287,7 +1287,7 @@ TEST(ColumnarManagerTest, PgCatalogRocksqlColumnarReplicasView) {
         db->txn_manager(), *table, {Value::MakeInt4(i)},
         {Value::MakeInt4(i), Value::MakeText("n" + std::to_string(i))});
   }
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   // Add 1 buffered delta row (unflushed) and 1 delete of an existing row.
   (void)CommitRowPut(db->txn_manager(), *table, {Value::MakeInt4(6)},
                      {Value::MakeInt4(6), Value::MakeText("n6")});

@@ -809,7 +809,7 @@ TEST(ColumnarDdlTest,
            "columnar_row_group_rows = 1024)");
   MustExec(sess.get(),
            "INSERT INTO evo VALUES (1, 10, 'x'), (2, 20, 'y'), (3, 30, 'z')");
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   auto get_rid = [&]() -> uint64_t {
     auto r = db->catalog()->GetTable("public", "evo");
@@ -1021,7 +1021,7 @@ TEST(ColumnarDdlTest,
            "CREATE TABLE sp_tbl (id INT PRIMARY KEY, v INT) "
            "WITH (columnar_mode = 'replica')");
   MustExec(sess.get(), "INSERT INTO sp_tbl VALUES (1, 100), (2, 200)");
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   auto sp_tbl_before = db->catalog()->GetTable("public", "sp_tbl");
   ASSERT_TRUE(sp_tbl_before.ok());
@@ -1123,7 +1123,7 @@ TEST(ColumnarDdlTest,
            "(3, 'g3')");
   MustExec(sess.get(), "ANALYZE ap_wide");
   MustExec(sess.get(), "ANALYZE dim_grp");
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   auto explain_text = [&](const std::string& sql) -> std::string {
     QueryResult qr = MustExec(sess.get(), sql);
@@ -1350,7 +1350,7 @@ TEST(ColumnarDdlTest,
              "  repeat('x', 80), repeat('x', 80), repeat('x', 80) "
              "FROM generate_series(1, 50) g");
     MustExec(sess.get(), "ANALYZE fault_3vl");
-    ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+    ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
     MustExec(sess.get(), "SET enable_columnar_scan = on");
     const std::string ex_fault = explain_text(

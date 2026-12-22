@@ -15,7 +15,7 @@
 //     external K-way merge `Sort` capturing `SpillStatsSnapshot` disk-spill
 //     deltas (`spill_bytes`) and `peak_mem_bytes`.
 //
-// Enforces deterministic bulk loading (`VACUUM` + `FlushColumnarReplicas` +
+// Enforces deterministic bulk loading (`VACUUM` + `FlushSidecar` +
 // `ANALYZE`), schema+scale fingerprinting for `--reuse-data`, bit-exact Row
 // vs. Columnar result parity validation, optional `EXPLAIN (ANALYZE, BUFFERS)`
 // telemetry capture, and `--steady-seconds` profiling loops.
@@ -623,8 +623,8 @@ void PopulateOlapDataset(Database* db, const OlapScaleSpec& spec) {
 
   // Flush PAX columnar replicas, run synchronous VACUUM compaction, and
   // analyze every OLAP table for accurate CBO plans.
-  if (Status st = db->FlushColumnarReplicas(); !st.ok()) {
-    throw std::runtime_error("OLAP FlushColumnarReplicas failed: " +
+  if (Status st = db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA); !st.ok()) {
+    throw std::runtime_error("OLAP FlushSidecar(COLUMNAR_REPLICA) failed: " +
                              std::string(st.message()));
   }
   if (auto vac = db->RunVacuum(); !vac.ok()) {

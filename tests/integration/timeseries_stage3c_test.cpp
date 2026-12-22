@@ -430,7 +430,7 @@ TEST(TimeSeriesStage3CTest, AllFourSourceStorageModesAppendOnlyAndReplica) {
   MustExec(env.session.get(),
            "INSERT INTO rep_metrics VALUES "
            "(1, '2025-03-02 00:10:00', 10), (2, '2025-03-02 00:20:00', 25)");
-  ASSERT_TRUE(env.db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(env.db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   MustExec(env.session.get(), "REFRESH MATERIALIZED VIEW mv_rep");
   ExpectExactParity(env.session.get(), "SELECT * FROM mv_rep ORDER BY 1",
                     "SELECT time_bucket('1 hour', ts) AS b, SUM(v) AS s "

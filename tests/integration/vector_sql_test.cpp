@@ -319,7 +319,7 @@ TEST_F(VectorSqlTest, PaxColumnarReplicaSupportsVectorColumnsAndTopKParity) {
   }
 
   // Wait for columnar replica to catch up and flush a PAX segment.
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE vec_pax");
 
   const std::string query =

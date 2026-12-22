@@ -383,10 +383,10 @@ struct PartitionColumnarBenchEnv {
              ") USING pax");
 
     // Flush `REPLICA` tables & run `ANALYZE` so CBO stats are exact.
-    if (Status st = db->FlushColumnarReplicas(); !st.ok()) {
+    if (Status st = db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA); !st.ok()) {
       std::fprintf(stderr,
-                   "[bench_partition_columnar] FlushColumnarReplicas failed: "
-                   "%s\n",
+                   "[bench_partition_columnar] FlushSidecar(COLUMNAR_REPLICA) "
+                   "failed: %s\n",
                    st.message().c_str());
       std::abort();
     }
@@ -729,8 +729,9 @@ void BM_Ingest_HeapWithReplica_16K(benchmark::State& state) {
     state.ResumeTiming();
 
     MustExec(sess.get(), insert_sql);
-    if (Status st = env.db->FlushColumnarReplicas(); !st.ok()) {
-      state.SkipWithError("FlushColumnarReplicas failed");
+    if (Status st = env.db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA);
+        !st.ok()) {
+      state.SkipWithError("FlushSidecar(COLUMNAR_REPLICA) failed");
       break;
     }
   }

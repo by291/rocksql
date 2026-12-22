@@ -597,7 +597,7 @@ TEST_F(VectorSearchIntegrationTest, PaxColumnarAndHnswThreeWayCoexistence) {
   ExecOk(sess,
          "CREATE INDEX idx_htap_hnsw ON htap_vec USING hnsw "
          "(emb vector_cosine_ops) WITH (m = 16, ef_construction = 64)");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(sess, "ANALYZE htap_vec");
 
   const std::string qvec = FormatVecLiteral(MakeRandVec(rng, 16));

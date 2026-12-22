@@ -869,7 +869,7 @@ TEST_F(SpatialIndexLifecycleTest, OnlineBackfillAndConcurrentToastedPolygons) {
   // Flush/compact and re-verify exact compacted `.rtree` segment summary
   // (`item_count`, `empty_count`, `uniform_srid`, `extent_bbox`, `QueryBBox`,
   // `StrTreeKnnCursor`) and compact byte footprint (~50-100 B/row).
-  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
   const uint64_t post_flush_ts = db_->txn_manager()->CurrentTimestamp();
   const GroundTruthSpatialState gt_flush =
       CollectRocksGroundTruth(db_.get(), *tbl, *idx_meta, post_flush_ts);
@@ -1424,7 +1424,7 @@ TEST_F(SpatialIndexLifecycleTest,
     ExecOk(*sess, "VACUUM");
     // Flush once more after `VACUUM`'s idle GC bump so `applied_ts` matches
     // `CurrentTimestamp()` before clean close.
-    ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+    ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
 
     auto tbl = db_->catalog()->GetTable("public", "crash_tbl").value();
     const IndexCatalogEntry* meta = FindSpatialIndexMeta(*tbl, "idx_crash");

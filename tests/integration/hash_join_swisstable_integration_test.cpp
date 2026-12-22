@@ -779,7 +779,7 @@ TEST(HashJoinSwissTableIntegrationTest,
          "         CASE WHEN (o_key + ln) % 3 = 0 THEN 5 ELSE -1 END "
          "FROM (SELECT g AS o_key FROM generate_series(1, 2000) AS g) o "
          "CROSS JOIN (SELECT ln FROM generate_series(1, 6) AS ln) l");
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(sess, "ANALYZE q4_orders");
   ExecOk(sess, "ANALYZE q4_lineitem");
 

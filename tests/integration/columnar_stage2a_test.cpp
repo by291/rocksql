@@ -518,7 +518,7 @@ TEST(ColumnarStage2ATest,
                  std::to_string(i) + "')");
   }
   MustExec(sess.get(), "COMMIT");
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   {
     QueryResult tel = MustExec(
@@ -560,7 +560,7 @@ TEST(ColumnarStage2ATest,
                  std::to_string(i) + "')");
   }
   MustExec(sess.get(), "COMMIT");
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   MustExec(sess.get(), "ANALYZE events");
 
   // Verify `EXPLAIN ANALYZE` surfaces `segments_pruned=1` when filtering on

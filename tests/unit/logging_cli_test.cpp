@@ -2603,7 +2603,7 @@ TEST(LoggingV2Test, ColumnarRecoverOnOpenLogsCorruptPaxErrorBeforeFullRebuild) {
     ASSERT_TRUE(sess->Execute("INSERT INTO pax_corrupt_t VALUES "
                               "(1, 'alpha'), (2, 'beta'), (3, 'gamma')")
                     .ok());
-    ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+    ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   }
 
   // Phase 2: Locate the persisted `.pax` file under `<data_dir>/columnar/` and
@@ -2938,12 +2938,12 @@ TEST(LoggingV2Test, ColumnarLifecycleLogsBackfillActivateFlushAndDisable) {
 
   // Insert post-activation row and force flush -> columnar_delta_flushed.
   ASSERT_TRUE(sess->Execute("INSERT INTO col_lc VALUES (3, 'c')").ok());
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   // TRUNCATE -> retires old replica and activates fresh replacement replica
   // (prebuilt=false).
   ASSERT_TRUE(sess->Execute("TRUNCATE TABLE col_lc").ok());
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   // Disable columnar replica -> columnar_replica_disabled.
   ASSERT_TRUE(

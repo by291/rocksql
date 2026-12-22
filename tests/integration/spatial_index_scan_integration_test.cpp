@@ -2367,7 +2367,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
 
   // Flush `geo_a` clean so creating `idx_geo_b` triggers clean LRU eviction of
   // `idx_geo_a`.
-  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
   populate_geo("geo_b", "idx_geo_b", 500.0);
 
   auto tbl_b_res = db_->catalog()->GetTable("public", "geo_b");
@@ -2408,7 +2408,7 @@ TEST_F(SpatialIndexScanIntegrationTest,
   auto settle_res = db_->spatial_index_manager()->EnsureResident(idx_a_id, 5000);
   ASSERT_TRUE(settle_res.ok()) << settle_res.status().message();
   ASSERT_NE(idx_a->state(), SidecarResidencyState::RELOADING);
-  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
   (void)ExecOk(*sess,
                "SELECT id FROM geo_b "
                "WHERE ST_DWithin(geom, 'SRID=4326;POINT(502 502)', 2.5)");

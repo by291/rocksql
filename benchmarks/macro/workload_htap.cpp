@@ -274,8 +274,8 @@ void PopulateHtapDataset(Database* db, const HtapScaleSpec& spec) {
     return;
   }
 
-  if (Status st = db->FlushColumnarReplicas(); !st.ok()) {
-    throw std::runtime_error("HTAP FlushColumnarReplicas failed: " +
+  if (Status st = db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA); !st.ok()) {
+    throw std::runtime_error("HTAP FlushSidecar(COLUMNAR_REPLICA) failed: " +
                              std::string(st.message()));
   }
   if (auto vac = db->RunVacuum(); !vac.ok()) {

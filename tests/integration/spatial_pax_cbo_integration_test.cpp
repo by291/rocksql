@@ -486,7 +486,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 32768) AS g");
 
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE pax_spatial_2lvl");
 
   // Confirm table genuinely spans 2 RowGroups before running predicate matrix.
@@ -685,7 +685,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
   ASSERT_FALSE(ListLiveBlobKeysForTable("pax_htap_parity").empty())
       << "Expected TOASTed polygons to externalize into cf_blob";
 
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*admin, "ANALYZE pax_htap_parity");
 
   const std::string west_box = MakeBoxEwkt(0.2, 0.2, 0.8, 0.8, 4326);
@@ -774,7 +774,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "INSERT INTO pax_htap_parity VALUES "
          "(9201, 'SRID=4326;POINT(0.51 0.51)', 'm', 'm', 'm', 'm')");
   ExecOk(*admin, "DELETE FROM pax_htap_parity WHERE id = 9101");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   ExecOk(*s_rr, "SET enable_columnar_scan = on");
   const auto rr_col = CanonicalizeRows(
@@ -804,7 +804,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "                                    (g / 500) * 1.0), 4326) END,"
          "  repeat('d', 64), repeat('e', 64), repeat('f', 64), repeat('g', 64) "
          "FROM generate_series(1, 8192) AS g");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*admin, "ANALYZE doctors_geo");
 
   const std::string live_ssi_sql =
@@ -902,7 +902,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  END,"
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 16384) AS g");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE pax_srid_mixed");
 
   AssertColumnarFaultParity(
@@ -926,7 +926,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  END,"
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 16384) AS g");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE pax_srid_empty");
 
   AssertColumnarFaultParity(
@@ -951,7 +951,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  END,"
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 16384) AS g");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE pax_geo_oob");
 
   AssertColumnarFaultParity(
@@ -982,7 +982,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  END,"
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 16384) AS g");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE pax_empty_eq");
 
   AssertColumnarSpatialParity(
@@ -1014,7 +1014,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  END,"
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 16384) AS g");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE pax_3vl_nonnull");
 
   // Non-NULL disjoint RG 1 with `x = 0`: `FALSE AND 1/x > 0` short-circuits!
@@ -1071,7 +1071,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  END,"
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 16384) AS g");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   ExecOk(*sess, "ANALYZE pax_3vl_nullable");
 
   AssertColumnarFaultParity(
@@ -1123,8 +1123,8 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "FROM generate_series(1, 32768) AS g");
 
   ExecOk(*sess, "CREATE INDEX idx_htap_places_geom ON htap_places USING gist (geom)");
-  ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
-  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
   ExecOk(*sess, "ANALYZE htap_places");
 
   const std::string tight_sql =
@@ -1241,7 +1241,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "  repeat('a', 64), repeat('b', 64), repeat('c', 64), repeat('d', 64) "
          "FROM generate_series(1, 1000) AS g");
   ExecOk(*sess, "CREATE INDEX idx_auto_geo_geom ON auto_geo USING gist (geom)");
-  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
   ExecOk(*sess, "ANALYZE auto_geo");
 
   const auto tbl_res = db_->catalog()->GetTable("public", "auto_geo");
@@ -1274,7 +1274,7 @@ TEST_F(SpatialPaxCboIntegrationTest,
          "UPDATE auto_geo SET geom = ST_SetSRID("
          "  ST_MakePoint(100.0 + (id % 50) * 0.2, "
          "               100.0 + ((id / 50) % 20) * 0.5), 4326)");
-  ASSERT_TRUE(db_->FlushSpatialIndexes().ok());
+  ASSERT_TRUE(db_->FlushSidecar(SidecarKind::SPATIAL_INDEX).ok());
 
   auto aa_res = db_->RunAutoAnalyzeOnce();
   ASSERT_TRUE(aa_res.ok()) << aa_res.status().message();

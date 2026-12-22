@@ -29,6 +29,7 @@
 #include <string_view>
 
 #include "common/base/config.hpp"
+#include "common/base/index_enums.hpp"
 #include "common/base/status.hpp"
 #include "common/obs/engine_telemetry.hpp"
 #include "common/obs/session_activity.hpp"
@@ -227,11 +228,7 @@ class Database final : public EngineTelemetryProvider {
   [[nodiscard]] TextIndexManager* text_index_manager() const noexcept;
   [[nodiscard]] GraphIndexManager* graph_index_manager() const noexcept;
   [[nodiscard]] SpatialIndexManager* spatial_index_manager() const noexcept;
-  [[nodiscard]] Status FlushColumnarReplicas();
-  [[nodiscard]] Status FlushVectorIndexes();
-  [[nodiscard]] Status FlushTextIndexes();
-  [[nodiscard]] Status FlushGraphIndexes();
-  [[nodiscard]] Status FlushSpatialIndexes();
+  [[nodiscard]] Status FlushSidecar(SidecarKind kind);
   [[nodiscard]] RootMemoryPool* memory_pool() const noexcept {
     return memory_pool_.get();
   }

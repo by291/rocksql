@@ -384,9 +384,10 @@ struct SpatialBenchEnv {
       MustExec(sess.get(), "INSERT INTO telemetry_pax VALUES " + values_sql);
     }
 
-    if (Status st = db->FlushColumnarReplicas(); !st.ok()) {
-      std::fprintf(stderr,
-                   "[bench_spatial_htap] FlushColumnarReplicas failed: %s\n",
+    if (Status st = db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA); !st.ok()) {
+      std::fprintf(
+          stderr,
+          "[bench_spatial_htap] FlushSidecar(COLUMNAR_REPLICA) failed: %s\n",
                    st.message().c_str());
       std::abort();
     }

@@ -1162,7 +1162,7 @@ TEST(ColumnarReplicaIntegrationTest,
 
   // Flush and force compaction to verify `compaction_count` increments cleanly
   // and `deleted_rows` drops to 0.
-  ASSERT_TRUE(db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
   const uint64_t safe_gc_ts = db->txn_manager()->OldestActiveReadTs();
   ASSERT_TRUE(
       db->columnar_manager()->CompactReplica(tid, safe_gc_ts, true).ok());

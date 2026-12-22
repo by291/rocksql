@@ -1270,32 +1270,8 @@ bool Database::EmitHealthSummaryNow(bool force) {
   return true;
 }
 
-Status Database::FlushColumnarReplicas() {
-  return (sidecars_ != nullptr)
-             ? sidecars_->FlushKind(SidecarKind::COLUMNAR_REPLICA)
-             : Status::Ok();
-}
-
-Status Database::FlushVectorIndexes() {
-  return (sidecars_ != nullptr)
-             ? sidecars_->FlushKind(SidecarKind::VECTOR_INDEX)
-             : Status::Ok();
-}
-
-Status Database::FlushTextIndexes() {
-  return (sidecars_ != nullptr) ? sidecars_->FlushKind(SidecarKind::TEXT_INDEX)
-                                : Status::Ok();
-}
-
-Status Database::FlushGraphIndexes() {
-  return (sidecars_ != nullptr) ? sidecars_->FlushKind(SidecarKind::GRAPH_INDEX)
-                                : Status::Ok();
-}
-
-Status Database::FlushSpatialIndexes() {
-  return (sidecars_ != nullptr)
-             ? sidecars_->FlushKind(SidecarKind::SPATIAL_INDEX)
-             : Status::Ok();
+Status Database::FlushSidecar(SidecarKind kind) {
+  return (sidecars_ != nullptr) ? sidecars_->FlushKind(kind) : Status::Ok();
 }
 
 Result<GcStats> Database::RunVacuum() {

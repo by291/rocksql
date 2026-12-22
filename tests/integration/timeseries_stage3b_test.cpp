@@ -266,7 +266,7 @@ TEST(TimeSeriesStage3BIntegrationTest,
            "  temp_c DOUBLE PRECISION, signal_fft DOUBLE PRECISION"
            ") WITH (columnar_mode = 'replica', columnar_order_by = 'ts')");
   MustExec(sess, "INSERT INTO rep_metrics " + populate_sql_suffix);
-  ASSERT_TRUE(env.db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(env.db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   auto stats_rep = QueryEncodingStats(sess, "rep_metrics");
   ASSERT_EQ(stats_rep["ts"].size(), 1u);
@@ -324,7 +324,7 @@ TEST(TimeSeriesStage3BIntegrationTest,
            "FOR VALUES FROM ('2026-06-01 00:00:00+00') TO "
            "('2026-07-01 00:00:00+00')");
   MustExec(sess, "INSERT INTO tiered_metrics " + populate_sql_suffix);
-  ASSERT_TRUE(env.db->FlushColumnarReplicas().ok());
+  ASSERT_TRUE(env.db->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
 
   // While still `HOT` with `columnar_hot_replica = on`, encoding telemetry
   // MUST already surface the live `ColumnarReplica` PAX segments.

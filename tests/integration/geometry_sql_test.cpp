@@ -790,7 +790,7 @@ TEST_F(GeometrySqlTest, PaxColumnarReplicaPassThroughAndParity) {
                                 grp, val_sql));
     }
 
-    ASSERT_TRUE(db_->FlushColumnarReplicas().ok());
+    ASSERT_TRUE(db_->FlushSidecar(SidecarKind::COLUMNAR_REPLICA).ok());
     ExecOk(*sess, "ANALYZE geo_pax");
 
     const auto verify_parity = [&](std::string_view query) -> QueryResult {
