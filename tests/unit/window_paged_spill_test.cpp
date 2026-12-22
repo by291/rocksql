@@ -19,6 +19,7 @@
 //             error SQLSTATEs, early `LIMIT`) and strict bounded-RAM proof.
 // =============================================================================
 
+#include <arpa/inet.h>
 #include <gtest/gtest.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -27,6 +28,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <filesystem>
 #include <limits>
 #include <memory>
@@ -516,16 +518,6 @@ TEST(WindowPagedSpillTest,
     chunk_res.command_tag = "SELECT 55";
     EXPECT_EQ(chunk_res.TotalRowCount(), 55u);
 
-    QueryResult row_res;
-    row_res.columns = kCols;
-    for (const DataChunk& c : chunk_res.chunks) {
-      for (size_t r = 0; r < c.size(); ++r) {
-        row_res.rows.push_back(ExtractChunkRow(c, r, kTypes));
-      }
-    }
-    row_res.command_tag = "SELECT 55";
-    EXPECT_EQ(row_res.TotalRowCount(), 55u);
-
     auto capture_wire = [&](const QueryResult& qr) -> std::string {
       int fds[2] = {-1, -1};
       EXPECT_EQ(::socketpair(AF_UNIX, SOCK_STREAM, 0, fds), 0);
@@ -554,9 +546,27 @@ TEST(WindowPagedSpillTest,
     };
 
     const std::string wire_from_chunks = capture_wire(chunk_res);
-    const std::string wire_from_rows = capture_wire(row_res);
     ASSERT_FALSE(wire_from_chunks.empty());
-    EXPECT_EQ(wire_from_chunks, wire_from_rows);
+
+    // Skip the leading `RowDescription` ('T') frame and compare every emitted
+    // `DataRow` ('D') and `CommandComplete` ('C') frame byte-for-byte against
+    // `AppendDataRow` + `AppendCommandComplete` over the same logical rows.
+    ASSERT_GE(wire_from_chunks.size(), 5u);
+    ASSERT_EQ(wire_from_chunks[0], 'T');
+    uint32_t rd_len_be = 0;
+    std::memcpy(&rd_len_be, wire_from_chunks.data() + 1, 4);
+    const size_t rd_frame_bytes = 1u + static_cast<size_t>(ntohl(rd_len_be));
+    ASSERT_LE(rd_frame_bytes, wire_from_chunks.size());
+
+    wire_detail::PacketBuffer expected_tail;
+    for (const DataChunk& c : chunk_res.chunks) {
+      for (size_t r = 0; r < c.size(); ++r) {
+        wire_detail::AppendDataRow(&expected_tail,
+                                   ExtractChunkRow(c, r, kTypes), tz.get());
+      }
+    }
+    wire_detail::AppendCommandComplete(&expected_tail, "SELECT 55");
+    EXPECT_EQ(wire_from_chunks.substr(rd_frame_bytes), expected_tail.data());
   }
 
   // 2. Suspended in-txn streaming portal materialized via interleaved DML:

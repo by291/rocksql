@@ -587,15 +587,17 @@ class Session {
       const ast::Statement& stmt,
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr,
-      PlanCacheState* plan_cache = nullptr);
+      PlanCacheState* plan_cache = nullptr, bool materialize_rows = true);
   [[nodiscard]] Result<QueryResult> ExecuteInIdleState(
       const ast::Statement& stmt,
       const std::vector<LogicalType>* param_type_hints,
-      const ExecContext* exec_ctx, PlanCacheState* plan_cache);
+      const ExecContext* exec_ctx, PlanCacheState* plan_cache,
+      bool materialize_rows = true);
   [[nodiscard]] Result<QueryResult> ExecuteInActiveTxnState(
       const ast::Statement& stmt,
       const std::vector<LogicalType>* param_type_hints,
-      const ExecContext* exec_ctx, PlanCacheState* plan_cache);
+      const ExecContext* exec_ctx, PlanCacheState* plan_cache,
+      bool materialize_rows = true);
   [[nodiscard]] Result<QueryResult> ExecuteInFailedTxnState(
       const ast::Statement& stmt);
 
@@ -640,7 +642,7 @@ class Session {
       const ast::Statement& stmt, Transaction* txn,
       const std::vector<LogicalType>* param_type_hints = nullptr,
       const ExecContext* exec_ctx = nullptr,
-      PlanCacheState* plan_cache = nullptr);
+      PlanCacheState* plan_cache = nullptr, bool materialize_rows = true);
 
   void FinalizeActiveCopyLifecycle(bool from_simple_stream,
                                    bool reset_simple_stream) noexcept;

@@ -1072,14 +1072,10 @@ Result<StreamBatchStatus> ExtendedQueryRegistry::ExecutePortalWithSink(
         return StreamBatchStatus{.finished = true};
       }
 
-      // Normalize all non-streaming portal payloads (`SHOW`, `EXPLAIN`, etc.)
-      // into owned columnar `DataChunk`s tracked by `materialized_pool`.
+      // Non-streaming portal payloads (`SHOW`, `EXPLAIN`, etc.) already arrive
+      // as owned columnar `DataChunk`s tracked by `materialized_pool`.
       portal.ResetMaterializedState();
-      std::vector<DataChunk> mat_chunks =
-          !non_streaming.chunks.empty()
-              ? std::move(non_streaming.chunks)
-              : session_detail::MaterializeRowsToChunks(non_streaming.columns,
-                                                        non_streaming.rows);
+      std::vector<DataChunk> mat_chunks = std::move(non_streaming.chunks);
       uint64_t mat_bytes = 0;
       for (const DataChunk& c : mat_chunks) {
         mat_bytes += EstimateChunkMemoryBytes(c);

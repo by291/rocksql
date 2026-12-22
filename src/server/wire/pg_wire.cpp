@@ -51,7 +51,6 @@
 namespace rocksql {
 namespace {
 
-using wire_detail::AppendDataRow;
 using wire_detail::IoError;
 using wire_detail::PacketBuffer;
 using wire_detail::PayloadReader;
@@ -1352,25 +1351,15 @@ asio::awaitable<Status> SendQueryResult(BufferedAsyncStream& stream,
   if (!res.columns.empty()) {
     AppendRowDescriptionToBuffer(&buf, res.columns);
 
-    if (!res.chunks.empty()) {
-      // Zero-copy columnar encoding path: emit `DataRow` frames directly from
-      // owned `DataChunk`s in bounded slices without boxing `Value`s.
-      constexpr size_t kSliceRows = 64;
-      for (const DataChunk& chunk : res.chunks) {
-        const size_t n = chunk.size();
-        for (size_t off = 0; off < n;) {
-          const size_t end = std::min(n, off + kSliceRows);
-          wire_detail::AppendDataChunkRows(&buf, chunk, off, end, tz);
-          off = end;
-
-          if (Status st = co_await stream.FlushIfAboveThreshold(); !st.ok()) {
-            co_return st;
-          }
-        }
-      }
-    } else {
-      for (const std::vector<Value>& row : res.rows) {
-        AppendDataRow(&buf, row, tz);
+    // Pure zero-copy columnar encoding path: emit `DataRow` frames directly
+    // from owned `DataChunk`s in bounded slices without boxing `Value`s.
+    constexpr size_t kSliceRows = 64;
+    for (const DataChunk& chunk : res.chunks) {
+      const size_t n = chunk.size();
+      for (size_t off = 0; off < n;) {
+        const size_t end = std::min(n, off + kSliceRows);
+        wire_detail::AppendDataChunkRows(&buf, chunk, off, end, tz);
+        off = end;
 
         if (Status st = co_await stream.FlushIfAboveThreshold(); !st.ok()) {
           co_return st;

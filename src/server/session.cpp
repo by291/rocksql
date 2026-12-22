@@ -502,7 +502,10 @@ Result<QueryResult> Session::ExecuteShowGuc(
   QueryResult res;
   res.command_tag = "SHOW";
   res.columns.push_back(ColumnSchema{stmt.name, LogicalType{TypeId::TEXT}});
-  res.rows.push_back({Value::MakeText(std::move(val_res).value())});
+  const std::string show_value = std::move(val_res).value();
+  const std::string_view value_view = show_value;
+  res.chunks = session_detail::BuildSingleColumnTextChunks(
+      std::span<const std::string_view>(&value_view, 1));
   return res;
 }
 
@@ -1006,16 +1009,18 @@ Result<std::vector<QueryResult>> Session::Execute(std::string_view sql) {
 Result<QueryResult> Session::ExecuteStatement(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache,
+    bool materialize_rows) {
   auto dispatch = [&]() -> Result<QueryResult> {
     switch (txn_ctrl_.txn_state()) {
       case TxnState::FAILED_TXN:
         return ExecuteInFailedTxnState(stmt);
       case TxnState::IN_TXN:
         return ExecuteInActiveTxnState(stmt, param_type_hints, exec_ctx,
-                                       plan_cache);
+                                       plan_cache, materialize_rows);
       case TxnState::IDLE:
-        return ExecuteInIdleState(stmt, param_type_hints, exec_ctx, plan_cache);
+        return ExecuteInIdleState(stmt, param_type_hints, exec_ctx, plan_cache,
+                                  materialize_rows);
     }
     return Status::Error(SqlState::INTERNAL_ERROR,
                          "Session encountered unknown transaction state");
@@ -1027,6 +1032,14 @@ Result<QueryResult> Session::ExecuteStatement(
     // uncommitted catalog overlays, or MDL/row locks pinned regardless of
     // which statement phase triggered it.
     AbortForTermination();
+  }
+  if (materialize_rows && res.ok() && !res.value().chunks.empty()) {
+    // Preserve `Session::Execute()`'s row-major contract: utility producers
+    // (`SHOW`, `EXPLAIN`) always emit owned `DataChunk`s, so box them into
+    // `rows` and clear `chunks` to avoid dual population.
+    res.value().rows = session_detail::MaterializeChunksToRows(
+        res.value().columns, res.value().chunks);
+    res.value().chunks.clear();
   }
   return res;
 }
@@ -1063,7 +1076,8 @@ Result<QueryResult> Session::ExecuteInFailedTxnState(
 Result<QueryResult> Session::ExecuteInIdleState(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache,
+    bool materialize_rows) {
   TxnManager* txn_mgr = db_->txn_manager();
 
   // Release any suspended `IDLE` streaming portals' `owned_txn` locks before
@@ -1376,7 +1390,13 @@ Result<QueryResult> Session::ExecuteInIdleState(
       }
       QueryResult out;
       out.columns = {kv_plan->output_column};
-      out.rows.push_back({std::move(kv_res).value()});
+      if (materialize_rows) {
+        out.rows.push_back({std::move(kv_res).value()});
+      } else {
+        const Value& kv_val = kv_res.value();
+        out.chunks = session_detail::BuildSingleRowChunks(
+            out.columns, std::span<const Value>(&kv_val, 1));
+      }
       out.command_tag = "SELECT 1";
       return out;
     }
@@ -1399,7 +1419,7 @@ Result<QueryResult> Session::ExecuteInIdleState(
   TxnStatementScope scope = std::move(scope_res).value();
 
   auto exec_res = ExecutePlanInTxn(stmt, scope.txn(), param_type_hints,
-                                   exec_ctx, plan_cache);
+                                   exec_ctx, plan_cache, materialize_rows);
   if (!exec_res.ok()) {
     return scope.Fail(exec_res.status());
   }
@@ -1414,7 +1434,8 @@ Result<QueryResult> Session::ExecuteInIdleState(
 Result<QueryResult> Session::ExecuteInActiveTxnState(
     const ast::Statement& stmt,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache,
+    bool materialize_rows) {
   // ---------------------------------------------------------------------------
   // Transaction Control in IN_TXN (`'T'`)
   // ---------------------------------------------------------------------------
@@ -1576,7 +1597,13 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
       }
       QueryResult out;
       out.columns = {kv_plan->output_column};
-      out.rows.push_back({std::move(kv_res).value()});
+      if (materialize_rows) {
+        out.rows.push_back({std::move(kv_res).value()});
+      } else {
+        const Value& kv_val = kv_res.value();
+        out.chunks = session_detail::BuildSingleRowChunks(
+            out.columns, std::span<const Value>(&kv_val, 1));
+      }
       out.command_tag = "SELECT 1";
       return out;
     }
@@ -1669,7 +1696,7 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
   TxnStatementScope scope = std::move(scope_res).value();
 
   auto exec_res = ExecutePlanInTxn(stmt, scope.txn(), param_type_hints,
-                                   exec_ctx, plan_cache);
+                                   exec_ctx, plan_cache, materialize_rows);
   if (!exec_res.ok()) {
     return scope.Fail(exec_res.status());
   }
@@ -1684,7 +1711,8 @@ Result<QueryResult> Session::ExecuteInActiveTxnState(
 Result<QueryResult> Session::ExecutePlanInTxn(
     const ast::Statement& stmt, Transaction* txn,
     const std::vector<LogicalType>* param_type_hints,
-    const ExecContext* exec_ctx, PlanCacheState* plan_cache) {
+    const ExecContext* exec_ctx, PlanCacheState* plan_cache,
+    bool materialize_rows) {
   auto prepared_res = PreparePlanForExecution(stmt, txn, param_type_hints,
                                               exec_ctx, plan_cache);
   if (!prepared_res.ok()) {
@@ -1718,11 +1746,16 @@ Result<QueryResult> Session::ExecutePlanInTxn(
     QueryResult result;
     result.columns = prepared.point_plan->output_schema;
     if (found_res.value()) {
-      result.rows.push_back(std::move(row));
+      if (materialize_rows) {
+        result.rows.push_back(std::move(row));
+      } else {
+        result.chunks =
+            session_detail::BuildSingleRowChunks(result.columns, row);
+      }
     }
     result.command_tag = session_detail::FormatPlanCommandTag(
         /*root=*/nullptr, BoundStmtKind::SELECT, /*rows_affected=*/0,
-        result.rows.size());
+        result.TotalRowCount());
     return result;
   }
 
@@ -1755,7 +1788,11 @@ Result<QueryResult> Session::ExecutePlanInTxn(
   }
 
   result.columns = prepared.physical_plan->schema;
-  result.rows = exec->TakeResultRows();
+  if (materialize_rows) {
+    result.rows = exec->TakeResultRows();
+  } else {
+    result.chunks = exec->TakeResultChunks();
+  }
   if (prepared.bound_kind == BoundStmtKind::INSERT ||
       prepared.bound_kind == BoundStmtKind::UPDATE ||
       prepared.bound_kind == BoundStmtKind::DELETE) {

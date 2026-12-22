@@ -11,8 +11,8 @@
 //     `BeginSimpleQueryStream`, `StartNextSimpleStatement`,
 //     `FetchNextSimpleBatch`, `AbortSimpleQueryStream`,
 //     `ActiveStreamWorkloadTier`, `FinalizeSimpleStreamCopyLifecycle`).
-//   - Shared `session_detail::MaterializeRowsToChunks` and
-//     `session_detail::StreamWorkloadTier` helpers.
+//   - Shared `session_detail` chunk-builder/boxing helpers and
+//     `session_detail::StreamWorkloadTier`.
 // =============================================================================
 
 #include "server/session_stream_runner.hpp"
@@ -35,6 +35,7 @@
 #include "common/base/status.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
+#include "common/vector/chunk_utils.hpp"
 #include "execution/exec_context.hpp"
 #include "execution/pipeline.hpp"
 #include "execution/point_executor.hpp"
@@ -78,8 +79,8 @@ QueryStreamRunner::OpenStreamingQuery(
     ExecContext exec_ctx = s->BuildExecContext();
     exec_ctx.config.params = bound_params;
 
-    auto res =
-        s->ExecuteStatement(stmt, param_type_hints, &exec_ctx, plan_cache);
+    auto res = s->ExecuteStatement(stmt, param_type_hints, &exec_ctx,
+                                   plan_cache, /*materialize_rows=*/false);
     if (!res.ok()) {
       return res.status();
     }
@@ -608,10 +609,33 @@ QueryStreamRunner::PullStreamingBatch(StreamingQueryState* state,
 
 namespace session_detail {
 
-std::vector<DataChunk> MaterializeRowsToChunks(
-    const std::vector<ColumnSchema>& columns,
-    const std::vector<std::vector<Value>>& rows) {
-  if (rows.empty()) {
+std::vector<DataChunk> BuildSingleColumnTextChunks(
+    std::span<const std::string_view> values) {
+  if (values.empty()) {
+    return {};
+  }
+
+  const std::vector<LogicalType> col_types{LogicalType{TypeId::TEXT}};
+  std::vector<DataChunk> chunks;
+  size_t offset = 0;
+  while (offset < values.size()) {
+    const size_t batch =
+        std::min<size_t>(kStandardVectorSize, values.size() - offset);
+    DataChunk chunk;
+    chunk.Initialize(col_types, batch);
+    for (size_t r = 0; r < batch; ++r) {
+      chunk.data(0).SetText(r, values[offset + r]);
+    }
+    chunk.SetCardinality(batch);
+    chunks.push_back(std::move(chunk));
+    offset += batch;
+  }
+  return chunks;
+}
+
+std::vector<DataChunk> BuildSingleRowChunks(
+    const std::vector<ColumnSchema>& columns, std::span<const Value> row) {
+  if (columns.empty() || row.empty()) {
     return {};
   }
 
@@ -621,24 +645,44 @@ std::vector<DataChunk> MaterializeRowsToChunks(
     col_types.push_back(col.type);
   }
 
+  DataChunk chunk;
+  chunk.Initialize(col_types, /*capacity=*/1);
+  WriteRowValuesToChunk(row.first(std::min(col_types.size(), row.size())),
+                        &chunk, /*dst_row=*/0, /*dst_col_offset=*/0);
+  chunk.SetCardinality(1);
+
   std::vector<DataChunk> chunks;
-  size_t offset = 0;
-  while (offset < rows.size()) {
-    const size_t batch =
-        std::min<size_t>(kStandardVectorSize, rows.size() - offset);
-    DataChunk chunk;
-    chunk.Initialize(col_types, batch);
-    for (size_t r = 0; r < batch; ++r) {
-      const auto& row = rows[offset + r];
-      for (size_t c = 0; c < col_types.size() && c < row.size(); ++c) {
-        chunk.data(c).SetValue(r, row[c]);
-      }
-    }
-    chunk.SetCardinality(batch);
-    chunks.push_back(std::move(chunk));
-    offset += batch;
-  }
+  chunks.push_back(std::move(chunk));
   return chunks;
+}
+
+std::vector<std::vector<Value>> MaterializeChunksToRows(
+    const std::vector<ColumnSchema>& columns,
+    const std::vector<DataChunk>& chunks) {
+  if (chunks.empty()) {
+    return {};
+  }
+
+  std::vector<LogicalType> col_types;
+  col_types.reserve(columns.size());
+  for (const ColumnSchema& col : columns) {
+    col_types.push_back(col.type);
+  }
+
+  size_t total_rows = 0;
+  for (const DataChunk& chunk : chunks) {
+    total_rows += chunk.size();
+  }
+
+  std::vector<std::vector<Value>> rows;
+  rows.reserve(total_rows);
+  for (const DataChunk& chunk : chunks) {
+    const size_t n = chunk.size();
+    for (size_t r = 0; r < n; ++r) {
+      rows.push_back(ExtractChunkRow(chunk, r, col_types));
+    }
+  }
+  return rows;
 }
 
 WorkloadTier StreamWorkloadTier(const StreamingQueryState* state) noexcept {

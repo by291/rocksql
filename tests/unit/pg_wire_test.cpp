@@ -386,14 +386,26 @@ TEST(PgWireTest, SendQueryResultEncodesTypesNullsAndCommandTags) {
       ColumnSchema{"f8", LogicalType{TypeId::FLOAT8}},
       ColumnSchema{"txt", LogicalType{TypeId::TEXT}},
   };
-  select_res.rows = {
-      {Value::MakeBool(true), Value::MakeInt4(42),
-       Value::MakeInt8(9000000000LL), Value::MakeFloat8(1.5),
-       Value::MakeText("alice")},
-      {Value::Null(TypeId::BOOLEAN), Value::Null(TypeId::INT4),
-       Value::Null(TypeId::INT8), Value::Null(TypeId::FLOAT8),
-       Value::Null(TypeId::TEXT)},
-  };
+  DataChunk chunk;
+  chunk.Initialize(
+      std::vector<LogicalType>{
+          LogicalType{TypeId::BOOLEAN},
+          LogicalType{TypeId::INT4},
+          LogicalType{TypeId::INT8},
+          LogicalType{TypeId::FLOAT8},
+          LogicalType{TypeId::TEXT},
+      },
+      /*capacity=*/2);
+  chunk.data(0).SetValue(0, Value::MakeBool(true));
+  chunk.data(1).SetValue(0, Value::MakeInt4(42));
+  chunk.data(2).SetValue(0, Value::MakeInt8(9000000000LL));
+  chunk.data(3).SetValue(0, Value::MakeFloat8(1.5));
+  chunk.data(4).SetValue(0, Value::MakeText("alice"));
+  for (size_t c = 0; c < 5; ++c) {
+    chunk.data(c).SetNull(1);
+  }
+  chunk.SetCardinality(2);
+  select_res.chunks.push_back(std::move(chunk));
 
   ASSERT_TRUE(wire_test::RunOnFd(sp.fds[1], [&](auto& s) {
                 return wire_async::SendQueryResult(s, select_res);
@@ -669,8 +681,6 @@ TEST(PgWireTest, GeometryRowDescriptionAndTextWire) {
 
   const Value pt_val =
       Value::MakeGeometry(pt_rsg1.value(), GeometrySubtype::POINT, 4326);
-  const Value empty_val =
-      Value::MakeGeometry(empty_rsg1.value(), GeometrySubtype::POINT, 4326);
   const Value line_val = Value::MakeGeometry(line_rsg1.value());
   const Value arr_val = Value::MakeArray(geom_arr, {pt_val, line_val});
 
@@ -780,24 +790,14 @@ TEST(PgWireTest, GeometryRowDescriptionAndTextWire) {
     EXPECT_EQ(pos, cc.body.size());
   };
 
-  // Exercise both the materialized Value path (`AppendDataRow`) and the
-  // zero-copy DataChunk path (`AppendDataChunkRows`).
-  QueryResult rows_res;
-  rows_res.command_tag = "SELECT 2";
-  rows_res.columns = {
+  // Exercise the pure zero-copy DataChunk path (`AppendDataChunkRows`).
+  QueryResult chunk_res;
+  chunk_res.command_tag = "SELECT 2";
+  chunk_res.columns = {
       ColumnSchema{"pt", pt_4326},
       ColumnSchema{"raw_g", bare_geom},
       ColumnSchema{"g_arr", geom_arr},
   };
-  rows_res.rows = {
-      {pt_val, line_val, arr_val},
-      {empty_val, Value::Null(bare_geom), Value::Null(geom_arr)},
-  };
-  verify_wire_batch(rows_res);
-
-  QueryResult chunk_res;
-  chunk_res.command_tag = "SELECT 2";
-  chunk_res.columns = rows_res.columns;
   DataChunk chunk;
   const std::vector<LogicalType> chunk_types = {pt_4326, bare_geom, geom_arr};
   chunk.Initialize(chunk_types, 2);

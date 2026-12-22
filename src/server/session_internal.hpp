@@ -91,12 +91,22 @@ ExecutePhysicalPlanInTxn(const PhysicalPlanNode& physical_plan,
                                                uint64_t rows_affected,
                                                uint64_t row_count);
 
-// Converts legacy row-major non-streaming results (`SHOW` / `EXPLAIN`) into
-// owned columnar `DataChunk`s so `Portal` materialization stays 100%
-// `DataChunk`-only with zero dual `chunks` vs `rows` cursor logic.
-[[nodiscard]] std::vector<DataChunk> MaterializeRowsToChunks(
+// Builds owned single-column `TEXT` `DataChunk`s (chunked at
+// `kStandardVectorSize`) for non-pipeline utility results (`SHOW`, `EXPLAIN`).
+[[nodiscard]] std::vector<DataChunk> BuildSingleColumnTextChunks(
+    std::span<const std::string_view> values);
+
+// Builds a single 1-row owned `DataChunk` matching `columns` for single-row
+// non-pipeline fast paths (`PointPlan`, `KvDirectPlan`). Returns an empty
+// vector when `columns` or `row` is empty.
+[[nodiscard]] std::vector<DataChunk> BuildSingleRowChunks(
+    const std::vector<ColumnSchema>& columns, std::span<const Value> row);
+
+// Boxes owned columnar `DataChunk`s into legacy row-major `Value` tuples for
+// embedded `Session::Execute()` compatibility.
+[[nodiscard]] std::vector<std::vector<Value>> MaterializeChunksToRows(
     const std::vector<ColumnSchema>& columns,
-    const std::vector<std::vector<Value>>& rows);
+    const std::vector<DataChunk>& chunks);
 
 // Returns the live runtime MLFQ `WorkloadTier` of an open streaming query state
 // (defaults to `WorkloadTier::L0_OLTP` if null or uninitialized).

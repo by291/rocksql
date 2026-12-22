@@ -26,7 +26,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
-#include <sstream>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -64,14 +64,22 @@ QueryResult FormatExplainQueryResult(const std::string& plan_text) {
   result.columns.push_back(
       ColumnSchema{"QUERY PLAN", LogicalType{TypeId::TEXT}});
 
-  // Split indented multi-line physical plan text into 1-column `TEXT` rows,
-  // matching PostgreSQL's `EXPLAIN` output framing.
-  std::istringstream lines(plan_text);
-  std::string line;
-  while (std::getline(lines, line)) {
-    result.rows.push_back({Value::MakeText(std::move(line))});
+  // Split indented multi-line physical plan text into 1-column `TEXT`
+  // `DataChunk` rows directly, matching PostgreSQL's `EXPLAIN` output framing
+  // without boxing intermediate `Value` tuples.
+  std::vector<std::string_view> lines;
+  size_t pos = 0;
+  while (pos < plan_text.size()) {
+    const size_t nl = plan_text.find('\n', pos);
+    if (nl == std::string::npos) {
+      lines.push_back(std::string_view(plan_text).substr(pos));
+      break;
+    }
+    lines.push_back(std::string_view(plan_text).substr(pos, nl - pos));
+    pos = nl + 1;
   }
 
+  result.chunks = session_detail::BuildSingleColumnTextChunks(lines);
   return result;
 }
 
