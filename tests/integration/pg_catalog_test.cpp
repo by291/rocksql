@@ -15,11 +15,13 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include "catalog/pg_catalog_virtual.hpp"
@@ -104,38 +106,56 @@ TEST(PgCatalogTest,
   EXPECT_EQ(ns.rows[1][1].GetText(), "public");
   EXPECT_EQ(ns.rows[1][2].GetInt8(), 10);
 
-  // 2. pg_am contains heap (2), btree (403), hnsw (600), bm25 (601),
-  //    trigram (602), graph (603), gist (783), gin (2742), and pax (3301).
+  // 2. pg_am contains at least heap (2), btree (403), hnsw (600), bm25 (601),
+  //    trigram (602), graph (603), gist (783), gin (2742), and pax (3301),
+  //    returned in ascending OID order.
+  struct ExpectedAm {
+    int64_t oid;
+    std::string_view name;
+    std::string_view type;
+  };
+  constexpr std::array<ExpectedAm, 9> kExpectedAms = {{
+      {2, "heap", "t"},
+      {403, "btree", "i"},
+      {600, "hnsw", "i"},
+      {601, "bm25", "i"},
+      {602, "trigram", "i"},
+      {603, "graph", "i"},
+      {783, "gist", "i"},
+      {2742, "gin", "i"},
+      {3301, "pax", "t"},
+  }};
+
   QueryResult am = MustExecOne(
       s.get(), "SELECT oid, amname, amtype FROM pg_catalog.pg_am ORDER BY oid");
-  ASSERT_EQ(am.rows.size(), 9u);
-  EXPECT_EQ(am.rows[0][0].GetInt8(), 2);
-  EXPECT_EQ(am.rows[0][1].GetText(), "heap");
-  EXPECT_EQ(am.rows[0][2].GetText(), "t");
-  EXPECT_EQ(am.rows[1][0].GetInt8(), 403);
-  EXPECT_EQ(am.rows[1][1].GetText(), "btree");
-  EXPECT_EQ(am.rows[1][2].GetText(), "i");
-  EXPECT_EQ(am.rows[2][0].GetInt8(), 600);
-  EXPECT_EQ(am.rows[2][1].GetText(), "hnsw");
-  EXPECT_EQ(am.rows[2][2].GetText(), "i");
-  EXPECT_EQ(am.rows[3][0].GetInt8(), 601);
-  EXPECT_EQ(am.rows[3][1].GetText(), "bm25");
-  EXPECT_EQ(am.rows[3][2].GetText(), "i");
-  EXPECT_EQ(am.rows[4][0].GetInt8(), 602);
-  EXPECT_EQ(am.rows[4][1].GetText(), "trigram");
-  EXPECT_EQ(am.rows[4][2].GetText(), "i");
-  EXPECT_EQ(am.rows[5][0].GetInt8(), 603);
-  EXPECT_EQ(am.rows[5][1].GetText(), "graph");
-  EXPECT_EQ(am.rows[5][2].GetText(), "i");
-  EXPECT_EQ(am.rows[6][0].GetInt8(), 783);
-  EXPECT_EQ(am.rows[8][0].GetInt8(), 3301);
-  EXPECT_EQ(am.rows[8][1].GetText(), "pax");
-  EXPECT_EQ(am.rows[8][2].GetText(), "t");
-  EXPECT_EQ(am.rows[6][1].GetText(), "gist");
-  EXPECT_EQ(am.rows[6][2].GetText(), "i");
-  EXPECT_EQ(am.rows[7][0].GetInt8(), 2742);
-  EXPECT_EQ(am.rows[7][1].GetText(), "gin");
-  EXPECT_EQ(am.rows[7][2].GetText(), "i");
+  EXPECT_GE(am.rows.size(), kExpectedAms.size());
+
+  std::unordered_map<std::string, std::pair<int64_t, std::string>> am_by_name;
+  for (size_t i = 0; i < am.rows.size(); ++i) {
+    const int64_t oid = am.rows[i][0].GetInt8();
+    const std::string name = am.rows[i][1].GetText();
+    const std::string type = am.rows[i][2].GetText();
+    if (i > 0) {
+      EXPECT_LT(am.rows[i - 1][0].GetInt8(), oid);
+    }
+    EXPECT_TRUE(am_by_name.emplace(name, std::make_pair(oid, type)).second)
+        << "Duplicate pg_am entry: " << name;
+  }
+
+  std::string missing_ams;
+  for (const ExpectedAm& expected : kExpectedAms) {
+    const auto it = am_by_name.find(std::string(expected.name));
+    if (it == am_by_name.end()) {
+      if (!missing_ams.empty()) {
+        missing_ams.append(", ");
+      }
+      missing_ams.append(expected.name);
+      continue;
+    }
+    EXPECT_EQ(it->second.first, expected.oid) << expected.name;
+    EXPECT_EQ(it->second.second, expected.type) << expected.name;
+  }
+  EXPECT_TRUE(missing_ams.empty()) << "Missing pg_am entries: " << missing_ams;
 
   // 3. pg_collation contains default (100).
   QueryResult coll = MustExecOne(

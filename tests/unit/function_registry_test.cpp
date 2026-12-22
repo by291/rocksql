@@ -10,8 +10,10 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <filesystem>
 #include <memory>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <unordered_set>
@@ -37,6 +39,119 @@ using namespace rocksql;
 
 namespace {
 
+constexpr std::array<std::string_view, 237> kExpectedScalarBuiltins = {
+    // array_funcs.cpp
+    "array_length", "array_upper", "array_lower", "cardinality",
+    "array_ndims", "array_dims", "array_to_string", "string_to_array",
+    "array_append", "array_prepend", "array_cat", "array_position",
+    "array_positions", "array_remove", "array_replace", "array_fill",
+    "trim_array",
+    // array_ops.cpp
+    "__make_array", "__array_subscript", "__array_slice", "__array_op_any",
+    "__array_op_all", "array_contains", "array_contained_by",
+    "array_overlap",
+    // bytea_uuid.cpp
+    "regexp_replace", "get_byte", "set_byte", "encode", "decode",
+    "gen_random_uuid",
+    // datetime.cpp
+    "now", "statement_timestamp", "clock_timestamp", "current_date",
+    "localtimestamp", "timezone", "extract", "date_trunc", "age", "date_bin",
+    "time_bucket",
+    // datetime_construct.cpp
+    "make_date", "make_timestamp", "make_timestamptz", "make_interval",
+    "to_char",
+    // fulltext.cpp
+    "bm25_match", "__bm25_match_tok", "bm25_score", "__bm25_score_tok",
+    "bm25_snippet", "rrf_score", "rrf_score_weighted", "similarity",
+    "show_trgm",
+    // geometry.cpp
+    "st_geomfromtext", "st_geomfromewkt", "st_geomfromwkb",
+    "st_geomfromgeojson", "st_astext", "st_asewkt", "st_asbinary",
+    "st_asgeojson", "st_point", "st_makepoint", "st_makeenvelope", "st_srid",
+    "st_setsrid", "st_geometrytype", "st_isempty", "st_isvalid", "st_x",
+    "st_y", "st_xmin", "st_ymin", "st_xmax", "st_ymax", "st_envelope",
+    "st_npoints",
+    // geometry_ops.cpp
+    "st_bbox_overlaps", "st_intersects", "st_contains", "st_within",
+    "st_covers", "st_coveredby", "st_touches", "st_crosses", "st_overlaps",
+    "st_equals", "st_disjoint", "st_distance", "st_dwithin",
+    "st_distancesphere", "st_dwithinsphere", "st_area", "st_length",
+    "st_perimeter", "st_centroid",
+    // graph.cpp
+    "graph_degree", "graph_reachable", "graph_jaccard",
+    // jsonb.cpp
+    "jsonb_typeof", "jsonb_array_length", "jsonb_build_object",
+    "jsonb_build_array", "to_jsonb", "jsonb_pretty", "jsonb_extract_path",
+    "jsonb_extract_path_text", "jsonb_set", "jsonb_set_lax", "jsonb_insert",
+    "jsonb_concat", "jsonb_delete", "jsonb_delete_path",
+    "jsonb_populate_record", "__jsonb_subscript",
+    "__jsonb_subscript_assign_batch", "__is_json", "jsonb_object",
+    "jsonb_strip_nulls",
+    // jsonpath.cpp
+    "jsonb_path_exists", "jsonb_path_exists_tz", "jsonb_path_match",
+    "jsonb_path_match_tz", "jsonb_path_query_array",
+    "jsonb_path_query_array_tz", "jsonb_path_query_first",
+    "jsonb_path_query_first_tz",
+    // kv.cpp
+    "rocksql_kv_get", "rocksql_kv_get_bytes", "rocksql_kv_put",
+    "rocksql_kv_put_bytes", "rocksql_kv_del", "rocksql_kv_del_prefix",
+    "rocksql_kv_exists", "rocksql_kv_ttl", "rocksql_kv_expire",
+    "rocksql_kv_incr", "rocksql_kv_cas", "rocksql_kv_cas_bytes",
+    "rocksql_kv_mget", "rocksql_kv_mget_bytes", "rocksql_kv_mput",
+    "rocksql_kv_mput_bytes", "rocksql_kv_compact",
+    // math.cpp
+    "abs", "round", "trunc", "ceil", "floor", "sign", "mod", "power", "sqrt",
+    "exp", "ln", "log10", "log", "greatest", "least", "random",
+    // pg_catalog.cpp
+    "current_schema", "current_schemas", "current_database", "version",
+    "pg_get_userbyid", "pg_table_is_visible", "format_type", "pg_get_expr",
+    "pg_get_constraintdef", "pg_get_viewdef", "pg_partition_ancestors",
+    "pg_get_statisticsobjdef_columns", "pg_get_indexdef",
+    "pg_relation_is_publishable", "pg_backend_pid", "pg_cancel_backend",
+    "pg_terminate_backend", "pg_sleep", "pg_notify", "col_description",
+    "obj_description", "shobj_description", "pg_table_size",
+    "pg_relation_size", "pg_total_relation_size", "pg_indexes_size",
+    "pg_size_pretty", "rocksql_dump_diagnostics",
+    "rocksql_refresh_continuous_aggregate",
+    // sequence.cpp
+    "nextval", "currval", "setval", "lastval", "pg_get_serial_sequence",
+    // sql_json.cpp
+    "__sql_json_object", "__sql_json_array", "__sql_json_parse",
+    "__sql_json_scalar", "__sql_json_serialize",
+    // string.cpp
+    "lower", "upper", "initcap", "length", "octet_length", "substr",
+    "substring", "btrim", "ltrim", "rtrim", "replace", "split_part", "left",
+    "right", "lpad", "rpad", "repeat", "reverse", "strpos", "concat",
+    "concat_ws", "quote_ident",
+    // struct.cpp
+    "__row_expr", "__make_struct", "struct_pack", "__struct_field_by_name",
+    "__struct_field",
+    // vector.cpp
+    "l2_distance", "cosine_distance", "inner_product", "neg_inner_product",
+    "vector_dims", "vector_norm", "l2_normalize", "subvector",
+};
+
+constexpr std::array<std::string_view, 19> kExpectedInternalScalars = {
+    "__make_array",     "__array_subscript", "__array_slice",
+    "__array_op_any",   "__array_op_all",    "__bm25_match_tok",
+    "__bm25_score_tok", "__jsonb_subscript", "__jsonb_subscript_assign_batch",
+    "__is_json",        "__sql_json_object", "__sql_json_array",
+    "__sql_json_parse", "__sql_json_scalar", "__sql_json_serialize",
+    "__row_expr",       "__make_struct",     "__struct_field_by_name",
+    "__struct_field",
+};
+
+std::string JoinMissing(const std::vector<std::string_view>& missing) {
+  std::string out;
+  for (size_t i = 0; i < missing.size(); ++i) {
+    if (i > 0) {
+      out.append(", ");
+    }
+    out.append(missing[i]);
+  }
+  return out;
+}
+
 std::unique_ptr<BoundScalarFuncExpr> MakeCall(
     const ScalarFunction* fn, LogicalType ret_type,
     std::vector<std::unique_ptr<BoundExpr>> args = {}) {
@@ -49,10 +164,12 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
   const FunctionRegistry& registry = FunctionRegistry::Instance();
   const auto& all = registry.AllScalars();
 
-  // All 237 built-in scalar functions must be registered with valid metadata
-  // and non-null bind/eval callbacks.
-  EXPECT_EQ(all.size(), 237u);
+  // Every expected built-in scalar function must be registered with valid
+  // metadata and non-null bind/eval callbacks (allowing future additions
+  // without breaking on a brittle magic total count).
+  EXPECT_GE(all.size(), kExpectedScalarBuiltins.size());
 
+  std::unordered_set<std::string_view> seen_canonical;
   std::unordered_set<std::string_view> seen_names;
   for (const auto& fn : all) {
     ASSERT_NE(fn, nullptr);
@@ -63,6 +180,7 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
     EXPECT_NE(fn->eval, nullptr) << fn->name;
 
     // Canonical name and every alias must resolve back to this exact object.
+    EXPECT_TRUE(seen_canonical.insert(fn->name).second) << fn->name;
     EXPECT_TRUE(seen_names.insert(fn->name).second) << fn->name;
     EXPECT_EQ(registry.LookupScalar(fn->name), fn.get()) << fn->name;
 
@@ -72,6 +190,15 @@ TEST(FunctionRegistryTest, AllBuiltinsRegisteredAndValid) {
       EXPECT_EQ(registry.LookupScalar(alias), fn.get()) << alias;
     }
   }
+
+  std::vector<std::string_view> missing_builtins;
+  for (std::string_view expected : kExpectedScalarBuiltins) {
+    if (!seen_canonical.contains(expected)) {
+      missing_builtins.push_back(expected);
+    }
+  }
+  EXPECT_TRUE(missing_builtins.empty())
+      << "Missing built-in scalar functions: " << JoinMissing(missing_builtins);
 }
 
 TEST(FunctionRegistryTest, AliasPointerIdentity) {
@@ -348,12 +475,18 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
   // functions (`GREATEST`, `LEAST`, `TRIM`, `POSITION`, `EXTRACT`,
   // `CURRENT_DATE`, `CURRENT_TIMESTAMP`, `LOCALTIMESTAMP`) use their standard
   // grammar shapes.
+  std::unordered_set<std::string_view> expected_internal(
+      kExpectedInternalScalars.begin(), kExpectedInternalScalars.end());
+  std::unordered_set<std::string_view> seen_user_facing;
+  std::unordered_set<std::string_view> seen_internal;
   size_t user_facing_count = 0;
   for (const auto& fn : registry.AllScalars()) {
     if (fn->is_internal) {
+      seen_internal.insert(fn->name);
       continue;
     }
     ++user_facing_count;
+    seen_user_facing.insert(fn->name);
 
     auto check_parse = [](std::string_view sql_name) {
       std::string sql;
@@ -380,7 +513,26 @@ TEST(FunctionRegistryTest, BinderConsultsFunctionRegistryAndBlocksInternalOps) {
       check_parse(alias);
     }
   }
-  EXPECT_EQ(user_facing_count, 218u);
+  const size_t expected_user_facing_count =
+      kExpectedScalarBuiltins.size() - kExpectedInternalScalars.size();
+  EXPECT_GE(user_facing_count, expected_user_facing_count);
+
+  std::vector<std::string_view> missing_user_facing;
+  std::vector<std::string_view> missing_internal;
+  for (std::string_view expected : kExpectedScalarBuiltins) {
+    if (expected_internal.contains(expected)) {
+      if (!seen_internal.contains(expected)) {
+        missing_internal.push_back(expected);
+      }
+    } else if (!seen_user_facing.contains(expected)) {
+      missing_user_facing.push_back(expected);
+    }
+  }
+  EXPECT_TRUE(missing_user_facing.empty())
+      << "Missing user-facing scalar functions: "
+      << JoinMissing(missing_user_facing);
+  EXPECT_TRUE(missing_internal.empty())
+      << "Missing internal scalar functions: " << JoinMissing(missing_internal);
 
   // Internal tokenizer-pinned BM25 helpers must NOT be callable directly from
   // user SQL.

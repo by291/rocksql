@@ -2,21 +2,25 @@
 // tests/unit/index_am_test.cpp — IndexAmDescriptor & IndexAmSpec Unit Tests
 // =============================================================================
 //
-// Validates the static 4-AM descriptor registry (`src/catalog/index_am.{hpp,cpp}`):
-//   - Deterministic `pg_am` OID mapping (`403`, `600`, `601`, `602`),
-//     capability flags, and sidecar ownership bindings.
+// Validates the static 7-AM descriptor registry (`src/catalog/index_am.{hpp,cpp}`):
+//   - Deterministic `pg_am` OID mapping (`403`, `600`, `601`, `602`, `603`,
+//     `2742`, `783`), capability flags, and sidecar ownership bindings.
 //   - Case-insensitive `ParseIndexAccessMethod` handling (including empty
 //     default to `BTREE` and rejection of unknown AM names).
 //   - Exact `format_key_column_suffix`, `format_with_clause`, and
 //     `format_reloptions` parity across B-Tree, HNSW (all metrics &
-//     quantizations), BM25 (multi-column weights & tokenizers), and Trigram
-//     (`gram_size=2/3`, `cjk_bigram=true/false`).
+//     quantizations), BM25 (multi-column weights & tokenizers), Trigram
+//     (`gram_size=2/3`, `cjk_bigram=true/false`), Graph, GIN, and GiST.
 // =============================================================================
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "catalog/catalog_codec.hpp"
@@ -28,86 +32,118 @@ namespace rocksql {
 namespace {
 
 TEST(IndexAmTest, RegistryOrderOidsAndCapabilitiesMatchPgCatalog) {
+  constexpr std::array<std::string_view, 7> kExpectedIndexAms = {
+      "btree", "hnsw", "bm25", "trigram", "graph", "gin", "gist",
+  };
+
   const auto all = AllIndexAmDescriptors();
-  ASSERT_EQ(all.size(), 7u);
+  EXPECT_GE(all.size(), kExpectedIndexAms.size());
 
-  EXPECT_EQ(all[0].method, IndexAccessMethod::BTREE);
-  EXPECT_EQ(all[0].sql_name, "btree");
-  EXPECT_EQ(all[0].pg_am_oid, kBtreeAmOid);
-  EXPECT_FALSE(all[0].sidecar_kind.has_value());
-  EXPECT_TRUE(all[0].supports_unique);
-  EXPECT_TRUE(all[0].supports_ordering);
-  EXPECT_FALSE(all[0].supports_with_options);
-  EXPECT_FALSE(all[0].supports_opclass);
-  EXPECT_EQ(all[0].min_key_columns, 1u);
-  EXPECT_EQ(all[0].max_key_columns, 32u);
+  std::unordered_map<std::string_view, const IndexAmDescriptor*> by_name;
+  std::unordered_set<int64_t> seen_oids;
+  for (const IndexAmDescriptor& desc : all) {
+    EXPECT_TRUE(by_name.emplace(desc.sql_name, &desc).second)
+        << "Duplicate index AM name: " << desc.sql_name;
+    EXPECT_TRUE(seen_oids.insert(desc.pg_am_oid).second)
+        << "Duplicate pg_am OID " << desc.pg_am_oid << " for " << desc.sql_name;
+  }
 
-  EXPECT_EQ(all[1].method, IndexAccessMethod::HNSW);
-  EXPECT_EQ(all[1].sql_name, "hnsw");
-  EXPECT_EQ(all[1].pg_am_oid, kHnswAmOid);
-  EXPECT_EQ(all[1].sidecar_kind, SidecarKind::VECTOR_INDEX);
-  EXPECT_FALSE(all[1].supports_unique);
-  EXPECT_FALSE(all[1].supports_ordering);
-  EXPECT_TRUE(all[1].supports_with_options);
-  EXPECT_TRUE(all[1].supports_opclass);
-  EXPECT_EQ(all[1].min_key_columns, 1u);
-  EXPECT_EQ(all[1].max_key_columns, 1u);
+  std::string missing_ams;
+  for (std::string_view name : kExpectedIndexAms) {
+    if (!by_name.contains(name)) {
+      if (!missing_ams.empty()) {
+        missing_ams.append(", ");
+      }
+      missing_ams.append(name);
+    }
+  }
+  ASSERT_TRUE(missing_ams.empty())
+      << "Missing index AM descriptors: " << missing_ams;
 
-  EXPECT_EQ(all[2].method, IndexAccessMethod::BM25);
-  EXPECT_EQ(all[2].sql_name, "bm25");
-  EXPECT_EQ(all[2].pg_am_oid, kBm25AmOid);
-  EXPECT_EQ(all[2].sidecar_kind, SidecarKind::TEXT_INDEX);
-  EXPECT_FALSE(all[2].supports_unique);
-  EXPECT_FALSE(all[2].supports_ordering);
-  EXPECT_TRUE(all[2].supports_with_options);
-  EXPECT_FALSE(all[2].supports_opclass);
-  EXPECT_EQ(all[2].min_key_columns, 1u);
-  EXPECT_EQ(all[2].max_key_columns, 8u);
+  const auto& btree = *by_name.at("btree");
+  EXPECT_EQ(btree.method, IndexAccessMethod::BTREE);
+  EXPECT_EQ(btree.sql_name, "btree");
+  EXPECT_EQ(btree.pg_am_oid, kBtreeAmOid);
+  EXPECT_FALSE(btree.sidecar_kind.has_value());
+  EXPECT_TRUE(btree.supports_unique);
+  EXPECT_TRUE(btree.supports_ordering);
+  EXPECT_FALSE(btree.supports_with_options);
+  EXPECT_FALSE(btree.supports_opclass);
+  EXPECT_EQ(btree.min_key_columns, 1u);
+  EXPECT_EQ(btree.max_key_columns, 32u);
 
-  EXPECT_EQ(all[3].method, IndexAccessMethod::TRIGRAM);
-  EXPECT_EQ(all[3].sql_name, "trigram");
-  EXPECT_EQ(all[3].pg_am_oid, kTrigramAmOid);
-  EXPECT_EQ(all[3].sidecar_kind, SidecarKind::TEXT_INDEX);
-  EXPECT_FALSE(all[3].supports_unique);
-  EXPECT_FALSE(all[3].supports_ordering);
-  EXPECT_TRUE(all[3].supports_with_options);
-  EXPECT_FALSE(all[3].supports_opclass);
-  EXPECT_EQ(all[3].min_key_columns, 1u);
-  EXPECT_EQ(all[3].max_key_columns, 1u);
+  const auto& hnsw = *by_name.at("hnsw");
+  EXPECT_EQ(hnsw.method, IndexAccessMethod::HNSW);
+  EXPECT_EQ(hnsw.sql_name, "hnsw");
+  EXPECT_EQ(hnsw.pg_am_oid, kHnswAmOid);
+  EXPECT_EQ(hnsw.sidecar_kind, SidecarKind::VECTOR_INDEX);
+  EXPECT_FALSE(hnsw.supports_unique);
+  EXPECT_FALSE(hnsw.supports_ordering);
+  EXPECT_TRUE(hnsw.supports_with_options);
+  EXPECT_TRUE(hnsw.supports_opclass);
+  EXPECT_EQ(hnsw.min_key_columns, 1u);
+  EXPECT_EQ(hnsw.max_key_columns, 1u);
 
-  EXPECT_EQ(all[4].method, IndexAccessMethod::GRAPH);
-  EXPECT_EQ(all[4].sql_name, "graph");
-  EXPECT_EQ(all[4].pg_am_oid, kGraphAmOid);
-  EXPECT_EQ(all[4].sidecar_kind, SidecarKind::GRAPH_INDEX);
-  EXPECT_FALSE(all[4].supports_unique);
-  EXPECT_FALSE(all[4].supports_ordering);
-  EXPECT_TRUE(all[4].supports_with_options);
-  EXPECT_FALSE(all[4].supports_opclass);
-  EXPECT_EQ(all[4].min_key_columns, 2u);
-  EXPECT_EQ(all[4].max_key_columns, 2u);
+  const auto& bm25 = *by_name.at("bm25");
+  EXPECT_EQ(bm25.method, IndexAccessMethod::BM25);
+  EXPECT_EQ(bm25.sql_name, "bm25");
+  EXPECT_EQ(bm25.pg_am_oid, kBm25AmOid);
+  EXPECT_EQ(bm25.sidecar_kind, SidecarKind::TEXT_INDEX);
+  EXPECT_FALSE(bm25.supports_unique);
+  EXPECT_FALSE(bm25.supports_ordering);
+  EXPECT_TRUE(bm25.supports_with_options);
+  EXPECT_FALSE(bm25.supports_opclass);
+  EXPECT_EQ(bm25.min_key_columns, 1u);
+  EXPECT_EQ(bm25.max_key_columns, 8u);
 
-  EXPECT_EQ(all[5].method, IndexAccessMethod::GIN);
-  EXPECT_EQ(all[5].sql_name, "gin");
-  EXPECT_EQ(all[5].pg_am_oid, kGinAmOid);
-  EXPECT_FALSE(all[5].sidecar_kind.has_value());
-  EXPECT_FALSE(all[5].supports_unique);
-  EXPECT_FALSE(all[5].supports_ordering);
-  EXPECT_FALSE(all[5].supports_with_options);
-  EXPECT_TRUE(all[5].supports_opclass);
-  EXPECT_EQ(all[5].min_key_columns, 1u);
-  EXPECT_EQ(all[5].max_key_columns, 1u);
+  const auto& trigram = *by_name.at("trigram");
+  EXPECT_EQ(trigram.method, IndexAccessMethod::TRIGRAM);
+  EXPECT_EQ(trigram.sql_name, "trigram");
+  EXPECT_EQ(trigram.pg_am_oid, kTrigramAmOid);
+  EXPECT_EQ(trigram.sidecar_kind, SidecarKind::TEXT_INDEX);
+  EXPECT_FALSE(trigram.supports_unique);
+  EXPECT_FALSE(trigram.supports_ordering);
+  EXPECT_TRUE(trigram.supports_with_options);
+  EXPECT_FALSE(trigram.supports_opclass);
+  EXPECT_EQ(trigram.min_key_columns, 1u);
+  EXPECT_EQ(trigram.max_key_columns, 1u);
 
-  EXPECT_EQ(all[6].method, IndexAccessMethod::GIST);
-  EXPECT_EQ(all[6].sql_name, "gist");
-  EXPECT_EQ(all[6].pg_am_oid, kGistAmOid);
-  EXPECT_EQ(all[6].pg_am_oid, 783);
-  EXPECT_EQ(all[6].sidecar_kind, SidecarKind::SPATIAL_INDEX);
-  EXPECT_FALSE(all[6].supports_unique);
-  EXPECT_FALSE(all[6].supports_ordering);
-  EXPECT_TRUE(all[6].supports_with_options);
-  EXPECT_TRUE(all[6].supports_opclass);
-  EXPECT_EQ(all[6].min_key_columns, 1u);
-  EXPECT_EQ(all[6].max_key_columns, 1u);
+  const auto& graph = *by_name.at("graph");
+  EXPECT_EQ(graph.method, IndexAccessMethod::GRAPH);
+  EXPECT_EQ(graph.sql_name, "graph");
+  EXPECT_EQ(graph.pg_am_oid, kGraphAmOid);
+  EXPECT_EQ(graph.sidecar_kind, SidecarKind::GRAPH_INDEX);
+  EXPECT_FALSE(graph.supports_unique);
+  EXPECT_FALSE(graph.supports_ordering);
+  EXPECT_TRUE(graph.supports_with_options);
+  EXPECT_FALSE(graph.supports_opclass);
+  EXPECT_EQ(graph.min_key_columns, 2u);
+  EXPECT_EQ(graph.max_key_columns, 2u);
+
+  const auto& gin = *by_name.at("gin");
+  EXPECT_EQ(gin.method, IndexAccessMethod::GIN);
+  EXPECT_EQ(gin.sql_name, "gin");
+  EXPECT_EQ(gin.pg_am_oid, kGinAmOid);
+  EXPECT_FALSE(gin.sidecar_kind.has_value());
+  EXPECT_FALSE(gin.supports_unique);
+  EXPECT_FALSE(gin.supports_ordering);
+  EXPECT_FALSE(gin.supports_with_options);
+  EXPECT_TRUE(gin.supports_opclass);
+  EXPECT_EQ(gin.min_key_columns, 1u);
+  EXPECT_EQ(gin.max_key_columns, 1u);
+
+  const auto& gist = *by_name.at("gist");
+  EXPECT_EQ(gist.method, IndexAccessMethod::GIST);
+  EXPECT_EQ(gist.sql_name, "gist");
+  EXPECT_EQ(gist.pg_am_oid, kGistAmOid);
+  EXPECT_EQ(gist.pg_am_oid, 783);
+  EXPECT_EQ(gist.sidecar_kind, SidecarKind::SPATIAL_INDEX);
+  EXPECT_FALSE(gist.supports_unique);
+  EXPECT_FALSE(gist.supports_ordering);
+  EXPECT_TRUE(gist.supports_with_options);
+  EXPECT_TRUE(gist.supports_opclass);
+  EXPECT_EQ(gist.min_key_columns, 1u);
+  EXPECT_EQ(gist.max_key_columns, 1u);
 }
 
 TEST(IndexAmTest, ParseIndexAccessMethodHandlesDefaultCaseAndUnknowns) {

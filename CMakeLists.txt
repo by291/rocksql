@@ -876,6 +876,7 @@ if(BUILD_TESTING)
   add_executable(rocksql_server_wire_tests
     tests/unit/test_env_init.cpp
     tests/unit/logging_cli_test.cpp
+    tests/unit/global_runtime_config_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/pg_wire_test.cpp
     tests/unit/extended_wire_test.cpp

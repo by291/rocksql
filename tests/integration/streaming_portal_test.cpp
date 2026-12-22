@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -709,6 +710,21 @@ TEST_F(StreamingPortalTest,
   EXPECT_EQ(ins_ret.value()[0].rows_affected, 2u);
   EXPECT_EQ(ins_ret.value()[0].TotalRowCount(), 2u);
   EXPECT_EQ(ins_ret.value()[0].command_tag, "INSERT 0 2");
+  {
+    auto rows = flatten_chunks(ins_ret.value()[0]);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a[0].GetInt4() < b[0].GetInt4();
+    });
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(rows[0].size(), 3u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 3001);
+    ASSERT_FALSE(rows[0][1].IsNull());
+    EXPECT_EQ(rows[0][1].GetInt8(), 11);
+    EXPECT_EQ(rows[0][2].GetText(), "new1");
+    EXPECT_EQ(rows[1][0].GetInt4(), 3002);
+    EXPECT_TRUE(rows[1][1].IsNull());
+    EXPECT_EQ(rows[1][2].GetText(), "new2");
+  }
 
   auto upd_ret = sess->ExecuteChunks(
       "UPDATE ec_items SET note = 'updated' WHERE id IN (3001, 3002) "
@@ -718,6 +734,18 @@ TEST_F(StreamingPortalTest,
   EXPECT_EQ(upd_ret.value()[0].rows_affected, 2u);
   EXPECT_EQ(upd_ret.value()[0].TotalRowCount(), 2u);
   EXPECT_EQ(upd_ret.value()[0].command_tag, "UPDATE 2");
+  {
+    auto rows = flatten_chunks(upd_ret.value()[0]);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a[0].GetInt4() < b[0].GetInt4();
+    });
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(rows[0].size(), 2u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 3001);
+    EXPECT_EQ(rows[0][1].GetText(), "updated");
+    EXPECT_EQ(rows[1][0].GetInt4(), 3002);
+    EXPECT_EQ(rows[1][1].GetText(), "updated");
+  }
 
   auto del_ret = sess->ExecuteChunks(
       "DELETE FROM ec_items WHERE id IN (3001, 3002) RETURNING id");
@@ -726,6 +754,16 @@ TEST_F(StreamingPortalTest,
   EXPECT_EQ(del_ret.value()[0].rows_affected, 2u);
   EXPECT_EQ(del_ret.value()[0].TotalRowCount(), 2u);
   EXPECT_EQ(del_ret.value()[0].command_tag, "DELETE 2");
+  {
+    auto rows = flatten_chunks(del_ret.value()[0]);
+    std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) {
+      return a[0].GetInt4() < b[0].GetInt4();
+    });
+    ASSERT_EQ(rows.size(), 2u);
+    ASSERT_EQ(rows[0].size(), 1u);
+    EXPECT_EQ(rows[0][0].GetInt4(), 3001);
+    EXPECT_EQ(rows[1][0].GetInt4(), 3002);
+  }
 
   auto ins_plain = sess->ExecuteChunks(
       "INSERT INTO ec_items VALUES (3003, 99, 1.0, 'plain')");
@@ -791,6 +829,43 @@ TEST_F(StreamingPortalTest,
   expect_parity(txn_res.value()[2], ExecOk(*sess, "SHOW work_mem"),
                 "show_work_mem_in_txn");
   EXPECT_EQ(txn_res.value()[3].command_tag, "COMMIT");
+
+  // 8. Empty and semicolon-only SQL return empty result vectors cleanly.
+  for (std::string_view noop_sql : {"", "; ;"}) {
+    auto chunk_noop = sess->ExecuteChunks(noop_sql);
+    auto row_noop = sess->Execute(noop_sql);
+    ASSERT_TRUE(chunk_noop.ok())
+        << noop_sql << ": " << chunk_noop.status().message();
+    ASSERT_TRUE(row_noop.ok())
+        << noop_sql << ": " << row_noop.status().message();
+    EXPECT_TRUE(chunk_noop.value().empty()) << noop_sql;
+    EXPECT_EQ(chunk_noop.value().size(), row_noop.value().size()) << noop_sql;
+  }
+
+  // 9. Mid-batch error propagation halts execution before trailing statements.
+  auto mid_err = sess->ExecuteChunks(
+      "SELECT 1;"
+      "SELECT 1 / 0;"
+      "INSERT INTO ec_items VALUES (3011, 2, 2.0, 'should_not_exist');");
+  ASSERT_FALSE(mid_err.ok());
+  EXPECT_EQ(mid_err.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  EXPECT_TRUE(
+      ExecOk(*sess, "SELECT id FROM ec_items WHERE id = 3011").rows.empty());
+
+  // Inside an explicit transaction, a mid-batch failure also transitions the
+  // session cleanly into `FAILED_TXN`.
+  auto mid_txn_err = sess->ExecuteChunks(
+      "BEGIN;"
+      "SELECT 1;"
+      "SELECT 1 / 0;"
+      "INSERT INTO ec_items VALUES (3012, 3, 3.0, 'should_not_exist');");
+  ASSERT_FALSE(mid_txn_err.ok());
+  EXPECT_EQ(mid_txn_err.status().sql_state(), SqlState::DIVISION_BY_ZERO);
+  EXPECT_EQ(sess->txn_state(), Session::TxnState::FAILED_TXN);
+  ExecOk(*sess, "ROLLBACK");
+  EXPECT_EQ(sess->txn_state(), Session::TxnState::IDLE);
+  EXPECT_TRUE(
+      ExecOk(*sess, "SELECT id FROM ec_items WHERE id = 3012").rows.empty());
 }
 
 }  // namespace

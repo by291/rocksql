@@ -10,6 +10,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -48,6 +49,28 @@ const VirtualColumnDef kDupCols[] = {
     {"oid", LogicalType{TypeId::TEXT}},
 };
 
+constexpr std::array<std::string_view, 44> kExpectedVirtualTables = {
+    // Live PostgreSQL schema metadata relations (12).
+    "pg_namespace", "pg_type", "pg_class", "pg_attribute", "pg_index",
+    "pg_attrdef", "pg_constraint", "pg_views", "pg_sequence", "pg_depend",
+    "pg_inherits", "pg_partitioned_table",
+    // Live runtime stats & RockSQL telemetry views (21).
+    "pg_stat_activity", "pg_locks", "pg_statistic_ext", "pg_stats_ext",
+    "rocksql_memory_pools", "rocksql_storage_stats", "rocksql_spill_stats",
+    "rocksql_scheduler_stats", "rocksql_columnar_replicas",
+    "rocksql_columnar_tables", "rocksql_pax_encoding_stats",
+    "rocksql_continuous_aggregates", "rocksql_kv_stats",
+    "rocksql_vector_indexes", "rocksql_text_indexes",
+    "rocksql_graph_indexes", "rocksql_spatial_indexes",
+    "rocksql_notify_stats", "rocksql_copy_stats", "rocksql_log_stats",
+    "rocksql_flight_recorder",
+    // Static built-in relations (3).
+    "pg_am", "pg_collation", "pg_roles",
+    // Schema-only PostgreSQL compatibility views (8).
+    "pg_tablespace", "pg_publication", "pg_publication_namespace",
+    "pg_publication_rel", "pg_policy", "pg_rewrite", "pg_trigger", "pg_rules",
+};
+
 const VirtualColumnDef kEmptyNameCol[] = {
     {"", LogicalType{TypeId::INT8}},
 };
@@ -58,12 +81,10 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
   const VirtualCatalogRegistry& registry = VirtualCatalogRegistry::Instance();
   const auto& all = registry.AllTables();
 
-  // All 44 PostgreSQL compatibility and telemetry virtual relations must be
-  // registered (including live `pg_namespace`, `pg_views`, `pg_sequence`,
-  // `pg_depend`, `pg_inherits`, `pg_partitioned_table`, `pg_statistic_ext`,
-  // `pg_stats_ext`, and 17 `rocksql_*` telemetry views including
-  // `rocksql_continuous_aggregates` and `rocksql_kv_stats`).
-  EXPECT_EQ(all.size(), 44u);
+  // All expected PostgreSQL compatibility and telemetry virtual relations
+  // must be registered (allowing future additions without failing on an exact
+  // magic total count).
+  EXPECT_GE(all.size(), kExpectedVirtualTables.size());
 
   std::unordered_set<std::string_view> seen_tables;
   for (const auto& table : all) {
@@ -99,6 +120,18 @@ TEST(VirtualCatalogTest, AllBuiltinsRegisteredAndAligned) {
       }
     }
   }
+
+  std::string missing_tables;
+  for (std::string_view expected : kExpectedVirtualTables) {
+    if (!seen_tables.contains(expected)) {
+      if (!missing_tables.empty()) {
+        missing_tables.append(", ");
+      }
+      missing_tables.append(expected);
+    }
+  }
+  EXPECT_TRUE(missing_tables.empty())
+      << "Missing virtual catalog tables: " << missing_tables;
 }
 
 TEST(VirtualCatalogTest, TryRegisterTableValidatesAtomically) {
