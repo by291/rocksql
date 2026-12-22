@@ -2,7 +2,7 @@
 
 RockSQL implements a native Okapi **BM25 / BM25F** full-text inverted index (`USING bm25`), built-in multilingual tokenizers (including a zero-external-C++-library **Jieba Chinese word segmenter** with an embedded `zstd`-compressed dictionary), **Block-Max WAND** Top-K early termination, 3-way cost-based query optimization, full MVCC/RYOW/Zero-WAL crash recovery with single-flight cold-index reload, and **Reciprocal Rank Fusion** (`rrf_score` / `rrf_score_weighted`) for hybrid Vector + Full-Text RAG search.
 
-Text analysis (`src/text/`, compiled into `rocksql_common`) depends strictly on `common/base/` (Rule 2d-text). The inverted segment engine (`src/text_index/`, compiled into `rocksql_execution`) is strictly isolated from `columnar/`, `vector_index/`, `notify/`, `<rocksdb/...>`, and upper layers (Rule 3e), and is shared cleanly with `USING trigram`.
+Text analysis (`src/text/`, compiled into `rocksql_common`) depends strictly on `common/base/`. The inverted segment engine (`src/text_index/`, compiled into `rocksql_sidecars` inside the 7-library, 24-module DAG; enforced by `scripts/check_layer_deps.py`) depends strictly on `storage_stack` + `text` + `sidecar` — isolated from `columnar/`, `vector_index/`, `graph_index/`, `spatial_index/`, `notify/`, `<rocksdb/...>`, and upper layers — and is shared cleanly with `USING trigram`.
 
 Related documentation:
 - [Unified Sidecar Framework](../architecture/sidecar-framework.md)
@@ -91,11 +91,12 @@ At query time (`read_ts`), `EffectiveCorpusStats` starts from segment-live `(liv
 
 ### 3.2 Persistent `.bm25` & `manifest.bin` Layout (`src/text_index/bm25_format.{hpp,cpp}`)
 
-Stored under `<data_dir>/text_index/t_<artifact_id>/` using `WriteFileAtomically`:
-- **`manifest.bin` (72 bytes)**: magic `"RSQTMAN1"`, `version = 1`, `tokenizer`, `num_fields`, byte `14` = `index_mode` (`0 = BM25`, `1 = TRIGRAM`), byte `15` = `mode_flags`, `k1`, `b`, `artifact_id`, `active_gen`, `applied_ts`, `min_visible_snapshot_ts`, `checksum_xxh3`.
-- **`seg_<gen>.bm25`**:
-  - **80-byte header**: magic `"RSQBM251"`, `version = 1`, `tokenizer`, `num_fields`, `index_mode`, `mode_flags`, `k1`, `b`, `num_docs`, `live_docs`, `total_weighted_len`, `applied_ts`, `artifact_id`, `payload_bytes`, `checksum_xxh3`.
-  - **Payload sections**:
+Stored under `<data_dir>/text_index/t_<artifact_id>/` and wrapped in the canonical 32-byte-overhead `SidecarBinaryFrame` v2 envelope (`[0..8) magic8 | [8..12) version=2 | [12..16) flags=0 | [16..24) payload_bytes | payload | 8B XXH3-64 trailer`), persisted atomically via `sidecar_frame::FinalizeAndWriteFramedFile`:
+- **`manifest.bin`** (magic **`"RSQTMAN2"`**, version `2`, **80 bytes total** = 32B frame + 48B payload):
+  - Payload (LE): `[0] tokenizer (u8)`, `[1] num_fields (u8)`, `[2] index_mode (u8: 0=BM25, 1=TRIGRAM)`, `[3] mode_flags (u8)`, `[4..8) k1 (f32)`, `[8..12) b (f32)`, `[12..16) reserved (u32=0)`, `[16..24) artifact_id (u64)`, `[24..32) active_gen (u64)`, `[32..40) applied_ts (u64)`, `[40..48) min_visible_snapshot_ts (u64)`.
+- **`seg_<gen>.bm25`** (magic **`"RSQBM252"`**, version `2`, **80-byte header** = 24B frame header + 56B metadata):
+  - Payload `[0..56)` metadata (LE): `[0] tokenizer (u8)`, `[1] num_fields (u8)`, `[2] index_mode (u8)`, `[3] mode_flags (u8)`, `[4..8) k1 (f32)`, `[8..12) b (f32)`, `[12..16) reserved (u32=0)`, `[16..24) num_docs (u64)`, `[24..32) live_docs (u64)`, `[32..40) total_weighted_len (f64)`, `[40..48) applied_ts (u64)`, `[48..56) artifact_id (u64)`.
+  - Payload `[56..end)` sections:
     1. `field_weights`: `num_fields * float32`.
     2. `doc_table`: `num_docs` records (`weighted_doc_len`, `insert_ts`, `delete_ts`, `pk_len`, `pk_bytes`).
     3. `term_dict`: sorted terms (`term`, `doc_freq`, `max_tf`, `min_dl`, `block_offset`, `num_blocks`).
@@ -113,9 +114,9 @@ Stored under `<data_dir>/text_index/t_<artifact_id>/` using `WriteFileAtomically
 
 ### 4.1 Sidecar Lifecycle & `TEXT_INDEX` Memory Pool (`src/text_index/text_index*.{hpp,cpp}`)
 
-- **`TextDeltaStore`**: Multi-version per-PK chains storing tokenized `tf_x16`, positions, `weighted_doc_len`, and `is_delete`/`is_all_null`.
-- **`TextIndex` & `TextIndexManager`**: Implements `SidecarEngine` using `SidecarSyncDriver` (Dekker `L1_INTERACTIVE` sync, coalesced `L2_OLAP` compaction, tracked single-flight cold reload, `StopAndDrain`). Strict lock order: `sync_mu_ -> mu_ -> wait_mu_`.
-- **Memory Budget & Cold Reload**: Tracked under `MemoryPoolKind::TEXT_INDEX` (default `25%` of `OlapCapBytes()` when `max_query_memory_bytes > 0`). Mirrors `VectorIndexManager`'s `READY <-> EVICTED -> RELOADING -> READY` single-flight cold reload with 1-second anti-thrash backoff, LRU eviction (`try_to_lock` on `sync_mutex()`), and Zero-WAL `RecoverOnOpen()`.
+- **`TextDeltaStore`**: Multi-version per-PK chains backed by shared `MvccPkDeltaMap`, storing tokenized `tf_x16`, positions, `weighted_doc_len`, and `is_delete`/`is_all_null`.
+- **`TextIndex` & `TextIndexManager`**: Inherits `SidecarIndexManagerBase<TextIndexManager, TextIndex>` (`src/sidecar/`), gaining full Gen-2 parity: `ArtifactIoGate` guarding writes against `DeferredDropQueue` reclamation, drop-tombstone registration fencing, startup orphan `t_<id>` / `.tmp*` sweeps, `MinDurableAppliedTs()` pinning all non-`DROPPING`/non-`FAILED` indexes, and unified `Database::FlushSidecar(SidecarKind::TEXT_INDEX)`. Defaults: `delta_merge_threshold = 2048`, `compaction_delete_ratio_threshold = 0.20`, `kSyncBeforeCompactIndex = false`, `kForceCompactOnFlush = true`. Strict lock order: `sync_mu_ -> mu_ -> {residency_gate_.mu_, wait_mu_}`.
+- **Memory Budget & Cold Reload**: Tracked under `MemoryPoolKind::TEXT_INDEX` (default `25%` of `OlapCapBytes()` when `max_query_memory_bytes > 0`, sharing the unified `EffectiveStandardTotalCapBytes()` ceiling with `VECTOR_INDEX`, `GRAPH_INDEX`, and `SPATIAL_INDEX`). Uses `SidecarResidencyGate` (`READY <-> EVICTED -> RELOADING -> READY`, plus `RESYNCING`/`DROPPING`) with single-flight cold reload, 1-second anti-thrash backoff, LRU eviction, and Zero-WAL `RecoverOnOpen()`.
 
 ### 4.2 3-Way CBO & Execution (`src/optimizer/physical/physical_bm25_candidates.cpp`, `src/execution/operators/bm25_index_scan.cpp`)
 

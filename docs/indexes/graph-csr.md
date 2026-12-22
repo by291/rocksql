@@ -53,10 +53,10 @@ CREATE INDEX [IF NOT EXISTS] idx_entity_graph
 
 ## 2. Storage Architecture & Compile Firewall (`src/graph_index/`)
 
-`src/graph_index/` is the **19th logical module**, compiled inside `rocksql_execution` and governed by **Rule 3j** in `scripts/check_layer_deps.py`:
-- **Allowed dependencies**: `common/`, `runtime/`, `storage/` (excluding `rocks_engine.hpp` / `<rocksdb/...>`), `txn/`, `catalog/`.
-- **Strictly forbidden**: `columnar/`, `vector_index/`, `text_index/`, `text/`, `notify/`, `execution/`, `optimizer/`, `parser/`, `binder/`, `ddl/`, `server/`, Protobuf, Asio, and RocksDB internals.
-- **Private internal headers (Rule 2ac)**: `src/graph_index/graph_op_guard_internal.hpp` is strictly private to `graph_traversal.cpp` and `graph_analytics.cpp`.
+`src/graph_index/` is compiled inside **`rocksql_sidecars`** in RockSQL's **7-library, 24-module acyclic CMake DAG** enforced by `scripts/check_layer_deps.py`:
+- **Allowed dependencies**: `storage_stack` (`common/`, `runtime/`, `storage/`, `txn/`, `catalog/`) and `sidecar/`.
+- **Strictly forbidden**: `columnar/`, `vector_index/`, `text_index/`, `spatial_index/`, `text/`, `notify/`, `execution/`, `optimizer/`, `parser/`, `binder/`, `ddl/`, `server/`, Protobuf, Asio, `<geos_c.h>`, and RocksDB internals.
+- **Private internal headers**: `src/graph_index/graph_op_guard_internal.hpp` is restricted to `src/graph_index/` by `scripts/check_layer_deps.py`'s convention-based `*_internal.hpp` privacy rule.
 
 ### 2.1 Zero-Hash Two-Layer Node & Label Dictionaries (`GraphNodeDict`, `GraphLabelDict`)
 
@@ -74,25 +74,28 @@ On load (`FromImmutable{Int64,Uuid,Text}`), strict ascending key order and uniqu
 
 ### 2.2 Pure `.graph` Format v2 (`seg_<gen>.graph`) & `manifest.bin`
 
-Artifacts reside under `<data_dir>/graph_index/g_<artifact_id>/` and are written exclusively via `src/common/base/atomic_file.{hpp,cpp}` (`tmp -> fsync -> rename -> dir fsync`, zero raw POSIX I/O or Protobuf).
+Artifacts reside under `<data_dir>/graph_index/g_<artifact_id>/` and are wrapped in the canonical 32-byte-overhead `SidecarBinaryFrame` v2 envelope (`[0..8) magic8 | [8..12) version=2 | [12..16) flags | [16..24) payload_bytes | payload | 8B XXH3-64 trailer`), written atomically via `sidecar_frame::FinalizeAndWriteFramedFile` (`tmp -> fsync -> rename -> dir fsync`, zero raw POSIX I/O or Protobuf).
 
 #### `seg_<gen>.graph` Binary Layout (Little-Endian, Version 2)
 
 ```text
 ┌─────────────────────────────────────────────────────────────────────────┐
-│ Fixed 104-Byte Header                                                   │
-│  [0..7]   magic = "RSQLGRPH" (8B)                                       │
-│  [8..11]  version = 2 (uint32 LE; v1/unknown strictly rejected)         │
+│ SidecarBinaryFrame Header (24B) + Segment Metadata (88B) = 112 Bytes    │
+│  [0..7]   magic = "RSQGRPH2" (8B)                                       │
+│  [8..11]  version = 2 (uint32 LE)                                       │
 │  [12..15] flags (uint32 LE):                                            │
 │             bit 0: kFlagDirected        bit 1: kFlagHasWeights          │
-│             bit 2: kFlagHasLabels       bit 3: kFlagOmitCreateTs (v2)   │
+│             bit 2: kFlagHasLabels       bit 3: kFlagOmitCreateTs        │
 │             bit 4: kFlagOmitDeleteTs    bits 5..31: reserved (must be 0)│
-│  [16]     key_kind (0=INT64, 1=UUID, 2=TEXT)                            │
-│  [17..23] reserved (7B, must be 0)                                      │
-│  [24..31] artifact_id (uint64)     [32..39] applied_ts (uint64)         │
-│  [40..43] num_nodes (uint32)       [44..47] num_labels (uint32)         │
-│  [48..55] num_edges (uint64)       [56..63] num_fwd_entries (uint64)    │
-│  [64..103] section_offsets[0..4] (5 × uint64 LE)                        │
+│  [16..23] payload_bytes (uint64 LE)                                     │
+│  Payload [0..88) metadata (file bytes [24..112)):                       │
+│  [0]      key_kind (0=INT64, 1=UUID, 2=TEXT)                            │
+│  [1..7]   reserved (7B, must be 0)                                      │
+│  [8..15]  artifact_id (uint64)     [16..23] applied_ts (uint64)         │
+│  [24..27] num_nodes (uint32)       [28..31] num_labels (uint32)         │
+│  [32..39] num_edges (uint64)       [40..47] num_fwd_entries (uint64)    │
+│  [48..87] section_offsets[0..4] (5 × uint64 LE, payload-relative;       │
+│           section_offsets[0] == 88)                                     │
 ├─────────────────────────────────────────────────────────────────────────┤
 │ Section 1: Strictly Ascending Node Dictionary (`INT64` / `UUID` / `TEXT`)│
 │ Section 2: Strictly Ascending Label Dictionary (`offsets[L+1]` + arena) │
@@ -116,14 +119,14 @@ Artifacts reside under `<data_dir>/graph_index/g_<artifact_id>/` and are written
   - `kFlagOmitDeleteTs`: Automatically set whenever `deleted_edge_count == 0` (lossless: every edge has `delete_ts == UINT64_MAX`, saving `8 B/edge` in RAM and on disk).
   - `kFlagOmitCreateTs`: Automatically set when all edges share one creation timestamp or satisfy `max_create_ts <= freeze_create_ts_at` (saving another `8 B/edge` in RAM and on disk). Both `BuildSegmentFromSnapshot(..., snapshot_ts)` and `GraphIndex::CompactAndCheckpoint` (passing `new_min_visible = max(cur_min_visible, effective_gc_ts)`) satisfy the invariant that no reader with `read_ts < freeze_create_ts_at` may read the segment; if an older active `REPEATABLE READ` snapshot pins `new_min_visible < max_create_ts`, full per-edge `edge_create_ts_` is automatically retained.
 - **Bulk Little-Endian Reload**: `LoadSegmentFromFile` verifies the `XXH3-64` trailer first, validates all bounds before allocating vectors, uses bulk `std::memcpy` on little-endian hosts (`std::endian::native == std::endian::little`), and verifies dictionary/PK sortedness and live-PK uniqueness in $O(V + E)$ with zero hash-table rebuilds.
-- **`manifest.bin` (Fixed 96 Bytes)**: `magic = "RSQLGMNF"`, `version = 1`, schema flags (bits `0..2` only), `key_kind`, `artifact_id`, `active_gen`, `applied_ts`, `durable_applied_ts`, `min_visible_snapshot_ts`, `node_count`, `live_edge_count`, `deleted_edge_count`, and trailing 8-byte `XXH3-64` checksum.
+- **`manifest.bin` (Fixed 104 Bytes = 32B `SidecarBinaryFrame` + 72B payload)**: magic **`"RSQGMAN2"`**, `version = 2`, frame `flags` = schema bits only (`0..2`; bits `3..4` forbidden), payload: `[0] key_kind (u8)`, `[1..8) reserved`, `[8..16) artifact_id`, `[16..24) active_gen`, `[24..32) applied_ts`, `[32..40) durable_applied_ts`, `[40..48) min_visible_snapshot_ts`, `[48..56) node_count`, `[56..64) live_edge_count`, `[64..72) deleted_edge_count`, plus trailing 8-byte `XXH3-64` checksum.
 
 ### 2.3 Incremental Sync, GC-Gated Compaction, Eviction & Crash Recovery
 
-- **Incremental Catch-Up (`SidecarSyncDriver` & `GraphDeltaStore`)**: `GraphIndexManager` implements `SidecarEngine` and embeds `SidecarSyncDriver` (`L1_INTERACTIVE` Dekker lost-wakeup-free sync; `L2_OLAP` coalesced compaction). Committed edge-table mutations append into multi-version `GraphDeltaStore` (keyed by logical PK) and mark deleted base-segment edges in `GraphTombstoneMap` with `delete_ts`.
-- **GC-Gated Compaction & `GraphArtifactIoGate`**: `CompactAndCheckpoint(safe_gc_ts)` snapshots `(base, tombstones, delta)` under shared lock, folds surviving edges off-lock (`CompactGraphSegment`), persists `seg_<gen+1>.graph` + atomic `manifest.bin` under `GraphArtifactIoGate` (preventing concurrent `DROP` + `VACUUM` reclamation from racing with disk writes), advances `min_visible_snapshot_ts`, and atomically swaps in memory while pruning `delta_` at `compact_ts`.
+- **Incremental Catch-Up (`SidecarIndexManagerBase` & `GraphDeltaStore`)**: `GraphIndexManager` inherits `SidecarIndexManagerBase<GraphIndexManager, GraphIndex>` (`src/sidecar/`) and embeds `SidecarSyncDriver` (`L1_INTERACTIVE` Dekker lost-wakeup-free sync; `L2_OLAP` coalesced compaction; defaults `delta_merge_threshold = 4096`, `compaction_delete_ratio_threshold = 0.20`, `kSyncBeforeCompactIndex = false`, `kForceCompactOnFlush = false`). Committed edge-table mutations append into multi-version `GraphDeltaStore` (keyed by logical PK) and mark deleted base-segment edges in `GraphTombstoneMap` with `delete_ts`. Explicit flush runs via `Database::FlushSidecar(SidecarKind::GRAPH_INDEX)`.
+- **GC-Gated Compaction & Shared `ArtifactIoGate`**: `CompactAndCheckpoint(safe_gc_ts)` snapshots `(base, tombstones, delta)` under shared lock, folds surviving edges off-lock (`CompactGraphSegment`), persists `seg_<gen+1>.graph` + atomic `manifest.bin` under shared `ArtifactIoGate` (`src/sidecar/artifact_io_gate.hpp`, preventing concurrent `DROP` + `VACUUM` reclamation from racing with disk writes), advances `min_visible_snapshot_ts`, and atomically swaps in memory while pruning `delta_` at `compact_ts`.
 - **Residency State Machine & Cold Reload (`src/runtime/sidecar_residency.{hpp,cpp}`)**: Resident bytes are governed under `RootMemoryPool::GRAPH_INDEX` (`--graph-index-memory-limit` / `ROCKSQL_GRAPH_INDEX_MEMORY_LIMIT`; default `25%` of `OlapCapBytes()` when global memory budget is set). Under memory pressure, LRU eviction transitions cold indexes `READY -> EVICTED` (releasing resident RAM while keeping disk artifacts intact and honoring anti-thrash protection); subsequent queries trigger single-flight disk reload `EVICTED -> RELOADING -> READY` with `ChangeStream` catch-up.
-- **Zero-WAL Crash Recovery & Format Upgrade**: On `Database::Open()`, `GraphIndexManager::RecoverOnOpen()` sweeps orphan directories and `*.tmp` files, validates `manifest.bin` + `seg_<gen>.graph` (`version == 2`, `XXH3-64`, `durable_applied_ts <= recovered_ts`, full history for tail replay), and replays only the missing `ChangeStream` tail — automatically rebuilding cleanly from the live RowStore snapshot into Format v2 on any corrupt, older-version (v1), or ahead-of-timeline artifact.
+- **Zero-WAL Crash Recovery**: On `Database::Open()`, `GraphIndexManager::RecoverOnOpen()` sweeps orphan `g_<id>` directories and `*.tmp*` files, validates `manifest.bin` + `seg_<gen>.graph` (`version == 2`, `XXH3-64`, `durable_applied_ts <= recovered_ts`, full history for tail replay), and replays only the missing `ChangeStream` tail — automatically rebuilding cleanly from the live RowStore snapshot into Format v2 on any corrupt, wrong-version, or ahead-of-timeline artifact. `MinDurableAppliedTs()` pins every non-`DROPPING`/non-`FAILED` graph index.
 
 ---
 
@@ -150,7 +153,7 @@ Every graph query reads through an immutable, lock-free `GraphReadView` pinning 
 
 ## 4. Complete SQL Function Matrix (10 Functions)
 
-All 10 built-ins live in `src/function/builtins/graph.cpp` (`rocksql_core`), decoupled from `src/graph_index/` (`rocksql_execution`) via the pure-virtual `GraphQueryProvider` interface (`src/function/graph_query_provider.hpp`).
+All 10 built-ins live in `src/function/builtins/graph.cpp` (`rocksql_core`), decoupled from `src/graph_index/` (`rocksql_sidecars`) via the pure-virtual `GraphQueryProvider` interface (`src/function/graph_query_provider.hpp`).
 
 ### 4.1 Table-Valued Functions (7)
 
@@ -244,7 +247,7 @@ See the runnable idempotent demo in [`examples/14_graph_csr_and_graphrag.sql`](.
 ### 6.2 Telemetry Views & `EXPLAIN (ANALYZE, BUFFERS)`
 
 - **`pg_catalog.rocksql_graph_indexes`** (21 columns): `index_id`, `schema_name`, `table_name`, `index_name`, `state`, `key_type`, `directed`, `has_weights`, `has_labels`, `node_count`, `live_edge_count`, `deleted_edge_count`, `delta_edge_count`, `segment_gen`, `resident_bytes`, `applied_ts`, `durable_applied_ts`, `lag_ts`, `evict_count`, `reload_count`, `last_error`.
-- **`pg_catalog.rocksql_memory_pools`**: Reports the dedicated `graph_index` tier row alongside `vector_index` and `text_index` (9 rows total: `root` + 8 tiers).
+- **`pg_catalog.rocksql_memory_pools`**: Reports the dedicated `graph_index` tier row alongside `vector_index`, `text_index`, and `spatial_index` (**10 rows total**: `root` + 9 tiers).
 - **`EXPLAIN (ANALYZE, BUFFERS)`**: Emits structured `TableFuncState::FormatTelemetry()` counters on `FunctionScan` nodes: `(index=..., visited_nodes=..., expanded_edges=..., csr_hits=..., delta_hits=..., ryow_edges=...)` plus `workers=...`, `fallback=ephemeral_mvcc`, and `ephemeral_bytes=...` when active.
 
 ### 6.3 Microbenchmark Suite (`rocksql_bench_graph_csr`)

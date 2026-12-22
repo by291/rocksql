@@ -2,7 +2,7 @@
 
 RockSQL provides a first-class **`USING trigram`** inverted index access method that accelerates substring/suffix/infix/case-insensitive `LIKE` and `ILIKE`, POSIX ERE regular expressions (`~`, `~*`), Chinese/CJK 2-character substring matching (`LIKE '%北京%'`), and `pg_trgm`-compatible Jaccard fuzzy similarity (`similarity()`, `show_trgm()`).
 
-Rather than duplicating inverted storage or MVCC infrastructure, `USING trigram` reuses `src/text_index/` (`TextIndexManager`, `TextIndex`, `TextDeltaStore`, `Bm25Segment`, `bm25_format`, `RootMemoryPool::TEXT_INDEX`, `SidecarSyncDriver`, `DeferredDropQueue`, and `pg_catalog.rocksql_text_indexes`) in compact position-less mode paired with dedicated Leapfrog DNF and WAND similarity cursors (`src/text_index/trigram_cursor.cpp`). A single `TEXT` column may simultaneously carry `USING btree`, `USING bm25`, and `USING trigram` indexes, and the CBO picks the cheapest plan per query.
+Rather than duplicating inverted storage or MVCC infrastructure, `USING trigram` reuses `src/text_index/` inside `rocksql_sidecars` (`TextIndexManager` inheriting `SidecarIndexManagerBase`, `TextIndex`, `TextDeltaStore` backed by `MvccPkDeltaMap`, `Bm25Segment`, `bm25_format` wrapped in `SidecarBinaryFrame` v2, `ArtifactIoGate`, `SidecarResidencyGate`, `RootMemoryPool::TEXT_INDEX`, `SidecarSyncDriver`, `DeferredDropQueue`, and `pg_catalog.rocksql_text_indexes`) in compact position-less mode paired with dedicated Leapfrog DNF and WAND similarity cursors (`src/text_index/trigram_cursor.cpp`). A single `TEXT` column may simultaneously carry `USING btree`, `USING bm25`, and `USING trigram` indexes, and the CBO picks the cheapest plan per query.
 
 Related documentation:
 - [Unified Sidecar Framework](../architecture/sidecar-framework.md)
@@ -97,7 +97,7 @@ Multiple `AND` pattern predicates on the same indexed column merge into a narrow
 
 ## 4. Segment Reuse & Specialized Cursors (`src/text_index/trigram_cursor.cpp`)
 
-`USING trigram` shares `seg_<gen>.bm25` and `manifest.bin` via header bytes `[14..16)` (`index_mode = 1`, `mode_flags = gram_size | (cjk_bigram << 4)`) with `store_positions = false` (zero position payload overhead) and zero-retokenization compaction.
+`USING trigram` shares `seg_<gen>.bm25` (`"RSQBM252"`, v2) and `manifest.bin` (`"RSQTMAN2"`, v2) wrapped in `SidecarBinaryFrame` v2 via payload bytes `[2..4)` (file offsets `[26..28)`: `index_mode = 1`, `mode_flags = gram_size | (cjk_bigram << 4)`) with `store_positions = false` (zero position payload overhead) and zero-retokenization compaction.
 
 ### 4.1 `TrigramDnfCursor` (Rarest-First Leapfrog Intersection)
 

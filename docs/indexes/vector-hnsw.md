@@ -2,7 +2,7 @@
 
 RockSQL provides first-class `pgvector`-compatible `VECTOR(dim)` storage, architecture-dispatched SIMD distance kernels (ARM64 NEON / x86-64 AVX2+FMA+F16C / scalar), persistent multi-version **HNSW** (`USING hnsw`) indexes with optional **FP16 / SQ8 / BQ** quantization, single-flight on-demand cold-index reload, iterative filtered ANN search, exact `float32` reranking, and 3-way cost-based query optimization.
 
-The vector index engine lives in `src/vector_index/` (`rocksql_execution`), strictly isolated from `columnar/`, `text_index/`, `text/`, `notify/`, `<rocksdb/...>`, and upper layers (Rule 3d). It implements `SidecarEngine` using `SidecarSyncDriver`, shares `SidecarCoordinator` control-plane orchestration, and shares `SidecarScanHelper` MVCC execution.
+The vector index engine lives in `src/vector_index/` (compiled into `rocksql_sidecars` inside the 7-library, 24-module CMake DAG; enforced by `scripts/check_layer_deps.py`), strictly isolated from `columnar/`, `text_index/`, `graph_index/`, `spatial_index/`, `text/`, `notify/`, `<rocksdb/...>`, and upper layers. `VectorIndexManager` inherits `SidecarIndexManagerBase<VectorIndexManager, VectorIndex>` (`src/sidecar/`), shares `SidecarSyncDriver` and `SidecarCoordinator` control-plane orchestration, and uses `SidecarScanHelper` for MVCC execution.
 
 Related documentation:
 - [Unified Sidecar Framework](../architecture/sidecar-framework.md)
@@ -110,16 +110,17 @@ For `SQ8` asymmetric inner product/cosine, `HnswSearchCursor::Init()` precompute
 
 ### 4.1 On-Disk `.hnsw` & `manifest.bin` Layout (`src/vector_index/hnsw_format.{hpp,cpp}`)
 
-Stored under `<data_dir>/vector_indexes/v_<artifact_id>/` using `WriteFileAtomically`:
-- **`manifest.bin` (64 bytes)**: `magic`, `version = 1`, byte `13` = `HnswVectorEncoding` (`0=FLOAT32_RAW`, `1=FLOAT16`, `2=SQ8_PER_VECTOR`, `3=BINARY_1BIT`), `generation`, `applied_ts`, `min_visible_snapshot_ts`, `checksum_xxh3`.
-- **`graph_<generation>.hnsw`**:
-  - Fixed 80-byte header (`magic = "RSK_HNSW"`, `version = 1`, byte `13` = `HnswVectorEncoding`, `metric`, `dim`, `m`, `ef_construction`, `node_count`, `live_count`, `max_level`, `entry_point`, `applied_ts`, `min_visible_snapshot_ts`, `generation`).
-  - Contiguous binary sections: quantized/raw vectors, `is_zero_norm`, `level0_links`, `node_levels`, `upper_links`, `node_mvcc`, `pk_keys`, followed by trailing 8-byte `XXH3-64` checksum.
+Stored under `<data_dir>/vector_index/v_<artifact_id>/` and wrapped in the canonical 32-byte-overhead `SidecarBinaryFrame` v2 envelope (`[0..8) magic8 | [8..12) version=2 | [12..16) flags=0 | [16..24) payload_bytes | payload | 8B XXH3-64 trailer`), persisted atomically via `sidecar_frame::FinalizeAndWriteFramedFile`:
+- **`manifest.bin`** (magic **`"RSQVMAN2"`**, version `2`, **76 bytes total** = 32B frame + 44B payload):
+  - Payload (LE): `[0] metric (u8)`, `[1] encoding (u8)`, `[2..4) reserved (u16=0)`, `[4..6) dim (u16)`, `[6..8) m (u16)`, `[8..10) ef_construction (u16)`, `[10..12) reserved (u16=0)`, `[12..20) artifact_id (u64)`, `[20..28) active_gen (u64)`, `[28..36) applied_ts (u64)`, `[36..44) min_visible_snapshot_ts (u64)`.
+- **`graph_<gen>.hnsw`** (magic **`"RSQHNSW2"`**, version `2`, **80-byte header** = 24B frame header + 56B metadata):
+  - Payload `[0..56)` metadata (LE): `[0] metric (u8)`, `[1] encoding (u8)` (`0=FLOAT32_RAW`, `1=FLOAT16`, `2=SQ8_PER_VECTOR`, `3=BINARY_1BIT`), `[2..4) dim (u16)`, `[4..6) m (u16)`, `[6..8) ef_construction (u16)`, `[8..12) max_level (i32)`, `[12..16) entry_point (u32)`, `[16..24) reserved (u64=0)`, `[24..32) num_nodes (u64)`, `[32..40) live_nodes (u64)`, `[40..48) applied_ts (u64)`, `[48..56) artifact_id (u64)`.
+  - Payload `[56..end)` contiguous sections: quantized/raw vectors, `is_zero_norm`, `level0_links`, `node_levels`, `upper_links`, `node_mvcc`, `pk_keys`, followed by the trailing 8-byte `XXH3-64` trailer.
 
 ### 4.2 `VECTOR_INDEX` Budget Governance, LRU Eviction & Single-Flight Cold Reload
 
-- **Memory Tier**: Every `HnswGraph` and `VectorDeltaStore` accounts exact bytes under `MemoryPoolKind::VECTOR_INDEX` (visible in `pg_catalog.rocksql_memory_pools`). When `max_query_memory_bytes > 0` and no explicit budget is configured, both `VECTOR_INDEX` and `TEXT_INDEX` default to `25%` of `OlapCapBytes()` each (`50%` combined sidecar ceiling) so hybrid Vector + BM25 workloads never starve OLAP joins/aggregations or `OLTP_SHIELDED`.
-- **State Machine (`VectorIndexState`)**:
+- **Memory Tier**: Every `HnswGraph` and `VectorDeltaStore` (backed by shared `MvccPkDeltaMap`) accounts exact bytes under `MemoryPoolKind::VECTOR_INDEX` (visible in `pg_catalog.rocksql_memory_pools`, 10 rows total). When `max_query_memory_bytes > 0` and no explicit budget is configured, each of the four secondary-index sidecar sub-pools (`VECTOR_INDEX`, `TEXT_INDEX`, `GRAPH_INDEX`, `SPATIAL_INDEX`) defaults to `25%` of `OlapCapBytes()` while enforcing the instance-wide `EffectiveStandardTotalCapBytes()` ceiling.
+- **State Machine (`SidecarResidencyState` via `SidecarResidencyGate`)**:
   ```text
                     (memory pressure / LRU)
         READY -----------------------------------> EVICTED
@@ -134,8 +135,9 @@ Stored under `<data_dir>/vector_indexes/v_<artifact_id>/` using `WriteFileAtomic
   1. When `WaitForVisibleTs` sees `state == EVICTED` and cooldown is inactive, one caller wins CAS `EVICTED -> RELOADING` and submits `RunCooperativeReloadTask` via `SidecarSyncDriver::TrySubmitBackgroundTask` (`L1_INTERACTIVE`). Concurrent readers wait on `WaitForStateOrVisibleTs` under `ScopedBlockingWait` up to `hnsw.catchup_timeout_ms`.
   2. The reload task subscribes `ChangeStream` **before** sampling `recovered_ts` (Dekker fence), loads `manifest.bin` + `graph_<gen>.hnsw` (or rebuilds from RocksDB if `FullHistoryTsLow() > applied_ts + 1` or corrupt), and replays `(applied_ts, recovered_ts]` via `ForEachRawDataDeltaInRange`.
   3. **Anti-Thrash Guard**: If `graph_bytes + delta_bytes > VectorIndexLimitBytes()`, it aborts with a 1-second backoff **without** evicting sibling resident indexes; otherwise it calls `TryReserveWithLruEviction`, atomically installs the graph (`RELOADING -> READY` CAS so a concurrent `DROP INDEX` can never be resurrected), increments `reload_count_`, and wakes waiters.
-- **GC-Safe Compaction & Zero-WAL `RecoverOnOpen()`**:
-  - Background `L2_OLAP` compaction rebuilds a fresh graph retaining all nodes with `delete_ts > safe_gc_ts` when reclaimable dead nodes (`delete_ts <= safe_gc_ts`) exceed `20%` and `>= 1,024` nodes.
+- **CRTP Base, `ArtifactIoGate`, GC-Safe Compaction & Zero-WAL `RecoverOnOpen()`**:
+  - `VectorIndexManager` inherits `SidecarIndexManagerBase<VectorIndexManager, VectorIndex>` (`src/sidecar/`), gaining full Gen-2 parity: `ArtifactIoGate` guarding disk writes against `DeferredDropQueue` reclamation, drop-tombstone registration fencing, startup orphan `v_<id>` / `.tmp*` sweeps, `MinDurableAppliedTs()` pinning all non-`DROPPING`/non-`FAILED` indexes (including `EVICTED`/`RELOADING`/`RESYNCING`), and unified `Database::FlushSidecar(SidecarKind::VECTOR_INDEX)`.
+  - Background `L2_OLAP` compaction rebuilds a fresh graph retaining all nodes with `delete_ts > safe_gc_ts` (defaults: `delta_merge_threshold = 2048`, `compaction_delete_ratio_threshold = 0.20`, `kSyncBeforeCompactIndex = true`, `kForceCompactOnFlush = true`).
   - `RecoverOnOpen()` sweeps orphans, Dekker-subscribes `ChangeStream`, validates `XXH3-64`, and replays `(applied_ts, recovered_ts]` from RocksDB UDT `cf_data` (rebuilding cleanly if GC advanced past `applied_ts + 1`).
 
 ---
