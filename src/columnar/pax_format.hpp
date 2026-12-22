@@ -39,7 +39,7 @@ namespace rocksql {
 
 // On-disk `.pax` file framing constants.
 inline constexpr std::array<char, 4> kPaxMagic = {'R', 'S', 'P', 'X'};
-inline constexpr uint16_t kPaxFormatVersion = 1;
+inline constexpr uint16_t kPaxFormatVersion = 2;
 inline constexpr size_t kPaxHeaderBytes = 8;
 inline constexpr size_t kPaxTrailerBytes = 16;
 

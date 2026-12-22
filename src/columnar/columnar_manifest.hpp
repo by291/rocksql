@@ -26,7 +26,7 @@
 
 namespace rocksql {
 
-inline constexpr uint32_t kColumnarManifestVersion = 1;
+inline constexpr uint32_t kColumnarManifestVersion = 2;
 inline constexpr const char* kColumnarManifestFilename = "manifest.pb";
 
 // Durable descriptor for one immutable `.pax` segment and its optional

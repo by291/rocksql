@@ -571,57 +571,48 @@ ColumnZoneMap SynthesizeMissingColumnZoneMap(const ColumnDef& col_def,
   return zm;
 }
 
-template <typename PbMsg>
-void EncodeSpatialZoneMapFields(bool has_zm, const SpatialZoneMap& zm,
-                                PbMsg* pb_msg) {
-  pb_msg->set_has_spatial_zone_map(has_zm);
-  if (!has_zm) {
-    return;
-  }
-  pb_msg->set_has_spatial_bbox(zm.has_bbox);
+// Encodes a `SpatialZoneMap` into its nested `SpatialZoneMapPb` submessage.
+// Callers only invoke `mutable_spatial_zone_map()` when a spatial summary is
+// present, letting proto3 submessage presence (`has_spatial_zone_map()`)
+// represent absence directly on the wire.
+void EncodeSpatialZoneMapFields(const SpatialZoneMap& zm,
+                                pb::SpatialZoneMapPb* pb_zm) {
+  pb_zm->set_has_bbox(zm.has_bbox);
   if (zm.has_bbox) {
-    pb_msg->set_spatial_min_x(zm.bbox.min_x);
-    pb_msg->set_spatial_min_y(zm.bbox.min_y);
-    pb_msg->set_spatial_max_x(zm.bbox.max_x);
-    pb_msg->set_spatial_max_y(zm.bbox.max_y);
+    pb_zm->set_min_x(zm.bbox.min_x);
+    pb_zm->set_min_y(zm.bbox.min_y);
+    pb_zm->set_max_x(zm.bbox.max_x);
+    pb_zm->set_max_y(zm.bbox.max_y);
   }
-  pb_msg->set_spatial_uniform_srid(zm.uniform_srid);
-  pb_msg->set_has_spatial_empty(zm.has_empty);
+  pb_zm->set_uniform_srid(zm.uniform_srid);
+  pb_zm->set_has_empty(zm.has_empty);
 }
 
-template <typename PbMsg>
-[[nodiscard]] Status DecodeSpatialZoneMapFields(const PbMsg& pb_msg,
-                                                std::string_view label,
-                                                bool* out_has_zm,
-                                                SpatialZoneMap* out_zm) {
-  *out_has_zm = pb_msg.has_spatial_zone_map();
+// Decodes and validates an optional nested `SpatialZoneMapPb` submessage.
+// When `has_zm` is false, `*out_zm` is reset to its default empty value.
+[[nodiscard]] Status DecodeSpatialZoneMapFields(
+    bool has_zm, const pb::SpatialZoneMapPb& pb_zm, std::string_view label,
+    bool* out_has_zm, SpatialZoneMap* out_zm) {
+  *out_has_zm = has_zm;
   *out_zm = SpatialZoneMap{};
-  if (!*out_has_zm) {
-    if (pb_msg.has_spatial_bbox() || pb_msg.has_spatial_empty() ||
-        pb_msg.spatial_uniform_srid() != 0) {
-      return Status::Errorf(
-          SqlState::INTERNAL_ERROR,
-          "PAX footer: unexpected spatial metadata in {} when "
-          "has_spatial_zone_map is false",
-          label);
-    }
+  if (!has_zm) {
     return Status::Ok();
   }
 
-  out_zm->has_bbox = pb_msg.has_spatial_bbox();
-  out_zm->uniform_srid = pb_msg.spatial_uniform_srid();
+  out_zm->has_bbox = pb_zm.has_bbox();
+  out_zm->uniform_srid = pb_zm.uniform_srid();
   if (out_zm->uniform_srid != -1 &&
       !IsValidGeometrySrid(out_zm->uniform_srid)) {
     return Status::Errorf(SqlState::INTERNAL_ERROR,
-                          "PAX footer: invalid spatial_uniform_srid {} in {}",
+                          "PAX footer: invalid spatial uniform_srid {} in {}",
                           out_zm->uniform_srid, label);
   }
-  out_zm->has_empty = pb_msg.has_spatial_empty();
+  out_zm->has_empty = pb_zm.has_empty();
   if (out_zm->has_bbox) {
-    const double min_x = pb_msg.spatial_min_x();
-    const double min_y = pb_msg.spatial_min_y();
-    const double max_x = pb_msg.spatial_max_x();
-    const double max_y = pb_msg.spatial_max_y();
+    const double min_x = pb_zm.min_x();
+    const double min_y = pb_zm.min_y();
+    const double max_x = pb_zm.max_x();
+    const double max_y = pb_zm.max_y();
     if (!std::isfinite(min_x) || !std::isfinite(min_y) ||
         !std::isfinite(max_x) || !std::isfinite(max_y) ||
         min_x > max_x || min_y > max_y) {
@@ -1304,8 +1295,10 @@ Result<std::string> EncodePaxFooter(const PaxSegmentFooter& footer) {
         zm_pb->set_min_encoded_key(col.zone_map.min_encoded_key);
         zm_pb->set_max_encoded_key(col.zone_map.max_encoded_key);
       }
-      EncodeSpatialZoneMapFields(col.zone_map.has_spatial_zone_map,
-                                 col.zone_map.spatial_zone_map, zm_pb);
+      if (col.zone_map.has_spatial_zone_map) {
+        EncodeSpatialZoneMapFields(col.zone_map.spatial_zone_map,
+                                   zm_pb->mutable_spatial_zone_map());
+      }
 
       for (const MiniBlockMeta& mb : col.mini_blocks) {
         auto* mb_pb = col_pb->add_mini_blocks();
@@ -1317,8 +1310,10 @@ Result<std::string> EncodePaxFooter(const PaxSegmentFooter& footer) {
         mb_pb->set_encoding(ToPbEncoding(mb.encoding));
         mb_pb->set_compression(ToPbCompression(mb.compression));
         mb_pb->set_checksum_xxh3(mb.checksum_xxh3);
-        EncodeSpatialZoneMapFields(mb.has_spatial_zone_map,
-                                   mb.spatial_zone_map, mb_pb);
+        if (mb.has_spatial_zone_map) {
+          EncodeSpatialZoneMapFields(mb.spatial_zone_map,
+                                     mb_pb->mutable_spatial_zone_map());
+        }
       }
     }
   }
@@ -1412,8 +1407,8 @@ Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
         col.zone_map.max_encoded_key = zm_pb.max_encoded_key();
       }
       if (Status st = DecodeSpatialZoneMapFields(
-              zm_pb, "RowGroup ColumnZoneMap",
-              &col.zone_map.has_spatial_zone_map,
+              zm_pb.has_spatial_zone_map(), zm_pb.spatial_zone_map(),
+              "RowGroup ColumnZoneMap", &col.zone_map.has_spatial_zone_map,
               &col.zone_map.spatial_zone_map);
           !st.ok()) {
         return st;
@@ -1440,7 +1435,8 @@ Result<PaxSegmentFooter> DecodePaxFooter(std::string_view footer_bytes) {
         mb.compression = comp.value();
         mb.checksum_xxh3 = mb_pb.checksum_xxh3();
         if (Status st = DecodeSpatialZoneMapFields(
-                mb_pb, "MiniBlockMeta", &mb.has_spatial_zone_map,
+                mb_pb.has_spatial_zone_map(), mb_pb.spatial_zone_map(),
+                "MiniBlockMeta", &mb.has_spatial_zone_map,
                 &mb.spatial_zone_map);
             !st.ok()) {
           return st;

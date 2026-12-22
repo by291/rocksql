@@ -3159,11 +3159,21 @@ TEST(ColumnarPaxTest, TwoLevelSpatialZoneMapRoundTripAndPruning) {
   EXPECT_EQ(pool.ColumnarCacheBytes(), 0u);
 }
 
-TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
-  // Legacy footer (`has_spatial_zone_map == false`) round-trips cleanly and
-  // never prunes even with valid-looking coordinates.
-  PaxSegmentFooter legacy_footer;
-  legacy_footer.format_version = kPaxFormatVersion;
+TEST(ColumnarPaxTest, MissingAndCorruptSpatialZoneMapPbFooterValidation) {
+  // Verify the v2 PAX format bump rejects legacy v1 footers.
+  EXPECT_EQ(kPaxFormatVersion, 2u);
+  PaxSegmentFooter v1_footer;
+  v1_footer.format_version = 1;
+  auto v1_bytes = EncodePaxFooter(v1_footer);
+  ASSERT_TRUE(v1_bytes.ok()) << v1_bytes.status().message();
+  auto v1_decoded = DecodePaxFooter(v1_bytes.value());
+  EXPECT_FALSE(v1_decoded.ok());
+  EXPECT_EQ(v1_decoded.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+  // Absent nested `SpatialZoneMapPb` (`has_spatial_zone_map == false`) omits
+  // the submessage on the wire, resets coordinates on decode, and never prunes.
+  PaxSegmentFooter absent_footer;
+  absent_footer.format_version = kPaxFormatVersion;
   RowGroupMeta rg;
   rg.row_group_id = 0;
   rg.row_count = 128;
@@ -3184,17 +3194,17 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
   mb.spatial_zone_map = col.zone_map.spatial_zone_map;
   col.mini_blocks.push_back(mb);
   rg.columns.push_back(col);
-  legacy_footer.row_groups.push_back(rg);
+  absent_footer.row_groups.push_back(rg);
 
-  auto legacy_bytes = EncodePaxFooter(legacy_footer);
-  ASSERT_TRUE(legacy_bytes.ok()) << legacy_bytes.status().message();
-  auto legacy_decoded = DecodePaxFooter(legacy_bytes.value());
-  ASSERT_TRUE(legacy_decoded.ok()) << legacy_decoded.status().message();
-  EXPECT_FALSE(legacy_decoded.value()
+  auto absent_bytes = EncodePaxFooter(absent_footer);
+  ASSERT_TRUE(absent_bytes.ok()) << absent_bytes.status().message();
+  auto absent_decoded = DecodePaxFooter(absent_bytes.value());
+  ASSERT_TRUE(absent_decoded.ok()) << absent_decoded.status().message();
+  EXPECT_FALSE(absent_decoded.value()
                    .row_groups[0]
                    .columns[0]
                    .zone_map.has_spatial_zone_map);
-  EXPECT_FALSE(legacy_decoded.value()
+  EXPECT_FALSE(absent_decoded.value()
                    .row_groups[0]
                    .columns[0]
                    .mini_blocks[0]
@@ -3205,12 +3215,12 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
   sp.col_id = 1;
   sp.query_boxes[0] = BBox2D{50.0, 50.0, 60.0, 60.0};
   sp.box_count = 1;
-  EXPECT_EQ(EvaluateZoneMapPruning(legacy_decoded.value().row_groups[0], {}, {},
+  EXPECT_EQ(EvaluateZoneMapPruning(absent_decoded.value().row_groups[0], {}, {},
                                    nullptr, {&sp, 1}),
             ZoneMapPruneResult::KEEP);
 
-  // Corrupt RowGroup and Mini-Block spatial bboxes (`NaN`, `+Inf`, inverted X/Y)
-  // must be rejected with `SqlState::INTERNAL_ERROR`.
+  // Corrupt RowGroup and Mini-Block `SpatialZoneMapPb` bboxes (`NaN`, `+Inf`,
+  // inverted X/Y) must be rejected with `SqlState::INTERNAL_ERROR`.
   const std::array<BBox2D, 4> bad_boxes = {{
       BBox2D{std::numeric_limits<double>::quiet_NaN(), 0.0, 1.0, 1.0},
       BBox2D{0.0, 0.0, std::numeric_limits<double>::infinity(), 1.0},
@@ -3218,7 +3228,7 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
       BBox2D{0.0, 10.0, 1.0, 5.0},
   }};
   for (const BBox2D& bad : bad_boxes) {
-    PaxSegmentFooter bad_rg = legacy_footer;
+    PaxSegmentFooter bad_rg = absent_footer;
     bad_rg.row_groups[0].columns[0].zone_map.has_spatial_zone_map = true;
     bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.has_bbox = true;
     bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.bbox = bad;
@@ -3228,7 +3238,7 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
     EXPECT_FALSE(dec_rg.ok());
     EXPECT_EQ(dec_rg.status().sql_state(), SqlState::INTERNAL_ERROR);
 
-    PaxSegmentFooter bad_mb = legacy_footer;
+    PaxSegmentFooter bad_mb = absent_footer;
     bad_mb.row_groups[0].columns[0].mini_blocks[0].has_spatial_zone_map = true;
     bad_mb.row_groups[0].columns[0].mini_blocks[0].spatial_zone_map.has_bbox =
         true;
@@ -3240,11 +3250,11 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
     EXPECT_EQ(dec_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
 
-  // Corrupt `spatial_uniform_srid` values (`-2`, `kMaxGeometrySrid + 1`) must
-  // be rejected on both RowGroup and Mini-Block footers.
+  // Corrupt `SpatialZoneMapPb.uniform_srid` values (`-2`, `kMaxGeometrySrid + 1`)
+  // must be rejected on both RowGroup and Mini-Block footers.
   const std::array<int32_t, 2> bad_srids = {{-2, kMaxGeometrySrid + 1}};
   for (int32_t bad_srid : bad_srids) {
-    PaxSegmentFooter bad_rg = legacy_footer;
+    PaxSegmentFooter bad_rg = absent_footer;
     bad_rg.row_groups[0].columns[0].zone_map.has_spatial_zone_map = true;
     bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.has_bbox = false;
     bad_rg.row_groups[0].columns[0].zone_map.spatial_zone_map.uniform_srid =
@@ -3255,7 +3265,7 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
     EXPECT_FALSE(dec_rg.ok());
     EXPECT_EQ(dec_rg.status().sql_state(), SqlState::INTERNAL_ERROR);
 
-    PaxSegmentFooter bad_mb = legacy_footer;
+    PaxSegmentFooter bad_mb = absent_footer;
     bad_mb.row_groups[0].columns[0].mini_blocks[0].has_spatial_zone_map = true;
     bad_mb.row_groups[0].columns[0].mini_blocks[0].spatial_zone_map.has_bbox =
         false;
@@ -3270,8 +3280,11 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
     EXPECT_EQ(dec_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
   }
 
-  // Raw protobuf footers with `has_spatial_bbox == true` while
-  // `has_spatial_zone_map == false` must be rejected with `INTERNAL_ERROR`.
+  // Raw protobuf v2 wire-layout checks:
+  //   - `ColumnZoneMapPb.spatial_zone_map` is field 6 (length-delimited).
+  //   - `MiniBlockMetaPb.spatial_zone_map` is field 9 (length-delimited).
+  //   - `SpatialZoneMapPb.uniform_srid` is field 6 (varint, two's-complement
+  //     10-byte int32 for negative values).
   auto append_varint = [](std::string* dst, uint64_t v) {
     while (v >= 0x80u) {
       dst->push_back(static_cast<char>((v & 0x7Fu) | 0x80u));
@@ -3313,23 +3326,67 @@ TEST(ColumnarPaxTest, LegacyAndCorruptSpatialZoneMapFooterValidation) {
   append_varint(&mb_clean, (4u << 3u) | 0u);
   append_varint(&mb_clean, 128u);
 
-  std::string zm_unexpected_bbox;
-  append_varint(&zm_unexpected_bbox, (6u << 3u) | 0u);
-  append_varint(&zm_unexpected_bbox, 1u);
+  // Missing `spatial_zone_map` submessages decode cleanly as absent.
+  auto dec_raw_missing = DecodePaxFooter(build_raw_footer("", mb_clean));
+  ASSERT_TRUE(dec_raw_missing.ok()) << dec_raw_missing.status().message();
+  EXPECT_FALSE(dec_raw_missing.value()
+                   .row_groups[0]
+                   .columns[0]
+                   .zone_map.has_spatial_zone_map);
+  EXPECT_FALSE(dec_raw_missing.value()
+                   .row_groups[0]
+                   .columns[0]
+                   .mini_blocks[0]
+                   .has_spatial_zone_map);
 
-  std::string mb_unexpected_bbox = mb_clean;
-  append_varint(&mb_unexpected_bbox, (9u << 3u) | 0u);
-  append_varint(&mb_unexpected_bbox, 1u);
+  // Nested `SpatialZoneMapPb` with corrupt `uniform_srid = -2` fails on both
+  // RowGroup (field 6) and Mini-Block (field 9).
+  std::string bad_spatial_pb;
+  append_varint(&bad_spatial_pb, (6u << 3u) | 0u);
+  append_varint(&bad_spatial_pb, static_cast<uint64_t>(int64_t{-2}));
+
+  std::string zm_corrupt_submsg;
+  append_len_field(&zm_corrupt_submsg, 6u, bad_spatial_pb);
+
+  std::string mb_corrupt_submsg = mb_clean;
+  append_len_field(&mb_corrupt_submsg, 9u, bad_spatial_pb);
 
   auto dec_raw_rg =
-      DecodePaxFooter(build_raw_footer(zm_unexpected_bbox, mb_clean));
+      DecodePaxFooter(build_raw_footer(zm_corrupt_submsg, mb_clean));
   EXPECT_FALSE(dec_raw_rg.ok());
   EXPECT_EQ(dec_raw_rg.status().sql_state(), SqlState::INTERNAL_ERROR);
 
   auto dec_raw_mb =
-      DecodePaxFooter(build_raw_footer("", mb_unexpected_bbox));
+      DecodePaxFooter(build_raw_footer("", mb_corrupt_submsg));
   EXPECT_FALSE(dec_raw_mb.ok());
   EXPECT_EQ(dec_raw_mb.status().sql_state(), SqlState::INTERNAL_ERROR);
+
+  // Valid nested `SpatialZoneMapPb` (empty geometry, SRID 4326) sets presence.
+  std::string valid_spatial_pb;
+  append_varint(&valid_spatial_pb, (6u << 3u) | 0u);
+  append_varint(&valid_spatial_pb, 4326u);
+  append_varint(&valid_spatial_pb, (7u << 3u) | 0u);
+  append_varint(&valid_spatial_pb, 1u);
+
+  std::string zm_valid_submsg;
+  append_len_field(&zm_valid_submsg, 6u, valid_spatial_pb);
+  std::string mb_valid_submsg = mb_clean;
+  append_len_field(&mb_valid_submsg, 9u, valid_spatial_pb);
+
+  auto dec_raw_valid =
+      DecodePaxFooter(build_raw_footer(zm_valid_submsg, mb_valid_submsg));
+  ASSERT_TRUE(dec_raw_valid.ok()) << dec_raw_valid.status().message();
+  const auto& dec_rg_zm = dec_raw_valid.value().row_groups[0].columns[0].zone_map;
+  EXPECT_TRUE(dec_rg_zm.has_spatial_zone_map);
+  EXPECT_FALSE(dec_rg_zm.spatial_zone_map.has_bbox);
+  EXPECT_EQ(dec_rg_zm.spatial_zone_map.uniform_srid, 4326);
+  EXPECT_TRUE(dec_rg_zm.spatial_zone_map.has_empty);
+  const auto& dec_mb_zm =
+      dec_raw_valid.value().row_groups[0].columns[0].mini_blocks[0];
+  EXPECT_TRUE(dec_mb_zm.has_spatial_zone_map);
+  EXPECT_FALSE(dec_mb_zm.spatial_zone_map.has_bbox);
+  EXPECT_EQ(dec_mb_zm.spatial_zone_map.uniform_srid, 4326);
+  EXPECT_TRUE(dec_mb_zm.spatial_zone_map.has_empty);
 }
 
 }  // namespace

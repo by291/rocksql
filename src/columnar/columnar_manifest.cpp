@@ -47,8 +47,7 @@ Status ColumnarManifest::SaveAtomic(const std::string& replica_dir,
   }
 
   columnar::pb::ColumnarManifestPb pb;
-  pb.set_format_version(manifest.format_version == 0 ? kColumnarManifestVersion
-                                                     : manifest.format_version);
+  pb.set_format_version(manifest.format_version);
   pb.set_replica_id(manifest.replica_id);
   pb.set_table_id(manifest.table_id);
   pb.set_storage_id(manifest.storage_id);
