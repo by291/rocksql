@@ -549,7 +549,7 @@ TEST_F(VectorSearchIntegrationTest, MemorySubCapOomAndEvictedFallback) {
   auto vidx = db_->vector_index_manager()->GetIndex(tele_rows[0].index_id);
   ASSERT_NE(vidx, nullptr);
   db_->memory_pool()->SetVectorIndexMemoryBudget(1);
-  vidx->EvictFromMemory();
+  ASSERT_TRUE(vidx->TryEvictFromMemory(vidx->residency_epoch()));
 
   const std::string qstr = FormatVecLiteral(MakeRandVec(rng, 32));
   const std::string qsql =
@@ -557,7 +557,7 @@ TEST_F(VectorSearchIntegrationTest, MemorySubCapOomAndEvictedFallback) {
 
   const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + qsql);
   EXPECT_NE(exp.find("fallback=exact"), std::string::npos) << exp;
-  EXPECT_EQ(vidx->state(), VectorIndexState::EVICTED);
+  EXPECT_EQ(vidx->state(), SidecarResidencyState::EVICTED);
 
   ExecOk(sess, "SET enable_indexscan = on");
   const auto evicted_res = CollectIntIds(ExecOk(sess, qsql));
@@ -839,8 +839,8 @@ TEST_F(VectorSearchIntegrationTest,
   EXPECT_EQ(vidx->reload_count(), 0U);
 
   // Evict resident graph from memory (`READY -> EVICTED`).
-  vidx->EvictFromMemory();
-  EXPECT_EQ(vidx->state(), VectorIndexState::EVICTED);
+  ASSERT_TRUE(vidx->TryEvictFromMemory(vidx->residency_epoch()));
+  EXPECT_EQ(vidx->state(), SidecarResidencyState::EVICTED);
 
   // Commit post-eviction DML while the index is cold on disk:
   //   - INSERT exact target row `id = 9999`
@@ -966,7 +966,7 @@ TEST_F(VectorSearchIntegrationTest,
 
   // Evict `big_idx`, then set total `VECTOR_INDEX` budget strictly below
   // `big_bytes` (while comfortably above `small_bytes`).
-  big_idx->EvictFromMemory();
+  ASSERT_TRUE(big_idx->TryEvictFromMemory(big_idx->residency_epoch()));
   db_->memory_pool()->SetVectorIndexMemoryBudget(small_bytes +
                                                  (big_bytes / 2u));
 
@@ -977,11 +977,11 @@ TEST_F(VectorSearchIntegrationTest,
                   FormatVecLiteral(MakeRandVec(rng, 64)));
   const std::string exp = ExplainText(sess, "EXPLAIN (ANALYZE) " + big_sql);
   EXPECT_NE(exp.find("fallback=exact"), std::string::npos) << exp;
-  EXPECT_EQ(big_idx->state(), VectorIndexState::EVICTED);
+  EXPECT_EQ(big_idx->state(), SidecarResidencyState::EVICTED);
   EXPECT_EQ(big_idx->reload_count(), 0U);
 
   // Sibling resident index MUST remain completely untouched!
-  EXPECT_EQ(small_idx->state(), VectorIndexState::READY);
+  EXPECT_EQ(small_idx->state(), SidecarResidencyState::READY);
   EXPECT_EQ(small_idx->tracked_bytes(), small_bytes);
 }
 
@@ -1009,7 +1009,7 @@ TEST_F(VectorSearchIntegrationTest,
     ASSERT_EQ(tele.size(), 1U);
     auto vidx = db_->vector_index_manager()->GetIndex(tele[0].index_id);
     ASSERT_NE(vidx, nullptr);
-    vidx->EvictFromMemory();
+    ASSERT_TRUE(vidx->TryEvictFromMemory(vidx->residency_epoch()));
 
     std::atomic<bool> go{false};
     const std::string qsql =

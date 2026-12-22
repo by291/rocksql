@@ -8,37 +8,21 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <utility>
 
 #include "catalog/table_row_codec.hpp"
-#include "storage/storage_access.hpp"
-#include "storage/toast_codec.hpp"
 #include "common/obs/blocking_wait_scope.hpp"
 #include "common/obs/logging.hpp"
 #include "common/obs/session_activity.hpp"
 #include "common/types/vector_codec.hpp"
-#include "runtime/cooperative_scheduler.hpp"
 #include "runtime/memory_pool.hpp"
+#include "storage/storage_access.hpp"
+#include "storage/toast_codec.hpp"
 #include "vector_index/hnsw_format.hpp"
 
 namespace rocksql {
 namespace {
-
-[[nodiscard]] const char* StateName(VectorIndexState st) noexcept {
-  switch (st) {
-    case VectorIndexState::READY:
-      return "READY";
-    case VectorIndexState::RESYNCING:
-      return "RESYNCING";
-    case VectorIndexState::EVICTED:
-      return "EVICTED";
-    case VectorIndexState::DROPPING:
-      return "DROPPING";
-    case VectorIndexState::RELOADING:
-      return "RELOADING";
-  }
-  return "UNKNOWN";
-}
 
 [[nodiscard]] const char* MetricName(VectorDistanceMetric m) noexcept {
   switch (m) {
@@ -79,7 +63,9 @@ VectorIndex::VectorIndex(std::shared_ptr<const TableCatalogEntry> table,
                          uint64_t initial_applied_ts, uint64_t initial_gen,
                          uint64_t initial_tracked_bytes,
                          ChangeStream::Subscription subscription,
-                         uint64_t initial_min_visible_snapshot_ts)
+                         uint64_t initial_min_visible_snapshot_ts,
+                         bool start_evicted,
+                         std::shared_ptr<ArtifactIoGate> io_gate)
     : table_id_(index_entry.table_id),
       index_id_(index_entry.index_id),
       artifact_id_(index_entry.sidecar_artifact_id),
@@ -92,46 +78,55 @@ VectorIndex::VectorIndex(std::shared_ptr<const TableCatalogEntry> table,
       index_name_(std::move(index_entry.index_name)),
       artifact_dir_(std::move(artifact_dir)),
       memory_pool_(memory_pool),
+      io_gate_(std::move(io_gate)),
       visible_ts_(initial_applied_ts),
-      applied_ts_(initial_applied_ts),
+      durable_applied_ts_(initial_applied_ts),
       active_gen_(initial_gen),
       min_visible_snapshot_ts_(initial_min_visible_snapshot_ts),
-      last_access_ns_(SteadyNowNs()),
-      tracked_bytes_(initial_tracked_bytes),
+      tracked_bytes_(start_evicted ? 0u : initial_tracked_bytes),
       table_(std::move(table)),
       col_idx_(index_entry.key_columns.empty()
                    ? 0u
                    : index_entry.key_columns[0].col_idx),
       full_schema_(table_ != nullptr ? ExtractFullSchema(*table_)
                                      : std::vector<LogicalType>{}),
-      graph_(std::move(initial_graph)),
-      tracked_graph_bytes_(initial_tracked_bytes),
-      sub_(std::move(subscription)) {}
-
-VectorIndex::~VectorIndex() noexcept {
-  sub_.Close();
-  std::unique_lock<std::shared_mutex> lk(mu_);
-  const uint64_t total_tracked = tracked_graph_bytes_ + tracked_delta_bytes_;
-  tracked_graph_bytes_ = 0;
-  tracked_delta_bytes_ = 0;
-  tracked_bytes_.store(0u, std::memory_order_relaxed);
-  graph_.reset();
-  delta_.Clear();
-  if (memory_pool_ != nullptr && total_tracked > 0) {
-    memory_pool_->ReleaseVectorIndex(total_tracked);
+      graph_(start_evicted ? nullptr : std::move(initial_graph)),
+      tracked_graph_bytes_(start_evicted ? 0u : initial_tracked_bytes),
+      sub_(std::move(subscription)) {
+  residency_gate_.TouchLru(SteadyNowNs());
+  if (start_evicted) {
+    residency_gate_.InitializeEvicted();
   }
 }
 
+VectorIndex::~VectorIndex() noexcept {
+  MarkDroppingAndClose();
+}
+
 void VectorIndex::ReleaseTrackedBytesLocked(uint64_t bytes) noexcept {
-  if (memory_pool_ != nullptr && bytes > 0) {
+  if (memory_pool_ != nullptr && bytes > 0u) {
     memory_pool_->ReleaseVectorIndex(bytes);
   }
   tracked_bytes_.store(tracked_graph_bytes_ + tracked_delta_bytes_,
                        std::memory_order_relaxed);
 }
 
+void VectorIndex::EvictSelfUnderLockLocked() noexcept {
+  const uint64_t epoch = residency_gate_.current_epoch();
+  if (!residency_gate_.TryMarkEvicted(epoch)) {
+    return;
+  }
+
+  const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
+  graph_.reset();
+  delta_.Clear();
+  tracked_graph_bytes_ = 0u;
+  tracked_delta_bytes_ = 0u;
+  ReleaseTrackedBytesLocked(total);
+}
+
 void VectorIndex::NotifyWaiters() noexcept {
-  std::lock_guard<std::mutex> lk(wait_mu_);
+  { std::lock_guard<std::mutex> lk(wait_mu_); }
   wait_cv_.notify_all();
 }
 
@@ -143,36 +138,64 @@ void VectorIndex::AdvanceVisibleTs(uint64_t ts) noexcept {
   NotifyWaiters();
 }
 
-void VectorIndex::RefreshTable(std::shared_ptr<const TableCatalogEntry> table,
-                               uint32_t new_col_idx) {
+void VectorIndex::AdvanceMinVisibleSnapshotTs(uint64_t ts) noexcept {
+  uint64_t cur = min_visible_snapshot_ts_.load(std::memory_order_acquire);
+  while (cur < ts &&
+         !min_visible_snapshot_ts_.compare_exchange_weak(
+             cur, ts, std::memory_order_release, std::memory_order_relaxed)) {}
+}
+
+void VectorIndex::ClearDeltaForReplay() noexcept {
+  std::unique_lock<std::shared_mutex> lk(mu_);
+  delta_.Clear();
+  if (tracked_delta_bytes_ > 0u) {
+    const uint64_t old_delta = tracked_delta_bytes_;
+    tracked_delta_bytes_ = 0u;
+    ReleaseTrackedBytesLocked(old_delta);
+  }
+}
+
+void VectorIndex::SetTable(std::shared_ptr<const TableCatalogEntry> table) {
   if (table == nullptr) {
     return;
   }
+
   std::unique_lock<std::shared_mutex> lk(mu_);
+  // Enforce monotonic `schema_version` upgrades so a detached cold reload
+  // running against an older table snapshot can never regress a newer O(1)
+  // `ALTER TABLE` schema back to an older version.
+  if (table_ != nullptr && table->schema_version <= table_->schema_version) {
+    return;
+  }
+  for (const IndexCatalogEntry& e : table->indexes) {
+    if (e.index_id == index_id_ && e.IsHnsw() &&
+        e.sidecar_artifact_id == artifact_id_ && !e.key_columns.empty()) {
+      col_idx_ = e.key_columns[0].col_idx;
+      break;
+    }
+  }
   table_ = std::move(table);
-  col_idx_ = new_col_idx;
   full_schema_ = ExtractFullSchema(*table_);
 }
 
 bool VectorIndex::SnapshotForSearch(uint64_t read_ts,
                                     std::span<const float> query,
                                     VectorIndexSearchSnapshot* out) const {
-  if (out == nullptr ||
-      state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
-    return false;
-  }
-  if (read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
+  if (out == nullptr || dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
+      read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
   std::shared_lock<std::shared_mutex> lk(mu_);
-  if (state_.load(std::memory_order_acquire) != VectorIndexState::READY ||
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY ||
       graph_ == nullptr ||
       read_ts < min_visible_snapshot_ts_.load(std::memory_order_acquire)) {
     return false;
   }
 
-  last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
+  residency_gate_.TouchLru(SteadyNowNs());
   out->graph = graph_;
   out->metric = spec_.metric;
   out->dim = dim_;
@@ -200,17 +223,27 @@ Result<bool> VectorIndex::WaitForVisibleTs(
   if (Status st = check_cancelled(); !st.ok()) {
     return st;
   }
-  {
-    const VectorIndexState st = state_.load(std::memory_order_acquire);
-    if (st == VectorIndexState::READY &&
+
+  auto check_ready = [&]() -> std::optional<bool> {
+    if (dropping_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const SidecarResidencyState st = residency_gate_.state();
+    if (st == SidecarResidencyState::READY &&
         visible_ts_.load(std::memory_order_acquire) >= target_ts) {
       return true;
     }
-    if (st != VectorIndexState::READY && st != VectorIndexState::RELOADING) {
+    if (st != SidecarResidencyState::READY &&
+        st != SidecarResidencyState::RELOADING) {
       return false;
     }
+    return std::nullopt;
+  };
+
+  if (const auto immediate = check_ready(); immediate.has_value()) {
+    return *immediate;
   }
-  if (timeout_ms == 0) {
+  if (timeout_ms == 0u) {
     return false;
   }
 
@@ -220,16 +253,16 @@ Result<bool> VectorIndex::WaitForVisibleTs(
 
   std::unique_lock<std::mutex> lk(wait_mu_);
   for (;;) {
+    // Poll cancellation strictly outside `wait_mu_` so user callbacks never
+    // run under leaf mutexes.
+    lk.unlock();
     if (Status st = check_cancelled(); !st.ok()) {
       return st;
     }
-    const VectorIndexState st = state_.load(std::memory_order_acquire);
-    if (st == VectorIndexState::READY &&
-        visible_ts_.load(std::memory_order_acquire) >= target_ts) {
-      return true;
-    }
-    if (st != VectorIndexState::READY && st != VectorIndexState::RELOADING) {
-      return false;
+    lk.lock();
+
+    if (const auto done = check_ready(); done.has_value()) {
+      return *done;
     }
 
     const auto now = std::chrono::steady_clock::now();
@@ -243,40 +276,48 @@ Result<bool> VectorIndex::WaitForVisibleTs(
 
 Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev,
                                      const StorageAccess* storage) {
-  if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY) {
     return Status::Ok();
   }
 
   if (ev.op == ChangeOp::TRUNCATE) {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
     const uint64_t old_delta = tracked_delta_bytes_;
     delta_.Clear();
-    tracked_delta_bytes_ = 0;
+    tracked_delta_bytes_ = 0u;
     ReleaseTrackedBytesLocked(old_delta);
     return Status::Ok();
   }
 
   if (ev.op == ChangeOp::DELETE) {
-    std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
-      return Status::Ok();
-    }
-    delta_.ApplyDelete(ev.logical_pk, ev.commit_ts);
-    const uint64_t new_delta_bytes = delta_.EstimatedMemoryBytes();
-    if (new_delta_bytes > tracked_delta_bytes_) {
-      const uint64_t diff = new_delta_bytes - tracked_delta_bytes_;
-      if (memory_pool_ == nullptr || memory_pool_->ReserveVectorIndex(diff)) {
-        tracked_delta_bytes_ = new_delta_bytes;
-        tracked_bytes_.store(tracked_graph_bytes_ + tracked_delta_bytes_,
-                             std::memory_order_relaxed);
-      } else {
-        lk.unlock();
-        EvictFromMemory();
+    bool evicted = false;
+    {
+      std::unique_lock<std::shared_mutex> lk(mu_);
+      if (dropping_.load(std::memory_order_acquire) ||
+          residency_gate_.state() != SidecarResidencyState::READY) {
         return Status::Ok();
       }
+      delta_.ApplyDelete(ev.logical_pk, ev.commit_ts);
+      const uint64_t new_delta_bytes = delta_.EstimatedMemoryBytes();
+      if (new_delta_bytes > tracked_delta_bytes_) {
+        const uint64_t diff = new_delta_bytes - tracked_delta_bytes_;
+        if (memory_pool_ == nullptr || memory_pool_->ReserveVectorIndex(diff)) {
+          tracked_delta_bytes_ = new_delta_bytes;
+          tracked_bytes_.store(tracked_graph_bytes_ + tracked_delta_bytes_,
+                               std::memory_order_relaxed);
+        } else {
+          EvictSelfUnderLockLocked();
+          evicted = true;
+        }
+      }
+    }
+    if (evicted) {
+      NotifyWaiters();
     }
     return Status::Ok();
   }
@@ -288,7 +329,8 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev,
   uint32_t col_idx = 0;
   {
     std::shared_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
     tbl = table_;
@@ -325,11 +367,11 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev,
     }
   }
 
+  bool evicted = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    // Re-check `state_` under `mu_` so a concurrent `EvictFromMemory()` or
-    // `MarkDroppingAndClose()` cannot be racingly undermined or leak budget.
-    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
     if (decoded_vec.has_value()) {
@@ -346,14 +388,16 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev,
         tracked_bytes_.store(tracked_graph_bytes_ + tracked_delta_bytes_,
                              std::memory_order_relaxed);
       } else {
-        lk.unlock();
         RSQL_LOG(OPS, WARN, "vector_index_evicted_on_delta_cap",
                  KV("index_id", index_id_), KV("artifact_id", artifact_id_),
                  KV("delta_bytes", new_delta_bytes));
-        EvictFromMemory();
-        return Status::Ok();
+        EvictSelfUnderLockLocked();
+        evicted = true;
       }
     }
+  }
+  if (evicted) {
+    NotifyWaiters();
   }
 
   return Status::Ok();
@@ -361,7 +405,8 @@ Status VectorIndex::ApplySingleEvent(const ChangeEvent& ev,
 
 bool VectorIndex::NeedsCompaction(size_t delta_merge_threshold,
                                   double delete_ratio_threshold) const {
-  if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY) {
     return false;
   }
 
@@ -374,7 +419,7 @@ bool VectorIndex::NeedsCompaction(size_t delta_merge_threshold,
   }
 
   const uint64_t total_nodes = graph_->num_nodes();
-  if (total_nodes > 0) {
+  if (total_nodes > 0u) {
     const double del_ratio = static_cast<double>(graph_->deleted_count()) /
                              static_cast<double>(total_nodes);
     if (del_ratio >= delete_ratio_threshold) {
@@ -385,7 +430,8 @@ bool VectorIndex::NeedsCompaction(size_t delta_merge_threshold,
 }
 
 Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
-  if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+  if (dropping_.load(std::memory_order_acquire) ||
+      residency_gate_.state() != SidecarResidencyState::READY) {
     return Status::Ok();
   }
 
@@ -398,13 +444,16 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   uint64_t old_gen = 0;
   {
     std::shared_lock<std::shared_mutex> lk(mu_);
-    if (graph_ == nullptr) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY ||
+        graph_ == nullptr) {
       return Status::Ok();
     }
     compact_ts = visible_ts_.load(std::memory_order_acquire);
-    const uint64_t cur_applied = applied_ts_.load(std::memory_order_acquire);
+    const uint64_t cur_applied =
+        durable_applied_ts_.load(std::memory_order_acquire);
     if (!force && delta_.Empty() && compact_ts <= cur_applied &&
-        graph_->deleted_count() == 0) {
+        graph_->deleted_count() == 0u) {
       return Status::Ok();
     }
     base_graph = graph_;
@@ -429,8 +478,17 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
     }
   }
 
-  // Phase 3: Durably persist `graph_<next_gen>.hnsw` and atomic `manifest.bin`
-  // BEFORE swapping in memory or unlinking the previous generation file.
+  // Phase 3: Guard all disk writes and old-generation unlinks with
+  // `ArtifactIoGate` so deferred reclamation can never race and leave an
+  // orphaned artifact directory behind.
+  ArtifactIoGate::ScopedWriteGuard io_guard;
+  if (io_gate_ != nullptr) {
+    io_guard = io_gate_->TryBeginWrite(artifact_id_);
+    if (!io_guard || dropping_.load(std::memory_order_acquire)) {
+      return Status::Ok();
+    }
+  }
+
   const uint64_t next_gen = old_gen + 1u;
   const auto new_graph_path =
       hnsw_format::GraphFilePath(artifact_dir_, next_gen);
@@ -460,7 +518,8 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
 
   // Phase 4: Account for the new graph's memory under `VECTOR_INDEX` sub-cap.
   // If adding the net delta exceeds budget, the durable checkpoint is already
-  // safely on disk — transition cleanly to `EVICTED` rather than overshooting.
+  // safely on disk — transition cleanly to `EVICTED` under `mu_` rather than
+  // unlocking and racing with a concurrent reload.
   const uint64_t new_graph_bytes = new_graph.EstimatedMemoryBytes();
   auto new_graph_ptr = std::make_shared<const HnswGraph>(std::move(new_graph));
 
@@ -468,7 +527,8 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   bool evicted_for_budget = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != VectorIndexState::READY) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        residency_gate_.state() != SidecarResidencyState::READY) {
       return Status::Ok();
     }
 
@@ -484,7 +544,12 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
       tracked_graph_bytes_ = new_graph_bytes;
     }
 
-    if (!evicted_for_budget) {
+    durable_applied_ts_.store(compact_ts, std::memory_order_release);
+    active_gen_.store(next_gen, std::memory_order_release);
+
+    if (evicted_for_budget) {
+      EvictSelfUnderLockLocked();
+    } else {
       graph_ = std::move(new_graph_ptr);
       delta_.PruneAtOrBelow(compact_ts);
       const uint64_t remaining_delta_bytes = delta_.EstimatedMemoryBytes();
@@ -493,27 +558,17 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
         tracked_delta_bytes_ = remaining_delta_bytes;
       }
       ReleaseTrackedBytesLocked(bytes_to_release);
-      applied_ts_.store(compact_ts, std::memory_order_release);
-      active_gen_.store(next_gen, std::memory_order_release);
       compaction_count_.fetch_add(1u, std::memory_order_relaxed);
     }
   }
 
   if (evicted_for_budget) {
-    applied_ts_.store(compact_ts, std::memory_order_release);
-    active_gen_.store(next_gen, std::memory_order_release);
-    EvictFromMemory();
-    if (old_gen > 0) {
-      std::error_code ec;
-      std::filesystem::remove(
-          hnsw_format::GraphFilePath(artifact_dir_, old_gen), ec);
-    }
-    return Status::Ok();
+    NotifyWaiters();
   }
 
   // Phase 5: Unlink superseded `graph_<old_gen>.hnsw` strictly after the new
-  // `manifest.bin` is durably fsynced.
-  if (old_gen > 0) {
+  // `manifest.bin` is durably fsynced and while `io_guard` remains active.
+  if (old_gen > 0u) {
     std::error_code ec;
     std::filesystem::remove(hnsw_format::GraphFilePath(artifact_dir_, old_gen),
                             ec);
@@ -521,79 +576,110 @@ Status VectorIndex::CompactAndCheckpoint(uint64_t safe_gc_ts, bool force) {
   return Status::Ok();
 }
 
-void VectorIndex::EvictFromMemory() noexcept {
-  // Hold `mu_` across the state transition AND buffer cleanup so a concurrent
-  // `TryBeginReload()` / `InstallReloadedGraph()` can NEVER observe `EVICTED`,
-  // install a fresh `READY` graph, and then have `EvictFromMemory()` wipe that
-  // freshly reloaded graph out from under `READY`!
+bool VectorIndex::TryEvictFromMemory(uint64_t expected_epoch) noexcept {
   bool evicted = false;
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    VectorIndexState cur = state_.load(std::memory_order_acquire);
-    for (;;) {
-      if (cur == VectorIndexState::DROPPING ||
-          cur == VectorIndexState::RELOADING) {
-        return;
-      }
-      if (cur == VectorIndexState::EVICTED) {
-        break;
-      }
-      if (state_.compare_exchange_weak(cur, VectorIndexState::EVICTED,
-                                       std::memory_order_acq_rel,
-                                       std::memory_order_acquire)) {
-        break;
-      }
+    if (dropping_.load(std::memory_order_acquire)) {
+      return false;
+    }
+    if (!residency_gate_.TryMarkEvicted(expected_epoch)) {
+      return false;
     }
 
     const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
     graph_.reset();
     delta_.Clear();
-    tracked_graph_bytes_ = 0;
-    tracked_delta_bytes_ = 0;
+    tracked_graph_bytes_ = 0u;
+    tracked_delta_bytes_ = 0u;
     ReleaseTrackedBytesLocked(total);
     evicted = true;
   }
+
   if (evicted) {
     NotifyWaiters();
   }
+  return evicted;
 }
 
-bool VectorIndex::TryBeginReload() noexcept {
-  const uint64_t now_ns = SteadyNowNs();
-  if (now_ns < reload_backoff_until_ns_.load(std::memory_order_acquire)) {
+void VectorIndex::MarkDroppingAndClose() noexcept {
+  dropping_.store(true, std::memory_order_release);
+  residency_gate_.MarkFailed("index dropped");
+
+  // Strict lock ordering: `sync_mu_` -> `mu_`, matching `InstallReloadedGraph`.
+  {
+    std::lock_guard<std::mutex> slk(sync_mu_);
+    sub_.Close();
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
+    graph_.reset();
+    delta_.Clear();
+    tracked_graph_bytes_ = 0u;
+    tracked_delta_bytes_ = 0u;
+    ReleaseTrackedBytesLocked(total);
+  }
+  NotifyWaiters();
+}
+
+bool VectorIndex::TryBeginReload(uint64_t* reload_epoch_out) noexcept {
+  if (dropping_.load(std::memory_order_acquire)) {
     return false;
   }
-  VectorIndexState expected = VectorIndexState::EVICTED;
-  return state_.compare_exchange_strong(expected, VectorIndexState::RELOADING,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire);
+  return residency_gate_.TryBeginReload(SteadyNowNs(), reload_epoch_out);
 }
 
-void VectorIndex::AbortReloadToEvicted(uint64_t backoff_ns) noexcept {
-  if (backoff_ns > 0) {
-    reload_backoff_until_ns_.store(SteadyNowNs() + backoff_ns,
-                                   std::memory_order_release);
+void VectorIndex::AbortReloadToEvicted(uint64_t reload_epoch,
+                                       uint64_t backoff_ns,
+                                       std::string err) noexcept {
+  residency_gate_.AbortReloadToEvicted(reload_epoch, SteadyNowNs(), backoff_ns,
+                                       std::move(err));
+  NotifyWaiters();
+}
+
+bool VectorIndex::TryBeginResync(uint64_t* resync_epoch_out) noexcept {
+  if (dropping_.load(std::memory_order_acquire)) {
+    return false;
   }
-  VectorIndexState expected = VectorIndexState::RELOADING;
-  (void)state_.compare_exchange_strong(expected, VectorIndexState::EVICTED,
-                                       std::memory_order_acq_rel,
-                                       std::memory_order_acquire);
+  if (!residency_gate_.TryBeginResync(resync_epoch_out)) {
+    return false;
+  }
+  NotifyWaiters();
+  return true;
+}
+
+void VectorIndex::AbortResyncToEvicted(uint64_t resync_epoch) noexcept {
+  // Caller holds `sync_mu_`, preserving lock ordering `sync_mu_ -> mu_`.
+  {
+    std::unique_lock<std::shared_mutex> lk(mu_);
+    residency_gate_.AbortResyncToEvicted(resync_epoch);
+    if (residency_gate_.state() == SidecarResidencyState::EVICTED) {
+      sub_.Close();
+      const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
+      graph_.reset();
+      delta_.Clear();
+      tracked_graph_bytes_ = 0u;
+      tracked_delta_bytes_ = 0u;
+      ReleaseTrackedBytesLocked(total);
+    }
+  }
   NotifyWaiters();
 }
 
 bool VectorIndex::InstallReloadedGraph(
-    std::shared_ptr<const HnswGraph> new_graph, VectorDeltaStore new_delta,
-    uint64_t new_applied_ts, uint64_t new_visible_ts, uint64_t new_gen,
-    uint64_t new_graph_bytes, uint64_t new_delta_bytes,
-    ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts) {
+    uint64_t reload_epoch, std::shared_ptr<const HnswGraph> new_graph,
+    VectorDeltaStore new_delta, uint64_t new_applied_ts,
+    uint64_t new_visible_ts, uint64_t new_gen, uint64_t new_graph_bytes,
+    uint64_t new_delta_bytes, ChangeStream::Subscription new_sub,
+    uint64_t new_min_visible_snapshot_ts) {
   // Strict lock ordering: `sync_mu_` -> `mu_`, matching `MarkDroppingAndClose`.
   std::lock_guard<std::mutex> slk(sync_mu_);
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) != VectorIndexState::RELOADING) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        !residency_gate_.CompleteReload(reload_epoch)) {
       new_sub.Close();
       const uint64_t total_new = new_graph_bytes + new_delta_bytes;
-      if (memory_pool_ != nullptr && total_new > 0) {
+      if (memory_pool_ != nullptr && total_new > 0u) {
         memory_pool_->ReleaseVectorIndex(total_new);
       }
       return false;
@@ -610,7 +696,7 @@ bool VectorIndex::InstallReloadedGraph(
     ReleaseTrackedBytesLocked(old_total);
 
     const uint64_t eff_vis = std::max(new_applied_ts, new_visible_ts);
-    applied_ts_.store(new_applied_ts, std::memory_order_release);
+    durable_applied_ts_.store(new_applied_ts, std::memory_order_release);
     visible_ts_.store(eff_vis, std::memory_order_release);
     active_gen_.store(new_gen, std::memory_order_release);
 
@@ -620,67 +706,23 @@ bool VectorIndex::InstallReloadedGraph(
                cur_min, new_min_visible_snapshot_ts, std::memory_order_release,
                std::memory_order_relaxed)) {}
 
-    reload_backoff_until_ns_.store(0u, std::memory_order_release);
-    last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
-
-    // CAS `RELOADING -> READY` so a concurrent `MarkDroppingAndClose()`
-    // storing `DROPPING` before blocking on `sync_mu_` can NEVER be
-    // resurrected back to `READY`!
-    VectorIndexState expected = VectorIndexState::RELOADING;
-    if (!state_.compare_exchange_strong(expected, VectorIndexState::READY,
-                                        std::memory_order_acq_rel,
-                                        std::memory_order_acquire)) {
-      sub_.Close();
-      const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
-      graph_.reset();
-      delta_.Clear();
-      tracked_graph_bytes_ = 0;
-      tracked_delta_bytes_ = 0;
-      ReleaseTrackedBytesLocked(total);
-      return false;
-    }
-    reload_count_.fetch_add(1u, std::memory_order_relaxed);
+    residency_gate_.TouchLru(SteadyNowNs());
   }
   NotifyWaiters();
   return true;
 }
 
-void VectorIndex::MarkDroppingAndClose() noexcept {
-  state_.store(VectorIndexState::DROPPING, std::memory_order_release);
-  {
-    std::lock_guard<std::mutex> slk(sync_mu_);
-    sub_.Close();
-  }
-  {
-    std::unique_lock<std::shared_mutex> lk(mu_);
-    const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
-    graph_.reset();
-    delta_.Clear();
-    tracked_graph_bytes_ = 0;
-    tracked_delta_bytes_ = 0;
-    ReleaseTrackedBytesLocked(total);
-  }
-  NotifyWaiters();
-}
-
-void VectorIndex::MarkResyncing() noexcept {
-  VectorIndexState expected = VectorIndexState::READY;
-  state_.compare_exchange_strong(expected, VectorIndexState::RESYNCING,
-                                 std::memory_order_acq_rel);
-  NotifyWaiters();
-}
-
 bool VectorIndex::InstallResyncedGraph(
-    std::shared_ptr<const HnswGraph> new_graph, uint64_t new_applied_ts,
-    uint64_t new_gen, uint64_t new_tracked_bytes,
+    uint64_t resync_epoch, std::shared_ptr<const HnswGraph> new_graph,
+    uint64_t new_applied_ts, uint64_t new_gen, uint64_t new_tracked_bytes,
     ChangeStream::Subscription new_sub, uint64_t new_min_visible_snapshot_ts) {
-  // Strict lock ordering: `sync_mu_` -> `mu_`, matching `MarkDroppingAndClose`.
-  std::lock_guard<std::mutex> slk(sync_mu_);
+  // Caller holds `sync_mu_`, preserving lock ordering `sync_mu_ -> mu_`.
   {
     std::unique_lock<std::shared_mutex> lk(mu_);
-    if (state_.load(std::memory_order_acquire) == VectorIndexState::DROPPING) {
+    if (dropping_.load(std::memory_order_acquire) ||
+        !residency_gate_.CompleteResync(resync_epoch)) {
       new_sub.Close();
-      if (memory_pool_ != nullptr && new_tracked_bytes > 0) {
+      if (memory_pool_ != nullptr && new_tracked_bytes > 0u) {
         memory_pool_->ReleaseVectorIndex(new_tracked_bytes);
       }
       return false;
@@ -693,34 +735,20 @@ bool VectorIndex::InstallResyncedGraph(
     graph_ = std::move(new_graph);
     delta_.Clear();
     tracked_graph_bytes_ = new_tracked_bytes;
-    tracked_delta_bytes_ = 0;
+    tracked_delta_bytes_ = 0u;
     ReleaseTrackedBytesLocked(old_total);
-    applied_ts_.store(new_applied_ts, std::memory_order_release);
+
+    durable_applied_ts_.store(new_applied_ts, std::memory_order_release);
     visible_ts_.store(new_applied_ts, std::memory_order_release);
     active_gen_.store(new_gen, std::memory_order_release);
+
     uint64_t cur_min = min_visible_snapshot_ts_.load(std::memory_order_acquire);
     while (cur_min < new_min_visible_snapshot_ts &&
            !min_visible_snapshot_ts_.compare_exchange_weak(
                cur_min, new_min_visible_snapshot_ts, std::memory_order_release,
                std::memory_order_relaxed)) {}
-    last_access_ns_.store(SteadyNowNs(), std::memory_order_relaxed);
 
-    // CAS loop to `READY` that refuses to overwrite a concurrent `DROPPING`.
-    VectorIndexState cur_st = state_.load(std::memory_order_acquire);
-    while (cur_st != VectorIndexState::DROPPING &&
-           !state_.compare_exchange_weak(cur_st, VectorIndexState::READY,
-                                         std::memory_order_acq_rel,
-                                         std::memory_order_acquire)) {}
-    if (cur_st == VectorIndexState::DROPPING) {
-      sub_.Close();
-      const uint64_t total = tracked_graph_bytes_ + tracked_delta_bytes_;
-      graph_.reset();
-      delta_.Clear();
-      tracked_graph_bytes_ = 0;
-      tracked_delta_bytes_ = 0;
-      ReleaseTrackedBytesLocked(total);
-      return false;
-    }
+    residency_gate_.TouchLru(SteadyNowNs());
   }
   NotifyWaiters();
   return true;
@@ -735,21 +763,26 @@ VectorIndexTelemetryRow VectorIndex::GetTelemetryRow(
   row.table_name = table_name_;
   row.index_name = index_name_;
   row.artifact_id = artifact_id_;
-  row.state = StateName(state_.load(std::memory_order_acquire));
   row.metric = MetricName(spec_.metric);
   row.dim = dim_;
   row.m = spec_.m;
   row.ef_construction = spec_.ef_construction;
-  row.applied_ts = applied_ts_.load(std::memory_order_acquire);
+  row.compaction_count = compaction_count_.load(std::memory_order_relaxed);
+  row.quantization = std::string(VectorQuantizationName(spec_.quantization));
+
+  // Sample state, timestamps, graph counts, and tracked bytes together under
+  // `mu_` (strictly following lock order `mu_ -> residency_gate_.mu_`).
+  std::shared_lock<std::shared_mutex> lk(mu_);
+  row.state =
+      dropping_.load(std::memory_order_acquire)
+          ? std::string("DROPPING")
+          : std::string(SidecarResidencyStateName(residency_gate_.state()));
+  row.applied_ts = durable_applied_ts_.load(std::memory_order_acquire);
   row.visible_ts = visible_ts_.load(std::memory_order_acquire);
   row.lag_ts = (current_global_ts > row.visible_ts)
                    ? (current_global_ts - row.visible_ts)
                    : 0u;
-  row.compaction_count = compaction_count_.load(std::memory_order_relaxed);
-  row.quantization = std::string(VectorQuantizationName(spec_.quantization));
-  row.reload_count = reload_count_.load(std::memory_order_relaxed);
-
-  std::shared_lock<std::shared_mutex> lk(mu_);
+  row.reload_count = residency_gate_.reload_count();
   if (graph_ != nullptr) {
     row.live_vectors = graph_->live_count();
     row.deleted_vectors = graph_->deleted_count();

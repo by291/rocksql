@@ -17,25 +17,34 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <random>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
+#include "catalog/catalog.hpp"
 #include "catalog/catalog_types.hpp"
+#include "catalog/deferred_drop_queue.hpp"
 #include "common/types/vector_ops.hpp"
 #include "runtime/memory_pool.hpp"
+#include "storage/key_codec.hpp"
+#include "storage/rocks_engine.hpp"
 #include "storage/row_codec.hpp"
+#include "txn/txn_manager.hpp"
 #include "vector_index/hnsw_format.hpp"
 #include "vector_index/hnsw_graph.hpp"
 #include "vector_index/vector_delta_store.hpp"
 #include "vector_index/vector_index.hpp"
+#include "vector_index/vector_index_manager.hpp"
 
 namespace rocksql {
 namespace {
@@ -388,8 +397,8 @@ TEST(HnswGraphTest, DeltaStoreMultiVersionAndVectorIndexEviction) {
       vidx.SnapshotForSearch(4, std::vector<float>{1, 2, 3, 4}, &snap));
   EXPECT_TRUE(vidx.SnapshotForSearch(5, std::vector<float>{1, 2, 3, 4}, &snap));
 
-  vidx.EvictFromMemory();
-  EXPECT_EQ(vidx.state(), VectorIndexState::EVICTED);
+  ASSERT_TRUE(vidx.TryEvictFromMemory(vidx.residency_epoch()));
+  EXPECT_EQ(vidx.state(), SidecarResidencyState::EVICTED);
   EXPECT_EQ(pool.VectorIndexBytes(), 0u);
   EXPECT_FALSE(
       vidx.SnapshotForSearch(10, std::vector<float>{1, 2, 3, 4}, &snap));
@@ -637,9 +646,9 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
     EXPECT_EQ(loaded.value().graph.live_count(), 2u);
   }
 
-  // Verify `EvictFromMemory()` does NOT clobber `RELOADING` and
-  // `InstallReloadedGraph()` refuses to resurrect `DROPPING` with zero leaked
-  // `VECTOR_INDEX` bytes.
+  // Verify `TryEvictFromMemory()` rejects stale epochs, does NOT clobber
+  // `RELOADING`, and `InstallReloadedGraph()` refuses to resurrect `DROPPING`
+  // with zero leaked `VECTOR_INDEX` bytes.
   {
     RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
                         /*oltp_shield_bytes=*/4ULL << 20);
@@ -658,22 +667,28 @@ TEST(HnswGraphTest, QuantizedMemorySavingsPersistenceCompactionAndRecall) {
     VectorIndex vidx(/*table=*/nullptr, idx_entry, 4,
                      std::filesystem::temp_directory_path(), &pool, g0, 1, 1,
                      b0, ChangeStream::Subscription{});
-    vidx.EvictFromMemory();
-    EXPECT_EQ(vidx.state(), VectorIndexState::EVICTED);
-    ASSERT_TRUE(vidx.TryBeginReload());
-    EXPECT_EQ(vidx.state(), VectorIndexState::RELOADING);
+    const uint64_t cur_epoch = vidx.residency_epoch();
+    EXPECT_FALSE(vidx.TryEvictFromMemory(cur_epoch + 99u));
+    ASSERT_TRUE(vidx.TryEvictFromMemory(cur_epoch));
+    EXPECT_EQ(vidx.state(), SidecarResidencyState::EVICTED);
+    uint64_t reload_epoch = 0;
+    ASSERT_TRUE(vidx.TryBeginReload(&reload_epoch));
+    EXPECT_EQ(vidx.state(), SidecarResidencyState::RELOADING);
 
     // Concurrent eviction during active reload must be a safe no-op!
-    vidx.EvictFromMemory();
-    EXPECT_EQ(vidx.state(), VectorIndexState::RELOADING);
+    EXPECT_FALSE(vidx.TryEvictFromMemory(reload_epoch));
+    EXPECT_EQ(vidx.state(), SidecarResidencyState::RELOADING);
 
     // Concurrent drop during reload must prevent resurrection and free bytes!
     vidx.MarkDroppingAndClose();
-    EXPECT_EQ(vidx.state(), VectorIndexState::DROPPING);
+    EXPECT_TRUE(vidx.is_dropping());
+    EXPECT_EQ(vidx.state(), SidecarResidencyState::FAILED);
     ASSERT_TRUE(pool.ReserveVectorIndex(b0));
-    EXPECT_FALSE(vidx.InstallReloadedGraph(g0, VectorDeltaStore{}, 1, 1, 2, b0,
-                                           0, ChangeStream::Subscription{}, 0));
-    EXPECT_EQ(vidx.state(), VectorIndexState::DROPPING);
+    EXPECT_FALSE(vidx.InstallReloadedGraph(reload_epoch, g0, VectorDeltaStore{},
+                                           1, 1, 2, b0, 0,
+                                           ChangeStream::Subscription{}, 0));
+    EXPECT_TRUE(vidx.is_dropping());
+    EXPECT_EQ(vidx.state(), SidecarResidencyState::FAILED);
     EXPECT_EQ(pool.VectorIndexBytes(), 0u);
   }
 
@@ -764,6 +779,312 @@ TEST(HnswGraphTest, ApplySingleEventDefersVisibleTsToBatchBoundary) {
   trunc_ev.op = ChangeOp::TRUNCATE;
   ASSERT_TRUE(vidx.ApplySingleEvent(trunc_ev).ok());
   EXPECT_EQ(vidx.visible_ts(), 10u);
+}
+
+TEST(HnswGraphTest, VectorIndexManagerGen2Parity) {
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto db_dir = std::filesystem::temp_directory_path() /
+                      ("rocksql_vec_gen2_parity_" + std::to_string(nonce));
+  std::error_code ec;
+  std::filesystem::remove_all(db_dir, ec);
+
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto eng_res = RocksEngine::Open(db_dir.string(), opts);
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
+  auto cat_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
+  ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+  auto cat = std::move(cat_res).value();
+
+  RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                      /*oltp_shield_bytes=*/4ULL << 20);
+  VectorIndexManager mgr(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr.RecoverOnOpen().ok());
+
+  CreateTableRequest req;
+  req.table_name = "vec_items";
+  req.columns = {
+      {0, "id", {TypeId::INT4}, false},
+      {1, "emb", LogicalType::Vector(3), true},
+  };
+  req.pk_column_names = {"id"};
+  auto tbl_txn =
+      txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+  ASSERT_NE(tbl_txn, nullptr);
+  auto tbl_res = cat->CreateTableInTxn(req, tbl_txn.get());
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  ASSERT_TRUE(tbl_txn->CommitStatement().ok());
+  ASSERT_TRUE(txn_mgr.Commit(tbl_txn.get(), cat.get()).ok());
+  auto tbl = tbl_res.value();
+
+  auto pack_vec = [](float a, float b, float c) {
+    const float v[3] = {a, b, c};
+    return Value::MakeVector(
+        std::string(reinterpret_cast<const char*>(v), sizeof(v)), 3);
+  };
+  auto insert_row = [&](int32_t id, float a, float b, float c) {
+    auto txn = txn_mgr.Begin();
+    ASSERT_NE(txn, nullptr);
+    const Value pk[1] = {Value::MakeInt4(id)};
+    const std::string key = KeyCodec::EncodeTableLogicalKey(tbl->table_id, pk);
+    const std::vector<Value> row = {Value::MakeInt4(id), pack_vec(a, b, c)};
+    const std::string val = RowCodec::EncodeLiveRow(tbl->schema_version, row);
+    ASSERT_TRUE(txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(txn.get()).ok());
+  };
+  insert_row(1, 1.0f, 0.0f, 0.0f);
+
+  const uint64_t aid = cat->AllocateSidecarArtifactId().value();
+  CreateIndexRequest ireq;
+  ireq.table_name = "vec_items";
+  ireq.index_name = "idx_vec_items";
+  ireq.key_columns = {{1, false}};
+  ireq.access_method = IndexAccessMethod::HNSW;
+  ireq.sidecar_artifact_id = aid;
+  ireq.am_spec = std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2, 8,
+                                                 32, VectorQuantization::NONE);
+  auto idx_txn =
+      txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+  ASSERT_NE(idx_txn, nullptr);
+  auto idx_res = cat->CreateIndexInTxn(ireq, idx_txn.get());
+  ASSERT_TRUE(idx_res.ok()) << idx_res.status().message();
+  ASSERT_TRUE(idx_txn->CommitStatement().ok());
+  ASSERT_TRUE(txn_mgr.Commit(idx_txn.get(), cat.get()).ok());
+  tbl = cat->GetTable("public", "vec_items").value();
+  ASSERT_EQ(tbl->indexes.size(), 1u);
+  const IndexCatalogEntry entry = tbl->indexes[0];
+
+  ChangeStream::Subscription pre_sub =
+      txn_mgr.change_stream()->Subscribe({tbl->table_id});
+  const uint64_t snap_ts = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(tbl, entry, snap_ts).ok());
+  auto pre_man = hnsw_format::LoadManifest(mgr.ArtifactDirPath(aid));
+  ASSERT_TRUE(pre_man.ok()) << pre_man.status().message();
+  EXPECT_EQ(pre_man.value().min_visible_snapshot_ts, snap_ts);
+
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(tbl, entry, std::move(pre_sub), snap_ts,
+                                        snap_ts)
+                  .ok());
+  auto vidx = mgr.GetIndex(entry.index_id);
+  ASSERT_NE(vidx, nullptr);
+  const uint64_t durable_ts = vidx->applied_ts();
+  EXPECT_EQ(durable_ts, snap_ts);
+
+  // (a) `MinDurableAppliedTs()` MUST pin an `EVICTED` HNSW index.
+  ASSERT_TRUE(vidx->TryEvictFromMemory(vidx->residency_epoch()));
+  EXPECT_EQ(vidx->state(), SidecarResidencyState::EVICTED);
+  EXPECT_EQ(mgr.MinDurableAppliedTs(), durable_ts);
+
+  // (b) `ReclaimRetiredArtifact` blocks behind an active `ArtifactIoGate` write
+  //     guard, prevents subsequent forced compaction from recreating the dir,
+  //     and fences late `ActivatePrebuiltIndex` resurrection via
+  //     `RegisterIndexIfLive`.
+  ASSERT_TRUE(
+      mgr.WaitForVisibleTs(entry.index_id, aid, snap_ts, /*timeout_ms=*/2000)
+          .ok());
+  insert_row(2, 0.0f, 1.0f, 0.0f);
+  ASSERT_TRUE(mgr.SyncIndexNow(entry.index_id).ok());
+  EXPECT_TRUE(vidx->IsDirty());
+
+  {
+    auto io_guard = mgr.artifact_io_gate()->TryBeginWrite(aid);
+    ASSERT_TRUE(static_cast<bool>(io_guard));
+    std::atomic<bool> reclaim_done{false};
+    std::thread reclaimer([&]() {
+      mgr.ReclaimRetiredArtifact(aid);
+      reclaim_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(30));
+    EXPECT_FALSE(reclaim_done.load(std::memory_order_acquire));
+    io_guard.Release();
+    reclaimer.join();
+    EXPECT_TRUE(reclaim_done.load(std::memory_order_acquire));
+  }
+  EXPECT_FALSE(std::filesystem::exists(mgr.ArtifactDirPath(aid), ec));
+  ASSERT_TRUE(mgr.CompactIndex(entry.index_id, 0, /*force=*/true).ok());
+  EXPECT_FALSE(std::filesystem::exists(mgr.ArtifactDirPath(aid), ec));
+
+  // Re-stage files under the already-retired `aid` and attempt late activation.
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(tbl, entry, snap_ts).ok());
+  mgr.OnIndexDropped(entry.index_id);
+  EXPECT_EQ(mgr.GetIndex(entry.index_id), nullptr);
+  ChangeStream::Subscription stale_sub =
+      txn_mgr.change_stream()->Subscribe({tbl->table_id});
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(tbl, entry, std::move(stale_sub),
+                                        snap_ts, snap_ts)
+                  .ok());
+  EXPECT_EQ(mgr.GetIndex(entry.index_id), nullptr);
+
+  // (c) `RecoverOnOpen()` sweeps orphan `v_999999` while retaining an artifact
+  //     ID pending in `catalog->deferred_drop_queue()`.
+  const uint64_t pending_aid = cat->AllocateSidecarArtifactId().value();
+  const auto orphan_dir = mgr.ArtifactDirPath(999999u);
+  const auto pending_dir = mgr.ArtifactDirPath(pending_aid);
+  std::filesystem::create_directories(orphan_dir, ec);
+  std::filesystem::create_directories(pending_dir, ec);
+  ASSERT_TRUE(std::filesystem::exists(orphan_dir, ec));
+  ASSERT_TRUE(std::filesystem::exists(pending_dir, ec));
+
+  DeferredDropEntry dde;
+  dde.drop_id = cat->deferred_drop_queue()->AllocateDropId();
+  dde.drop_ts = txn_mgr.CurrentTimestamp() + 1000u;
+  dde.retired_sidecars.push_back(
+      RetiredSidecarArtifact{SidecarKind::VECTOR_INDEX, pending_aid});
+  cat->deferred_drop_queue()->OnCommitted(std::move(dde));
+
+  VectorIndexManager mgr2(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr2.RecoverOnOpen().ok());
+  EXPECT_FALSE(std::filesystem::exists(orphan_dir, ec));
+  EXPECT_TRUE(std::filesystem::exists(pending_dir, ec));
+
+  mgr2.Stop();
+  mgr.Stop();
+  cat.reset();
+  engine.reset();
+  std::filesystem::remove_all(db_dir, ec);
+}
+
+TEST(HnswGraphTest, VectorIndexSchemaRefreshWithoutResync) {
+  const auto nonce =
+      std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto db_dir = std::filesystem::temp_directory_path() /
+                      ("rocksql_vec_schema_refresh_" + std::to_string(nonce));
+  std::error_code ec;
+  std::filesystem::remove_all(db_dir, ec);
+
+  RocksEngineOptions opts;
+  opts.sync_wal = false;
+  auto eng_res = RocksEngine::Open(db_dir.string(), opts);
+  ASSERT_TRUE(eng_res.ok()) << eng_res.status().message();
+  auto engine = std::move(eng_res).value();
+
+  TxnManager txn_mgr(engine.get(), /*sync_wal=*/false);
+  auto cat_res = Catalog::Load(engine.get(), /*sync_wal=*/false);
+  ASSERT_TRUE(cat_res.ok()) << cat_res.status().message();
+  auto cat = std::move(cat_res).value();
+
+  RootMemoryPool pool(/*max_query_memory_bytes=*/16ULL << 20,
+                      /*oltp_shield_bytes=*/4ULL << 20);
+  VectorIndexManager mgr(engine.get(), &txn_mgr, cat.get(), &pool, nullptr);
+  ASSERT_TRUE(mgr.RecoverOnOpen().ok());
+
+  CreateTableRequest req;
+  req.table_name = "vec_evo";
+  req.columns = {
+      {0, "id", {TypeId::INT4}, false},
+      {1, "emb", LogicalType::Vector(3), true},
+  };
+  req.pk_column_names = {"id"};
+  auto tbl_txn =
+      txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+  ASSERT_NE(tbl_txn, nullptr);
+  auto tbl_res = cat->CreateTableInTxn(req, tbl_txn.get());
+  ASSERT_TRUE(tbl_res.ok()) << tbl_res.status().message();
+  ASSERT_TRUE(tbl_txn->CommitStatement().ok());
+  ASSERT_TRUE(txn_mgr.Commit(tbl_txn.get(), cat.get()).ok());
+  auto tbl_v1 = tbl_res.value();
+
+  const uint64_t aid = cat->AllocateSidecarArtifactId().value();
+  CreateIndexRequest ireq;
+  ireq.table_name = "vec_evo";
+  ireq.index_name = "idx_vec_evo";
+  ireq.key_columns = {{1, false}};
+  ireq.access_method = IndexAccessMethod::HNSW;
+  ireq.sidecar_artifact_id = aid;
+  ireq.am_spec = std::make_shared<HnswIndexSpec>(VectorDistanceMetric::L2, 8,
+                                                 32, VectorQuantization::NONE);
+  auto idx_txn =
+      txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+  ASSERT_NE(idx_txn, nullptr);
+  ASSERT_TRUE(cat->CreateIndexInTxn(ireq, idx_txn.get()).ok());
+  ASSERT_TRUE(idx_txn->CommitStatement().ok());
+  ASSERT_TRUE(txn_mgr.Commit(idx_txn.get(), cat.get()).ok());
+  tbl_v1 = cat->GetTable("public", "vec_evo").value();
+  const IndexCatalogEntry entry = tbl_v1->indexes[0];
+
+  ChangeStream::Subscription pre_sub =
+      txn_mgr.change_stream()->Subscribe({tbl_v1->table_id});
+  const uint64_t snap_ts = txn_mgr.CurrentTimestamp();
+  ASSERT_TRUE(mgr.PrebuildIndexSnapshotToDir(tbl_v1, entry, snap_ts).ok());
+  ASSERT_TRUE(mgr.ActivatePrebuiltIndex(tbl_v1, entry, std::move(pre_sub),
+                                        snap_ts, snap_ts)
+                  .ok());
+  auto vidx = mgr.GetIndex(entry.index_id);
+  ASSERT_NE(vidx, nullptr);
+  const uint64_t gen_before = vidx->active_gen();
+  EXPECT_EQ(gen_before, 1u);
+
+  // Commit O(1) `ADD COLUMN` in Catalog WITHOUT calling `mgr.OnTableCommitted`.
+  {
+    auto ddl_txn =
+        txn_mgr.Begin(IsolationLevel::READ_COMMITTED, AccessMode::READ_WRITE);
+    ASSERT_NE(ddl_txn, nullptr);
+    auto cur = cat->GetTableById(tbl_v1->table_id, {ddl_txn.get()}).value();
+    auto upd = std::make_shared<TableCatalogEntry>(*cur);
+    SchemaVersionEntry old_layout;
+    old_layout.schema_version = cur->schema_version;
+    old_layout.physical_col_ids = {0u, 1u};
+    upd->schema_history.push_back(std::move(old_layout));
+    upd->schema_version = static_cast<uint16_t>(cur->schema_version + 1u);
+    ColumnDef extra(/*id=*/2u, "note", LogicalType{TypeId::TEXT},
+                    /*is_nullable=*/true);
+    extra.missing_default_value = Value::Null(LogicalType{TypeId::TEXT});
+    upd->columns.push_back(std::move(extra));
+    upd->next_col_id = 3u;
+    upd->RefreshEvolutionLayouts();
+    TableOverlayMutationFlags flags;
+    ASSERT_TRUE(
+        cat->StageTableMutationInTxn(ddl_txn.get(), upd, flags).ok());
+    ASSERT_TRUE(ddl_txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(ddl_txn.get(), cat.get()).ok());
+  }
+
+  auto tbl_v2 = cat->GetTable("public", "vec_evo").value();
+  ASSERT_EQ(tbl_v2->schema_version, tbl_v1->schema_version + 1u);
+
+  // Insert a row encoded at `tbl_v2->schema_version` with 3 columns.
+  const float raw_vec[3] = {5.0f, 0.0f, 0.0f};
+  {
+    auto dml_txn = txn_mgr.Begin();
+    ASSERT_NE(dml_txn, nullptr);
+    const Value pk[1] = {Value::MakeInt4(42)};
+    const std::string key =
+        KeyCodec::EncodeTableLogicalKey(tbl_v2->table_id, pk);
+    const std::vector<Value> row = {
+        Value::MakeInt4(42),
+        Value::MakeVector(
+            std::string(reinterpret_cast<const char*>(raw_vec),
+                        sizeof(raw_vec)),
+            3),
+        Value::MakeText("after_add_column"),
+    };
+    const std::string val =
+        RowCodec::EncodeLiveRow(tbl_v2->schema_version, row);
+    ASSERT_TRUE(dml_txn->BufferPut(key, val, WriteIntent::INSERT).ok());
+    ASSERT_TRUE(dml_txn->CommitStatement().ok());
+    ASSERT_TRUE(txn_mgr.Commit(dml_txn.get()).ok());
+  }
+
+  ASSERT_TRUE(mgr.SyncIndexNow(entry.index_id).ok());
+  // Schema refresh MUST apply the event in place without triggering a full
+  // snapshot resync (which increments `active_gen_`).
+  EXPECT_EQ(vidx->active_gen(), gen_before);
+  EXPECT_EQ(vidx->table()->schema_version, tbl_v2->schema_version);
+
+  VectorIndexSearchSnapshot snap;
+  ASSERT_TRUE(vidx->SnapshotForSearch(txn_mgr.CurrentTimestamp(), raw_vec,
+                                      &snap));
+  EXPECT_EQ(snap.delta_candidates.size(), 1u);
+
+  mgr.Stop();
+  cat.reset();
+  engine.reset();
+  std::filesystem::remove_all(db_dir, ec);
 }
 
 }  // namespace
