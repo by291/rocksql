@@ -970,6 +970,8 @@ if(BUILD_TESTING)
     tests/unit/cagg_unit_test.cpp
     tests/unit/kv_sql_unit_test.cpp
     tests/unit/logging_cli_test.cpp
+    tests/unit/logging_core_test.cpp
+    tests/unit/logging_diagnostics_test.cpp
     tests/unit/global_runtime_config_test.cpp
     tests/unit/mdl_extractor_test.cpp
     tests/unit/resource_scheduler_test.cpp
